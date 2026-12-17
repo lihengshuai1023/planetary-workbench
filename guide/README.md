@@ -2,7 +2,7 @@
 
 适用于 v0.22.0 轻量版和完整版 · Ubuntu 26.04 x86_64
 
-[下载完整 PDF（41 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.22.0/planetary-workbench-0.22.0-guide-zh.pdf)　·　[程序下载与校验](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.22.0)　·　[仓库首页](https://github.com/lihengshuai1023/planetary-workbench)
+[在线预览 PDF](planetary-workbench-0.22.0-guide-zh.pdf)　·　[下载完整 PDF（41 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.22.0/planetary-workbench-0.22.0-guide-zh.pdf)　·　[程序下载与校验](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.22.0)　·　[仓库首页](https://github.com/lihengshuai1023/planetary-workbench)
 
 首次使用请从第 1 章开始。只检索和下载可直接看第 2 章，已有影像从第 3 章开始。需要生成 DEM 或 DOM 时，先保存研究区，再看第 4、5 章。
 
