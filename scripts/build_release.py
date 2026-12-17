@@ -1,0 +1,233 @@
+"""构建两种 Linux 发行包。仅收集明确列出的代码、公共基础数据和依赖。"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from planetary_workbench import __version__
+from planetary_workbench.basic_setup import moon_files, _valid
+from planetary_workbench.offline_runtime import load_manifest, inspect_bundle
+
+NAME = "planetary-workbench-" + __version__ + "-ubuntu26.04-x86_64"
+PYTHON = "python3.14"
+PYDIR = Path("/usr/lib") / PYTHON
+SYSTEM = Path("/usr/lib/python3/dist-packages")
+DOCS = ("WORKBENCH_UI", "COMMAND_LIBRARY", "DATA_MANAGEMENT", "CUSTOM_COMMANDS",
+        "OBSERVATION_ANALYSIS", "LUNAR_PRODUCTION", "CONTROL_NETWORK", "BASIC_SETUP")
+LAUNCH = r"""#!/bin/sh
+set -eu
+umask 077
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$root"
+if [ "$(uname -sm)" != "Linux x86_64" ]; then
+  echo '此版本适用于 Linux x86_64。' >&2
+  exit 1
+fi
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+case "$glibc" in
+  "glibc 2."[0-9][0-9]) if [ "${glibc##*.}" -ge 43 ]; then compatible=yes; fi ;;
+esac
+if [ "${compatible:-no}" != yes ]; then
+  echo '此包需要 Ubuntu 26.04 x86_64（glibc 2.43 或更新版本）。' >&2
+  exit 1
+fi
+exec "$root/runtime/bin/pwb-python" -B -m planetary_workbench "$@"
+"""
+INTERPRETER = r"""#!/bin/sh
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH VIRTUAL_ENV
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+export LD_LIBRARY_PATH="$here/../native"
+exec "$here/python3.14" "$@"
+"""
+CUSTOMIZE = '''# Bundled native libraries are only for this Python process.
+import os
+import sys
+os.environ.pop("LD_LIBRARY_PATH", None)
+sys.executable = os.path.join(sys.prefix, "bin", "pwb-python")
+'''
+MENU = r"""#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$root/runtime/bin/pwb-python" -I -B - "$root" <<'PYINSTALL'
+import os,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+target=Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'applications'
+target.mkdir(parents=True,exist_ok=True)
+file=target/'planetary-workbench.desktop'
+def quoted(p):
+    text=str(p)
+    if any(c in text for c in '\r\n'):
+        raise SystemExit("请使用不含换行的安装路径")
+    for char in ('\\','"','`','$'):
+        text=text.replace(char,'\\'+char)
+    return '"'+text.replace('%','%%').replace('\\','\\\\')+'"'
+file.write_text('[Desktop Entry]\nType=Application\nName=行星摄影测量工作台\nExec='+quoted(root/'launch.sh')+
+                '\nIcon='+str(root/'workbench.svg')+'\nTerminal=false\nCategories=Science;Geography;\n')
+file.chmod(0o755)
+print("已添加到当前用户的应用菜单",file)
+PYINSTALL
+"""
+
+
+def write(path, value, mode=0o644):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(value)
+    path.chmod(mode)
+
+
+def copy(source, target, mode=0o644):
+    target.parent.mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(source, target)
+    target.chmod(mode)
+
+
+def tree(source, target):
+    if not source.is_dir():
+        raise ValueError(str(source))
+    for p in source.rglob("*"):
+        rel = p.relative_to(source)
+        if (not p.is_file() or "__pycache__" in rel.parts or p.suffix in (".pyc",".pyo")
+                or (source == PYDIR and (rel.parts[0].startswith("config-") or rel.parts[0] in ("test","tkinter","idlelib")))
+                or p.name in ("direct_url.json","sitecustomize.py","INSTALLER","REQUESTED")):
+            continue
+        if not p.resolve().is_relative_to(source.resolve()):
+            raise ValueError("源文件超出发布目录 " + str(p))
+        copy(p, target / rel)
+
+
+def desktop(folder):
+    runtime = folder/"runtime"
+    python = runtime/"bin"/PYTHON
+    copy(Path("/usr/bin")/PYTHON, python, 0o755)
+    tree(PYDIR, runtime/"lib"/PYTHON)
+    dest = runtime/"lib/python3/dist-packages"
+    for item in ("PIL", "certifi", "gi", "cairo"):
+        tree(SYSTEM/item, dest/item)
+    wheel_root = ROOT/".venv/lib"/PYTHON/"site-packages"
+    for pattern in ("numpy","numpy.libs","numpy-*.dist-info","pyproj","pyproj.libs","pyproj-*.dist-info",
+                    "shapely","shapely.libs","shapely-*.dist-info","pyshp-*.dist-info"):
+        item, = wheel_root.glob(pattern)
+        tree(item, dest/item.name)
+    copy(wheel_root/"shapefile.py",dest/"shapefile.py")
+    # 仅打包 Python 和 Pillow 使用的原生库。GTK/WebKit 由桌面提供，缺失时改用本机浏览器。
+    deps = set()
+    for path in [python, *(runtime/"lib"/PYTHON/"lib-dynload").glob("*.so"), *(dest/"PIL").glob("*.so")]:
+        if path.name.startswith(("_tkinter.", "_test")):
+            continue
+        lines = subprocess.check_output(["ldd",str(path)],text=True)
+        for found in re.findall(r"=> (/[^ ]+) ", lines):
+            p = Path(found)
+            if not re.fullmatch(r"lib(c|m|pthread|rt|dl|resolv|util)\.so\.[0-9]+",p.name):
+                deps.add(p)
+    notices = {"python3.14","libpython3.14-stdlib","libpython3.14-minimal","python3-pil",
+               "python3-gi","python3-certifi","python3-cairo"}
+    for p in sorted(deps):
+        copy(p,runtime/"native"/p.name)
+        filename=str(p.resolve())
+        package=subprocess.check_output(["dpkg-query","-S",filename],text=True).split(":")[0]
+        notices.add(package)
+    for pkg in sorted(notices):
+        copy(Path("/usr/share/doc")/pkg/"copyright",folder/"licenses"/(pkg+".txt"))
+    write(runtime/"lib"/PYTHON/"sitecustomize.py",CUSTOMIZE)
+    write(runtime/"bin/pwb-python",INTERPRETER,0o755)
+    write(folder/"launch.sh",LAUNCH,0o755)
+    write(folder/"install-menu.sh",MENU,0o755)
+    svg = (ROOT/"planetary_workbench/web/index.html").read_text().split("<svg ",1)[1].split("</svg>",1)[0]
+    write(folder/"workbench.svg", '<svg xmlns="http://www.w3.org/2000/svg" '+svg+'</svg>\n')
+
+
+def application(folder):
+    source=ROOT/"planetary_workbench"
+    for file in source.glob("*.py"):
+        copy(file, folder/"planetary_workbench"/file.name)
+    for sub in ("web","resources"):
+        tree(source/sub, folder/"planetary_workbench"/sub)
+    for doc in DOCS:
+        copy(ROOT/"docs"/(doc+".md"),folder/"docs"/(doc+".md"))
+    intro = (ROOT/"docs/BASIC_SETUP.md").read_text().replace("](", "](docs/")
+    release = "https://github.com/lihengshuai1023/planetary-workbench"
+    guide = (f"[图文操作手册]({release}/tree/v{__version__}/guide) · "
+             f"[下载 PDF]({release}/releases/download/v{__version__}/planetary-workbench-{__version__}-guide-zh.pdf)")
+    write(folder/"开始使用.md", intro.replace("## 启动", f"v{__version__} · {guide}\n\n## 启动", 1))
+    copy(ROOT/"scripts/package_crater_extension.py",folder/"scripts/package_crater_extension.py")
+    write(folder/"components/distribution",__version__+"\n")
+
+
+def assets(folder, science, data, edition):
+    files=load_manifest(science)["files"]
+    full = edition == "full"
+    if full:
+        if not inspect_bundle(science) or not data:
+            raise ValueError("缺少完整科学资源")
+        write(folder/"components/full",__version__+"\n")
+    if data:
+        for name, info in moon_files().items():
+            # 可轮换的时钟及小型索引一并附在轻量版，防止上游目录更新导致旧版本消失。
+            if not full and (info["bytes"] > 1_000_000 and not name.endswith(".tsc")):
+                continue
+            source = data/name
+            if not _valid(source, info):
+                raise ValueError("月球基础数据校验失败 " + name)
+            copy(source,folder/"components/moon"/name)
+    component = folder/"components"/("science" if full else "seed")
+    copy(science/"manifest.json", component/"manifest.json")
+    for name, info in files.items():
+        if not full and info.get("channel"):
+            continue
+        if not _valid(science/name, info):
+            raise ValueError("基础软件包校验失败 " + name)
+        copy(science/name,component/name)
+
+
+def release(output, science, data, editions, stage_only=False):
+    output.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as scratch:
+        base = Path(scratch)/"base"
+        desktop(base)
+        for edition in editions:
+            name = NAME + "-" + edition
+            print("构建", name, flush=True)
+            folder = Path(scratch)/name
+            shutil.copytree(base,folder)
+            application(folder)
+            assets(folder, science, data, edition)
+            if stage_only:
+                folder.rename(output/name)
+                continue
+            target = Path(scratch)/(name+".tar.gz")
+            with target.open("wb") as stream:
+                archiver = subprocess.Popen(["tar","--sort=name","--numeric-owner","--owner=0","--group=0",
+                      "--mtime=@0","--mode=u+rwX,go+rX,go-w","-cf","-",name],cwd=scratch,stdout=subprocess.PIPE)
+                try:
+                    subprocess.run(["gzip","-n","-1"],stdin=archiver.stdout,stdout=stream,check=True)
+                finally:
+                    archiver.stdout.close()
+                if archiver.wait():
+                    raise RuntimeError("打包失败")
+            with target.open("rb") as stream:
+                sha=hashlib.file_digest(stream,"sha256").hexdigest()
+            target.replace(output/target.name)
+            write(output/(target.name+".sha256"),sha+"  "+target.name+"\n")
+            print(target.name,(output/target.name).stat().st_size,sha,flush=True)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--edition",choices=("lite","full","both"),default="both")
+    parser.add_argument("--output",type=Path,default=ROOT/"dist")
+    parser.add_argument("--science",type=Path,default=ROOT/"dist/build-cache/science")
+    parser.add_argument("--data",type=Path)
+    parser.add_argument("--stage-only",action="store_true")
+    args=parser.parse_args()
+    release(args.output.resolve(),args.science,args.data,
+            ("lite","full") if args.edition=="both" else (args.edition,),args.stage_only)
