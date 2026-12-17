@@ -1,0 +1,335 @@
+"""临时工作台中按需准备、来源、去重和启用边界回归。"""
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from planetary_workbench import auxiliary_files, scene_kernels
+from planetary_workbench.auxiliary_files import CAL_FILES, FilePlan
+from planetary_workbench.domain import ConflictError, ValidationError
+from planetary_workbench.production import locked
+from planetary_workbench.service import WorkbenchService
+from test_online_search import FIXTURE
+from test_production import shadow, nac
+from test_scene_kernels import FILES
+
+ISIS = os.environ.get("PLANETARY_TEST_ISIS_PREFIX")
+DATA = os.environ.get("PLANETARY_TEST_ISISDATA")
+
+
+def write(path, data=b"fixture"):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_bytes(data)
+    return path
+
+
+class AuxiliaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.service = WorkbenchService(self.root / "db")
+        self.task = self.service.store.create_task({"name": "第一批"})["id"]
+        self.aux = self.service.auxiliary
+        self.data = self.root / "original"
+        self.prefix = self.root / "tools"
+        (self.prefix / "bin").mkdir(parents=True)
+        write(self.data / "base/kernels/lsk/naif0012.tls")
+        write(self.data / "base/kernels/lsk/kernels.0001.db")
+        self.service.dependencies.configure({"prefix": str(self.prefix), "isisdata": str(self.data)})
+        self.image = shadow(self.root / "M013142801SE.cub")
+        self.add(self.task, self.image)
+        self.extra = self.root / "extra"
+        for name in CAL_FILES:
+            write(self.extra / "kplo/calibration" / name)
+        self.options = {"stage":"calibrate", "online":False}
+
+    def add(self, task, path):
+        catalog = self.service.catalog
+        catalog.import_path(task, str(path))
+        item = next(p for p in catalog.references(task) if p["path"] == str(path))
+        catalog.select_one(task, item["id"], True)
+        return item["id"]
+
+    def register(self):
+        self.aux.change("add", {"path": str(self.extra / "kplo")})
+
+    def submit(self, action, payload):
+        self.aux.submit(self.task, action, payload)
+        for _ in range(300):
+            job = self.aux.status(self.task)
+            if job["status"] != "running":
+                return job
+            time.sleep(.01)
+        self.fail("后台准备超时")
+
+    def test_hide_stale_plan_when_only_the_selected_scene_changes(self):
+        self.assertEqual(self.submit("plan", self.options)["status"], "ready")
+        replacement = self.add(self.task, shadow(self.root / "M013142802SE.cub"))
+        self.service.catalog.select(self.task, [replacement])
+        stale = self.aux.status(self.task)
+        self.assertEqual(stale["status"], "stale")
+        self.assertNotIn("plan", stale)
+
+    def test_registered_directory_and_import_shared_without_overwriting(self):
+        self.register()
+        self.register()
+        self.assertEqual(len(self.aux.sources()["roots"]), 1)
+        file = self.extra / "kplo/calibration/flat_field.csv"
+        copy = Path(self.aux.change("import", {"path":str(file)})["imported"])
+        self.assertNotEqual(file.stat().st_ino, copy.stat().st_ino)
+        self.assertEqual(file.read_bytes(), copy.read_bytes())
+        with self.assertRaisesRegex(ValidationError, "已存在"):
+            self.aux.change("import", {"path":str(file)})
+        file.unlink()
+        other = self.service.store.create_task({"name":"第二批"})["id"]
+        self.add(other, self.image)
+        with patch.object(auxiliary_files, "remote_files", side_effect=AssertionError):
+            p = self.aux.plan(self.task, self.options)
+            self.assertFalse(p["blockers"])
+            result = self.aux.apply(p)
+            self.assertTrue(result["changed"])
+            current = Path(result["current"])
+            self.assertEqual((current/"kplo/calibration/flat_field.csv").resolve(), copy)
+            self.assertFalse((self.data/"kplo").exists())
+            self.assertFalse(self.aux.apply(self.aux.plan(other, self.options))["changed"])
+            self.assertEqual(len(list(current.parent.iterdir())), 1)
+            self.aux.change("remove", {"path": str(self.extra)})
+            self.assertTrue((self.extra/"kplo/calibration/gain_factors.csv").is_file())
+            self.assertTrue(self.service.inventory.refresh()["complete"])
+            item = self.service.inventory.page(q="flat_field.csv")["items"][0]
+            self.assertEqual(set(item["task_ids"]), {self.task, other})
+            self.assertTrue(item["protected"])
+            self.assertEqual(item["use_count"], 2)
+
+    def test_manual_destination_and_directory_validation(self):
+        for name in ("../bad", "/tmp/a.csv", "kplo/calibration/../a.csv", "kplo/kernels/ck/tool.py", "base/n/a.csv"):
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                self.aux.change("import", {"path":str(self.image), "relative_path":name})
+        with self.assertRaises(ValidationError):
+            self.aux.change("add", {"path":str(self.root)})
+        (self.aux.root/"imports").symlink_to(self.extra)
+        with self.assertRaises(ValidationError):
+            self.aux.change("import", {"path":str(self.image), "relative_path":"kplo/calibration/new.csv"})
+        self.assertFalse((self.extra/"kplo/calibration/new.csv").exists())
+
+    def test_restore_requires_active_view_and_keeps_prepared_data(self):
+        self.register()
+        view = self.aux.apply(self.aux.plan(self.task, self.options))["current"]
+        original = self.aux.sources()["previous"]
+        self.assertEqual(original, str(self.data))
+        change = dict(current=view, previous=original, confirm=True)
+        for invalid in (dict(change, confirm=False), dict(change, previous=str(self.root))):
+            with self.assertRaises(ValidationError):
+                self.aux.restore(invalid)
+        self.assertEqual(self.aux.restore(change)["current"]["path"], original)
+        self.assertTrue((Path(view)/"kplo/calibration/flat_field.csv").is_file())
+        with self.assertRaises(ValidationError):
+            self.aux.restore(change)
+
+    def test_overlay_does_not_assign_all_original_data_to_new_task(self):
+        self.register()
+        write(self.data/"lro/calibration/NACL_test.csv")
+        write(self.data/"base/kernels/pck/pck00009.tpc")
+        self.aux.apply(self.aux.plan(self.task,self.options))
+        self.service.inventory.refresh()
+        for name in ("NACL_test.csv", "pck00009.tpc"):
+            entries=self.service.inventory.page(q=name)
+            self.assertEqual(entries["matched"],1)
+            self.assertEqual(entries["items"][0]["task_ids"],[])
+
+    def test_stale_sources_and_interprocess_production_lock(self):
+        self.register()
+        p = self.aux.plan(self.task, self.options)
+        folder = self.service.store.data_dir / "production"
+        folder.mkdir(exist_ok=True)
+        with locked(folder/"production.lock"),self.aux._exclusive(),self.assertRaises(BlockingIOError):
+            self.aux.apply(p)
+        write(self.extra/"kplo/calibration/flat_field.csv", b"changed")
+        with self.assertRaises(ConflictError):
+            self.aux.apply(p)
+        self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
+
+    def test_missing_query_and_single_download_use_server_plan(self):
+        self.register()
+        (self.extra/"kplo/calibration/radiance.csv").unlink()
+        self.assertTrue(self.aux.plan(self.task,self.options)["blockers"])
+        calls = []
+        write(self.prefix/"etc/isis/rclone.conf")
+        tool=write(self.prefix/"bin/rclone")
+        tool.chmod(0o700)
+        def copy(args, **kwargs):
+            calls.append(args)
+            Path(args[-1]).write_bytes(b"1234")
+        with patch.object(auxiliary_files,"remote_files",return_value={"radiance.csv":4,"unused.csv":500}) as lookup:
+            ready=self.submit("plan",dict(self.options,online=True))
+        lookup.assert_called_once_with(self.prefix,"kplo/calibration")
+        self.assertEqual(ready["status"],"ready")
+        p=ready["plan"]
+        self.assertEqual((p["download_count"],p["bytes"]),(1,4))
+        self.assertFalse(p["blockers"])
+        with self.assertRaises(ValidationError):
+            self.aux.submit(self.task,"apply",{"id":p["id"],"confirm":False})
+        with self.assertRaises(ValidationError):
+            self.aux.submit(self.task,"apply",{"id":p["id"],"confirm":True,"url":"file:///foo"})
+        self.assertEqual(self.aux.status(self.task)["status"],"ready")
+        self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
+        self.assertFalse((self.aux.root/"cache/kplo/calibration/radiance.csv").exists())
+        with patch("planetary_workbench.auxiliary.subprocess.run",side_effect=copy):
+            result=self.submit("apply",{"id":p["id"],"confirm":True})
+        self.assertEqual(result["status"],"done",result.get("message"))
+        self.assertTrue(result["result"]["changed"])
+        self.assertEqual(self.service.dependencies.profile()["isisdata"],result["result"]["current"])
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0][-3:-1],["copyto","kplo:calibration/radiance.csv"])
+        self.assertEqual(self.aux.plan(self.task,self.options)["download_count"],0)
+        with self.assertRaises(ValidationError):
+            self.aux.submit(self.task,"apply",{"id":p["id"],"confirm":True})
+
+    def test_partial_plan_cache_only_then_fill_remaining_and_enable(self):
+        self.register()
+        folder = "kplo/calibration"
+        cached = self.aux.root / "cache" / folder
+        for name in ("flat_field.csv", "radiance.csv"):
+            (self.extra / folder / name).unlink()
+        online = dict(self.options, online=True)
+        calls = []
+
+        def copy(args, **_):
+            self.assertEqual(args[:2], ["rclone", "copyto"])
+            self.assertTrue(Path(args[-1]).is_relative_to(self.aux.root))
+            calls.append(args[-2])
+            Path(args[-1]).write_bytes(b"1234")
+
+        with (patch.object(auxiliary_files, "remote_files", return_value={"flat_field.csv": 4}) as listing,
+              patch("planetary_workbench.auxiliary.rclone_base", return_value=["rclone"]),
+              patch("planetary_workbench.auxiliary.subprocess") as process):
+            process.run.side_effect = copy
+            local = self.aux.plan(self.task, self.options)
+            listing.assert_not_called()
+            self.assertEqual(len(local["blockers"]), 2)
+            with self.assertRaises(ValidationError):
+                self.aux.apply(local, cache_only=True)
+            partial = self.aux.plan(self.task, online)
+            with self.assertRaises(ValidationError):
+                self.aux.apply(partial)
+            p = self.submit("plan", online)["plan"]
+            self.assertEqual((p["download_count"], p["bytes"]), (1, 4))
+            self.assertEqual(p["blockers"], ["缺少 kplo/calibration/radiance.csv"])
+            auth = {"id": p["id"], "confirm": True}
+            for bad in (dict(auth, confirm=False), dict(auth, id="stale"), dict(auth, url="unused")):
+                with self.assertRaises(ValidationError):
+                    self.aux.submit(self.task, "cache", bad)
+            self.assertEqual(calls, [])
+            result = self.submit("cache", auth)
+            self.assertEqual(result["status"], "done", result["message"])
+            self.assertEqual(result["result"], {"cached": 1, "current": str(self.data), "changed": False})
+            self.assertEqual(result["plan"]["blockers"], p["blockers"])
+            self.assertEqual(self.service.dependencies.profile()["isisdata"], str(self.data))
+            self.assertFalse((self.aux.root / "views").exists())
+            self.assertEqual((cached / "flat_field.csv").read_bytes(), b"1234")
+            self.assertFalse((cached / "radiance.csv").exists())
+            with self.assertRaises(ValidationError):
+                self.aux.submit(self.task, "cache", auth)
+
+            listing.return_value = {"flat_field.csv": 4, "radiance.csv": 4}
+            full = self.aux.plan(self.task, online)
+            self.assertFalse(full["blockers"])
+            self.assertEqual(full["download_count"], 1)
+            with self.assertRaises(ValidationError):
+                self.aux.apply(full, cache_only=True)
+            p = self.submit("plan", online)["plan"]
+            done = self.submit("apply", {"id": p["id"], "confirm": True})
+            self.assertEqual(done["status"], "done", done["message"])
+            self.assertTrue(done["result"]["changed"])
+            self.assertEqual(calls, ["kplo:calibration/flat_field.csv", "kplo:calibration/radiance.csv"])
+            current = Path(self.service.dependencies.profile()["isisdata"])
+            for name in ("flat_field.csv", "radiance.csv"):
+                self.assertEqual((current / folder / name).resolve(), cached / name)
+
+    def test_cache_limit_before_download_and_bad_length_no_switch(self):
+        self.register()
+        (self.extra/"kplo/calibration/radiance.csv").unlink()
+        with patch.object(auxiliary_files,"remote_files",return_value={"radiance.csv":400}):
+            p=self.aux.plan(self.task,dict(self.options,online=True))
+        self.service.inventory.configure({"cache_limit_bytes":200})
+        with self.assertRaisesRegex(ValidationError,"容量上限"):
+            self.aux.apply(p)
+        self.service.inventory.configure({"cache_limit_bytes":0})
+        with patch("planetary_workbench.auxiliary.rclone_base",return_value=["rclone"]), \
+             patch("planetary_workbench.auxiliary.subprocess.run",side_effect=lambda args,**kw: write(Path(args[-1]))), \
+             self.assertRaisesRegex(ValidationError,"长度不符"):
+            self.aux.apply(p)
+        self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
+        self.assertFalse((self.aux.root/"cache/kplo/calibration/radiance.csv").exists())
+
+    def test_nac_calibration_only_for_matching_mode_and_dark_pair(self):
+        key=self.add(self.task,nac(self.root/"M117027072RE.IMG",flag="LRO:LINE_EXPOSURE_CODE = 0\nCROSSTRACK_SUMMING = 2"))
+        for name in ["NACR_MaskedPixels.0002.pvl","NACR_LinearizationCoefficients.0007.txt",
+                     "NAC_RadiometricResponsivity.0003.pvl","NACR_Flatfield_Summed.0006.cub",
+                     "NACR_LinearizationOffsets_Summed.0006.cub","NACL_MaskedPixels.0002.pvl"]:
+            write(self.data/"lro/calibration"/name)
+        for t in (310000000,314150466,316828866,320000000):
+            for suffix in ("_Summed_exp0","_exp0","_Summed"):
+                write(self.data/"lro/calibration/nac_darks"/f"NACR_AverageDarks_{t}T{suffix}.0001.cub")
+        p=self.aux.plan(self.task,dict(self.options,image_ids=[key]))
+        self.assertFalse(p["blockers"] or p["warnings"])
+        paths=[f["relative_path"] for f in p["files"]]
+        self.assertEqual(sum("nac_darks" in f for f in paths),2)
+        self.assertTrue(all("_Summed_exp0" in f for f in paths if "nac_darks" in f))
+        self.assertFalse(any("kplo" in f or "NACL" in f or "/spk/" in f for f in paths))
+
+    def test_cdr_and_embedded_camera_skip_unnecessary_inputs(self):
+        files=FilePlan(self.prefix,[],False)
+        files.add_image({"sensor":"nac","level":"cdr","product_id":"M117027072RC"},"calibrate")
+        files.add_image({"sensor":"shadowcam","level":"calibrated","attached_camera":True},"camera")
+        self.assertFalse(files.files or files.blockers)
+
+    def test_online_selection_read_only_and_scope(self):
+        with patch("planetary_workbench.online_search.fetch",return_value=(FIXTURE,"fixture")):
+            search=self.service.searches.search(self.task,{"source":"shadowcam","text":"M013049982","use_region":False})
+        self.service.searches.select(self.task,search["id"],{"ids":[search["items"][0]["id"]],"selected":True})
+        opts={"search_id":search["id"],"stage":"spice","online":False}
+        p=self.aux.plan(self.task,opts)
+        self.assertEqual(p["image_count"],1)
+        self.assertEqual(p["kernels"]["scenes"][0]["sensor"],"shadowcam")
+        self.assertTrue(p["blockers"])
+        self.assertFalse(any("calibration" in f["relative_path"] for f in p["files"]))
+        self.assertEqual(self.submit("plan", opts)["status"], "ready")
+        self.service.searches.select(self.task,search["id"],{"ids":[search["items"][0]["id"]],"selected":False})
+        self.assertEqual(self.aux.status(self.task)["status"], "stale")
+        with self.assertRaises(ValidationError):
+            self.aux.plan(self.task,dict(opts,stage="calibrate"))
+        with self.assertRaises(KeyError):
+            self.aux.plan(self.service.store.create_task({"name":"另一个任务"})["id"],opts)
+
+    def test_numerical_clock_version(self):
+        for ver in (938,1001):
+            write(self.data/f"kplo/kernels/sclk/kplo_sclkscet_v{ver}.tsc")
+        f=FilePlan(self.prefix,[self.data],False)
+        f.need({"product_id":"M013142801SE"},"kplo/kernels/sclk",["kplo_sclkscet_v???.tsc"])
+        self.assertTrue(next(iter(f.files)).endswith("1001.tsc"))
+
+    @unittest.skipUnless(ISIS and DATA,"需要真实 ISIS、KPLO 本地核")
+    def test_actual_coverage_and_production_plan_reuse(self):
+        if not (Path(DATA)/"kplo/kernels/ck"/FILES["kplo_sc"]).exists():
+            self.skipTest("无 2023 年 1 月 6 日样例核")
+        self.service.dependencies.configure({"prefix":ISIS,"isisdata":DATA})
+        path=shadow(self.root/"M013142802SE.cub",product="M013142802SE")
+        path.write_bytes(path.read_bytes().replace(b"2023-01-04T01:54:42",b"2023-01-06T13:10:11")
+                        .replace(b"2023-01-04T01:55:05",b"2023-01-06T13:10:15"))
+        key=self.add(self.task,path)
+        options=dict(self.options,stage="camera",image_ids=[key])
+        plan=self.aux.plan(self.task,options)
+        self.assertFalse(plan["blockers"])
+        with self.aux._exclusive():
+            with patch.object(scene_kernels,"_coverage",return_value=[[False],[False]]),self.assertRaises(ValidationError):
+                self.aux.apply(plan)
+            self.assertEqual(self.service.dependencies.profile()["isisdata"],DATA)
+            self.assertTrue(self.aux.apply(plan)["changed"])
+            self.assertFalse(self.aux.apply(self.aux.plan(self.task,options))["changed"])
+        plan=self.service.production.plan(self.task,{"mode":"camera","image_ids":[key]})
+        self.assertTrue(plan["runnable"], plan["blockers"])
+        self.assertEqual(set(plan["snapshot"]["images"][0]["scene_kernels"]),{"sclk","lsk","kplo_sc","kplo_d"})
