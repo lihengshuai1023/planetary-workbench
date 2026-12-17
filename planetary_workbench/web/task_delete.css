@@ -1,0 +1,30 @@
+#task-browser .panel-heading{gap:10px}
+#task-trash-open{margin-left:auto;font-size:.87rem;padding:4px 9px}
+#task-feedback{font-size:.92rem;background:var(--tone);margin-top:12px;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
+.task-row{display:flex;align-items:center;gap:5px}
+#tasks .task-remove{color:var(--dim);font-size:.86rem;border-color:transparent;background:transparent;padding:5px 8px}
+#tasks .task-remove:enabled:hover,.task-danger:enabled:hover{color:var(--danger);background:var(--danger-bg)}
+.task-danger{color:var(--danger)}
+#task-menu{position:fixed;margin:0;inset:auto;width:148px;padding:4px;border-radius:11px;animation:none}
+#task-menu::backdrop{background:transparent}
+#task-menu-delete{width:100%;justify-content:flex-start;border:none;background-color:transparent}
+#task-menu-delete:hover{background:var(--danger-bg)}
+#task-delete,#task-trash{width:min(650px,94vw);overflow-wrap:anywhere}
+#task-delete[open],#task-trash[open]{display:flex;flex-direction:column}
+#task-delete-title{min-width:0}
+#task-delete-description{margin-bottom:9px;font-size:.89rem}
+#task-delete p,#task-trash p{margin:0 0 12px}
+#task-delete-options,#task-trash-list{overflow-y:auto;overscroll-behavior:contain;min-height:0}
+#task-delete-options section,#task-trash-list section{padding:11px 5px;border-top:1px solid var(--line)}
+#task-delete-options label{display:flex;align-items:center;gap:10px;font-weight:500}
+#task-delete-options label:has(:enabled){cursor:pointer}
+#task-delete-options label span:last-child{font-weight:400;margin-left:auto;font-variant-numeric:tabular-nums}
+#task-delete-options small,#task-delete-options details{display:block;margin:4px 0 0 26px;font-size:.89rem}
+#task-delete-options summary{color:var(--accent)}
+#task-delete-info,#task-trash-status{padding:9px 12px;border-radius:8px;background:var(--tone);margin:8px 0}
+#task-delete-info.error,#task-trash-status.error{background:var(--danger-bg)}
+.task-actions,#task-trash-list section{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.task-actions{justify-content:flex-end}
+#task-delete>.task-actions{margin-top:6px}
+#task-trash-list section{justify-content:space-between}
+#task-trash-list .muted{font-size:.89rem;margin-top:3px}

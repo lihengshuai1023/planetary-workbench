@@ -1,0 +1,25 @@
+#prod-reference{margin:12px 0;padding:12px 14px;background:var(--tone);border-radius:var(--radius)}
+#prod-reference-file{overflow-wrap:anywhere;color:var(--dim)}
+#prod-reference button,#ref-box button{font-size:13px}
+#dem-dialog{width:min(820px,94vw);max-height:92vh;overflow:auto}
+#dem-dialog>.panel-heading{position:sticky;top:0;background:var(--surface);z-index:2}
+#dem-dialog .an-tabs{width:fit-content}
+#dem-region{margin:12px 0 18px;font-size:13px;gap:8px;color:var(--dim)}
+#dem-area{flex:1}
+#dem-dialog p{font-size:13px;margin:8px 0}
+#dem-dialog .table-wrap{max-height:clamp(150px,30vh,360px);margin:12px 0}
+#dem-rows label{margin:0}
+#dem-rows tr{cursor:pointer}
+#dem-rows td{padding-block:7px}
+#dem-rows td:last-child{white-space:nowrap}
+#dem-rows td:nth-child(2){font-variant-numeric:tabular-nums;font-weight:500}
+#dem-candidate,#dem-job{margin-top:15px;padding:14px;background:var(--tone);border-radius:var(--radius);overflow-wrap:anywhere}
+#dem-confirm{margin:12px 0}
+#dem-meter{width:100%;display:block;margin:8px 0}
+#dem-job small,#dem-properties{color:var(--dim)}
+#dem-dialog #dem-status:empty{display:none}
+#dem-dialog #dem-status:not(:empty){margin-top:14px}
+#dem-dialog .error{color:var(--danger)}
+#dem-dialog #dem-coverage:not(.error){color:var(--success)}
+#dem-dialog .path-field{flex-wrap:wrap}
+#dem-dialog .path-field input{min-width:180px}
