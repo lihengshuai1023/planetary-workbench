@@ -1,5 +1,7 @@
 # 行星摄影测量工作台
 
+**图文操作手册**　[在线阅读（8 章）](https://github.com/lihengshuai1023/planetary-workbench/blob/main/guide/README.md)　·　[下载 PDF（41 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.22.0/planetary-workbench-0.22.0-guide-zh.pdf)
+
 在同一张月球地图中筛选 LROC NAC 和 ShadowCam 影像，按观测覆盖率选择数据，完成定标、控制网构建、双景立体 DEM 和 DOM 生产。也可以单独使用影像检索、下载和数据管理功能。
 
 **适用系统**　Ubuntu 26.04 x86_64，glibc 2.43。当前版本 **v0.22.0**。
