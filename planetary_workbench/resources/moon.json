@@ -1,0 +1,262 @@
+{
+  "base/kernels/fk/lunarMeanEarth001.tf": {
+    "bytes": 13109,
+    "sha256": "851fe3f4cb0d9baed112a36269892c65105150a6cc1cec1e12e5e193988071ea"
+  },
+  "base/kernels/lsk/kernels.0001.db": {
+    "bytes": 110,
+    "sha256": "3f02cae2780b15e58da422e3b6b3c435c1bf04ffa3c4ca07132e5867ce1a2f7e"
+  },
+  "base/kernels/lsk/naif0012.tls": {
+    "bytes": 5257,
+    "sha256": "678e32bdb5a744117a467cd9601cd6b373f0e9bc9bbde1371d5eee39600a039b"
+  },
+  "base/kernels/pck/kernels.0003.db": {
+    "bytes": 505,
+    "sha256": "69b25cf41d31366796365d2ad50529d6b3ba8019fc0d4f2ed9142952e595b9e5"
+  },
+  "base/kernels/pck/lunar_de403_1950-2199_pa.bpc": {
+    "bytes": 2925568,
+    "sha256": "76456c2fd38ec3bc50fbf0378ee8398ba703c341921563c2b047879a8c973816"
+  },
+  "base/kernels/pck/pck00009.tpc": {
+    "bytes": 114011,
+    "sha256": "70cadf93951040aa8593f8a052148f660ccf8972868355cffb95f2f8b8b0a973"
+  },
+  "base/kernels/spk/de405.bsp": {
+    "bytes": 10908672,
+    "sha256": "15fd6650aaff8f19f73969856172c284b764fc5658829632992cd38f500d3de4"
+  },
+  "base/kernels/spk/kernels.0006.db": {
+    "bytes": 13404,
+    "sha256": "1e4ed1940e3140165426c40d5b1c80be1b02356d7dd6fc96c0a2e416b4660837"
+  },
+  "kplo/calibration/dark_subtract_intercept.csv": {
+    "bytes": 345760,
+    "sha256": "6c5aaa5609af3cdc9f78913b1e4db9fae8f98f04a54e7e3d556a05508a8afc53"
+  },
+  "kplo/calibration/dark_subtract_slope.csv": {
+    "bytes": 331692,
+    "sha256": "bcf4eacb0fdb15b40e0d26e4b292709e8240a03fcc311712c5b30c29587e4243"
+  },
+  "kplo/calibration/flat_field.csv": {
+    "bytes": 51274,
+    "sha256": "73a52d7cf4b4867b1cb4997485bb7738d7b6433a034301a8afdb07e771596614"
+  },
+  "kplo/calibration/gain_factors.csv": {
+    "bytes": 2149,
+    "sha256": "b8a301aee052d98946949c8ee4076850490d8e3a4e694292151bd29cbf9c67e2"
+  },
+  "kplo/calibration/radiance.csv": {
+    "bytes": 7190,
+    "sha256": "b73fd3eae96b648f24799ea0698174a5af47389e0b39957b1dcb52f91efde6f6"
+  },
+  "kplo/kernels/fk/kernels.0002.db": {
+    "bytes": 104,
+    "sha256": "fac3171dfeaed897727d13dd63ffb46e425ead64a2c57993146925ec821fe330"
+  },
+  "kplo/kernels/fk/kplo_v06.tf": {
+    "bytes": 88686,
+    "sha256": "10df9c720c20754d0e52461479a79c3919661fa785472c3bcd59776e814e4e55"
+  },
+  "kplo/kernels/iak/kernels.0001.db": {
+    "bytes": 192,
+    "sha256": "aad944f09fca8dd146c65141880077aac6e6a9bac92d15a708721a45be382880"
+  },
+  "kplo/kernels/iak/kplo_instrumentAddendum_v02.ti": {
+    "bytes": 2807,
+    "sha256": "855b7f6b1320b7bfbba77c9cb50b91b4f02471b9ae4b0aa9a3d93f677baea2bb"
+  },
+  "kplo/kernels/ik/kernels.0001.db": {
+    "bytes": 197,
+    "sha256": "7a620ca350e3e926e3cd418312b312072df8a44a6ee6f1ca0a51b67ed2fad927"
+  },
+  "kplo/kernels/ik/kplo_shadowcam_v00.ti": {
+    "bytes": 13959,
+    "sha256": "fa8c260236b9f8aad5062695ba42d242ad07e17306f88315e7c308052c9192a4"
+  },
+  "kplo/kernels/pck/kernels.0001.db": {
+    "bytes": 293,
+    "sha256": "7ac5b0e6810577159635e0e3b070d342732bc35cb25cfca2571e4a60be0b8745"
+  },
+  "kplo/kernels/pck/moon_080317.tf": {
+    "bytes": 21211,
+    "sha256": "6700f592bbf3208307c756e8adce2cdc877fc906aaaea5d3427d7d9003ffab19"
+  },
+  "kplo/kernels/pck/moon_assoc_me.tf": {
+    "bytes": 8468,
+    "sha256": "52c622043ce0447d575e59ee01642f1894921e68c10f934ceff065f362da6c1c"
+  },
+  "kplo/kernels/pck/pck00010.tpc": {
+    "bytes": 126143,
+    "sha256": "59468328349aa730d18bf1f8d7e86efe6e40b75dfb921908f99321b3a7a701d2"
+  },
+  "kplo/kernels/sclk/kernels.0001.db": {
+    "bytes": 40,
+    "sha256": "01219dfadb8f6394078d1f946fd7a7466a4f491004df53927ba5568a23850dcf"
+  },
+  "kplo/kernels/sclk/kplo_sclkscet_v939.tsc": {
+    "bytes": 235594,
+    "sha256": "8ff2c7ee120d1c4a33af03c02fcdfc8d8fe562a2e5be3e82d05c86e28638fc47"
+  },
+  "kplo/kernels/tspk/de430.bsp": {
+    "bytes": 119741440,
+    "sha256": "6e1b277c5f07135a84950604b83e56b736be696a7f3560bcddb1d4aeb944fca1"
+  },
+  "kplo/kernels/tspk/kernels.0001.db": {
+    "bytes": 181,
+    "sha256": "4e0778f867a9deec5fd529bc4f547e0aaab5720def441821dbc5ab23b1e94682"
+  },
+  "kplo/kernels/tspk/moon_pa_de421_1900-2050.bpc": {
+    "bytes": 1770496,
+    "sha256": "656f90616403d75a75f0cd6c8830fc5b44f8cb4facb5ccb8915e752b397520cf"
+  },
+  "lro/calibration/NACL_AverageDarks.0006.cub": {
+    "bytes": 2687582,
+    "sha256": "fc801df89bc85f4039175db2e3d145128ceb924b850a53ee3e9448d12275d199"
+  },
+  "lro/calibration/NACL_AverageDarks_Summed.0006.cub": {
+    "bytes": 1376873,
+    "sha256": "9140e02e7f2813357b1c629b66d8b344aaf1ddcca7e357d8d78c0751ede235c0"
+  },
+  "lro/calibration/NACL_Flatfield.0006.cub": {
+    "bytes": 2686976,
+    "sha256": "992ad50e238dcd576e7d398fc3a41769f4ceecaea8c7410ce495060e8e6ff635"
+  },
+  "lro/calibration/NACL_Flatfield_Summed.0006.cub": {
+    "bytes": 1376256,
+    "sha256": "8d1ea3e866a92a6288bd65918d25c0fc289ed6e44c5b8398f954bff134b03172"
+  },
+  "lro/calibration/NACL_LinearizationCoefficients.0006.txt": {
+    "bytes": 227880,
+    "sha256": "a628ecb280ae7ade523150b337778441af775a77b3f19e2fc02a4fff4d2c7b1a"
+  },
+  "lro/calibration/NACL_LinearizationCoefficients.0007.txt": {
+    "bytes": 172176,
+    "sha256": "a17e837f558b36c85e40e9a20de27701abd365545d3b3babd8273068e50757da"
+  },
+  "lro/calibration/NACL_LinearizationOffsets.0006.cub": {
+    "bytes": 2687613,
+    "sha256": "e49371f20d4a030addabff3e1c4c66d21412d7f6b935725e4c205bf3f6571baf"
+  },
+  "lro/calibration/NACL_LinearizationOffsets_Summed.0006.cub": {
+    "bytes": 1377584,
+    "sha256": "7d2844873936a3fabce656521e7bdd9fa9ef7f5da02e1f7992c5731d194c2f7d"
+  },
+  "lro/calibration/NACL_MaskedPixels.0002.pvl": {
+    "bytes": 322,
+    "sha256": "6efe26eee5c3eb3916289f1a6448d742ef5fc06e10434e9754e987125464ba30"
+  },
+  "lro/calibration/NACL_MaskedPixelsAndLayouts.0001.pvl": {
+    "bytes": 1596,
+    "sha256": "a2681c9595eb01e39224c1b47cc7cd57eabfc0beade2f260eed17c7d68ca275e"
+  },
+  "lro/calibration/NACR_AverageDarks.0006.cub": {
+    "bytes": 2688035,
+    "sha256": "82ad27223dd1d4436504abbf51a755e3e10f112111aa0eec8a1b26b49f1a10bf"
+  },
+  "lro/calibration/NACR_AverageDarks_Summed.0006.cub": {
+    "bytes": 1377336,
+    "sha256": "88ac2f226b1dc8bf674f347be8d7da92fb715f11846d58648b636b525b8ccc0a"
+  },
+  "lro/calibration/NACR_Flatfield.0006.cub": {
+    "bytes": 2686976,
+    "sha256": "57e48d375d4fc7edcf33dab5645f42951b97e06faa24d21c5078e82ce1cc78b5"
+  },
+  "lro/calibration/NACR_Flatfield_Summed.0006.cub": {
+    "bytes": 1376256,
+    "sha256": "db232eec97f70756b1ac91584859e9a888fb578da2d21a701e7b1cdf0f6cd631"
+  },
+  "lro/calibration/NACR_LinearizationCoefficients.0006.txt": {
+    "bytes": 227880,
+    "sha256": "d5c663980c445282707846904701b5837df5cec93dfa7563945a6638587bee93"
+  },
+  "lro/calibration/NACR_LinearizationCoefficients.0007.txt": {
+    "bytes": 202560,
+    "sha256": "8ca7098b54af2d7a5a44bb101dddbb076b5db4c497891699da0ac85f85fef24b"
+  },
+  "lro/calibration/NACR_LinearizationOffsets.0006.cub": {
+    "bytes": 2688087,
+    "sha256": "35756ac7b9608a91302edc33a81992cbff1e481567604f46f2c9b8d86eb289df"
+  },
+  "lro/calibration/NACR_LinearizationOffsets_Summed.0006.cub": {
+    "bytes": 1378072,
+    "sha256": "495c1d77b9e9000603a94960865cf6e95a3398ebe76792661e79481f24d50627"
+  },
+  "lro/calibration/NACR_MaskedPixels.0002.pvl": {
+    "bytes": 332,
+    "sha256": "380b8bb2c8aaf931c45800cedc910b6747c175fa72381dad6bedcdf8626f918e"
+  },
+  "lro/calibration/NACR_MaskedPixelsAndLayouts.0001.pvl": {
+    "bytes": 1694,
+    "sha256": "3dc4ecedd0e8cb2191b6630a6ce8cabd5c4de278fe6c2dbb9312a329125bea08"
+  },
+  "lro/calibration/NAC_PHO_LROC_Empirical.0001.pvl": {
+    "bytes": 426,
+    "sha256": "47a16f496c3dcbf5f7c3dd002faff088b24f6daad9c5481b8cba8a46da0e0417"
+  },
+  "lro/calibration/NAC_PHO_LROC_Empirical.0002.pvl": {
+    "bytes": 511,
+    "sha256": "085c605fe93540cf43a300ce0abab4dc7d6fa0039f8877dc01ea0e2cd81c075d"
+  },
+  "lro/calibration/NAC_PHO_LROC_Empirical.0003.pvl": {
+    "bytes": 579,
+    "sha256": "4b752d9a9a6dfd1d4ce85db574671875c7af4b05596d8a3be57653ad9af6d38c"
+  },
+  "lro/calibration/NAC_RadiometricResponsivity.0003.pvl": {
+    "bytes": 98,
+    "sha256": "2c9659f93f2287acca9f52b610d4f150f59759e91a2fb4e2597182584699cd43"
+  },
+  "lro/kernels/fk/kernels.0001.db": {
+    "bytes": 117,
+    "sha256": "a7bdbe219ed2f3b97dfcfe2c701f11da260fabbe271be9e745ddcd076755abd1"
+  },
+  "lro/kernels/fk/lro_frames_2014049_v01.tf": {
+    "bytes": 47738,
+    "sha256": "9a981b8c4366386dbf7424a8dafaf0cdb2030ed9935ae511d3897f6acfcc1dd6"
+  },
+  "lro/kernels/iak/kernels.0002.db": {
+    "bytes": 765,
+    "sha256": "aaf8eb76f53c62d88232a8ca09fc9bc027469c7de1d9b2ca39023559feb182b5"
+  },
+  "lro/kernels/iak/lro_instrumentAddendum_v05.ti": {
+    "bytes": 5422,
+    "sha256": "9d5e8052c0c43d2a7c1df84938dd94b9c33b4e98c55eac150a3b4d3deead2b66"
+  },
+  "lro/kernels/ik/kernels.0003.db": {
+    "bytes": 1251,
+    "sha256": "0673b98ec698dc915cfd70fcb3dd3a26feddd626e6c33582c91d8c87769a8d15"
+  },
+  "lro/kernels/ik/lro_instruments_v12.ti": {
+    "bytes": 12847,
+    "sha256": "2712934e1e806218b49bdb2e6991cb4e5f9e1be4c3fc05017902b407dfb263b7"
+  },
+  "lro/kernels/ik/lro_lroc_v20.ti": {
+    "bytes": 73268,
+    "sha256": "15e21c86eb2f74cfc9de1853e55acb2f4f305db5087e97a92448d6a32447823c"
+  },
+  "lro/kernels/pck/kernels.0002.db": {
+    "bytes": 220,
+    "sha256": "c72203c13e2482a653f9a6c04e47f524d072299d7fa4cb6c3c1158be081a3340"
+  },
+  "lro/kernels/pck/moon_080317.tf": {
+    "bytes": 21211,
+    "sha256": "6700f592bbf3208307c756e8adce2cdc877fc906aaaea5d3427d7d9003ffab19"
+  },
+  "lro/kernels/pck/moon_assoc_me.tf": {
+    "bytes": 8468,
+    "sha256": "52c622043ce0447d575e59ee01642f1894921e68c10f934ceff065f362da6c1c"
+  },
+  "lro/kernels/sclk/lro_clkcor_2026307_v00.tsc": {
+    "bytes": 2481990,
+    "sha256": "a5ee8816b92542516d606c4c6cfbdd46ed2ddd7d68c27dea349dd0b248e0e267"
+  },
+  "lro/kernels/tspk/de421.bsp": {
+    "bytes": 16789504,
+    "sha256": "b3a482f7edf3ff695aabe0dfad82d23ebbc3decd94b391a44901dddbc8ea3d5d"
+  },
+  "lro/kernels/tspk/moon_pa_de421_1900-2050.bpc": {
+    "bytes": 1770496,
+    "sha256": "656f90616403d75a75f0cd6c8830fc5b44f8cb4facb5ccb8915e752b397520cf"
+  }
+}

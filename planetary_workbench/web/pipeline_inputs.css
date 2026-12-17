@@ -1,0 +1,22 @@
+.pi-root{min-width:0;display:grid;gap:8px}
+.pi-root .cmd-line{flex-wrap:wrap;gap:6px}
+.pi-root .cmd-line button{padding:5px 9px}
+.pi-root .cmd-line>input{width:auto;flex:1 1 195px;min-width:0}
+.pi-root .pi-box{display:grid;gap:9px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius)}
+.pi-root .pi-scroll{max-height:min(205px,32vh);overflow:auto;scroll-padding:8px;font-variant-numeric:tabular-nums}
+.pi-root .pi-scroll>.cmd-line,.pi-root .pi-scroll label{padding:6px 4px;align-items:center;display:flex;flex-wrap:nowrap;gap:8px;margin:0}
+.pi-root .pi-scroll>:is(.cmd-line,label)+:is(.cmd-line,label){border-top:1px solid var(--line)}
+.pi-root .pi-scroll .cmd-line button{font-size:12px;padding:3px 7px}
+.pi-root .pi-filename,.pi-root .pi-scroll label>span{flex:1;min-width:0;line-height:1.5;font-size:13px}
+.pi-root .pi-filename{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-root .pi-scroll label{cursor:pointer;overflow-wrap:anywhere;font-weight:400}
+.pi-root .pi-scroll label:hover{background:var(--hover)}
+.pi-root .pi-scroll label:has(:checked){background:var(--selected)}
+.pi-root .pi-scroll label input{flex:none;margin:0}
+.pi-root .pi-scroll small{font-size:12px;white-space:nowrap;flex:none}
+.pi-root .pi-scroll label:has(:checked) small{color:var(--ink)}
+#pipeline-input-message{overflow-wrap:anywhere}
+@container(max-width:440px){
+  .pi-root .pi-scroll small{display:none}
+  .pi-root .pi-scroll>.cmd-line{gap:5px}
+}

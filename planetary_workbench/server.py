@@ -1,0 +1,665 @@
+"""仅监听回环地址的本地应用接口。此版本不提供远程访问。"""
+
+import hmac
+import json
+import logging
+import secrets
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit,parse_qs
+
+from .domain import ConflictError, ValidationError
+from .basemap import basemap_status
+from .importers import import_geojson
+from .production_grid import GridLimitError
+
+WEB_ROOT = Path(__file__).parent / "web"
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/style.css": ("style.css", "text/css; charset=utf-8")}
+STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
+    ('search.js','text/javascript; charset=utf-8'),
+    ('camera.js','text/javascript; charset=utf-8'),
+    ('files.js','text/javascript; charset=utf-8'),
+    ('batch.js','text/javascript; charset=utf-8'),
+    ('transfers.js','text/javascript; charset=utf-8'),
+    ('locations.js','text/javascript; charset=utf-8'),
+    ('workbench.js','text/javascript; charset=utf-8'),
+    ('task_delete.js','text/javascript; charset=utf-8'),
+    ('task_delete.css','text/css; charset=utf-8'),
+    ('setup.js','text/javascript; charset=utf-8'),
+    ('setup.css','text/css; charset=utf-8'),
+    ('browser.js','text/javascript; charset=utf-8'),
+    ('production.js','text/javascript; charset=utf-8'),
+    ('production.css','text/css; charset=utf-8'),
+    ('reference.js','text/javascript; charset=utf-8'),
+    ('reference.css','text/css; charset=utf-8'),
+    ('data-center.js','text/javascript; charset=utf-8'),
+    ('data-center.css','text/css; charset=utf-8'),
+    ('analysis.js','text/javascript; charset=utf-8'),
+    ('analysis.css','text/css; charset=utf-8'),
+    ('custom.js','text/javascript; charset=utf-8'),
+    ('pipelines.js','text/javascript; charset=utf-8'),
+    ('pipelines.css','text/css; charset=utf-8'),
+    ('pipeline_fields.js','text/javascript; charset=utf-8'),
+    ('pipeline_fields.css','text/css; charset=utf-8'),
+    ('pipeline_inputs.js','text/javascript; charset=utf-8'),
+    ('pipeline_inputs.css','text/css; charset=utf-8'),
+    ('commands.js','text/javascript; charset=utf-8'),
+    ('commands.css','text/css; charset=utf-8'),
+    ('control.js','text/javascript; charset=utf-8'),
+    ('control.css','text/css; charset=utf-8'),
+    ("map.js","text/javascript; charset=utf-8"),
+    ("vendor/ol.js","text/javascript; charset=utf-8"),
+    ("vendor/proj4.js","text/javascript; charset=utf-8"),
+    ("vendor/ol.css","text/css; charset=utf-8"),
+    ("assets/moon-2025-2k.jpg","image/jpeg")]})
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, service, port=0):
+        self.service = service
+        self.browser_mode = False
+        self.token = secrets.token_urlsafe(32)
+        self._gate = threading.Lock()
+        self._writers = 0
+        self._archiving = False
+        super().__init__(("127.0.0.1", port), Handler)
+        self.origin = f"http://127.0.0.1:{self.server_port}"
+
+    @property
+    def launch_url(self):
+        return f"{self.origin}/#token={self.token}"
+
+    def start(self):
+        thread = threading.Thread(target=self.serve_forever, name="workbench-api", daemon=True)
+        thread.start()
+        return thread
+
+    @contextmanager
+    def task_write(self, *, archiving):
+        # 文件可跨任务共享。避免在核实归属与移动之间，又有请求登记引用或启动作业。
+        # 普通写请求可以并行，尤其是长时间检索和对应的取消操作。
+        with self._gate:
+            if self._archiving or (archiving and self._writers):
+                raise ConflictError("正在更新任务或文件，请稍后重试")
+            self._writers += 1
+            self._archiving = archiving
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._writers -= 1
+                self._archiving = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PlanetaryWorkbench/0.1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, fmt, *args):
+        # 不记录 URL、用户参数和会话令牌。
+        logging.getLogger("workbench.http").debug("HTTP request completed")
+
+    def send_payload(self, status, body, content_type="application/json; charset=utf-8"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        if self.headers.get("Host") != urlsplit(self.server.origin).netloc:
+            self.send_payload(403, {"error": "不允许的主机"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin != self.server.origin:
+            self.send_payload(403, {"error": "不允许的来源"})
+            return False
+        supplied = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied.encode(), f"Bearer {self.server.token}".encode()):
+            self.send_payload(401, {"error": "会话已失效，请使用启动器重新打开"})
+            return False
+        return True
+
+    def read_json(self,limit=65536):
+        if self.headers.get("Transfer-Encoding"):
+            raise ValidationError("不支持分块请求")
+        if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+            raise ValidationError("请求必须使用 application/json")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValidationError("无效的请求长度") from exc
+        if not 0 < size <= limit:
+            raise ValidationError(f"请求应为 1–{limit} 字节")
+        try:
+            return json.loads(self.rfile.read(size))
+        except (ValueError, UnicodeError) as exc:
+            raise ValidationError("无效的 JSON") from exc
+
+    def dispatch(self):
+        path = urlsplit(self.path).path
+        if self.command=="GET" and path.startswith('/lunar-tiles/') and len(path.split('/'))==6:
+            _,_,layer,z,y,x=path.split('/')
+            try:
+                data=self.server.service.tiles.tile(layer,int(z),int(y),int(x.removesuffix('.png')))
+                self.send_payload(200,data,'image/png')
+            except ValidationError:raise
+            except ValueError:raise ValidationError("无效的瓦片坐标")
+            except Exception:
+                self.send_payload(503,{'error':'高清瓦片当前不可用；已缓存内容仍可浏览，请稍后重试'})
+            return
+        if self.command == "GET" and path in STATIC:
+            filename, content_type = STATIC[path]
+            if not (WEB_ROOT/filename).is_file():
+                self.send_payload(404,{"error":"本地资源缺失"})
+                return
+            content=(WEB_ROOT / filename).read_bytes()
+            if path=="/" and self.server.browser_mode:
+                content=content.replace(b"</head>", b'<script defer src="/browser.js"></script></head>')
+            self.send_payload(200, content, content_type)
+            return
+        if self.command=="GET" and path in ("/basemap-cache/2k.jpg","/basemap-cache/4k.jpg"):
+            key=path.split("/")[-1][:-4]
+            state=self.server.service.basemaps.status(key)
+            if not state["available"] or state["metadata"]["url"]!=path:
+                self.send_payload(404,{"error":"底图缓存不可用"});return
+            self.send_payload(200,(self.server.service.basemaps.directory(key)/"display.jpg").read_bytes(),"image/jpeg");return
+        if not self.authorized():
+            return
+        if self.command in ("POST", "PUT") and path.startswith("/api/tasks/"):
+            parts = path.split("/")
+            archiving = len(parts) == 5 and parts[4] in ("delete", "restore-deleted", "purge-deleted")
+            with self.server.task_write(archiving=archiving):
+                return self.dispatch_api(path)
+        return self.dispatch_api(path)
+
+    def dispatch_api(self, path):
+        service = self.server.service
+        if self.command=="POST" and path=="/api/browser" and self.server.browser_mode:
+            payload=self.read_json()
+            if payload not in ({"state":"open"},{"state":"closing"}):
+                raise ValidationError("无效的窗口状态")
+            self.server.close_after=time.monotonic() + (12 if payload["state"]=="closing" else 900)
+            self.send_payload(200,{})
+            return
+        parts = path.split("/")
+        if parts[:3] == ["", "api", "tasks"] and len(parts) >= 5:
+            if len(parts) == 5 and self.command == "POST" and parts[4] in ("restore-deleted", "purge-deleted"):
+                op = service.task_delete.restore if parts[4] == "restore-deleted" else service.task_delete.purge
+                self.send_payload(200, op(parts[3], self.read_json()))
+                return
+            # 各类子资源（包括旧的检索和下载地址）只对活动任务开放。
+            service.store.get_task(parts[3])
+        if path == "/api/deleted-tasks" and self.command == "GET":
+            result = service.task_delete.history()
+        elif len(parts) == 5 and parts[:3] == ["", "api", "tasks"] and self.command == "POST" and parts[4] in ("delete-preview", "delete"):
+            op = service.task_delete.preview if parts[4] == "delete-preview" else service.task_delete.execute
+            result = op(parts[3], self.read_json())
+        elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["reference-dem"]:
+            from .reference_import import import_dem, list_dems
+            parts = path.split("/")
+            task_id, action = parts[3], parts[5:]
+            if self.command == "GET" and not action:
+                result = list_dems(service, task_id)
+            elif self.command == "POST" and action == ["import"]:
+                payload = self.read_json()
+                if not isinstance(payload, dict) or set(payload) != {"path"}:
+                    raise ValidationError("请选择一个本机参考 DEM 文件")
+                result = import_dem(service, task_id, payload["path"])
+            elif self.command == "POST" and action == ["lola"]:
+                from .lola_catalog import search
+                task = service.store.get_task(task_id)
+                if self.read_json() != {"revision":task["revision"]}:
+                    raise ConflictError("任务已变更，请重新打开任务后检索 LOLA DEM")
+                if not task["region"]:
+                    raise ValidationError("请先绘制并保存研究区")
+                result = search(task["region"])
+            elif self.command == "POST" and action == ["download"]:
+                result = service.lola.start(task_id, self.read_json())
+            elif self.command == "GET" and action == ["download"]:
+                result = service.lola.status(task_id)
+            elif self.command == "POST" and action == ["stop"]:
+                result = service.lola.stop(task_id, self.read_json())
+            else:
+                raise ValidationError("未知参考 DEM 操作")
+        elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["control"]:
+            parts = path.split("/")
+            task_id, action = parts[3], parts[5:]
+            nets = service.control
+            if self.command == "GET" and not action:
+                result = nets.overview(task_id)
+            elif self.command == "GET" and action == ["runs"]:
+                result = nets.history(task_id)
+            elif self.command == "POST" and not action:
+                result = nets.start(task_id, self.read_json())
+            elif self.command == "POST" and len(action)==2 and action[1]=="cancel" and self.read_json()=={}:
+                result = nets.cancel(task_id,action[0])
+            elif self.command == "POST" and len(action)==2 and action[1]=="filter":
+                result = nets.filter(task_id,action[0],self.read_json(2*1024**2))
+            elif self.command == "GET" and len(action)==2:
+                result = nets.detail(task_id,*action)
+            elif self.command == "GET" and len(action)==3:
+                if action[1]=="image":
+                    self.send_payload(200,nets.image(task_id,action[0],action[2]),"image/png")
+                else:
+                    self.send_payload(200,*nets.export(task_id,*action))
+                return
+            else:
+                raise ValidationError("未知控制网操作")
+        elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["commands"]:
+            from .command_api import dispatch
+            parts = path.split("/")
+            if self.command=="GET" and len(parts)==8 and parts[6]=="image":
+                self.send_payload(200, service.commands.image(parts[3], parts[5], parts[7]), "image/png")
+                return
+            result = dispatch(service, parts[3], parts[5:], self.command, self.read_json)
+        elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["analysis"]:
+            from . import terrain_analysis
+            parts = path.split("/")
+            task_id, action = parts[3], parts[5:]
+            if action == ["pairs"] and self.command == "GET":
+                result = service.pairs.status(task_id)
+            elif action == ["pairs"] and self.command == "POST":
+                result = service.pairs.run(task_id, self.read_json())
+            elif action == ["pairs","stop"] and self.command == "POST":
+                result = service.pairs.stop(task_id, self.read_json())
+            elif action == ["terrain"] and self.command == "GET":
+                result = terrain_analysis.history(service,task_id)
+            elif action == ["terrain"] and self.command == "POST":
+                result = terrain_analysis.analyze(service,task_id,self.read_json())
+            elif len(action) == 3 and action[0] == "terrain" and self.command == "GET":
+                data, content_type = terrain_analysis.artifact(service,task_id,action[1],action[2])
+                self.send_payload(200,data,content_type)
+                return
+            else:
+                raise ValidationError("未知影像分析操作")
+        elif path.startswith("/api/data/"):
+            result = self.data_action(service, path.removeprefix("/api/data/"))
+        elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["auxiliary"]:
+            parts = path.split("/")
+            if len(parts) == 5 and self.command == "GET":
+                result = service.auxiliary.status(parts[3])
+            elif len(parts) == 6 and self.command == "POST":
+                result = service.auxiliary.submit(parts[3], parts[5], self.read_json())
+            else:
+                raise ValidationError("未知辅助数据操作")
+        elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['production']:
+            parts=path.split('/')
+            task_id=parts[3]
+            jobs=service.production
+            if len(parts)==5 and self.command=='GET':
+                result=jobs.list(task_id)
+            elif len(parts)==5 and self.command=='POST':
+                result=jobs.start(task_id,self.read_json())
+            elif len(parts)==6 and parts[5]=='plan' and self.command=='POST':
+                result=jobs.plan(task_id,self.read_json())
+            elif len(parts)==6 and parts[5]=='inputs' and self.command=='GET':
+                service.store.get_task(task_id)
+                # 仅使用已检查的栅格类型，不为展示列表逐个打开用户文件。
+                with service.store.connection() as db:
+                    result=[dict(row) for row in db.execute("""
+                        SELECT p.id, p.path, p.size, t.selected, CAST(p.mtime_ns AS TEXT) AS mtime_ns,
+                               json_extract(p.metadata, '$.raster_metadata.workbench_product') AS workbench_product
+                        FROM products p JOIN task_products t ON p.id=t.product_id
+                        WHERE t.task_id=? ORDER BY p.path""", (task_id,))]
+            elif len(parts)==6 and self.command=='GET':
+                result=jobs.detail(task_id,parts[5])
+            elif len(parts)==7 and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('运行控制不接受替换参数或命令')
+                result=jobs.control(task_id,parts[5],parts[6])
+            elif len(parts)==8 and parts[7]=='preview.png' and self.command=='GET':
+                self.send_payload(200,jobs.preview(task_id,parts[5],parts[6]),'image/png')
+                return
+            elif len(parts)==8 and parts[7]=='register' and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('只能登记本次运行的已发布成果')
+                result=jobs.register(task_id,parts[5],parts[6])
+            else:raise ValidationError('不支持的实算操作')
+        elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['downloads']:
+            parts=path.split('/')
+            task_id=parts[3]
+            if len(parts)==5 and self.command=='POST':
+                result=service.transfers.start(task_id,self.read_json(128*1024))
+            elif len(parts)==5 and self.command=='GET':
+                query=parse_qs(urlsplit(self.path).query)
+                result=service.transfers.list(task_id,query.get('manifest_id',[None])[0],
+                                              overview=query.get("overview")==["1"])
+            elif len(parts)==6 and self.command=='GET':
+                result=service.transfers.get(task_id,parts[5])
+            elif len(parts)==7 and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('下载操作不接受替换路径、来源或命令')
+                if parts[6]=='import':
+                    result=service.transfers.import_images(task_id,parts[5],service.catalog)
+                else:
+                    result=service.transfers.action(task_id,parts[5],parts[6])
+            else:raise ValidationError('不支持的下载操作')
+        elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['searches']:
+            parts=path.split('/');task_id=parts[3]
+            if len(parts)==5 and parts[4]=='searches':
+                if self.command=='POST':result=service.searches.search(task_id,self.read_json(256*1024))
+                elif self.command=='GET':result=service.searches.history(task_id)
+                else:raise ValidationError('不支持此检索操作')
+            elif len(parts)==6 and parts[5]=='progress':
+                if self.command=='GET':
+                    result=service.searches.progress(task_id)
+                elif self.command=='POST':
+                    payload=self.read_json()
+                    if not isinstance(payload,dict) or set(payload)!={'stop'} or not isinstance(payload['stop'],str):
+                        raise ValidationError('请指定要停止的检索')
+                    result=service.searches.progress(task_id,payload['stop'])
+                else:raise ValidationError('不支持此检索操作')
+            elif len(parts) in (6,7) and parts[4]=='searches':
+                search_id=parts[5];query=parse_qs(urlsplit(self.path).query)
+                if self.command=='GET' and (len(parts)==6 or parts[6]=='selection'):
+                    try:offset=int(query.get('offset',['0'])[0])
+                    except ValueError:raise ValidationError('无效的检索分页')
+                if len(parts)==7 and parts[6]=='selection' and self.command=='GET':
+                    result=service.searches.selection(task_id,search_id,offset)
+                elif len(parts)==6 and self.command=='GET':
+                    try:minimum=float(query['min_coverage'][0]) if 'min_coverage' in query else None
+                    except ValueError:raise ValidationError('无效的最低研究区覆盖率')
+                    result=service.searches.page(task_id,search_id,offset,query.get('q',[''])[0],
+                                                 query.get('relation',['all'])[0],minimum,query.get('order',['source'])[0],
+                                                 query.get('product_type',[''])[0])
+                    sizes = service.downloads.cached_sizes(task_id, search_id, [v["id"] for v in result["items"]])
+                    for item in result["items"]:
+                        if item["id"] in sizes:
+                            item["size_files"] = sizes[item["id"]]
+                elif len(parts)==7 and parts[6]=='file-sizes' and self.command=='POST':
+                    result=service.downloads.sizes(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='review-region' and self.command=='POST':
+                    if self.read_json()!={}:raise ValidationError('轮廓检查只使用检索记录保存的研究区，不接受替换区域')
+                    result=service.searches.review_region(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='complete' and self.command=='POST':
+                    if self.read_json()!={}:raise ValidationError('补全检索只使用原检索快照')
+                    result=service.searches.complete(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='selection' and self.command=='PUT':result=service.searches.select(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='local-files' and self.command=='GET':
+                    result=service.local_files.report(task_id,search_id,query.get('manifest_id',[''])[0])
+                elif len(parts)==7 and parts[6]=='local-files' and self.command=='PUT':
+                    result=service.local_files.bind(task_id,search_id,self.read_json(128*1024))
+                elif len(parts)==7 and parts[6] in ('local-files','import-local') and self.command=='POST':
+                    payload=self.read_json()
+                    if not isinstance(payload,dict) or set(payload)!={'manifest_id'}:
+                        raise ValidationError('本地检查仅接受已保存的清单编号')
+                    method=service.local_files.scan if parts[6]=='local-files' else service.local_files.import_images
+                    result=method(task_id,search_id,payload['manifest_id'])
+                elif len(parts)==7 and parts[6]=='files' and self.command=='POST':
+                    payload=self.read_json()
+                    if not isinstance(payload,dict) or set(payload)!={'product_id'} or not isinstance(payload['product_id'],str):raise ValidationError('文件发现只接受检索结果中的产品标识')
+                    result=service.downloads.catalog(task_id,search_id,payload['product_id'])
+                elif len(parts)==7 and parts[6]=='batch-files':
+                    if self.command=='GET':
+                        result=service.downloads.batch_preview(task_id,search_id)
+                    elif self.command=='POST':
+                        result=service.downloads.batch(task_id,search_id,self.read_json())
+                    else:raise ValidationError('不支持此批量选择操作')
+                elif len(parts)==7 and parts[6]=='clear-cart' and self.command=='POST':
+                    result=service.downloads.clear_cart(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='remove-files' and self.command=='POST':
+                    result=service.downloads.remove_files(task_id,search_id,self.read_json(128*1024))
+                elif len(parts)==7 and parts[6]=='download-cart':
+                    if self.command=='GET':result=service.downloads.cart(task_id,search_id)
+                    elif self.command=='PUT':result=service.downloads.select(task_id,search_id,self.read_json())
+                    else:raise ValidationError('不支持此文件选择操作')
+                elif len(parts)==7 and parts[6]=='check-cart' and self.command=='POST':
+                    if self.read_json()!={}:raise ValidationError('远端检查不接受自定义地址')
+                    result=service.downloads.check(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='manifests':
+                    if self.command=='GET':result=service.downloads.history(task_id,search_id)
+                    elif self.command=='POST':result=service.downloads.create(task_id,search_id,self.read_json())
+                    else:raise ValidationError('不支持此清单操作')
+                elif len(parts)==7 and parts[6] in ('manifest','manifest.csv') and self.command=='GET':
+                    manifest_id=query.get('id',[''])[0]
+                    if parts[6]=='manifest.csv':
+                        self.send_payload(200,service.downloads.export_csv(task_id,search_id,manifest_id).encode(),'text/csv; charset=utf-8');return
+                    result=service.downloads.get(task_id,search_id,manifest_id)
+                elif len(parts)==7 and parts[6]=='detail' and self.command=='GET':result=service.searches.detail(task_id,search_id,query.get('id',[''])[0])
+                elif len(parts)==7 and parts[6]=='export.csv' and self.command=='GET':
+                    self.send_payload(200,service.searches.export(task_id,search_id).encode(),'text/csv; charset=utf-8');return
+                else:raise ValidationError('不支持此检索操作')
+            else:raise ValidationError('无效的检索接口')
+        elif self.command == "GET" and path == "/api/capabilities":
+            result = service.capabilities()
+        elif self.command == "GET" and path == "/api/environment":
+            result = service.configuration()
+        elif self.command=="PUT" and path=="/api/environment/profile":
+            service.dependencies.configure(self.read_json())
+            result=service.configuration()
+        elif self.command in ("GET","PUT") and path=="/api/environment/extensions":
+            from . import extensions
+            prefix=service.dependencies.report()["selected_prefix"]
+            data=service.store.data_dir
+            result=(extensions.report(data, prefix) if self.command=="GET" else
+                    extensions.configure(data, prefix, self.read_json()))
+        elif self.command=="POST" and path=="/api/environment/verify":
+            if self.read_json()!={}:raise ValidationError("验证不接受自定义执行参数")
+            service.dependencies.verify()
+            result=service.configuration()
+        elif self.command=="POST" and path=="/api/environment/plan":
+            payload=self.read_json()
+            if not isinstance(payload,dict) or set(payload)!={"kind"}:raise ValidationError("请只指定要补充的组件")
+            result=service.dependencies.plan(payload.get("kind"))
+        elif self.command=="GET" and path=="/api/environment/active":
+            result=service.dependencies.active()
+        elif path.startswith("/api/environment/jobs/") and len(path.split("/")) in (5,6):
+            parts=path.split("/");job_id=parts[4]
+            if len(parts)==5 and self.command=="GET":result=service.dependencies.job(job_id)
+            elif len(parts)==6 and parts[5]=="start" and self.command=="POST":
+                if self.read_json()!={}:raise ValidationError("补充操作不接受自定义命令")
+                result=service.dependencies.start(job_id)
+            else:self.send_payload(404,{"error":"接口不存在"});return
+        elif self.command == "GET" and path == "/api/basemap":
+            result = basemap_status()
+        elif self.command == "GET" and path == "/api/basemaps":
+            result=service.basemaps.catalog()
+        elif self.command=="GET" and path=="/api/lunar-tiles/config":
+            result=service.tiles.config()
+        elif self.command=="GET" and path=="/api/basemaps/preferences":
+            result=service.basemaps.preferences()
+        elif self.command=="PUT" and path=="/api/basemaps/preferences":
+            result=service.basemaps.save_preferences(self.read_json())
+        elif self.command=="POST" and path.startswith("/api/basemaps/") and len(path.split("/"))==5 and path.endswith("/prepare"):
+            if self.read_json()!={}:raise ValidationError("底图准备不接受自定义地址或执行参数")
+            result=service.basemaps.start(path.split("/")[3])
+        elif self.command=='POST' and path in ('/api/regions/shapefile/inspect','/api/regions/shapefile/import'):
+            from .shapefiles import inspect,import_shape
+            payload=self.read_json(6*1024**2)
+            expected={'files'} if path.endswith('/inspect') else {'files','feature_index','coordinate_system'}
+            if not isinstance(payload,dict) or set(payload)!=expected:raise ValidationError('SHP 导入请求字段无效')
+            result=inspect(payload['files']) if path.endswith('/inspect') else import_shape(payload['files'],payload['feature_index'],payload['coordinate_system'])
+        elif self.command == "POST" and path == "/api/regions/import":
+            payload=self.read_json(1024*1024)
+            if not isinstance(payload,dict):
+                raise ValidationError("导入请求必须为对象")
+            result=import_geojson(payload.get("document"),payload.get("coordinate_system"))
+        elif path == "/api/tasks" and self.command == "GET":
+            result = service.store.list_tasks()
+        elif path == "/api/tasks" and self.command == "POST":
+            self.send_payload(201, service.store.create_task(self.read_json()))
+            return
+        elif path.startswith("/api/tasks/") and len(path.split("/")) == 5:
+            _,_,_,task_id,operation=path.split("/")
+            if operation=="catalog" and self.command=="GET":
+                result=service.catalog.list(task_id)
+            elif operation=='locations' and self.command=='GET':
+                result=service.local_files.locations(task_id)
+            elif operation=='locations' and self.command=='POST':
+                result=service.local_files.change(task_id,self.read_json())
+            elif operation=="catalog-page" and self.command=="GET":
+                query=parse_qs(urlsplit(self.path).query)
+                try:offset=int(query.get("offset",["0"])[0]);limit=int(query.get("limit",["100"])[0])
+                except ValueError:raise ValidationError("无效的分页参数")
+                result=service.catalog.page(task_id,query.get("q",[""])[0],offset,limit)
+            elif operation=="footprints" and self.command=="GET":
+                query=parse_qs(urlsplit(self.path).query)
+                result=service.catalog.footprints(task_id,query.get("search_id",[None])[0])
+            elif operation=="availability" and self.command=="POST":
+                payload=self.read_json()
+                if not isinstance(payload,dict):raise ValidationError("文件检查请求必须为对象")
+                result=service.catalog.check(task_id,payload.get("ids"))
+            elif operation=="catalog" and self.command=="POST":
+                payload=self.read_json()
+                if not isinstance(payload,dict):
+                    raise ValidationError("导入请求必须为对象")
+                result=service.catalog.import_path(task_id,payload.get("path"),payload.get("recursive",False))
+            elif operation=="selection" and self.command=="PUT":
+                payload=self.read_json(1048576)
+                if not isinstance(payload,dict):
+                    raise ValidationError("选择请求必须为对象")
+                if set(payload)=={"all"}:
+                    result=service.catalog.select_all(task_id,payload["all"])
+                elif set(payload)=={"ids"}:
+                    result=service.catalog.select(task_id,payload["ids"])
+                else:raise ValidationError("请选择全任务操作或指定产品清单")
+            elif operation=="selection" and self.command=="POST":
+                payload=self.read_json()
+                if not isinstance(payload,dict):raise ValidationError("选择请求必须为对象")
+                result=service.catalog.select_one(task_id,payload.get("id"),payload.get("selected"))
+            elif operation=="export.csv" and self.command=="GET":
+                self.send_payload(200,service.catalog.export_csv(task_id),"text/csv; charset=utf-8")
+                return
+            elif operation in ('region.json','region.zip') and self.command=='GET':
+                from .region_export import export_region
+                is_json=operation=='region.json'
+                data=export_region(service.store.get_task(task_id),'json' if is_json else 'shp')
+                self.send_payload(200,data,'application/json; charset=utf-8' if is_json else 'application/zip');return
+            elif operation=="history" and self.command=="GET":
+                result=service.store.history(task_id)
+            elif operation=="runs" and self.command=="GET":
+                result=service.jobs.list(task_id)
+            elif operation=="runs" and self.command=="POST":
+                if self.read_json()!={}:
+                    raise ValidationError("文件审计暂不接受命令或自定义执行参数")
+                result=service.jobs.start(task_id)
+            elif operation=="branch" and self.command=="POST":
+                payload=self.read_json()
+                if not isinstance(payload,dict):
+                    raise ValidationError("分支请求必须为对象")
+                result=service.store.branch(task_id,payload.get("revision"),payload.get("name"))
+            elif operation=="workflow" and self.command=="POST":
+                payload=self.read_json()
+                if not isinstance(payload,dict) or payload.get("target") is not None and not isinstance(payload["target"],str):
+                    raise ValidationError("无效的规划目标")
+                result=service.workflow(task_id,payload.get("target"))
+            else:
+                self.send_payload(404,{"error":"接口不存在"})
+                return
+        elif path.startswith("/api/tasks/") and len(path.split("/")) in (6,7):
+            parts=path.split("/")
+            _,_,_,task_id,kind,run_id=parts[:6]
+            if kind=="products" and len(parts)==6 and self.command=="GET":
+                result=service.catalog.detail(task_id,run_id)
+                self.send_payload(200,result);return
+            if kind=="products" and len(parts)==7 and parts[6]=='label' and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('标签读取不接受路径、命令或自定义参数')
+                result=service.catalog.read_label(task_id,run_id)
+                self.send_payload(200,result);return
+            if kind=='products' and len(parts)==7 and parts[6]=='raster' and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('栅格检查不接受路径、命令或自定义参数')
+                result=service.catalog.inspect_raster(task_id,run_id,service.environment()['selected_prefix'])
+                self.send_payload(200,result);return
+            if kind=='products' and len(parts)==7 and parts[6] in ('camera','camera-sampling') and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('相机诊断不接受命令、路径或自定义采样参数')
+                result=service.catalog.camera_diagnostic(task_id,run_id,service.environment(),sampling=parts[6]=='camera-sampling')
+                self.send_payload(200,result);return
+            if kind=='products' and len(parts)==7 and parts[6]=='camera-repair-plan' and self.command=='POST':
+                if self.read_json()!={}:raise ValidationError('相机缺项计划只依据已保存诊断，不接受自定义路径或命令')
+                product=service.catalog.detail(task_id,run_id)
+                result=service.dependencies.plan_camera_repair(task_id,product)
+                self.send_payload(200,result);return
+            if kind!="runs":
+                self.send_payload(404,{"error":"接口不存在"});return
+            if len(parts)==6 and self.command=="GET":
+                result=service.jobs.get(task_id,run_id)
+            elif len(parts)==7 and parts[6]=="cancel" and self.command=="POST":
+                self.read_json();result=service.jobs.cancel(task_id,run_id)
+            elif len(parts)==7 and parts[6]=="log" and self.command=="GET":
+                result=service.jobs.log(task_id,run_id)
+            elif len(parts)==7 and parts[6]=="resume" and self.command=="POST":
+                if self.read_json()!={}:raise ValidationError("恢复审计不接受自定义执行参数")
+                result=service.jobs.start(task_id,resume_from=run_id)
+            else:
+                self.send_payload(404,{"error":"接口不存在"});return
+        elif path.startswith("/api/tasks/") and len(path.split("/")) == 4:
+            task_id = path.split("/")[-1]
+            if self.command == "GET":
+                result = service.store.get_task(task_id)
+            elif self.command == "PUT":
+                result = service.store.update_task(task_id, self.read_json(256*1024))
+            else:
+                self.send_payload(405, {"error": "不支持此操作"})
+                return
+        else:
+            self.send_payload(404, {"error": "接口不存在"})
+            return
+        self.send_payload(200, result)
+
+    def data_action(self, service, action):
+        if self.command == "GET" and action == "sources":
+            return service.auxiliary.sources()
+        if self.command == "GET" and action == "history":
+            return service.cleanup.history()
+        if self.command == "GET" and action.startswith("history/"):
+            return service.cleanup.history(action.removeprefix("history/"))
+        if self.command != "POST":
+            raise ValidationError("不支持的数据管理操作")
+        payload = self.read_json(128 * 1024)
+        if not isinstance(payload, dict):
+            raise ValidationError("需要数据管理参数")
+        if action in ("add", "remove", "import"):
+            return service.auxiliary.change(action, payload)
+        if action == "restore":
+            return service.auxiliary.restore(payload)
+        if action == "refresh" and not payload:
+            return service.inventory.refresh()
+        if action == "recommendations" and not payload:
+            return service.cleanup.recommendations()
+        if action == "page" and payload.keys() <= {
+            "q", "kind", "stage", "category", "task_id", "instrument", "offset", "limit", "status"
+        }:
+            return service.inventory.page(**payload)
+        operations = {"settings": service.inventory.configure, "lock": service.inventory.set_locked,
+                      "duplicates": service.cleanup.duplicates, "preview": service.cleanup.preview,
+                      "execute": service.cleanup.execute}
+        if action not in operations:
+            raise ValidationError("不支持的数据管理操作")
+        return operations[action](payload)
+
+    def handle_request(self):
+        try:
+            self.dispatch()
+        except (ValidationError, ConflictError) as exc:
+            self.close_connection = True
+            payload = {"error": str(exc)}
+            if isinstance(exc, GridLimitError):
+                payload["grid_issue"] = exc.issue
+            self.send_payload(409 if isinstance(exc, ConflictError) else 400, payload)
+        except KeyError:
+            self.send_payload(404, {"error": "任务不存在"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            logging.getLogger("workbench.http").exception("Local application error")
+            self.close_connection = True
+            self.send_payload(500, {"error": "内部错误，请查看后台日志"})
+
+    do_GET = handle_request
+    do_POST = handle_request
+    do_PUT = handle_request

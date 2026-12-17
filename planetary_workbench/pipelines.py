@@ -1,0 +1,320 @@
+"""可复用的命令流程。模板保存来源关系，运行时才绑定当前任务输入和前步产物。"""
+import json
+from pathlib import Path
+import re
+import uuid
+
+from . import asp_library, command_custom, command_library
+from .auditstate import fingerprint
+from .catalog import EXTENSIONS
+from .command_jobs import BASENAME, _output
+from .domain import ConflictError, ValidationError
+from .production import MAX_DOCUMENT
+from .store import now
+
+MAX_STEPS = 32
+MAX_CALLS = 512
+RUN_SOURCES = {"DETECTIONS": ("yolo_crater",), "ADJUSTMENTS": asp_library.BUNDLES, "FEATURES": ("ipfind",)}
+
+
+def _check(ok, message):
+    if not ok:
+        raise ValidationError(message)
+
+
+def _schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS command_pipelines (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
+        version INTEGER NOT NULL, updated TEXT NOT NULL)""")
+
+
+def templates(store):
+    with store.connection() as db:
+        _schema(db)
+        return [dict(id=i, version=v, recipe=json.loads(data), updated=updated)
+                for i, v, data, updated in db.execute(
+                    "SELECT id,version,data,updated FROM command_pipelines ORDER BY updated DESC,id")]
+
+
+def edit(store, body, recipe=None):
+    keys = {"id", "version"} | ({"recipe"} if recipe else set())
+    _check(isinstance(body, dict) and set(body) == keys, "请指定流程及其保存版本")
+    key, version = body["id"], body["version"]
+    _check(type(version) is int and isinstance(key, str) and
+           ((not key and version == 0 and recipe) or (re.fullmatch("[a-f0-9]{32}", key) and version > 0)),
+           "无效的流程编号或版本")
+    with store.connection() as db:
+        _schema(db)
+        db.execute("BEGIN IMMEDIATE")
+        if key and not db.execute("SELECT 1 FROM command_pipelines WHERE id=? AND version=?", (key, version)).fetchone():
+            raise ConflictError("流程已被修改或删除，请刷新后重新选择")
+        if recipe is None:
+            db.execute("DELETE FROM command_pipelines WHERE id=?", (key,))
+            return {}
+        if db.execute("SELECT 1 FROM command_pipelines WHERE title=? AND id<>?", (recipe["title"], key)).fetchone():
+            raise ConflictError("已有同名流程，请更改名称或打开原流程编辑")
+        if not key and db.execute("SELECT count(*) FROM command_pipelines").fetchone()[0] >= 100:
+            raise ValidationError("已保存 100 个流程，请先移除不再使用的模板")
+        key = key or uuid.uuid4().hex
+        updated = now()
+        db.execute("INSERT OR REPLACE INTO command_pipelines VALUES (?,?,?,?,?)",
+                   (key, recipe["title"], json.dumps(recipe, ensure_ascii=False), version + 1, updated))
+    return dict(id=key, version=version+1, recipe=recipe, updated=updated)
+
+
+def _binding(field, binding, steps, index):
+    key, mode = field["name"], field["mode"]
+    _check(isinstance(binding, dict), key+" 请指定输入来源")
+    kind = binding.get("kind")
+    if kind in ("step", "run", "group"):
+        number = binding.get("step")
+        _check(type(number) is int and 0 <= number < index, key+" 只能引用之前的步骤")
+        if kind == "run":
+            _check(set(binding) == {"kind", "step"} and mode == "run" and
+                   steps[number]["name"] in RUN_SOURCES.get(key, ()), key+" 的来源命令不匹配")
+            return
+        keys = {"kind", "step", "output"}
+        if kind == "group" and not field.get("multiple"):
+            pos = binding.get("index")
+            _check(type(pos) is int and 0 <= pos < 256, key+" 请选择第 1 至 256 景的逐景成果")
+            keys.add("index")
+        output = binding.get("output")
+        _check(mode in ("input", "file") and set(binding) == keys and
+               isinstance(output, str) and BASENAME.fullmatch(output) and ".." not in output and not output.endswith("."),
+               key+" 请填写前面步骤生成的文件名，不含目录")
+        suffix = Path(output).suffix.lower()
+        _check(mode != "input" or suffix in EXTENSIONS, key+" 需要影像，请选择相应的上一步成果")
+        _check(field["type"] != "cube" or suffix == ".cub", key+" 需要 CUB 影像")
+        _check(not field.get("suffixes") or suffix in field["suffixes"], key+" 需要 "+"、".join(field.get("suffixes") or []))
+        return
+    _check(mode == "input", key+" 请关联前面步骤的成果")
+    if kind == "input":
+        pos = binding.get("index")
+        _check(set(binding) == {"kind", "index"} and type(pos) is int and 0 <= pos < 256,
+               key+" 请输入 1 至 256 的输入序号")
+    else:
+        _check(set(binding) == {"kind"} and (kind == "each" or kind == "all" and field.get("multiple")),
+               key+" 请检查输入方式")
+
+
+class Flow:
+    def __init__(self, service, task_id, recipe):
+        _check(isinstance(recipe, dict) and set(recipe) == {"title", "steps"}, "流程应包含名称和步骤")
+        title, steps = recipe["title"], recipe["steps"]
+        _check(isinstance(title, str) and title.isprintable() and 1 <= len(title.strip()) <= 64,
+               "请填写 1–64 字的流程名称")
+        _check(isinstance(steps, list) and 1 <= len(steps) <= MAX_STEPS, "请添加 1 至 32 个命令步骤")
+        _check(len(json.dumps(recipe, ensure_ascii=False).encode()) <= 48*1024, "流程配置过长，请拆分保存")
+        self.service, self.task = service, service.store.get_task(task_id)
+        self.env = service.environment()
+        self.recipe = dict(title=title.strip(), steps=steps)
+        self.definitions, self.calls = {}, []
+        self.each = False
+        self.split = len(steps)
+        prefix = self.env.get("selected_prefix")
+        for i, step in enumerate(steps):
+            try:
+                _check(isinstance(step, dict) and set(step) == {"name", "params", "bindings"}, "步骤格式无效")
+                name = step["name"]
+                _check(isinstance(name, str) and re.fullmatch("[a-z][a-z0-9_]{0,63}", name), "无效的命令名称")
+                if name not in self.definitions:
+                    self.definitions[name] = (command_custom.detail(service.store, prefix, name)
+                                              if command_custom.recognizes(name) else command_library.detail(prefix, name))
+                definition = self.definitions[name]
+                _check(definition.get("runnable") and definition["name"] == name,
+                       definition.get("reason") or "请选择可独立运行的命令")
+                self._validate_step(step, i, definition)
+            except (ValidationError, KeyError) as exc:
+                raise ValidationError(f"第 {i+1} 步 · {exc}") from exc
+        # 首次汇总是执行分界。左侧按景依次执行，右侧只能引用明确选定的逐景成果。
+        for i, step in enumerate(steps):
+            for key, binding in step["bindings"].items():
+                kind = binding["kind"]
+                label = f"第 {i+1} 步 · {key} "
+                if kind == "group":
+                    _check(self.each and binding["step"] < self.split, label+"请从前面的逐景步骤选择成果")
+                elif i >= self.split:
+                    _check(kind != "each", label+"已进入整组阶段，请指定输入序号或选择逐景成果")
+                    if kind in ("step", "run"):
+                        _check(binding["step"] >= self.split, label+"请汇总逐景成果或选择具体景的成果")
+
+    def _validate_step(self, step, index, definition):
+        params, bindings = step["params"], step["bindings"]
+        fields = {p["name"]:p for p in definition["parameters"] if not p.get("blocked")}
+        _check(isinstance(params, dict) and isinstance(bindings, dict) and not set(params).intersection(bindings)
+               and not (set(params) | set(bindings)) - fields.keys(), "不支持的参数或重复指定的来源")
+        for key, value in params.items():
+            p = fields[key]
+            _check(p["mode"] in ("value", "output", "file", "directory") and isinstance(value, str),
+                   key+" 请选择输入来源")
+            if p["mode"] == "output" and value:
+                _output(value, p)
+        # 模板保存不要求先导入影像。占位值只用于调用同一套类型、范围和互斥校验。
+        trial = dict(params)
+        for key, b in bindings.items():
+            field = fields[key]
+            _binding(field, b, self.recipe["steps"], index)
+            self.each |= b["kind"] == "each"
+            if b["kind"] == "group":
+                self.split = min(self.split, index)
+            if field["mode"] == "file":
+                trial[key] = "/" + b["output"]
+            else:
+                ids = [fingerprint([key, n])[:32] for n in range(max(1, field.get("min_items", 1)))]
+                trial[key] = ids if field.get("multiple") else ids[0]
+        validator = command_custom.validate if command_custom.recognizes(step["name"]) else command_library.validate
+        validator(definition, trial)
+
+    def linked_file(self, field, number, product_id=None):
+        index, output = self.links[field["name"]][product_id]
+        previous = self.calls[index]
+        # ISIS 有些工具会自动追加后缀、分片，或直接改写传入的工作副本。
+        if previous["engine"] == "ISIS":
+            expected = previous["outputs"]
+            if expected and output not in expected and not any(
+                    output.lower().startswith(tuple(Path(n).stem.lower()+sep for sep in "._-")) for n in expected):
+                raise ValidationError(f"请核对第 {previous['step_no']} 步的输出文件名 {output}")
+        elif output not in previous["outputs"]:
+            raise ValidationError(f"第 {previous['step_no']} 步未声明输出 {output}，请核对文件名")
+        return dict(id=product_id or fingerprint([index, output])[:32], from_step=index, output=output,
+                    path=output, local=f"input-{number:03d}"+Path(output).suffix.lower())
+
+    def prior(self, key, sources):
+        index = self.runs[key]
+        old = self.calls[index]
+        images = {s["id"]: s for s in old["sources"] if s.get("id") in old["params"]["IMAGES"]}
+        extra, files = [], []
+        for item in sources:
+            if key == "ADJUSTMENTS" and not item["local"].endswith(".cub"):
+                continue
+            src = images.get(item["id"])
+            _check(src is not None and all(src.get(k) == item.get(k) for k in ("attrs", "path", "metadata")),
+                   f"{key} 需要使用与第 {old['step_no']} 步一致的影像")
+            start, end = Path(src["local"]).stem, Path(item["local"]).stem
+            if key == "ADJUSTMENTS":
+                name, local = old["params"]["OUTPUT"]+"-"+start+".adjust", "adjusted-"+end+".adjust"
+            elif key == "FEATURES":
+                name, local = start+".vwip", end+".vwip"
+                extra = ["--distance-metric", "Hamming" if old["params"]["METHOD"]=="ORB" else "L2"]
+            else:
+                name = next(r["csv"] for r in old["yolo"]["records"] if r["id"] == src["id"])
+                local = end+".csv"
+            files.append(dict(id=fingerprint([index, name])[:32], from_step=index, output=name, local=local, path=name))
+        _check(files, key+" 未找到对应的输入影像")
+        return files, extra
+
+    def _bind(self, step, base, ids, batch):
+        self.links, self.runs = {}, {}
+        params = dict(step["params"])
+        fields = {p["name"]: p for p in self.definitions[step["name"]]["parameters"]}
+        for key, b in step["bindings"].items():
+            kind = b["kind"]
+            if kind == "run":
+                self.runs[key] = base + b["step"]
+                values = [fingerprint(["run", self.runs[key]])[:32]]
+            elif kind in ("step", "group"):
+                if kind == "step":
+                    indices = [base + b["step"]]
+                else:
+                    positions = range(len(ids))
+                    if "index" in b:
+                        _check(b["index"] < len(ids), f"{key} 缺少第 {b['index']+1} 景的成果，请补充输入或调整序号")
+                        positions = [b["index"]]
+                    indices = [pos*self.split + b["step"] for pos in positions]
+                links = [(n, b["output"]) for n in indices]
+                if fields[key]["mode"] == "file":
+                    self.links[key] = {None: links[0]}
+                    values = ["/"+b["output"]]
+                else:
+                    # 与单步使用的影像 ID 一样，调整、特征及检测表必须跟随对应的景。
+                    self.links[key] = {fingerprint(link)[:32]: link for link in links}
+                    values = list(self.links[key])
+            elif kind == "all":
+                values = ids
+            else:
+                pos = batch if kind == "each" else b["index"]
+                _check(pos < len(ids), f"{key} 缺少第 {pos+1} 景，请补充流程输入或修改来源")
+                values = [ids[pos]]
+            _check(values, key+" 请先添加流程输入")
+            params[key] = values if fields[key].get("multiple") else values[0]
+        if step["name"] == "matchcrater" and self.links and not (params.get("CSV_DIR") or self.runs):
+            raise ValidationError("请指定前面步骤的检测成果或外部 CSV 目录")
+        return dict(name=step["name"], params=params)
+
+    def compile(self, ids):
+        _check(isinstance(ids, list) and len(ids) <= 256 and all(isinstance(k, str) for k in ids)
+               and len(set(ids)) == len(ids), "请选择不重复的任务输入，单次最多 256 景")
+        tid = self.task["id"]
+        self.refs = {r["id"]: r for r in self.service.catalog.references(tid)}
+        _check(all(k in self.refs for k in ids), "部分影像不属于本任务，请重新选择")
+        steps = self.recipe["steps"]
+        batches = len(ids) if self.each else 1
+        _check(batches, "请先导入或选择待逐景处理的影像")
+        _check(batches*self.split + len(steps)-self.split <= MAX_CALLS, "本次展开超过 512 步，请减少输入或分批运行")
+        self.calls = []
+        if batches > 1 or self.split < len(steps):
+            for i, step in enumerate(steps[:self.split]):
+                _check(any(b["kind"] in ("each", "step", "run") for b in step["bindings"].values()),
+                       f"第 {i+1} 步 · {step['name']} 未使用逐景输入或成果，会重复处理同一组文件。"
+                       "请改为逐景处理，或在此步骤选择前面步骤的逐景成果进行汇总")
+        originals, used = {}, set()
+        size = 0
+        schedule = [(batch, 0, self.split) for batch in range(batches)]
+        if self.split < len(steps):
+            schedule.append((-1, self.split, len(steps)))
+        for batch, start, stop in schedule:
+            base = len(self.calls) - start
+            phase = "整组 · " if batch < 0 else (f"第 {batch+1} 景 · " if self.each else "")
+            for i in range(start, stop):
+                step = steps[i]
+                label = phase + f"{i+1}. {step['name']}"
+                try:
+                    body = self._bind(step, base, ids, batch)
+                    call = self.service.commands._plan(tid, body, flow=self)
+                except ValidationError as exc:
+                    raise ValidationError(f"{label} · {exc}") from exc
+                call.update(label=label, batch=batch+1, step_no=i+1)
+                size += len(json.dumps(call, indent=2, ensure_ascii=False).encode())
+                _check(size < MAX_DOCUMENT, "流程展开后过长，请分批处理")
+                self.calls.append(call)
+                for source in call["sources"]:
+                    if "from_step" not in source:
+                        originals[source["path"]] = source
+                        used.add(source.get("id"))
+        _check(not set(ids)-used, "有影像未被流程使用，请移除多余输入，或将输入来源改为逐景或全部输入")
+        plan = dict(task_id=tid, revision=self.task["revision"], name="流程 · "+self.recipe["title"],
+                    engine="pipeline", params={}, argv=[], sources=list(originals.values()), recipe=self.recipe,
+                    input_ids=ids, input_names=[Path(self.refs[k]["path"]).name for k in ids], steps=self.calls)
+        _check(len(json.dumps(plan, ensure_ascii=False, indent=2).encode()) < MAX_DOCUMENT-4096,
+               "流程计划过大，请减少输入或拆分步骤")
+        return plan
+
+
+def dispatch(service, task, action, method, read):
+    if method=="GET" and not action:
+        return templates(service.store)
+    _check(method=="POST" and len(action)==1, "未知流程操作")
+    body = read()
+    _check(isinstance(body, dict), "请提交有效的流程设置")
+    op = action[0]
+    if op=="import":
+        from .pipeline_inputs import import_inputs
+        return import_inputs(service, task, body)
+    if op=="remove":
+        return edit(service.store, body)
+    _check(op in ("save", "preview", "start"), "未知流程操作")
+    flow = Flow(service, task, body.get("recipe"))
+    if op=="save":
+        return edit(service.store, body, flow.recipe)
+    _check(set(body)==({"recipe","ids","token"} if op=="start" else {"recipe","ids"}), "请先检查流程和输入")
+    plan = flow.compile(body["ids"])
+    token = fingerprint(plan)
+    if op=="start":
+        if token != body["token"]:
+            raise ConflictError("流程、数据、任务或运行环境已变化，请重新检查流程")
+        return service.commands._launch(task, plan, token)
+    return dict(token=token, inputs=plan["input_names"], bytes=sum(s["attrs"][2] for s in plan["sources"]),
+                steps=[dict(label=s["label"], argvs=s.get("crater", {}).get("argvs", [s["argv"]]),
+                            sources=[{"local":v["local"], "source":f"第 {v['from_step']+1} 步 · {v['output']}"
+                                      if "from_step" in v else v["path"]} for v in s["sources"]],
+                            outputs=s["outputs"]) for s in plan["steps"]])

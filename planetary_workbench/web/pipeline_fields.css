@@ -1,0 +1,16 @@
+.pipeline-fields{container-type:inline-size;min-width:0;overflow-wrap:anywhere}
+.pipeline-fields .cmd-group{margin-top:8px}
+.pipeline-fields label{margin:0}
+.pipeline-fields .cmd-field{padding:10px 8px;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr)}
+.pipeline-fields .pf-control,.pipeline-fields .pf-detail{display:grid;min-width:0;gap:6px}
+.pipeline-fields .pf-detail:empty{display:none}
+.pipeline-fields .pf-control>.cmd-line input,.pipeline-fields .pf-detail>.cmd-line input{flex:1}
+.pipeline-fields .pf-position{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--dim)}
+.pipeline-fields .pf-position input{width:100px}
+.pipeline-fields .pf-search{flex-wrap:wrap;margin-block:7px}
+.pipeline-fields .pf-search input{flex:1 1 160px}
+.pipeline-fields .pf-search span{font-size:12px;font-variant-numeric:tabular-nums}
+.pipeline-fields .pf-outputs{margin-top:9px;padding:8px 12px;background:var(--tone);border-radius:8px;font-size:13px;user-select:text}
+@container (max-width:500px){
+  .pipeline-fields .cmd-field{grid-template-columns:minmax(0,1fr);padding-inline:5px;gap:7px}
+}

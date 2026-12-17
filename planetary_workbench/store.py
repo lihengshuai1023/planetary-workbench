@@ -1,0 +1,200 @@
+"""SQLite 持久化。大型影像不进入数据库。"""
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .domain import ConflictError, ValidationError, rectangle, validate_task, validate_region
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _comparable_region(region):
+    # 旧版 bounds 保存的矩形没有 kind。只在比较时补齐，保留既有运行的原始快照。
+    return {"kind": "rectangle", **region} if region is not None else None
+
+
+class TaskStore:
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir).expanduser().resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.data_dir / "workbench.sqlite3"
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, 2, 3, 4, 5):
+                raise RuntimeError(f"数据库版本 {version} 不受此程序支持，请使用对应版本")
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL,
+                notes TEXT NOT NULL, region TEXT, revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            # 保留原记录和引用，让其他任务的共享保护、历史分支及恢复继续有效。
+            db.execute("""CREATE TABLE IF NOT EXISTS deleted_tasks (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id), deleted_at TEXT NOT NULL,
+                manifest TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_restore_signatures (
+                task_id TEXT NOT NULL, path TEXT NOT NULL, original TEXT NOT NULL,
+                restored TEXT NOT NULL, PRIMARY KEY(task_id,path))""")
+            if 'reference_dem' not in {row[1] for row in db.execute('PRAGMA table_info(tasks)')}:
+                db.execute('ALTER TABLE tasks ADD COLUMN reference_dem TEXT')
+            db.execute("""CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL, metadata_signature TEXT NOT NULL,
+                metadata TEXT NOT NULL, indexed_at TEXT NOT NULL)""")
+            columns={row[1] for row in db.execute("PRAGMA table_info(products)")}
+            for name,definition in [("availability","TEXT NOT NULL DEFAULT 'not_checked'"),
+                                    ("availability_checked_at","TEXT"),("availability_detail","TEXT")]:
+                if name not in columns:
+                    db.execute(f"ALTER TABLE products ADD COLUMN {name} {definition}")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_products (
+                task_id TEXT NOT NULL, product_id TEXT NOT NULL, selected INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY(task_id, product_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_history (
+                task_id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                saved_at TEXT NOT NULL, PRIMARY KEY(task_id,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_branches (
+                child_task_id TEXT PRIMARY KEY,parent_task_id TEXT NOT NULL,parent_revision INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,task_id TEXT NOT NULL,snapshot TEXT NOT NULL,
+                status TEXT NOT NULL,pid INTEGER,process_start TEXT,cancel_requested INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,started_at TEXT,ended_at TEXT,error TEXT,report TEXT)""")
+            if "resumed_from" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN resumed_from TEXT")
+            run_columns={row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            for name,definition in [("checked_count","INTEGER NOT NULL DEFAULT 0"),
+                                    ("total_count","INTEGER NOT NULL DEFAULT 0"),("heartbeat_at","TEXT")]:
+                if name not in run_columns:db.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
+            # 对旧任务只登记真实存在的当前版本，不伪造过去的修改历史。
+            for row in db.execute("SELECT * FROM tasks").fetchall():
+                self.record_history(db,row)
+            db.execute("PRAGMA user_version=5")
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def decode(row):
+        if row is None:
+            raise KeyError("任务不存在")
+        item = dict(row)
+        item["region"] = json.loads(item["region"]) if item["region"] else None
+        item['reference_dem']=json.loads(item['reference_dem']) if item.get('reference_dem') else None
+        # 同一配置可以有多个不同阶段的运行，状态随运行单独保存。
+        item["execution_status"] = "per_run"
+        item["quality_status"] = "not_evaluated"
+        return item
+
+    @classmethod
+    def record_history(cls, db, row):
+        item=cls.decode(row)
+        origin=db.execute("SELECT parent_task_id,parent_revision FROM task_branches WHERE child_task_id=?",(item["id"],)).fetchone()
+        if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
+        db.execute("INSERT OR IGNORE INTO task_history VALUES (?,?,?,?)",
+                   (item["id"],item["revision"],json.dumps(item,ensure_ascii=False),item["updated_at"]))
+
+    def list_tasks(self, *, include_deleted=False):
+        where = "" if include_deleted else " WHERE id NOT IN (SELECT task_id FROM deleted_tasks)"
+        with self.connection() as db:
+            return [self.decode(r) for r in db.execute("SELECT * FROM tasks" + where + " ORDER BY updated_at DESC, id")]
+
+    @classmethod
+    def _active_task(cls, db, task_id):
+        return cls.decode(db.execute("""SELECT * FROM tasks WHERE id=?
+            AND id NOT IN (SELECT task_id FROM deleted_tasks)""", (task_id,)).fetchone())
+
+    def get_task(self, task_id):
+        with self.connection() as db:
+            item=self._active_task(db, task_id)
+            origin=db.execute("SELECT parent_task_id,parent_revision FROM task_branches WHERE child_task_id=?",(task_id,)).fetchone()
+            if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
+            return item
+
+    def create_task(self, payload):
+        task = validate_task(payload)
+        if task['reference_dem'] is not None:raise ValidationError('请创建任务后导入参考地形，再绑定产品')
+        task_id, timestamp = str(uuid.uuid4()), now()
+        with self.connection() as db:
+            db.execute("INSERT INTO tasks(id,name,goal,notes,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                       (task_id, task["name"], task["goal"], task["notes"], timestamp, timestamp))
+            row=db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
+            self.record_history(db,row)
+            item=self.decode(row)
+            origin=db.execute("SELECT parent_task_id,parent_revision FROM task_branches WHERE child_task_id=?",(task_id,)).fetchone()
+            if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
+            return item
+
+    def update_task(self, task_id, payload):
+        if not isinstance(payload, dict) or set(payload) not in ({"revision", "task", "bounds"}, {"revision", "task", "region"}):
+            raise ValidationError("保存需要 revision、task，以及 bounds 或 region")
+        revision = payload["revision"]
+        if type(revision) is not int or revision < 1:
+            raise ValidationError("无效的任务版本")
+        task = validate_task(payload["task"])
+        if "region" in payload:
+            region = validate_region(payload["region"])
+        else:
+            region = rectangle(payload["bounds"]) if payload["bounds"] is not None else None
+        with self.connection() as db:
+            # 读取版本、判断是否有变动和写入在同一事务内，避免无改动保存绕过并发检查。
+            db.execute("BEGIN IMMEDIATE")
+            item = self._active_task(db, task_id)
+            if task['reference_dem'] is not None and not db.execute('SELECT 1 FROM task_products WHERE task_id=? AND product_id=?',(task_id,task['reference_dem']['product_id'])).fetchone():
+                raise ValidationError('参考地形产品不属于当前任务')
+            if item["revision"] != revision:
+                raise ConflictError("任务已由其他窗口修改，请重新打开后再保存")
+            if "reference_dem" not in payload["task"]:
+                task["reference_dem"] = item["reference_dem"]
+            if (any(item[key] != value for key, value in task.items())
+                    or _comparable_region(item["region"]) != _comparable_region(region)):
+                db.execute("""UPDATE tasks SET name=?,goal=?,notes=?,region=?,reference_dem=?,
+                    revision=revision+1,updated_at=? WHERE id=? AND revision=?""",
+                    (task["name"], task["goal"], task["notes"], json.dumps(region) if region else None,
+                     json.dumps(task["reference_dem"]) if task["reference_dem"] else None,
+                     now(), task_id, revision))
+                row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                self.record_history(db, row)
+                item = self.decode(row)
+            origin=db.execute("SELECT parent_task_id,parent_revision FROM task_branches WHERE child_task_id=?",(task_id,)).fetchone()
+            if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
+            return item
+
+    def history(self,task_id):
+        self.get_task(task_id)
+        with self.connection() as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT snapshot FROM task_history WHERE task_id=? ORDER BY revision DESC",(task_id,))]
+
+    def branch(self,task_id,revision,name):
+        name=validate_task({"name":name})["name"]
+        if type(revision) is not int:
+            raise ValidationError("无效的历史版本")
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._active_task(db, task_id)
+            row=db.execute("SELECT snapshot FROM task_history WHERE task_id=? AND revision=?",(task_id,revision)).fetchone()
+            if not row:
+                raise KeyError("历史版本不存在")
+            old=json.loads(row[0]); task_id_new=str(uuid.uuid4()); timestamp=now()
+            reference=old.get('reference_dem')
+            db.execute("INSERT INTO tasks(id,name,goal,notes,region,reference_dem,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (task_id_new,name,old["goal"],old["notes"],json.dumps(old["region"]) if old["region"] else None,json.dumps(reference) if reference else None,timestamp,timestamp))
+            # 指定参考地形属于配置；只继承该产品的未勾选只读引用，不继承影像输入选择。
+            if reference:
+                db.execute('INSERT INTO task_products(task_id,product_id,selected) VALUES (?,?,0)',(task_id_new,reference['product_id']))
+            db.execute("INSERT INTO task_branches VALUES (?,?,?)",(task_id_new,task_id,revision))
+            new=db.execute("SELECT * FROM tasks WHERE id=?",(task_id_new,)).fetchone()
+            self.record_history(db,new)
+            # 分支只继承配置快照；输入选择未纳入历史，故不从当前输入冒充历史输入。
+            return self.decode(new)|{"origin":{"task_id":task_id,"revision":revision}}

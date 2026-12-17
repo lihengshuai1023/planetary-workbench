@@ -1,0 +1,632 @@
+[
+  {
+    "id": "wac",
+    "layer": "LRO_WAC_Mosaic_Global_303ppd_v02",
+    "projection": "MOON:GEO",
+    "extent": [
+      -180.0,
+      -90.0,
+      180.0,
+      90.0
+    ],
+    "template": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_WAC_Mosaic_Global_303ppd_v02/1.0.0/default/default028mm/{TileMatrix}/{TileRow}/{TileCol}.jpg",
+    "format": "image/jpeg",
+    "grids": [
+      {
+        "id": "0",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.703125,
+        "size": [
+          2,
+          1
+        ]
+      },
+      {
+        "id": "1",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.3515625,
+        "size": [
+          4,
+          2
+        ]
+      },
+      {
+        "id": "2",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.17578125,
+        "size": [
+          8,
+          4
+        ]
+      },
+      {
+        "id": "3",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.087890625,
+        "size": [
+          16,
+          8
+        ]
+      },
+      {
+        "id": "4",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.0439453125,
+        "size": [
+          32,
+          16
+        ]
+      },
+      {
+        "id": "5",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.02197265625,
+        "size": [
+          64,
+          32
+        ]
+      },
+      {
+        "id": "6",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.010986328125,
+        "size": [
+          128,
+          64
+        ]
+      },
+      {
+        "id": "7",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.0054931640625,
+        "size": [
+          256,
+          128
+        ]
+      },
+      {
+        "id": "8",
+        "origin": [
+          -180.0,
+          90.0
+        ],
+        "resolution": 0.00274658203125,
+        "size": [
+          512,
+          256
+        ]
+      }
+    ],
+    "capabilities_url": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_WAC_Mosaic_Global_303ppd_v02/1.0.0/WMTSCapabilities.xml",
+    "metadata_url": "https://trek.nasa.gov/moon/TrekWS/rest/cat/metadata/fgdc/html?label=LRO_WAC_Mosaic_Global_303ppd_v02",
+    "fetched_at": "2026-11-02"
+  },
+  {
+    "id": "north_wac",
+    "layer": "LRO_WAC_Mosaic_NPole60_100m_v02",
+    "projection": "MOON:north",
+    "extent": [
+      -1095700.0,
+      -1095600.0,
+      1095600.0,
+      1095700.0
+    ],
+    "template": "https://trek.nasa.gov/tiles/Moon/NP/LRO_WAC_Mosaic_NPole60_100m_v02/1.0.0/default/default028mm/{TileMatrix}/{TileRow}/{TileCol}.png",
+    "format": "image/png",
+    "grids": [
+      {
+        "id": "0",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8561.953124999987,
+        "size": [
+          2,
+          1
+        ]
+      },
+      {
+        "id": "1",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4280.976562499994,
+        "size": [
+          4,
+          2
+        ]
+      },
+      {
+        "id": "2",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 2140.488281249997,
+        "size": [
+          8,
+          4
+        ]
+      },
+      {
+        "id": "3",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 1070.2441406249984,
+        "size": [
+          16,
+          8
+        ]
+      },
+      {
+        "id": "4",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 535.1220703124992,
+        "size": [
+          32,
+          16
+        ]
+      },
+      {
+        "id": "5",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 267.5610351562496,
+        "size": [
+          64,
+          32
+        ]
+      }
+    ],
+    "capabilities_url": "https://trek.nasa.gov/tiles/Moon/NP/LRO_WAC_Mosaic_NPole60_100m_v02/1.0.0/WMTSCapabilities.xml",
+    "metadata_url": "https://trek.nasa.gov/moon/TrekWS/rest/cat/metadata/fgdc/html?label=LRO_WAC_Mosaic_NPole60_100m_v02",
+    "fetched_at": "2026-11-02"
+  },
+  {
+    "id": "south_nac",
+    "layer": "LRO_NAC_AvgMosaic_SPole855_1mp",
+    "projection": "MOON:south",
+    "extent": [
+      -136526.0,
+      -136525.0,
+      136525.0,
+      136526.0
+    ],
+    "template": "https://trek.nasa.gov/tiles/Moon/SP/LRO_NAC_AvgMosaic_SPole855_1mp/1.0.0/default/default028mm/{TileMatrix}/{TileRow}/{TileCol}.png",
+    "format": "image/png",
+    "grids": [
+      {
+        "id": "0",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8561.953124999987,
+        "size": [
+          2,
+          1
+        ]
+      },
+      {
+        "id": "1",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4280.976562499994,
+        "size": [
+          4,
+          2
+        ]
+      },
+      {
+        "id": "2",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 2140.488281249997,
+        "size": [
+          8,
+          4
+        ]
+      },
+      {
+        "id": "3",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 1070.2441406249984,
+        "size": [
+          16,
+          8
+        ]
+      },
+      {
+        "id": "4",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 535.1220703124992,
+        "size": [
+          32,
+          16
+        ]
+      },
+      {
+        "id": "5",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 267.5610351562496,
+        "size": [
+          64,
+          32
+        ]
+      },
+      {
+        "id": "6",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 133.7805175781248,
+        "size": [
+          128,
+          64
+        ]
+      },
+      {
+        "id": "7",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 66.8902587890624,
+        "size": [
+          256,
+          128
+        ]
+      },
+      {
+        "id": "8",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 33.4451293945312,
+        "size": [
+          512,
+          256
+        ]
+      },
+      {
+        "id": "9",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 16.7225646972656,
+        "size": [
+          1024,
+          512
+        ]
+      },
+      {
+        "id": "10",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8.3612823486328,
+        "size": [
+          2048,
+          1024
+        ]
+      },
+      {
+        "id": "11",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4.1806411743164,
+        "size": [
+          4096,
+          2048
+        ]
+      }
+    ],
+    "capabilities_url": "https://trek.nasa.gov/tiles/Moon/SP/LRO_NAC_AvgMosaic_SPole855_1mp/1.0.0/WMTSCapabilities.xml",
+    "metadata_url": "https://trek.nasa.gov/moon/TrekWS/rest/cat/metadata/fgdc/html?label=LRO_NAC_AvgMosaic_SPole855_1mp",
+    "fetched_at": "2026-11-02"
+  },
+  {
+    "id": "north_nac",
+    "layer": "LRO_NAC_AvgMosaic_NPole855_1mp",
+    "projection": "MOON:north",
+    "extent": [
+      -136526.0,
+      -136526.0,
+      136526.0,
+      136526.0
+    ],
+    "template": "https://trek.nasa.gov/tiles/Moon/NP/LRO_NAC_AvgMosaic_NPole855_1mp/1.0.0/default/default028mm/{TileMatrix}/{TileRow}/{TileCol}.png",
+    "format": "image/png",
+    "grids": [
+      {
+        "id": "0",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8561.953124999987,
+        "size": [
+          2,
+          1
+        ]
+      },
+      {
+        "id": "1",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4280.976562499994,
+        "size": [
+          4,
+          2
+        ]
+      },
+      {
+        "id": "2",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 2140.488281249997,
+        "size": [
+          8,
+          4
+        ]
+      },
+      {
+        "id": "3",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 1070.2441406249984,
+        "size": [
+          16,
+          8
+        ]
+      },
+      {
+        "id": "4",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 535.1220703124992,
+        "size": [
+          32,
+          16
+        ]
+      },
+      {
+        "id": "5",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 267.5610351562496,
+        "size": [
+          64,
+          32
+        ]
+      },
+      {
+        "id": "6",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 133.7805175781248,
+        "size": [
+          128,
+          64
+        ]
+      },
+      {
+        "id": "7",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 66.8902587890624,
+        "size": [
+          256,
+          128
+        ]
+      },
+      {
+        "id": "8",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 33.4451293945312,
+        "size": [
+          512,
+          256
+        ]
+      },
+      {
+        "id": "9",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 16.7225646972656,
+        "size": [
+          1024,
+          512
+        ]
+      },
+      {
+        "id": "10",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8.3612823486328,
+        "size": [
+          2048,
+          1024
+        ]
+      },
+      {
+        "id": "11",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4.1806411743164,
+        "size": [
+          4096,
+          2048
+        ]
+      }
+    ],
+    "capabilities_url": "https://trek.nasa.gov/tiles/Moon/NP/LRO_NAC_AvgMosaic_NPole855_1mp/1.0.0/WMTSCapabilities.xml",
+    "metadata_url": "https://trek.nasa.gov/moon/TrekWS/rest/cat/metadata/fgdc/html?label=LRO_NAC_AvgMosaic_NPole855_1mp",
+    "fetched_at": "2026-11-02"
+  },
+  {
+    "id": "south_wac",
+    "layer": "LRO_WAC_Mosaic_SPole60_100m_v02",
+    "projection": "MOON:south",
+    "extent": [
+      -1095700.0,
+      -1095600.0,
+      1095600.0,
+      1095700.0
+    ],
+    "template": "https://trek.nasa.gov/tiles/Moon/SP/LRO_WAC_Mosaic_SPole60_100m_v02/1.0.0/default/default028mm/{TileMatrix}/{TileRow}/{TileCol}.png",
+    "format": "image/png",
+    "grids": [
+      {
+        "id": "0",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 8561.953124999987,
+        "size": [
+          2,
+          1
+        ]
+      },
+      {
+        "id": "1",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 4280.976562499994,
+        "size": [
+          4,
+          2
+        ]
+      },
+      {
+        "id": "2",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 2140.488281249997,
+        "size": [
+          8,
+          4
+        ]
+      },
+      {
+        "id": "3",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 1070.2441406249984,
+        "size": [
+          16,
+          8
+        ]
+      },
+      {
+        "id": "4",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 535.1220703124992,
+        "size": [
+          32,
+          16
+        ]
+      },
+      {
+        "id": "5",
+        "origin": [
+          -1095930.0,
+          1095930.0
+        ],
+        "resolution": 267.5610351562496,
+        "size": [
+          64,
+          32
+        ]
+      }
+    ],
+    "capabilities_url": "https://trek.nasa.gov/tiles/Moon/SP/LRO_WAC_Mosaic_SPole60_100m_v02/1.0.0/WMTSCapabilities.xml",
+    "metadata_url": "https://trek.nasa.gov/moon/TrekWS/rest/cat/metadata/fgdc/html?label=LRO_WAC_Mosaic_SPole60_100m_v02",
+    "fetched_at": "2026-11-02"
+  }
+]

@@ -1,19 +1,19 @@
 # 行星摄影测量工作台
 
-**图文操作手册（v0.22.0）**　[在线阅读（8 章）](https://github.com/lihengshuai1023/planetary-workbench/blob/main/guide/README.md)　·　[下载 PDF（41 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.22.0/planetary-workbench-0.22.0-guide-zh.pdf)
+**图文操作手册（v0.24.0）**　[在线阅读（8 章）](guide/README.md)　·　[在仓库查看 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)
 
 在同一张月球地图中筛选 LROC NAC 和 ShadowCam 影像，按观测覆盖率选择数据，完成定标、控制网构建、双景立体 DEM 和 DOM 生产。也可以单独使用影像检索、下载和数据管理功能。
 
-**适用系统**　Ubuntu 26.04 x86_64，glibc 2.43。当前版本 [**v0.23.0**](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.23.0)。
+**适用系统**　Ubuntu 26.04 x86_64，glibc 2.43。当前版本 [**v0.24.0**](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.24.0)。
 
 ## 下载安装包
 
 | 版本 | 下载大小 | 如何选择 | 完整性校验 |
 | --- | ---: | --- | --- |
-| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.23.0/planetary-workbench-0.23.0-ubuntu26.04-x86_64-lite.tar.gz) | 65.3 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.23.0/planetary-workbench-0.23.0-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
-| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.23.0/planetary-workbench-0.23.0-ubuntu26.04-x86_64-full.tar.gz) | 1.97 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.23.0/planetary-workbench-0.23.0-ubuntu26.04-x86_64-full.tar.gz.sha256) |
+| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-lite.tar.gz) | 65.4 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
+| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-full.tar.gz) | 1.97 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-full.tar.gz.sha256) |
 
-两种版本功能相同，选择其一即可。使用 [Releases](https://github.com/lihengshuai1023/planetary-workbench/releases) 中的安装包，GitHub 的 Code → Download ZIP 仅下载仓库文件。
+两种版本功能相同，选择其一即可。使用 [Releases](https://github.com/lihengshuai1023/planetary-workbench/releases) 中的安装包，希望修改程序，请从下方的「参与开发」开始。GitHub 的 Code → Download ZIP 提供源码和文档，运行桌面发行版请下载上表中的安装包。
 
 ## 第一次打开
 
@@ -22,7 +22,30 @@
 3. 新建任务，选择月球南极、北极或全球视图。绘制研究区后，进入「在线检索」查看覆盖率、分辨率和观测时间。勾选影像后点「保存至下载清单」，选取 EDR 或 CDR 及配套标签。保存后打开清单，核对并确认下载。
 4. 在「数据管理」按景补齐轨道、姿态和暗场文件。在「影像处理」选择生产目标并检查方案。成果精度需要结合任务数据独立检核。
 
-## v0.23.0 操作补充
+## v0.24.0 更新
+
+- **自定义流程**　在「命令库 → 流程」组合 ISIS、ASP 或已登记的自定义命令，设置参数和输入输出关系。保存后可直接「导入并运行」，也可先手动核对左右片顺序。[流程图解](guide/06-commands.md)
+- **辅助数据**　按景检查后可「联网补齐缺项」。核对大小并确认，全部文件核验通过后启用。只能下载部分文件时先缓存，保留当前辅助目录。[按景补齐](guide/03-input.md)
+- **任务回收站**　在启动页右键任务即可删除，默认保留所有文件。可独立选择影像、SPICE、参考 DEM 和处理成果。共享文件和手动导入的原件会保留。回收站中的文件仍占空间。[删除、还原和清理](guide/07-storage.md)
+- **检索和处理**　保存清单后停留在原页，支持分批续选。点击「去处理」时会核对当前勾选的本地输入，避免沿用其他影像。[检索与下载](guide/02-search.md)
+
+## 参与开发
+
+[源代码](planetary_workbench/) · [贡献指南](CONTRIBUTING.md) · [测试](tests/) · [发行包构建](docs/OFFLINE_RUNTIME.md) · [版本记录](docs/PROGRESS.md)
+
+欢迎通过 [Issues](https://github.com/lihengshuai1023/planetary-workbench/issues) 反馈问题，或 Fork 仓库后提交 Pull Request。Ubuntu 26.04 桌面安装[开发依赖](CONTRIBUTING.md)后，可直接从源码启动。
+
+```sh
+git clone https://github.com/lihengshuai1023/planetary-workbench.git
+cd planetary-workbench
+chmod +x launch.sh
+/usr/bin/python3 scripts/setup_regions.py
+./launch.sh
+```
+
+源码默认将数据保存到项目的 `.state/`，与桌面发行包的数据目录分开。第三方组件及底图说明见 [vendor](planetary_workbench/web/vendor/) 和 [assets](planetary_workbench/web/assets/)。请勿提交个人数据和模型。
+
+## 影像筛选与处理
 
 - **立体像对**　点「定位」查看两景在研究区的位置。共享影像的勾选状态会同步更新。「查看已勾选」汇总跨页影像，可逐景定位或取消勾选。
 - **下载清单**　检索页和像对窗口都能保存清单。需要分批挑选文件时先点「仅加入待选文件」。按类别移除 XML、LBL、EDR、CDR 或浏览图等文件后，重新生成并保存即可。移除不会删除磁盘文件。
