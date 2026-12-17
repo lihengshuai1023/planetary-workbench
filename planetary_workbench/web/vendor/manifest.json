@@ -1,0 +1,32 @@
+[
+  {
+    "file": "vendor/ol.js",
+    "url": "https://cdn.jsdelivr.net/npm/ol@10.11.0/dist/ol.js",
+    "bytes": 1070771,
+    "sha256": "a4e607e98b56846d543e2131161720845c7a80170d5f00aa2bc8b6c4e0f9194a"
+  },
+  {
+    "file": "vendor/ol.css",
+    "url": "https://cdn.jsdelivr.net/npm/ol@10.11.0/ol.css",
+    "bytes": 6343,
+    "sha256": "abc8afd72cc10bd29cc143f443bae4a6804bd3cb3fb262e6b6a6bc6c924ea34f"
+  },
+  {
+    "file": "vendor/OL-LICENSE.txt",
+    "url": "https://cdn.jsdelivr.net/npm/ol@10.11.0/LICENSE.md",
+    "bytes": 1337,
+    "sha256": "6c4347b83a8c9feef18d57b18e3b6c44cf901b3c344a4a1fbd837e421555ab8e"
+  },
+  {
+    "file": "vendor/proj4.js",
+    "url": "https://cdn.jsdelivr.net/npm/proj4@2.20.9/dist/proj4.js",
+    "bytes": 129066,
+    "sha256": "4c081b72f30222bc31f553923f8c8e543db337bbb4b0c478cf798c7a93b35ab6"
+  },
+  {
+    "file": "vendor/PROJ4-LICENSE.txt",
+    "url": "https://cdn.jsdelivr.net/npm/proj4@2.20.9/LICENSE.md",
+    "bytes": 1454,
+    "sha256": "d514fd8b286fc00a5c97a29f8a99b73f1a4053bbdd00c400aee5f24a1b6b301e"
+  }
+]
