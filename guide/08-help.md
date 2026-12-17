@@ -1,6 +1,6 @@
 # 08　常见问题与快捷键
 
-[全部章节](README.md)　·　[下载 PDF](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.22.0/planetary-workbench-0.22.0-guide-zh.pdf)　·　v0.22.0
+[全部章节](README.md)　·　[下载 PDF](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)　·　v0.24.0
 
 > 图中编号对应下方步骤。截图使用演示任务和模拟记录，数值与成果仅说明界面操作。
 
@@ -22,13 +22,13 @@
 
 ## 升级时怎样保留任务？
 
-解压到新目录，两种版本共用当前用户工作目录。默认位于 `~/.local/share/planetary-workbench`。关闭运行后备份整个工作目录，另行保留外部影像和扩展。
+解压到新目录，两种版本共用当前用户工作目录。默认位于 `~/.local/share/planetary-workbench`。请先关闭旧版并备份工作目录，保留外部影像和扩展。
 
 ## 常用快捷键
 
 | 按键 | 操作 |
 | --- | --- |
-| Ctrl + N / Ctrl + S | 新建 / 保存任务 |
+| Ctrl + N / Ctrl + S | 新建任务 / 保存任务或流程 |
 | Ctrl + K | 查找或切换任务 |
 | Ctrl + F | 聚焦当前搜索框 |
 | F / Esc | 地图展开 / 还原或取消 |
