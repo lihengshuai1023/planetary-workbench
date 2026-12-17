@@ -1,0 +1,214 @@
+"""所有实算分支使用相同的月球米制像元边界和研究区掩膜。"""
+
+import math
+from itertools import pairwise
+
+from .domain import MOON_CRS, ValidationError
+from .meridian_regions import POLAR_KINDS, projected_geometry
+
+RADIUS = MOON_CRS["radius_m"]
+MAX_PIXELS = 100_000_000
+MAX_EDGE = 32768
+MAX_POINTS = 32768
+MAX_RESOLUTION = 1000
+
+
+def interpolation_grid(grid):
+    """给 ASP 反投影保留真实高程邻域，最终交付仍使用原研究区边界。"""
+    padding = 4
+    d = padding * grid["resolution_m"]
+    x0, y0, x1, y1 = grid["extent"]
+    return {
+        **grid,
+        "extent": [round(v, 4) for v in (x0 - d, y0 - d, x1 + d, y1 + d)],
+        "width": grid["width"] + 2 * padding,
+        "height": grid["height"] + 2 * padding,
+    }
+
+
+def pixel_size(value):
+    if type(value) not in (int, float) or not 0.1 <= value <= MAX_RESOLUTION or round(value, 4) != value:
+        raise ValidationError(f"分辨率为 0.1–{MAX_RESOLUTION} 米/像元，最多四位小数")
+    return float(value)
+
+
+def region_center(bounds):
+    w, e = bounds["west"], bounds["east"]
+    lon = (w + e + (360 if w > e else 0)) / 2
+    return [lon - 360 if lon > 180 else lon, (bounds["south"] + bounds["north"]) / 2]
+
+
+def projection(bounds):
+    """极区用月球极地立体投影，其他区域以中心纬线作标准纬线。"""
+    west, east = bounds["west"], bounds["east"]
+    south, north = bounds["south"], bounds["north"]
+    lon, lat = region_center(bounds)
+    if east - west + (360 if west > east else 0) > 180 or north - south > 90:
+        raise ValidationError("研究区跨度过大，请分区处理")
+    return _projection(lon, lat)
+
+
+def polar_projection(pole):
+    """极区框选使用绘制视图的投影，外接经纬范围可跨越接缝或含极点。"""
+    if pole not in ("north", "south"):
+        raise ValidationError("极区矩形缺少有效的南北极标识")
+    return _projection(0, 90 if pole == "north" else -90)
+
+
+def _projection(lon, lat):
+    if abs(lat) >= 60:
+        pole = 1 if lat > 0 else -1
+        name = "Moon_North_Polar" if pole > 0 else "Moon_South_Polar"
+        proj = f"+proj=stere +lat_0={pole * 90} +k=1 +lon_0=0"
+        params = (
+            f'PROJECTION["Polar_Stereographic"],PARAMETER["latitude_of_origin",{pole * 90}],'
+            'PARAMETER["central_meridian",0],PARAMETER["scale_factor",1]'
+        )
+
+        def project(x, y):
+            rho = 2 * RADIUS * math.tan(math.radians(90 - pole * y) / 2)
+            return [rho * math.sin(math.radians(x)), -pole * rho * math.cos(math.radians(x))]
+    else:
+        name = "Moon_Equidistant_Cylindrical"
+        proj = f"+proj=eqc +lat_ts={lat} +lon_0={lon}"
+        params = (
+            f'PROJECTION["Equirectangular"],PARAMETER["standard_parallel_1",{lat}],'
+            f'PARAMETER["central_meridian",{lon}]'
+        )
+
+        def project(x, y):
+            dx = x - lon
+            if abs(dx) > 180:
+                dx = (dx + 180) % 360 - 180
+            return [RADIUS * math.radians(dx) * math.cos(math.radians(lat)), RADIUS * math.radians(y)]
+
+    wkt = (
+        f'PROJCS["{name}",GEOGCS["Moon 2000",DATUM["D_Moon_2000",SPHEROID["Moon",1737400,0]],'
+        'PRIMEM["Reference meridian",0],UNIT["degree",0.0174532925199433]],'
+        f'{params},PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]'
+    )
+    return name, proj + f" +R={RADIUS} +units=m +no_defs", wkt, project
+
+
+def _geographic_mask(geometry, project, res):
+    parts = geometry["coordinates"]
+    if geometry["type"] == "Polygon":
+        parts = [parts]
+    points = []
+
+    def ring(vertices):
+        # 经纬度矩形的纬线在极地投影中是圆弧，不能只投四个角。
+        out = []
+
+        def edge(a, b, start, end, depth=0):
+            mid = [(a[i] + b[i]) / 2 for i in (0, 1)]
+            xy = project(*mid)
+            chord = [(start[i] + end[i]) / 2 for i in (0, 1)]
+            if len(out) + len(points) >= MAX_POINTS or depth > 18:
+                raise ValidationError("研究区投影边界过于密集，请分区或降低输出分辨率")
+            if math.dist(xy, chord) > res * 0.1:
+                edge(a, mid, start, xy, depth + 1)
+                edge(mid, b, xy, end, depth + 1)
+            elif not out or start != out[-1]:
+                out.append(start)
+
+        for a, b in pairwise(vertices):
+            edge(a, b, project(*a), project(*b))
+        if len(out) < 3:
+            raise ValidationError("投影后研究区环退化")
+        if out[-1] != out[0]:
+            out.append(out[0])
+        points.extend(out)
+        return out
+
+    polygons = [[ring(vertices) for vertices in part] for part in parts]
+    return polygons, points
+
+
+def _project_grid(region, resolution):
+    if not region or region.get("coordinate_system") != MOON_CRS:
+        raise ValidationError("请先保存月球研究区，才能确定输出投影和裁切范围")
+    res = pixel_size(resolution)
+    if region.get("kind") in POLAR_KINDS:
+        from .polar_rectangle import lonlat
+
+        pole = region["pole"]
+        name, proj, wkt, _ = polar_projection(pole)
+        x0, y0, x1, y1 = region["extent"]
+        center = lonlat((x0 + x1) / 2, (y0 + y1) / 2, pole)
+        # 掩膜保留原始框选直边，只有输出栅格的外边界向外取整至像元。
+        native = projected_geometry(region)
+        polygons = [native["coordinates"]] if native["type"] == "Polygon" else native["coordinates"]
+        points = [p for part in polygons for r in part for p in r]
+    else:
+        bounds = region["bounds"]
+        name, proj, wkt, project = projection(bounds)
+        center = region_center(bounds)
+        polygons, points = _geographic_mask(region.get("unwrapped", region["geometry"]), project, res)
+    xs, ys = zip(*points)
+    left, bottom = math.floor(min(xs) / res), math.floor(min(ys) / res)
+    right, top = math.ceil(max(xs) / res), math.ceil(max(ys) / res)
+    width, height = right - left, top - bottom
+    if min(width, height) <= 0:
+        raise ValidationError("输出网格为空，请检查研究区边界")
+    return {
+        "name": name,
+        "center_lonlat": center,
+        "proj": proj,
+        "wkt": wkt,
+        "resolution_m": res,
+        "width": width,
+        "height": height,
+        "radius_m": RADIUS,
+        "extent": [round(x * res, 4) for x in (left, bottom, right, top)],
+        "mask": {"type": "MultiPolygon", "coordinates": polygons},
+    }
+
+
+def _fits(grid):
+    width, height = grid["width"], grid["height"]
+    return max(width, height) <= MAX_EDGE and width * height <= MAX_PIXELS
+
+
+def _suggest_grid(region, grid):
+    """按边长和总像元数估算，再用同一投影和向外取整规则验证建议值。"""
+    width, height = grid["width"], grid["height"]
+    factor = max(width / MAX_EDGE, height / MAX_EDGE, math.sqrt(width * height / MAX_PIXELS))
+    estimate = grid["resolution_m"] * factor
+    scale = 100 if estimate < 1 else 10
+    # 地理边界的加密精度随像元大小变化，直接按原尺寸等比缩小可能仍超限。
+    for step in range(3):
+        candidate = min(MAX_RESOLUTION, (math.ceil(estimate * scale) + step) / scale)
+        try:
+            trial = _project_grid(region, candidate)
+        except ValidationError:
+            return None
+        if _fits(trial):
+            return {key: trial[key] for key in ("resolution_m", "width", "height")}
+        if candidate >= MAX_RESOLUTION:
+            break
+    return None
+
+
+class GridLimitError(ValidationError):
+    def __init__(self, kind, grid, suggestion):
+        width, height, res = grid["width"], grid["height"], grid["resolution_m"]
+        field = "DEM 米/像元" if kind == "dem" else "影像米/像元"
+        self.issue = dict(kind=kind, width=width, height=height, resolution_m=res,
+                          max_edge=MAX_EDGE, max_pixels=MAX_PIXELS, suggestion=suggestion)
+        message = f"输出网格 {width} × {height} 超出范围。"
+        if suggestion:
+            message += f"建议将「{field}」从 {res:g} 改为 {suggestion['resolution_m']:g}，再检查方案。"
+        super().__init__(message + f"如需保留 {res:g} 米/像元，请在「研究区」缩小范围并保存。")
+
+
+def make_grid(region, resolution, *, kind=None):
+    grid = _project_grid(region, resolution)
+    if not _fits(grid):
+        if kind:
+            raise GridLimitError(kind, grid, _suggest_grid(region, grid))
+        raise ValidationError(
+            f"输出网格 {grid['width']} × {grid['height']} 超出范围，请缩小研究区或增大米/像元值"
+            f"（每边不超过 {MAX_EDGE}，合计不超过 {MAX_PIXELS:,} 像元）"
+        )
+    return grid
