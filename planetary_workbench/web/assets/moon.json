@@ -1,0 +1,33 @@
+{
+  "id": "nasa-svs-4720-color-2025-2k",
+  "title": "NASA SVS CGI Moon Kit · 2025 LROC/LOLA 全球浏览底图",
+  "source_page": "https://svs.gsfc.nasa.gov/4720/",
+  "source_url": "https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_2k.jpg",
+  "source_version": "2025-12 color map / SVS page updated 2026-01-09",
+  "downloaded_at": "2026-11-01",
+  "sha256": "f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170",
+  "bytes": 457942,
+  "width": 2048,
+  "height": 1024,
+  "coordinate_system": {
+    "body": "Moon",
+    "radius_m": 1737400,
+    "latitude_type": "planetocentric",
+    "longitude_direction": "east",
+    "longitude_range": [
+      -180,
+      180
+    ],
+    "units": "degree",
+    "projection": "equirectangular"
+  },
+  "extent": [
+    -180,
+    -90,
+    180,
+    90
+  ],
+  "credit": "NASA’s Scientific Visualization Studio / LRO / LROC / LOLA",
+  "limitations": "仅用于浏览定位；经过色彩调整，缺失区域有填补，极区使用 LOLA 低分辨率反照率数据。不可作为科学影像、地形或精度依据。",
+  "georeferencing": "按官方全球经纬纹理说明定位，0° 经线居中、北向上；浏览配准不作为科学标定。"
+}
