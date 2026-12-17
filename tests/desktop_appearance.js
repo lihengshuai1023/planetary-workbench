@@ -1,0 +1,169 @@
+// 只在 tests/desktop_appearance.py 的临时库使用。SER 回复和工具信息均由夹具提供。
+(async()=>{
+  const state=window.archiveTest={},f=window.archiveFixture,q=selector=>document.querySelector(selector);
+  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),problems=[];
+  const key=(el,key,ctrlKey=false)=>el.dispatchEvent(new KeyboardEvent("keydown",{key,ctrlKey,bubbles:true,cancelable:true}));
+  function type(id,value){
+    $(id).value=value;
+    $(id).dispatchEvent(new Event("input",{bubbles:true}));
+  }
+  function check(ok,msg){if(!ok)throw Error(msg);}
+  async function until(test,msg){
+    for(let i=0;i<120;i++){if(test())return;await wait(50);}
+    throw Error(msg+" / "+$("status").textContent+" / "+$("online-status").textContent);
+  }
+  function viewport(id){
+    for(const root of [document.documentElement,q("main"),$("workspace")]){
+      if(root.scrollWidth>root.clientWidth+1)problems.push(id+" 页横向溢出 "+root.tagName+" "+(root.scrollWidth-root.clientWidth));
+      if(!$("workspace").hidden&&root.scrollHeight>root.clientHeight+1)
+        problems.push(id+" 页纵向溢出 "+root.tagName+" "+(root.scrollHeight-root.clientHeight));
+    }
+    if(!$("workspace").hidden){
+      const save=$("save").getBoundingClientRect();
+      if(!save.width||save.right>innerWidth+1)problems.push(id+" 保存任务不可见");
+      const brand=q(".brand strong").getBoundingClientRect(),toggle=$("toggle-tasks").getBoundingClientRect();
+      if(brand.right>toggle.left)problems.push(id+" 导航按钮压住了标题");
+      if(!$("sidebar").hidden&&q(".task-nav").scrollWidth>q(".task-nav").clientWidth+1)problems.push(id+" 导航横向溢出");
+      if(!$("deck").hidden&&!$("deck").dataset.focus&&$("map").clientHeight<80)problems.push(id+" 地图高度不足");
+    }
+  }
+  async function shot(name){
+    await wait(f.snapshots?250:70);
+    viewport(name);
+    if(!f.snapshots)return;
+    state.capture=name;
+    await until(()=>!state.capture,"等待截图 "+name);
+  }
+  function show(id){
+    const link=q('[data-section="'+id+'"]');
+    if($("sidebar").hidden)$("toggle-tasks").click();
+    check(link&&!link.disabled&&link.getClientRects().length,"缺少导航 "+id);
+    link.click();
+    check(link.getAttribute("aria-current")==="page"&&$(id).getClientRects().length,"未打开 "+id);
+    viewport(id);
+  }
+  try{
+    state.dark=matchMedia("(prefers-color-scheme: dark)").matches;
+    state.size=[innerWidth,innerHeight];
+    if(state.dark!==f.dark)problems.push("系统明暗模式未生效");
+    const ids=[...document.querySelectorAll("[id]")].map(el=>el.id);
+    check(new Set(ids).size===ids.length,"界面出现重复 ID");
+    const tasks=await api("tasks");
+    window.workbenchView.list([]);
+    check(!$("welcome-tips").hidden&&$("filter-line").hidden,"首次启动状态错误");
+    await shot("empty");
+    window.workbenchView.list(tasks);
+    await shot("welcome");
+    type("task-filter","立体 DEM");
+    check(q("#tasks button:not([hidden]) strong")?.textContent==="雨海盆地","未按生产目标筛选");
+    type("task-filter","不存在的任务");
+    check(!$("tasks-empty").hidden,"没有空结果提示");
+    type("task-filter","");
+    key($("task-filter"),"ArrowDown");
+    check(document.activeElement===q("#tasks button"),"无法从搜索框进入任务列表");
+    $("welcome-create").focus();
+    check(document.activeElement===$("welcome-create"),"无法聚焦新建");
+    $("welcome-create").click();
+    check($("create-dialog").open&&document.activeElement===$("create-name"),"新建任务时焦点未进入名称框");
+    await shot("create");
+    type("create-name","   ");
+    $("create-form").requestSubmit();
+    check($("create-error").textContent&&$("create-dialog").open,"全空格名称没有即时反馈");
+    $("cancel-create").click();
+    check(!$("create-dialog").open&&document.activeElement===$("welcome-create"),"取消新建后焦点未返回");
+    await openTask(f.task);
+    await until(()=>$("map").querySelector("canvas"),"未绘制地图");
+    editor.map.getView().adjustZoom(-1.4);
+    await shot("study");
+    const region=JSON.stringify(regionDraft),ticket=taskTicket;
+    key(document,"k",true);
+    check($("task-picker").open&&document.activeElement===$("task-filter"),"快捷键未打开任务切换");
+    await shot("task-picker");
+    type("task-filter","雨海");
+    key($("task-filter"),"Enter");
+    check(!$("task-picker").open&&ticket===taskTicket,"选择当前任务不应重新加载");
+    const wasHidden=$("sidebar").hidden;
+    $("toggle-tasks").click();
+    check($("sidebar").hidden!==wasHidden,"无法切换侧栏");
+    $("toggle-tasks").click();
+    if($("sidebar").hidden)$("toggle-tasks").click();
+    const study=q('[data-section="study-panel"]');
+    key(study,"ArrowDown");
+    check(document.activeElement===q('[data-section="online-search-panel"]'),"方向键导航失败");
+    $("shortcut-help").click();
+    check($("shortcuts").open,"快捷键说明未打开");
+    q('[data-close="shortcuts"]').click();
+    if(wasHidden)$("toggle-tasks").click();
+    const mapWidth=$("map").clientWidth;
+    key(document,"f");
+    check($("map").clientWidth>mapWidth&&!$("study-panel").getClientRects().length,"未展开地图");
+    key(document,"Escape");
+    check($("map").clientWidth===mapWidth&&JSON.stringify(regionDraft)===region,"还原地图后区域变化");
+    key($("name"),"f");
+    check(!$("deck").dataset.focus,"在输入框内打字触发了地图快捷键");
+    check($("basemap-button").getClientRects().length,"底图设置不可见");
+    $("basemap-button").click();
+    check(!$("basemap-controls").hidden,"未打开底图设置");
+    check(q("#layer-switches input").getClientRects().length,"未显示图层选择");
+    await shot("layers");
+    document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+    check($("basemap-controls").hidden,"Esc 未关闭底图设置");
+    show("online-search-panel");
+    $("online-source").value="lroc_nac";
+    $("online-form").requestSubmit($("online-submit"));
+    await until(()=>!onlineBusy&&onlinePage?.items.length===9,"模拟检索失败");
+    q("#online-results input").click();
+    await until(()=>!onlineBusy&&onlinePage?.selected_count===1,"模拟勾选失败");
+    await shot("search");
+    const tableHeight=$("online-search-panel").clientHeight;
+    $("online-focus").click();
+    check($("online-search-panel").clientHeight>tableHeight&&!$("map").getClientRects().length,"列表未展开");
+    key(document,"f",true);
+    check(document.activeElement===$("online-filter"),"未聚焦本地筛选");
+    q("#online-table [data-sort=resolution]").click();
+    await until(()=>$("online-order").value==="resolution"&&q("#online-table [data-sort=resolution]").dataset.direction==="asc","按分辨率排序失败");
+    type("online-filter","no-matches");
+    key($("online-filter"),"Enter");
+    await until(()=>onlinePage.matched===0&&$("online-empty-action").getClientRects().length,"未显示清除筛选");
+    $("online-empty-action").click();
+    await until(()=>onlinePage.matched===9&&q("#online-results input"),"未还原结果列表");
+    check($("online-order").value==="resolution"&&onlinePage.selected_count===1,"清空筛选丢失排序或勾选");
+    await shot("table");
+    key(q("#online-results input"),"ArrowDown");
+    check(document.activeElement===q("#online-results tr:nth-child(2) input"),"勾选项方向键失效");
+    key(document.activeElement,"Enter");
+    check($("map").clientHeight>0&&!!previewId&&Number.isFinite(editor.map.getView().getResolution()),"列表预览足迹未还原地图");
+    check(JSON.stringify(regionDraft)===region&&!dirty,"足迹预览修改了草稿");
+    for(const id of ["input-panel","manifest-panel","transfer-panel","production-panel","results-panel",
+                     "control-panel","data-center","workflow-panel"]){
+      show(id);
+      if(id==="input-panel"){
+        $("catalog-focus").click();
+        check(!$("map").getClientRects().length,"本地输入列表未展开");
+        key(document,"Escape");
+        check($("map").clientHeight>0,"未还原本地输入分栏");
+      }
+      if(["production-panel","control-panel","data-center"].includes(id))await shot(id.replace("-panel",""));
+    }
+    show("commands-panel");
+    await until(()=>q('[data-command="yolo_crater"]'),"未找到检测命令");
+    q('#cmd-engine [data-engine="custom"]').click();
+    q('[data-command="yolo_crater"]').click();
+    await until(()=>$("cmd-param-CONF"),"未载入检测参数");
+    await shot("commands");
+    $("cmd-param-CONF").value="0.42";
+    show("commands-panel");
+    check($("cmd-param-CONF")?.value==="0.42","重复点击当前模块丢失调参内容");
+    show("online-search-panel");
+    check(onlinePage?.selected_count===1,"切换模块丢失勾选");
+    check(!dirty,"切换模块修改了任务");
+    $("switch-task").click();
+    type("task-filter","静海");
+    key($("task-filter"),"Enter");
+    await until(()=>current.name==="静海着陆区"&&$("status").textContent.includes("静海着陆区"),"切换任务失败");
+    check(!$("task-picker").open&&$("workspace").dataset.view==="study-panel","切换任务后视图错误");
+    check(!problems.length,problems.join(" / "));
+    state.ok=true;
+  }catch(error){state.error=error.message+" / "+error.stack;}
+  finally{state.done=true;}
+})();void 0;
