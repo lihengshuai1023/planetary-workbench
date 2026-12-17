@@ -1,0 +1,15 @@
+{
+  "id": "image_sha256",
+  "title": "影像校验值",
+  "brief": "按输入顺序计算每幅影像的 SHA-256，在命令日志中查看。",
+  "program": "/usr/bin/sha256sum",
+  "parameters": [
+    {
+      "name": "IMAGES",
+      "type": "input",
+      "multiple": true,
+      "required": true,
+      "brief": "选择一幅或多幅需要计算校验值的影像"
+    }
+  ]
+}
