@@ -20,7 +20,7 @@
 #an-results table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
 #an-results th,#an-results td{padding:8px 9px;border-bottom:1px solid var(--line)}
 #an-results td:first-child{font-size:15px;font-weight:600}
-#an-results td:nth-child(8){white-space:normal;min-width:96px;max-width:150px;color:var(--caution)}
+#an-results td:nth-child(9){white-space:normal;min-width:96px;max-width:150px;color:var(--caution)}
 #an-results td:last-child{white-space:normal;min-width:207px;width:212px}
 #an-tables td button,#an-preview-pane button:not(.ol-control button){padding:5px 7px;margin:2px}
 #an-list .an-scene{display:flex;align-items:center;gap:7px;min-height:24px}
@@ -40,8 +40,8 @@
 #an-region:before{border-color:#437dff}
 #an-position{font-size:12px;font-variant-numeric:tabular-nums}
 #an-results .an-compact{display:none}
-@container (max-width:1080px){
-  #an-results :is(th,td):nth-child(n+4):nth-child(-n+8){display:none}
+@container (max-width:1160px){
+  #an-results :is(th,td):nth-child(n+5):nth-child(-n+9){display:none}
   #an-results .an-compact{display:block;white-space:normal;max-width:360px}
   #an-results .an-compact span{color:var(--caution)}
   #an-results td,#an-results th{padding:6px}

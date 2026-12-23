@@ -102,7 +102,12 @@ class FilePlan:
 
     def listing(self, folder):
         if self.online and folder not in self.remote:
-            self.remote[folder] = remote_files(self.prefix, folder)
+            try:
+                self.remote[folder] = remote_files(self.prefix, folder)
+            except (ValidationError, OSError) as exc:
+                # 单个目录离线时，继续核对其他任务文件，以便只补齐可获取项。
+                self.remote[folder]={}
+                self.blockers.add(f"{folder} 暂时无法查询，请重试或登记本地目录 · {str(exc)[:180]}")
         return self.remote.get(folder, {})
 
     def add(self, image, folder, name):

@@ -8,7 +8,7 @@ from statistics import median
 from .domain import ValidationError
 
 GRID = 8
-MAX_IMAGES = 12
+MAX_IMAGES = 64
 MAX_MATCHES = 6000
 DEFAULT_OPTIONS = {"features": 4000, "model": "affine", "tolerance": 4.0}
 DEFAULT_FILTERS = {"ratio": .78, "error": 4.0, "min_pair": 12, "min_views": 2, "cell_limit": 20}
@@ -31,13 +31,13 @@ def options(raw):
     return opts
 
 
-def filters(raw, count):
+def filters(raw, count, *, guided=False):
     if not isinstance(raw, dict) or raw.keys() - DEFAULT_FILTERS.keys():
         raise ValidationError("控制网筛选参数无效")
     limits = {**DEFAULT_FILTERS, **raw}
     for key, name, low, high in (
         ("ratio", "近邻比上限", .1, .95), ("error", "几何偏差上限", .1, 100),
-        ("min_pair", "每对最少匹配数", 4, 500), ("min_views", "每点最少观测景数", 2, count),
+        ("min_pair", "每对最少匹配数", 3 if guided else 4, 500), ("min_views", "每点最少观测景数", 2, count),
         ("cell_limit", "单格点数上限", 0, 500),
     ):
         integer = key in ("min_pair", "min_views", "cell_limit")
@@ -46,7 +46,7 @@ def filters(raw, count):
     return limits
 
 
-def validate(raw, count, opts):
+def validate(raw, count, opts, edges=None):
     """检查科学子进程输出的完整性和特征跨像对的一致性。"""
     if not isinstance(raw, dict) or not isinstance(raw.get("algorithm"), str):
         raise ValidationError("匹配程序未提供算法信息")
@@ -58,7 +58,10 @@ def validate(raw, count, opts):
                 or not all(_number(image.get(key), 1, 10000000, True) for key in ("width", "height"))):
             raise ValidationError("影像尺寸或特征数量无效")
     pairs = raw.get("pairs")
-    expected = set(combinations(range(count), 2))
+    expected = set(combinations(range(count), 2)) if edges is None else {tuple(e) for e in edges}
+    if edges is not None and (len(expected)!=len(edges) or
+            any(len(e)!=2 or not all(type(i) is int for i in e) or not 0<=e[0]<e[1]<count for e in expected)):
+        raise ValidationError("冻结像对表错误")
     if not isinstance(pairs, list) or len(pairs) != len(expected):
         raise ValidationError("像对记录不完整")
     locations = {}
@@ -134,7 +137,8 @@ def _screen(pair, images, limits, removed):
             used.update(endpoints)
             counts.update(cells)
     return {"left": a, "right": b, "model": pair["model"], "matrix": pair["matrix"],
-            "note": pair.get("note", ""), "matches": matches, "total": len(matches)}
+            "note": pair.get("note", ""), "matches": matches, "total": len(matches),
+            "failed": bool(pair.get("failed")), "observed":pair.get("observed",len(matches))}
 
 
 class _Tracks:
@@ -168,7 +172,7 @@ def _edges(pair):
             yield m, (pair["left"], m[0], m[1]), (pair["right"], m[2], m[3])
 
 
-def _link(pairs, limits, poll):
+def _link(pairs, limits, poll, identifiers=None):
     # 删除弱边可能把多景轨迹拆成双景，拆分又可能使其他像对达不到最少点数。
     # 每轮至少移除一条弱像对，直到两个约束均满足。
     while True:
@@ -201,7 +205,9 @@ def _link(pairs, limits, poll):
         for m, p, _ in _edges(pair):
             if p not in ids:
                 measures = sorted(tracks.group(p).values())
-                code = "P"+hashlib.sha256(repr(measures).encode("ascii")).hexdigest()[:10].upper()
+                # 新网只在特征表上分配一次编号。兼容旧网按初始位置生成的编号。
+                identity = measures if identifiers is None else [(i, identifiers[i, x, y]) for i, x, y in measures]
+                code = "P"+hashlib.sha256(repr(identity).encode("ascii")).hexdigest()[:16 if identifiers is not None else 10].upper()
                 if code in points:
                     raise ValidationError("控制点编号冲突，请更改匹配参数后重建")
                 points[code] = {"id": code, "measures": [list(v) for v in measures]}
@@ -237,7 +243,7 @@ def _summarize(images, pairs, points, excluded):
     for pair in pairs:
         left, right = images[pair["left"]], images[pair["right"]]
         rows = [m for m in pair["matches"] if m[6]]
-        errors = [m[5] for m in rows]
+        errors = [m[5] for m in rows if m[5] is not None]
         all_errors.extend(errors)
         coverage = min(_coverage({_cell(left, m[0], m[1]) for m in rows}),
                        _coverage({_cell(right, m[2], m[3]) for m in rows}))
@@ -265,14 +271,18 @@ def _summarize(images, pairs, points, excluded):
     elif len(images) > 2 and not any(len(p["measures"]) > 2 for p in points):
         warnings.append("目前只有双景同名点，缺少三景及以上的共同量测")
     return dict(points=len(points), measures=sum(i["measures"] for i in images), excluded=excluded,
-                candidates=sum(p["total"] for p in pairs), kept=len(all_errors), components=groups,
+                candidates=sum(p["total"] for p in pairs), kept=sum(p['kept'] for p in pairs),
+                modeled=len(all_errors), components=groups,
                 connected=len(groups) == 1, warnings=warnings, **_stats(all_errors))
 
 
-def build(raw, limits, base=None, excluded=(), poll=lambda: None):
+def build(raw, limits, base=None, excluded=(), poll=lambda: None, *, reserved=()):
     """从冻结的原始匹配重筛。手动排除记录跟随版本分支，永不改变原始结果。"""
     images = [dict(i) for i in raw["images"]]
-    limits = filters(limits, len(images))
+    # Terrain-guided observations have already passed the native back-projection
+    # and spatial checks. Their own minimum can be three, unlike image-only fits.
+    guided = bool((raw.get("schedule") or {}).get("guided"))
+    limits = filters(limits, len(images), guided=guided)
     removed = set()
     previous = 0
     if base:
@@ -289,6 +299,7 @@ def build(raw, limits, base=None, excluded=(), poll=lambda: None):
     # 同一阈值下只从当前版本删除，不能让网格空位自动补进先前淘汰的点。
     preserve = base is not None and limits == base["filters"]
     discarded = set(excluded)
+    masked = removed.union(reserved)
     pairs = []
     for pair in (base if preserve else raw)["pairs"]:
         poll()
@@ -296,8 +307,16 @@ def build(raw, limits, base=None, excluded=(), poll=lambda: None):
             rows = [[*m[:6], None, "手动排除" if m[6] in discarded else m[7]] for m in pair["matches"]]
             pairs.append({**pair, "matches": rows})
         else:
-            pairs.append(_screen(pair, images, limits, removed))
-    points = _link(pairs, limits, poll)
+            pairs.append(_screen(pair, images, limits, masked))
+    identifiers = None
+    if raw.get("identity") == "scene_feature":
+        identifiers = {}
+        for pair in raw["pairs"]:
+            a, b = pair["left"], pair["right"]
+            for i, j, x, y, u, v, *_ in pair["matches"]:
+                identifiers.setdefault((a, x, y), i)
+                identifiers.setdefault((b, u, v), j)
+    points = _link(pairs, limits, poll, identifiers)
     summary = _summarize(images, pairs, points, previous + len(excluded))
     return dict(algorithm=raw["algorithm"], filters=limits, images=images, pairs=pairs, points=points,
                 summary=summary, excluded=list(excluded), excluded_measures=[list(m) for m in sorted(removed)],

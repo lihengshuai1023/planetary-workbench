@@ -17,7 +17,7 @@ from contextlib import closing, contextmanager
 
 from .domain import ValidationError,ConflictError,validate_region
 from .store import now
-from . import search_spatial, search_batches, search_index, __version__
+from . import search_spatial, search_batches, search_index, image_filters, __version__, effective_coverage as ec
 
 ENDPOINT='https://data.im-ldi.com/mds/search'
 DATASETS={'shadowcam':('luna_shadowcam_pds','KPLO','ShadowCam'),
@@ -32,20 +32,44 @@ def safe_source_url(value):
         r'https://data\.im-ldi\.com/mds/[a-z_]+/[0-9]+|https://data\.im-ldi\.com/mds/shadowcam_published/M[0-9]{9}S|https://data\.lroc\.im-ldi\.com/lroc/view_lroc/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*',value))
 
 
+def expand_bounds(bounds, radius_m):
+    """扩大查询窗口以寻找外侧控制连接，原研究区不变。"""
+    from .production_grid import RADIUS
+    angle=radius_m/RADIUS
+    dlat=math.degrees(angle)
+    extreme=max(abs(bounds["south"]),abs(bounds["north"]))
+    north=min(90,bounds["north"]+dlat)
+    south=max(-90,bounds["south"]-dlat)
+    west,east=bounds["west"],bounds["east"]
+    span=east-west + (360 if east<west else 0)
+    dlon=180 if extreme+dlat>=90 else math.degrees(math.asin(min(1,math.sin(angle)/math.cos(math.radians(extreme)))))
+    if span+2*dlon>=360:
+        west,east=-180,180
+    else:
+        west=(west-dlon+180)%360-180
+        east=(east+dlon+180)%360-180
+    return dict(west=west,east=east,south=south,north=north)
+
+
 def criteria(payload,task):
-    allowed={'source','text','use_region','start_date','end_date','max_resolution','product_type','region'}
+    allowed={'source','text','use_region','start_date','end_date','max_resolution','product_type','region','rim_m'}
     if not isinstance(payload,dict) or set(payload)-allowed:raise ValidationError('检索条件字段无效')
     source=payload.get('source','shadowcam')
-    if not isinstance(source,str) or source not in DATASETS:raise ValidationError('当前只支持 ShadowCam 和 LROC NAC')
+    if not isinstance(source,str) or source not in (*DATASETS,'combined'):raise ValidationError('请选择 ShadowCam、LROC NAC 或双源互补')
     text=payload.get('text','')
     if not isinstance(text,str) or len(text)>120 or any(ord(c)<32 for c in text):raise ValidationError('关键词应为最多 120 字符的单行文本')
     use_region=payload.get('use_region',True)
     if type(use_region) is not bool:raise ValidationError('区域选项必须为布尔值')
+    rim=payload.get("rim_m",0)
+    if type(rim) not in (int,float) or not 0<=rim<=100000 or rim and not use_region:
+        raise ValidationError("仅按研究区检索时可向外围扩展 0 至 100000 米")
     bounds=None
     if use_region:
         if not task.get('region'):raise ValidationError('请先保存研究区，或取消按研究区检索')
         from .meridian_regions import search_bounds
         bounds=search_bounds(task['region'])
+        if rim:
+            bounds=expand_bounds(bounds,rim)
     dates={}
     for key in ('start_date','end_date'):
         value=payload.get(key,'')
@@ -57,10 +81,10 @@ def criteria(payload,task):
     if resolution is not None:
         if type(resolution) not in (int,float) or not math.isfinite(resolution) or not 0<resolution<=100000:raise ValidationError('最大分辨率必须为正数，单位米/像元')
     product_type=payload.get('product_type','')
-    if product_type not in ('','EDR','CDR') or (source=='shadowcam' and product_type):raise ValidationError('产品类型筛选仅支持 LROC NAC 的 EDR/CDR')
+    if product_type not in ('','EDR','CDR') or (source!='lroc_nac' and product_type):raise ValidationError('产品类型筛选仅支持 LROC NAC 的 EDR/CDR')
     if not any((bounds,text.strip(),*dates.values(),resolution)):raise ValidationError('至少填写区域、关键词、日期或分辨率条件')
     return {'source':source,'text':text.strip(),'use_region':use_region,'bounds':bounds,
-            **dates,'max_resolution':resolution,'product_type':product_type}
+            **dates,'max_resolution':resolution,'product_type':product_type,**({'rim_m':rim} if rim else {})}
 
 
 def query_url(c, interval=None):
@@ -282,6 +306,7 @@ def _ordered_results(items, order, selected):
         'emission': lambda row: numeric(row, 'emission_deg'),
         'relation': lambda row: _RELATION_RANK.get(row.get('region_relation', {}).get('status')),
         'coverage': _coverage,
+        'effective': lambda row: row.get("effective",{}).get("coverage"),
     }
     if not isinstance(order, str):
         raise ValidationError('不支持的候选排序方式')
@@ -309,6 +334,7 @@ class OnlineSearch:
             db.execute('CREATE TABLE IF NOT EXISTS searches (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, document TEXT NOT NULL, selection TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS searches_task_time ON searches(task_id,created_at DESC)')
             search_index.ensure_schema(db)
+            ec.ensure_schema(db)
             db.execute('CREATE INDEX IF NOT EXISTS scene_order ON search_scenes(search_id,position)')
 
     @contextmanager
@@ -354,10 +380,12 @@ class OnlineSearch:
             self.active['progress'] = {**self.active['progress'], **fields}
         try:
             wrapped = c['bounds'] and c['bounds']['west'] > c['bounds']['east']
-            url=query_url(c | {"bounds": c['bounds'] | {"east": 180}} if wrapped else c)
+            combined = c['source']=='combined'
+            first = c | {"source":"shadowcam"} if combined else c
+            url=query_url(first | {"bounds": c['bounds'] | {"east": 180}} if wrapped else first)
             try:
                 initial=fetch(url)
-                if wrapped:
+                if wrapped or combined:
                     split=True
                 else:
                     products,total,received,split=normalize(initial[0],c,defer_truncated=True)
@@ -372,9 +400,35 @@ class OnlineSearch:
             with closing(sqlite3.connect('')) as staging:
                 if split:
                     collect = search_batches.collect_wrapped if wrapped else search_batches.collect
-                    document.update(collect(staging,c,initial,url,fetch,_unpack,report))
-                    report(received=document['received'], total=document['total_reported'])
-                    search_index.build(staging,document,search_batches.raw_scenes(staging),report)
+                    document.update(collect(staging,first,initial,url,fetch,_unpack,report))
+                    if combined:
+                        other=c | {"source":"lroc_nac"}
+                        second_url=query_url(other | {"bounds": c["bounds"] | {"east":180}} if wrapped else other)
+                        with closing(sqlite3.connect('')) as second:
+                            def progress_other(**fields):
+                                report(**{**fields,"requests":fields.get("requests",0)+document["batch_count"],
+                                          "received":fields.get("received",0)+document["received"],"total":None})
+                            progress_other(stage="fetch",requests=1)
+                            try:
+                                data=fetch(second_url)
+                            except search_batches.ResponseTooLarge:
+                                data=None
+                            extra=collect(second,other,data,second_url,fetch,_unpack,progress_other)
+                            document["source_counts"]=dict(shadowcam=document["received"],lroc_nac=extra["received"])
+                            for key in ("batch_count","received","deduplicated","query_batches"):
+                                document[key]+=extra[key]
+                            document["batch_issue"]="；".join(filter(None,(document["batch_issue"],extra["batch_issue"])))
+                            document["truncated"]|=extra["truncated"]
+                            document["total_reported"]=None if document["truncated"] else document["received"]
+                            document["response_sha256"]=hashlib.sha256((document["response_sha256"]+extra["response_sha256"]).encode()).hexdigest()
+                            def both():
+                                for source,connection in (("shadowcam",staging),("lroc_nac",second)):
+                                    for members in search_batches.raw_scenes(connection):
+                                        yield source,members
+                            search_index.build(staging,document,both(),report)
+                    else:
+                        report(received=document['received'], total=document['total_reported'])
+                        search_index.build(staging,document,search_batches.raw_scenes(staging),report)
                 else:
                     report(stage='review',received=received,total=total)
                     items,spatial=_review_scenes(products,region)
@@ -419,18 +473,44 @@ class OnlineSearch:
             rows=db.execute('SELECT id,created_at,revision FROM searches WHERE task_id=? ORDER BY created_at DESC, rowid DESC',(task_id,)).fetchall()
         return [dict(row) for row in rows]
 
-    def page(self,task_id,search_id,offset=0,q='',relation='all',min_coverage=None,order='source',product_type=''):
+    def select_matching(self, task_id, search_id, payload):
+        operation, filters = image_filters.request(payload, {
+            "q", "relation", "min_coverage", "min_effective", "effective_status", "conditions"})
+        # 只在写入时冻结同一检索的勾选与有效区记录。全选不逐页传输足迹或原始元数据。
+        with self.connection() as db:
+            if operation != "count":
+                db.execute("BEGIN IMMEDIATE")
+            previous, matches = self.page(task_id, search_id, **filters, _ids_only=True)
+            selected = previous
+            if operation != "count" and matches:
+                selected = (previous | matches if operation == "add" else
+                            previous - matches if operation == "remove" else matches)
+                db.execute("UPDATE searches SET selection=? WHERE task_id=? AND id=?",
+                           (json.dumps(sorted(selected)), task_id, search_id))
+        return dict(matched=len(matches), selected_count=len(selected),
+                    matched_selected=len(previous & matches))
+
+    def page(self,task_id,search_id,offset=0,q='',relation='all',min_coverage=None,order='source',
+             product_type='',min_effective=None,effective_status="all",conditions=None,*,_ids_only=False):
         if type(offset) is not int or offset<0 or not isinstance(q,str) or len(q)>200:raise ValidationError('结果分页或筛选参数无效')
-        if relation not in search_spatial.FILTERS:raise ValidationError('不支持的足迹关系筛选')
+        if not isinstance(relation,str) or relation not in search_spatial.FILTERS:raise ValidationError('不支持的足迹关系筛选')
         if min_coverage is not None and (type(min_coverage) not in (int,float) or not 0<=min_coverage<=100):
             raise ValidationError('最低研究区覆盖率应在 0 至 100 之间')
         if product_type not in ('', 'EDR', 'CDR'):
             raise ValidationError('产品类型须为 EDR、CDR 或全部')
+        if not isinstance(effective_status,str):raise ValidationError('有效区分析状态无效')
+        ec.validate_filter(min_effective,effective_status)
+        conditions = image_filters.validate(conditions)
         _, document, selected = self._record(task_id, search_id)
+        task = self.store.get_task(task_id)
+        region_key=ec.cg.key(ec.study(document,task))
+        estimates=ec.read(self,task_id,region_key)
+        document.update(effective_key=region_key, effective_current=region_key==ec.cg.key(task.get("region")))
         if document.get('storage') == 'scenes':
             document['current_revision'] = self.store.get_task(task_id)['revision']
             with self.connection() as db:
-                return search_index.page(db, document, selected, offset, q, relation, min_coverage, order, product_type)
+                return search_index.page(db, document, selected, offset, q, relation, min_coverage, order, product_type,
+                                         estimates,min_effective,effective_status,conditions,ids_only=_ids_only)
         products = document.pop('items')
         items = list(scene_rows(products))
         selected_scenes = {scene_key(key) for key in selected}
@@ -453,11 +533,23 @@ class OnlineSearch:
                 continue
             if not search_spatial.matches(item, relation):
                 continue
+            if conditions and not image_filters.matches(
+                    conditions, sensor="shadowcam" if item.get("instrument")=="ShadowCam" else "lroc_nac",
+                    observed=item.get("observed_at"), resolution=numeric(item, "resolution_m"),
+                    incidence=numeric(item, "incidence_deg"), emission=numeric(item, "emission_deg")):
+                continue
             if min_coverage is not None:
                 coverage = _coverage(item)
                 if coverage is None or coverage < min_coverage:
                     continue
+            meta=estimates.get(ec.scene_id(item['id']),{})
+            if not ec.matches(meta,min_effective,effective_status):
+                continue
+            if meta:
+                item["effective"]=meta
             matches.append(item)
+        if _ids_only:
+            return selected, {item["id"] for item in matches}
         matches = _ordered_results(matches, order, selected)
         page=matches[offset:offset+50]
         document.update(total_loaded=len(items),matched=len(matches),offset=offset,has_more=offset+50<len(matches),
@@ -473,7 +565,7 @@ class OnlineSearch:
         with closing(sqlite3.connect('')) as staging:
             if indexed:
                 with self.connection() as db:
-                    search_index.build(staging, document, search_index.groups(db, search_id), lambda **kw: None)
+                    search_index.build(staging, document, search_index.groups(db, search_id,document['criteria']['source']=='combined'), lambda **kw: None)
             else:
                 items,spatial=_review_scenes(document['items'],document.get('region_snapshot'))
                 document.update(items=items,spatial_review=spatial)
@@ -503,24 +595,27 @@ class OnlineSearch:
 
     def select(self,task_id,search_id,payload):
         if not isinstance(payload,dict) or set(payload)!={'ids','selected'} or type(payload['selected']) is not bool or not isinstance(payload['ids'],list) or len(payload['ids'])>MAX_RESULTS or any(not isinstance(v,str) for v in payload['ids']):raise ValidationError('检索结果选择参数无效')
+        return self.mark_pair_scenes(task_id,search_id,payload['ids'],payload['selected'])
+
+    def mark_pair_scenes(self,task_id,search_id,scene_ids,checked):
         self.store.get_task(task_id)
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT document,selection FROM searches WHERE task_id=? AND id=?',(task_id,search_id)).fetchone()
             if row is None:raise KeyError(search_id)
             document = json.loads(row['document'])
-            ids=set(payload['ids'])
+            ids=set(scene_ids)
             if document.get('storage') == 'scenes':
                 targets = search_index.select(db, search_id, ids)
                 selected = set(json.loads(row['selection']))
-                selected = selected | targets if payload['selected'] else selected - targets
+                selected = selected | targets if checked else selected - targets
             else:
                 products = document['items']
                 known={v['id'] for v in products}
                 if not ids<=known:raise ValidationError('所选产品不属于此检索记录')
                 selected = {scene_key(key) for key in json.loads(row['selection'])}
                 targets = {scene_key(key) for key in ids}
-                selected = selected | targets if payload['selected'] else selected - targets
+                selected = selected | targets if checked else selected - targets
                 selected = {v['id'] for v in scene_rows(products) if scene_key(v['id']) in selected}
             db.execute('UPDATE searches SET selection=? WHERE task_id=? AND id=?',(json.dumps(sorted(selected)),task_id,search_id))
         return {'selected_count':len(selected)}
@@ -552,12 +647,16 @@ class OnlineSearch:
     def export(self,task_id,search_id):
         _,document,selected=self._record(task_id,search_id)
         output=io.StringIO();writer=csv.writer(output)
-        writer.writerow(['product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m','incidence_deg','emission_deg','source_url','quality_status','footprint_status','search_id','searched_at','task_revision','query_url','region_relation','relation_method','region_geometry_sha256','estimated_study_coverage_percent','estimated_overlap_m2','study_area_m2','relation_detail','scene_id','source_product_ids'])
+        writer.writerow(['product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m','incidence_deg','emission_deg','source_url','quality_status','footprint_status','search_id','searched_at','task_revision','query_url','region_relation','relation_method','region_geometry_sha256','estimated_study_coverage_percent','estimated_overlap_m2','study_area_m2','relation_detail','scene_id','source_product_ids','effective_percent','effective_status','effective_source','sample_m','signal_percent','texture_percent'])
+        estimates=ec.read(self,task_id,ec.cg.key(ec.study(document,self.store.get_task(task_id))))
         def cell(value):
             value='' if value is None else str(value)
             return "'"+value if value.lstrip().startswith(('=','+','-','@')) else value
         for v in self._selected(document,selected):
+            meta=estimates.get(ec.scene_id(v['id']),{})
             relation=v.get('region_relation',{})
             writer.writerow([cell(v.get(k)) for k in ('product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m','incidence_deg','emission_deg','source_url','quality_status','footprint_status')]+[document['id'],document['created_at'],document['revision'],document['query_url'],relation.get('status','not_checked'),relation.get('method',''),relation.get('region_geometry_sha256',''),relation.get('coverage_percent'),relation.get('overlap_m2'),document.get('spatial_review',{}).get('study_area_m2'),cell(relation.get('detail')),
-                cell(v.get('scene_id', v['product_id'])), cell('|'.join(v.get('product_ids', [v['product_id']])))])
+                cell(v.get('scene_id', v['product_id'])), cell('|'.join(v.get('product_ids', [v['product_id']]))),
+                meta.get('coverage'),meta.get('status','pending'),cell(meta.get('source')),meta.get('sample_m'),
+                meta.get('signal'),meta.get('texture')])
         return '\ufeff'+output.getvalue()

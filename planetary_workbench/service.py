@@ -14,14 +14,21 @@ from .download_manifest import DownloadPlanning
 from .transfers import TransferManager
 from .local_files import LocalFiles
 from .lola_download import LolaDownloads
+from .laser import Laser
 from .production import Production
+from .compute_queue import ComputeQueue
+from .result_view import ResultView
 from .data_inventory import DataInventory
 from .data_cleanup import DataCleanup
 from .auxiliary import Auxiliary
 from .stereo_pairs import PairReview
+from .effective_coverage import EffectiveAnalysis
+from .smart_selection import SmartSelection
 from .command_jobs import CommandJobs
 from .control_network import ControlNetworks
+from .joint_adjustment import JointAdjustment
 from .task_delete import TaskDelete
+from .data_kernel_trash import KernelTrash
 import importlib.util
 
 
@@ -39,23 +46,30 @@ class WorkbenchService:
         self.transfers=TransferManager(self.downloads)
         self.local_files=LocalFiles(self.downloads, self.catalog)
         self.production=Production(self.catalog,self.dependencies)
+        self.results=ResultView(self.production)
         self.inventory = DataInventory(self.store, self.dependencies)
         self.cleanup = DataCleanup(self.inventory)
         self.auxiliary = Auxiliary(self)
         self.pairs = PairReview(self)
+        self.effective = EffectiveAnalysis(self)
+        self.smart = SmartSelection(self)
         self.commands = CommandJobs(self)
         self.control = ControlNetworks(self)
+        self.adjustments = JointAdjustment(self)
         self.lola = LolaDownloads(self)
+        self.laser = Laser(self)
+        self.compute = ComputeQueue(self)
         self.task_delete = TaskDelete(self)
+        self.kernel_trash = KernelTrash(self)
 
     def capabilities(self):
         return {"version": __version__, "goals": GOALS,
                 "features": {"persistent_tasks": True, "environment_probe": True,
-                             "basic_setup": True, "crater_extensions": True, "lola_dem":True,
+                             "basic_setup": True, "crater_extensions": True, "lola_dem":True,"lola_points":True,
                              "moon_rectangle": True, "basemap":any(item["available"] for item in self.basemaps.catalog()), "execution": True,
-                             "lunar_production": True, "full_workflow_execution": False,
+                             "compute_queue":True, "lunar_production": True, "full_workflow_execution": False,
                              "pds4_labels":True, "polar_polygons":True, "continuous_longitudes":True,
-                             "stereo_pairs":True, "terrain_visibility":True, "production_checkpoints":True,
+                             "stereo_pairs":True, "effective_coverage":True,"smart_selection":True, "terrain_visibility":True, "production_checkpoints":True,
                              "command_library":True, "command_presets":True,
                              "control_network":True,
                              "local_inventory": True, "scene_auxiliary": True, "cleanup_preview": True,

@@ -1,0 +1,87 @@
+"""离线 WebKit 集成测试。分别检查极区有效区叠加及本地和待下载影像混合选片。"""
+import argparse
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+from desktop_appearance import snapshots
+from desktop_archive import WorkbenchService, run_window
+from desktop_pair_selection import prepare
+from test_effective_selection import examples, nac, search, catalog, REGION
+from planetary_workbench import coverage_grid as cg, effective_coverage as ec
+
+
+def masks(svc, tid, scenes):
+    import numpy as np
+    grid = cg.Grid(svc.store.get_task(tid)["region"])
+    y, x = np.mgrid[:grid.h,:grid.w]
+    for i, s in enumerate(scenes):
+        valid = (x >= grid.w//4) if i else (x < (grid.w+1)*3//4)
+        b = cg.pack(valid) & grid.inside
+        png = cg.png(np.uint8(np.where(valid, (np.hypot(x, y)*3)%255, 0)))
+        ec.save(svc.searches, tid, grid, s,
+                dict(status="estimated", registered=True, source="测试影像", source_m=2, texture=grid.percent(b)),
+                b, png, dict(signal=b, texture=b))
+
+
+def run(root, args):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("WebKit2", "4.1")
+    from gi.repository import Gtk
+
+    if not Gtk.init_check()[0]:
+        raise RuntimeError("需要桌面图形会话")
+    svc = WorkbenchService(root / "state")
+    svc.basemaps.save_preferences({"source": "2k", "opacity": 1.0, "show_grid": True})
+    fixture = prepare(svc, root / "本地影像")
+    masks(svc, fixture["task"], ["M016000000S","M016000001S"])
+    tid = svc.store.create_task({"name":"本地复用验收"})["id"]
+    fixture["reuse"] = tid
+    svc.store.update_task(tid, {"revision":1, "task":{"name":"本地复用验收"}, "region":REGION})
+    rows = list(examples())
+    search(svc, tid, rows)
+    masks(svc, tid, [r["identifier"][:-1] for r in rows])
+    local = nac(root / (rows[0]["identifier"]+".IMG"), product=rows[0]["identifier"])
+    svc.catalog.import_path(tid, str(local))
+
+    other = svc.store.create_task({"name":"备用像对验收"})["id"]
+    fixture["spares"] = other
+    svc.store.update_task(other, {"revision":1, "task":{"name":"备用像对验收"}, "region":REGION})
+    more = list(examples(4))
+    search(svc, other, more)
+    masks(svc, other, [r["identifier"][:-1] for r in more])
+    Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", args.dark)
+    size = Gtk.Window.set_default_size
+    capture, failed = snapshots(args.capture) if args.capture else (None, [])
+    forbidden = AssertionError("选片操作不应下载瓦片、文件或启动生产")
+    with (
+        patch.object(Gtk.Window,"set_default_size", lambda win,w,h: size(win,args.width,args.height)),
+        patch("planetary_workbench.download_manifest.discover", side_effect=catalog) as products,
+        patch.object(svc.tiles, "tile", side_effect=forbidden) as tiles,
+        patch.object(svc.transfers,"start",side_effect=forbidden) as jobs,
+        patch.object(svc.production,"start",side_effect=forbidden) as production,
+    ):
+        result = run_window(svc, fixture, capture, script_name="desktop_effective.js")
+        tiles.assert_not_called()
+        jobs.assert_not_called()
+        production.assert_not_called()
+        requested=[v.args[0]["product_id"] for v in products.call_args_list]
+        assert requested[0]==rows[1]["identifier"] and len(requested)==1+result["standbys"],requested
+        assert len(set(requested[1:]))==result["standbys"]
+        assert rows[0]["identifier"] not in requested[1:]
+    assert not failed, failed
+    print("有效区与本地复用 WebKit 回归通过", result)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path)
+    parser.add_argument("--width", type=int, default=1440)
+    parser.add_argument("--height", type=int, default=900)
+    parser.add_argument("--dark", action="store_true")
+    with tempfile.TemporaryDirectory(prefix="workbench-effective-") as folder:
+        with patch.dict(os.environ, HOME=folder, WORKBENCH_RENDERER="software", ISISDATA=""):
+            run(Path(folder), parser.parse_args())
+

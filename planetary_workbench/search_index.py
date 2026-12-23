@@ -33,7 +33,11 @@ def build(staging, document, groups, report):
         if not chunk and summary is not None:
             break
         report(stage='review', reviewed=position)
-        items = _normalize_rows([v for group in chunk for v in group], document['criteria'])
+        if document["criteria"]["source"]=="combined":
+            items=[v for source, group in chunk for v in _normalize_rows(group,{"source":source})]
+            chunk=[group for _,group in chunk]
+        else:
+            items = _normalize_rows([v for group in chunk for v in group], document['criteria'])
         reviewed, stats = _review_scenes(items, document.get('region_snapshot'))
         blocks += 1
         if summary is None:
@@ -69,9 +73,14 @@ def publish(db, staging, search_id):
     db.executemany(INSERT, staging.execute('SELECT * FROM search_scenes ORDER BY rowid'))
 
 
-def groups(db, search_id):
+def groups(db, search_id, combined=False):
     for row in db.execute('SELECT data FROM search_scenes WHERE search_id=? ORDER BY position', (search_id,)):
-        yield [v['raw_metadata'] for v in json.loads(row[0])]
+        items=json.loads(row[0])
+        members=[v['raw_metadata'] for v in items]
+        if combined:
+            yield ("shadowcam" if items[0]["instrument"]=="ShadowCam" else "lroc_nac"),members
+        else:
+            yield members
 
 
 def members(db, search_id, product_id):
@@ -101,8 +110,10 @@ def selection_page(db, search_id, selected, offset, limit):
 
 def select(db, search_id, ids):
     from .online_search import scene_rows
-    canonical = set()
-    for key in ids:
+    canonical = {r[0] for r in db.execute(
+        "SELECT canonical FROM search_scenes WHERE search_id=? AND canonical IN (SELECT value FROM json_each(?))",
+        (search_id, json.dumps(list(ids))))} if len(ids)>10 else set()
+    for key in set(ids)-canonical:
         products = members(db, search_id, key)
         if not any(v['id'] == key for v in products):
             raise ValidationError('所选产品不属于此检索记录')
@@ -110,7 +121,12 @@ def select(db, search_id, ids):
     return canonical
 
 
-def page(db, document, selected, offset, text, relation, minimum, order, product_type):
+def page(db, document, selected, offset, text, relation, minimum, order, product_type, estimates=None,
+         min_effective=None, effective_status="all", conditions=None, *, ids_only=False):
+    from . import effective_coverage as ec, image_filters
+    estimates=estimates or {}
+    def meta(value):
+        return estimates.get(ec.scene_id(value),{})
     from .online_search import _ORDER_ALIASES, scene_rows
     where, params = ['search_id=?'], [document['id']]
     if text:
@@ -127,7 +143,13 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
     if product_type:
         where.append('instr(kinds,?)>0')
         params.append(product_type)
+    if min_effective is not None or effective_status!="all":
+        db.create_function("mask_pass",1,lambda k:ec.matches(meta(k),min_effective,effective_status),deterministic=True)
+        where.append('mask_pass(canonical)')
+    image_filters.online_sql(conditions or {}, where, params)
     where = ' AND '.join(where)
+    if ids_only:
+        return selected, {r[0] for r in db.execute("SELECT canonical FROM search_scenes WHERE "+where, params)}
     count = db.execute('SELECT count(*) FROM search_scenes WHERE '+where, params).fetchone()[0]
     chosen = json.dumps(list(selected))
     ordering = 'position'
@@ -139,6 +161,9 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
             'incidence': 'incidence', 'emission': 'emission', 'coverage': 'coverage',
             'relation': "CASE relation WHEN 'disjoint' THEN 0 WHEN 'touches' THEN 1 WHEN 'intersects' THEN 2 END",
         }
+        if key == 'effective':
+            db.create_function("mask_rate",1,lambda k:meta(k).get("coverage"),deterministic=True)
+            expressions["effective"]="mask_rate(canonical)"
         if key == 'size':
             # 新记录直接按窄列排序。只有旧记录按大小排序时才解析原始数据。
             from .online_search import image_size_estimates
@@ -160,6 +185,8 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
     for (rowid,) in db.execute(sql, [*params, min(offset,count)]):
         item = next(read('SELECT data FROM search_scenes WHERE rowid=?', (rowid,)))
         item.pop('raw_metadata', None)
+        if value:=meta(item["id"]):
+            item["effective"]=value
         visible.append({**item, 'selected':item['id'] in selected})
     footprints = []
     if selected:

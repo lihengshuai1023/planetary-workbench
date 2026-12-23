@@ -3,10 +3,11 @@ let onlineSession=null,onlinePage=null,onlineOffset=0,onlineTicket=0,onlineBusy=
 // openTask 先更新 current，再调用 clearOnline，因此单独记录表单归属。
 let onlineOwner=null,onlineEpoch=0,previewId=null;
 const onlineViews=new Map();
+let onlineConditions={};
 const relationLabels={intersects:'轮廓相交',touches:'仅边界触及',disjoint:'轮廓不相交',not_checked:'未检查'};
 // 查询条件作用于服务端目录。表头及结果栏只作用于已冻结的检索记录，先排序再分页。
 const resultColumns={selected:'勾选',product:'影像 ID',observed:'观测时间',resolution:'分辨率',
-  incidence:'入射角',emission:'出射角',relation:'轮廓关系',coverage:'覆盖率',size:'估算大小'};
+  incidence:'入射角',emission:'出射角',relation:'轮廓关系',coverage:'几何覆盖率',size:'估算大小',effective:'有效覆盖率'};
 const resultHeaders=[...document.querySelectorAll('#online-table [data-sort]')];
 const legacyOrder={coverage_desc:'coverage',resolution_asc:'resolution',observed_desc:'newest'};
 const sortValue=(key,direction)=>legacyOrder[key+'_'+direction]||key+'_'+direction;
@@ -25,7 +26,7 @@ function sortState(key){
 function nextDirection(key){
   const current=sortState(key);
   if(current)return current==='asc'?'desc':'asc';
-  return ['coverage','selected','observed','relation'].includes(key)?'desc':'asc';
+  return ['coverage','effective','selected','observed','relation'].includes(key)?'desc':'asc';
 }
 function sortControls(){
   const unavailable=key=>key==='coverage'&&!onlinePage?.spatial_review?.study_area_m2;
@@ -58,14 +59,20 @@ function refreshResultFilters(){
   loadOnlinePage(false,0,true).catch(error=>onlineMessage(error.message));
 }
 function clearResultFilters(){
+  onlineConditions={};
   $('online-filter').value='';
   $('online-coverage').value='';
+  $('online-effective').value='';$('online-effective-status').value='all';
   $('online-relation').value='all';
 }
 function updateFilterReset(){
+  const advanced=Object.keys(onlineConditions).length;
+  $('online-conditions').textContent=advanced?'按条件选择 · '+advanced:'按条件选择';
+  if(advanced)$('online-conditions').dataset.active='1';else delete $('online-conditions').dataset.active;
   const coverage=$('online-coverage');
   $('online-filter-reset').disabled=onlineBusy||!onlineSession||
-    (!$('online-filter').value&&!coverage.value&&!coverage.validity?.badInput&&$('online-relation').value==='all');
+    (!advanced&&!$('online-filter').value&&!coverage.value&&!coverage.validity?.badInput&&$('online-relation').value==='all'&&
+     !$('online-effective').value&&($('online-effective-status').value||'all')==='all');
 }
 function resetResultFilters(){
   if(onlineBusy||!onlineSession)return;
@@ -77,10 +84,15 @@ function onlineMessage(message){$('online-status').textContent=message;status(me
 function onlineIdle(){if(!onlineBusy)return true;onlineMessage('正在检索或保存选择，请稍候');return false;}
 function onlineControls(){
   const items=onlinePage?.items||[];
+  window.effectiveUI?.controls();
+  $('online-effective').disabled=$('online-effective-status').disabled=onlineBusy||!onlineSession;
   $('online-complete').hidden=onlineBusy||!onlinePage?.truncated;
   $('batch-open').disabled=onlineBusy||downloadBusy||!downloadCart||!onlinePage?.selected_count;
   $('batch-open').textContent='保存至下载清单'+(onlinePage?.selected_count?`（${onlinePage.selected_count} 景）`:'');
   $('online-select-page').disabled=onlineBusy||!items.some(item=>!item.selected);
+  $('online-select-all').disabled=$('online-conditions').disabled=onlineBusy||!onlinePage?.total_loaded;
+  $('online-select-all').textContent=onlinePage?.matched<onlinePage?.total_loaded?'全选匹配':'跨页全选';
+  $('online-clear-all').disabled=onlineBusy||!onlinePage?.selected_count;
   $('online-clear-page').disabled=onlineBusy||!items.some(item=>item.selected);
   $('online-export').disabled=onlineBusy||!onlinePage?.selected_count;
   document.querySelectorAll('#online-results input, #online-results button').forEach(el=>el.disabled=onlineBusy||!!el.dataset.checking);
@@ -103,13 +115,15 @@ function onlineBase(task=current?.id,search=onlineSession){return `tasks/${task}
 function readOnlineCriteria(){
   return {source:$('online-source').value,text:$('online-text').value,use_region:$('online-region').checked,
     start_date:$('online-start').value,end_date:$('online-end').value,
-    max_resolution:$('online-resolution').value};
+    max_resolution:$('online-resolution').value,
+    ...($('online-region').checked&&$('online-rim').value?{rim_m:Number($('online-rim').value)}:{})};
 }
 function updateDateHints(){
   for(const field of [$('online-start'),$('online-end')])field.dataset.empty=String(!field.value);
 }
 for(const field of [$('online-start'),$('online-end')])field.addEventListener('input',updateDateHints);
 function fillOnlineCriteria(c={}){
+  $('online-rim').value=c.rim_m??'';
   $('online-source').value=c.source||'shadowcam';$('online-text').value=c.text||'';
   $('online-region').checked=c.use_region??(current.region!==null);
   $('online-region').dataset.automatic=String(c.use_region===undefined);
@@ -141,10 +155,12 @@ function clearOnline(){
     const coverage=$('online-coverage');
     onlineViews.set(onlineOwner,{session:onlineSession,draft:readOnlineCriteria(),
       filter:$('online-filter').value,relation:$('online-relation').value,order:$('online-order').value,
+      effective:$('online-effective').value,analysis:$('online-effective-status').value,conditions:onlineConditions,
       coverage:coverage.validity?.valid===false?'':coverage.value,offset:onlineOffset,
       target:$('download-target').value,manifest:$('download-history').value});
   }
   ++onlineEpoch;onlineOwner=current?.id;onlineBusy=false;
+  window.selectionUI?.queueStatus();
   $('online-history').replaceChildren();resetOnlineResults();
   fillOnlineCriteria(onlineViews.get(onlineOwner)?.draft);
 }
@@ -170,8 +186,10 @@ async function loadOnlineHistory(preferred=null){
     $('online-history').value=onlineSession;
     const restore=view?.session===onlineSession;
     if(restore){
+      onlineConditions=view.conditions||{};
       $('online-filter').value=view.filter;$('online-relation').value=view.relation;
       $('online-order').value=view.order;$('online-coverage').value=view.coverage;
+      $('online-effective').value=view.effective||'';$('online-effective-status').value=view.analysis||'all';
       $('download-target').value=view.target;
     }
     // 检索请求期间用户仍可编辑下一次查询的条件。
@@ -266,7 +284,8 @@ async function loadOnlinePage(restoreCriteria=false,requestedOffset=onlineOffset
   }
   let page;
   try{
-    page=await api(`${onlineBase(task,session)}?offset=${requestedOffset}&q=${encodeURIComponent($('online-filter').value)}&relation=${$('online-relation').value}&order=${$('online-order').value}&min_coverage=${encodeURIComponent(coverage.value)}`);
+    const advanced=Object.keys(onlineConditions).length?'&conditions='+encodeURIComponent(JSON.stringify(onlineConditions)):'';
+    page=await api(`${onlineBase(task,session)}?offset=${requestedOffset}&q=${encodeURIComponent($('online-filter').value)}&relation=${$('online-relation').value}&order=${$('online-order').value}&min_coverage=${encodeURIComponent(coverage.value)}${$('online-effective').value?'&min_effective='+encodeURIComponent($('online-effective').value):''}${$('online-effective-status').value&&$('online-effective-status').value!=='all'?'&effective_status='+$('online-effective-status').value:''}${advanced}`);
   }catch(error){if(ticket===onlineTicket)throw error;return;}
   if(current?.id!==task||session!==onlineSession||ticket!==onlineTicket)return;
   if(requestedOffset&&requestedOffset>=page.matched)return loadOnlinePage(restoreCriteria,0);
@@ -280,7 +299,7 @@ async function loadOnlinePage(restoreCriteria=false,requestedOffset=onlineOffset
   const c=page.criteria;
   if(restoreCriteria)fillOnlineCriteria(c);
   const scope=c.use_region?(page.region_source==='request_snapshot'?'本次区域快照':'任务保存区域'):'不限区域';
-  const conditions=[c.source==='shadowcam'?'ShadowCam':'LROC NAC',scope,c.text,
+  const conditions=[c.source==='combined'?'NAC ＋ ShadowCam':c.source==='shadowcam'?'ShadowCam':'LROC NAC',scope,c.rim_m&&('外扩 '+c.rim_m+' m'),c.text,
     (c.start_date||c.end_date)&&`${c.start_date||'不限'} 至 ${c.end_date||'不限'}`,
     c.max_resolution&&`≤ ${c.max_resolution} m/px`];
   $('online-status').textContent=conditions.filter(Boolean).join(' · ');
@@ -321,6 +340,7 @@ async function loadOnlinePage(restoreCriteria=false,requestedOffset=onlineOffset
       const link=node('a',imageId);link.href=item.source_url;link.target='_blank';link.rel='noopener noreferrer';
       link.title='打开官方产品页';product.append(link);
     }else product.append(node('strong',imageId));
+    if(c.source==='combined')product.append(node('small',item.instrument));
     if(!item.footprint)product.append(node('small','暂无可用足迹'));
     const detail=node('button','元数据');detail.dataset.action='metadata';detail.addEventListener('click',async()=>{
       const epoch=onlineEpoch;
@@ -355,7 +375,9 @@ async function loadOnlinePage(restoreCriteria=false,requestedOffset=onlineOffset
     const angles=node('td',`入 ${angle(item.incidence_deg)} / 出 ${angle(item.emission_deg)}`);
     const resolution=node('td',item.resolution_m==null?'—':Number(item.resolution_m.toPrecision(5))+' m/px');
     if(item.resolution_m!=null)resolution.title=item.resolution_m+' m/px';
-    row.append(choice,product,observed,resolution,angles,relation,onlineSizeCell(item),action);
+    const valid=node('td');
+    window.effectiveUI?.cell(item,valid);
+    row.append(choice,product,observed,resolution,angles,relation,onlineSizeCell(item),valid,action);
     table.append(row);
   }
   if(wrapper)wrapper.scrollTop=scrollTop;
@@ -389,6 +411,61 @@ async function selectOnline(ids,selected){
     if(epoch===onlineEpoch)await loadOnlinePage();
   }finally{if(epoch===onlineEpoch){onlineBusy=false;onlineControls();}}
 }
+function onlineMatchValues(){
+  const values={...onlineConditions,q:$('online-filter').value,relation:$('online-relation').value||'all',
+    effective_status:$('online-effective-status').value||'all'};
+  for(const [key,id] of [['min_coverage','online-coverage'],['min_effective','online-effective']]){
+    const field=$(id);
+    if(field.validity&&!field.validity.valid)throw Error('覆盖率应在 0 至 100 之间');
+    if(field.value!=='')values[key]=Number(field.value);
+  }
+  return values;
+}
+function onlineMatchFilters({q='',relation='all',min_coverage,min_effective,effective_status='all',...conditions}){
+  return {q,relation,min_coverage,min_effective,effective_status,conditions};
+}
+async function markOnlineMatches(values,operation,applyFilters=false){
+  if(onlineBusy||!onlineSession)throw Error('请等本次操作结束后重试');
+  const epoch=onlineEpoch,session=onlineSession,filters=onlineMatchFilters(values);
+  onlineBusy=true;onlineControls();
+  try{
+    const report=await api(onlineBase()+'/selection','POST',{operation,filters});
+    if(epoch!==onlineEpoch||session!==onlineSession)return;
+    if(applyFilters&&report.matched){
+      onlineConditions=filters.conditions;
+      $('online-filter').value=filters.q;$('online-relation').value=filters.relation;
+      $('online-coverage').value=filters.min_coverage??'';$('online-effective').value=filters.min_effective??'';
+      $('online-effective-status').value=filters.effective_status;
+    }
+    await loadOnlinePage(false,applyFilters?0:onlineOffset,applyFilters);
+    if(epoch===onlineEpoch&&session===onlineSession){
+      status(report.matched?'跨页匹配 '+report.matched+' 景 · 当前已勾选 '+report.selected_count+' 景':'没有匹配的影像，原勾选已保留');
+      return report;
+    }
+  }finally{if(epoch===onlineEpoch){onlineBusy=false;onlineControls();}}
+}
+$('online-select-all').addEventListener('click',async()=>{
+  try{await markOnlineMatches(onlineMatchValues(),'add');}catch(e){fail(e);}
+});
+$('online-clear-all').addEventListener('click',()=>markOnlineMatches({},'remove').catch(fail));
+function openOnlineConditions(after){
+  const picker=window.imagePicker,session=onlineSession;
+  const choices=id=>Object.fromEntries([...$(id).options].map(o=>[o.value,o.textContent]));
+  const fields=[['q','影像 ID 或产品 ID','search'],...picker.common,
+    ['relation','轮廓关系',choices('online-relation')],['min_coverage','最低几何覆盖率 %','number',100],
+    ['min_effective','最低有效覆盖率 %','number',100],['effective_status','有效区分析状态',choices('online-effective-status')],
+    ...picker.range('incidence','入射角 °',180),...picker.range('emission','出射角 °',180)];
+  try{
+    picker.open({title:'按条件选择检索影像',fields,initial:onlineMatchValues(),selected:onlinePage.selected_count,
+      valid:()=>session===onlineSession&&!onlineBusy,note:' 范围为本次已加载的全部 '+onlinePage.total_loaded+' 景，勾选后同步筛选列表。',
+      preview:values=>api(onlineBase()+'/selection','POST',{operation:'count',filters:onlineMatchFilters(values)}),
+      apply:async(values,op)=>{
+        const report=await markOnlineMatches(values,op,true);
+        if(report?.matched)await after?.(report);
+      }});
+  }catch(e){fail(e);}
+}
+$('online-conditions').addEventListener('click',()=>openOnlineConditions());
 async function watchSearch(task,ticket){
   if(ticket!==onlineTicket||task!==current?.id||!onlineBusy)return;
   try{

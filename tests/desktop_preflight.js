@@ -1,0 +1,85 @@
+(async()=>{
+  const s=window.archiveTest={},f=window.archiveFixture;
+  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const pr=k=>$("pr-"+k),cn=k=>$("cn-"+k);
+  const check=(ok,label)=>{if(!ok)throw Error([label,pr("feedback").textContent,pr("message").textContent,
+    $("local-camera-hint").textContent,cn("message").textContent].join(" | "));};
+  const until=async(fn,label,n=240)=>{for(let i=0;i<n;i++){if(fn())return;await wait(100);}check(false,label);};
+  const snap=async name=>{await wait(300);if(f.snapshots){s.capture=name;await until(()=>!s.capture,name);}};
+  try{
+    await openTask(f.task);
+    window.workbenchView.show("input-panel");
+    await until(()=>!$("local-camera").disabled&&$("workspace").dataset.view==="input-panel","没有本地入口");
+    await snap("initial-local");
+    $("local-camera").click();
+    await until(()=>$("pair-review").open,"选片未打开");
+    check(!pr("confirm-box").hidden&&!pr("confirm").checked,"ShadowCam 需确认定标");
+    pr("run").click();
+    check(!pr("run").disabled&&!pr("confirm").checkValidity(),"定标确认失效");
+    pr("confirm").click();
+    pr("step").value="16";
+    const source=pr("surface");
+    source.value="height";source.dispatchEvent(new Event("change",{bubbles:true}));
+    check(!pr("height_m").disabled&&pr("visibility_m").disabled,"等高面不能编辑");
+    source.value="camera";source.dispatchEvent(new Event("change",{bubbles:true}));
+    check(pr("height_m").disabled&&!pr("visibility_m").disabled,"不能编辑通视距离");
+    pr("visibility_m").value="200";
+    pr("spacing").value="10";
+    await snap("initial-form");
+    pr("run").click();
+    await until(()=>!pr("run").disabled,"取样超时",4000);
+    if(f.coarse){
+      const revise=pr("feedback").querySelector(".pr-sight");
+      check(revise&&revise.textContent.includes("改为"),"通视修复按钮缺失");
+      await snap("initial-distance");
+      revise.click();
+      check(Number(pr("visibility_m").value)>200&&document.activeElement===pr("visibility_m"),"未按地形格距修复");
+      pr("run").click();
+      await until(()=>!pr("run").disabled,"更改通视距离后预检超时",4000);
+    }
+    check(!pr("feedback").classList.contains("error"),"预检失败");
+    check(!pr("apply").disabled&&pr("apply").textContent.includes("控制网"),"没有推荐");
+    check(!pr("data").hidden&&pr("results").scrollWidth<=pr("results").clientWidth+2,"结果溢出");
+    await snap("initial-results");
+    const linksBefore=pr("pairs").textContent;
+    pr("pairs").querySelector("tbody .pr-link").click();
+    await until(()=>!pr("overview").hidden,"单对地图没有打开");
+    check(pr("scene").value&&pr("preview").textContent.includes("有值"),"没有区内原图取样");
+    const first=pr("scene").value;
+    pr("swap").click();
+    check(pr("scene").value!==first&&pr("intensity").value==="100","未能切换左右景");
+    await snap("initial-image");
+    pr("density").value="medium";pr("density").dispatchEvent(new Event("change"));
+    check(!pr("sample").hidden,"没有加密原图的入口");
+    pr("sample").click();
+    await until(()=>!pr("run").disabled,"加密预览超时",1500);
+    check(pr("preview").textContent.includes("有值")&&pr("preview").textContent.includes("不改变统计"),"预览失败 "+pr("preview").textContent);
+    check(!pr("apply").disabled&&linksBefore===pr("pairs").textContent,"预览改变推荐");
+    check(pr("results").scrollWidth<=pr("results").clientWidth+2,"预览溢出");
+    await snap("initial-dense");
+    pr("swap").click();pr("swap").click();
+    check(pr("sample").hidden&&pr("preview").textContent.includes("有值"),"未复用已加载的加密图");
+    pr("overview").click();
+    check(pr("scene").value===""&&pr("blend").hidden,"组合地图仍覆盖旧像对");
+    pr("apply").click();
+    await until(()=>$("workspace").dataset.view==="control-panel"&&cn("direct").value,"优先匹配未带入");
+    const links=cn("direct").value;
+    check(cn("mode").value==="auto"&&cn("chosen").children.length===f.ids.length,"遗漏相机或仅保留已选对");
+    await snap("initial-control");
+    cn("preflight").click();
+    await until(()=>$("pair-review").open,"控制网预检未打开");
+    pr("history").click();
+    await until(()=>$("pr-recall")&&!$("pr-recall").disabled,"历史复核不能重开");
+    $("pr-recall").click();
+    check(!pr("confirm").checked&&pr("step").value==="16"&&pr("apply").disabled,"重复使用旧确认或过期记录");
+    pr("confirm").click();
+    pr("run").click();
+    await until(()=>!pr("run").disabled,"重算超时",3400);
+    check(pr("feedback").textContent.includes("复用 "+f.ids.length+" 景"),"缓存未复用");
+    pr("apply").click();
+    await until(()=>!$("pair-review").open,"选片未保存");
+    check(cn("direct").value===links,"优先对被重复添加或丢失");
+    s.ok=true;
+  }catch(e){s.error=e.message+" "+e.stack;}
+  finally{s.done=true;}
+})();void 0;

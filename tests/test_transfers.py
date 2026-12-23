@@ -121,6 +121,34 @@ class TransferFixture(unittest.TestCase):
 
 
 class TransferTests(TransferFixture):
+    def test_register_complete_image_before_failed_sibling_and_retry(self):
+        other="M013049982SC.cub"
+        self.plan((RAW_NAME,other),labels=True)
+        def partial(url,**kw):
+            if url.endswith(".xml"):
+                return Body(url,xml_for(filename=url.rsplit("/",1)[1][:-4]+".cub"))
+            return Body(url,RAW if url.endswith(RAW_NAME) else b"bad")
+        job=self.run_transfer(partial)
+        self.assertEqual(job["status"],"failed")
+        result=self.manager.import_images(self.tid,job["id"],self.service.catalog)
+        self.assertEqual((result["linked"],result["skipped_groups"]),(1,1))
+        self.assertFalse(self.service.catalog.list(self.tid)[0]["selected"])
+        retried=self.run_transfer(lambda url,**kw:Body(url),previous=job,action="retry")
+        self.assertEqual(retried["status"],"completed",retried["error"])
+        self.assertEqual(self.http.call_count,1)
+        result=self.manager.import_images(self.tid,job["id"],self.service.catalog)
+        self.assertEqual((result["linked"],result["skipped_groups"]),(1,0))
+        self.assertEqual(len(self.service.catalog.list(self.tid)),2)
+
+    def test_registration_checks_selected_label_again(self):
+        self.plan(labels=True)
+        job=self.run_transfer(lambda url,**kw:Body(url,xml_for() if url.endswith(".xml") else RAW))
+        self.assertEqual(job["status"],"completed")
+        self.output.with_suffix(".xml").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValidationError,"xml.*变化"):
+            self.manager.import_images(self.tid,job["id"],self.service.catalog)
+        self.assertFalse(self.service.catalog.list(self.tid))
+
     def test_histories_retain_older_searches_manifests_and_paused_transfers(self):
         self.plan()
         old = self.run_transfer(lambda url, **kw: Body(url))

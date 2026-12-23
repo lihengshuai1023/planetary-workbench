@@ -15,7 +15,17 @@
   async function launch(name){
     el("preview").click();await until(()=>!el("start").disabled,"预览 "+name);
     check(el("argv").textContent.includes(name),"未显示真实命令");
-    el("start").click();
+    if(f.queue&&name==="makecube"){
+      el("queue").click();
+      await until(()=>$("cq-val-priority"),"核对命令已加入队列");
+      $("cq-ok").click();
+      await until(()=>$("cq-title").textContent==="已加入计算队列","单条命令待确认");
+      $("cq-ok").click();
+      await until(()=>q(".cq-row [data-act=start]"),"命令待启动");
+      q(".cq-row [data-act=start]").click();$("cq-ok").click();
+      await until(()=>q(".cq-row [data-state=succeeded]"),"排队生成测试 CUB");
+      q(".cq-row [data-act=open]").click();
+    }else el("start").click();
     await until(()=>q("#cmd-history article h3")?.textContent===name,"启动 "+name);
     await until(()=>!q("#cmd-history article:first-child .running,#cmd-history article:first-child .queued"),"等待 "+name);
     check(q("#cmd-history article:first-child .succeeded"),"ISIS 运行失败 "+name);

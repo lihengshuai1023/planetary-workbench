@@ -32,10 +32,12 @@ from .production import (
     snapshot_for,
 )
 from .production_inputs import check_source
-from . import production_checkpoints as checkpoints
+from . import production_recheck
+from . import production_checkpoints as checkpoints, production_derived
 from .production_plan import RESERVE, auxiliary_signatures, options, processing_steps
 from .production_tools import STAGES, ToolError
 from .store import now
+from .run_scratch import workspace
 
 TIMEOUTS = {
     "stereo": 8 * 3600,
@@ -139,27 +141,47 @@ class Worker:
         self.run = run
         self.fds = fds
         self.state = document(run / "state.json")
-        self.plan = snapshot_for(run, self.state)
+        self.plan = production_recheck.pending(snapshot_for(run, self.state), self.state)
         if self.state["hash"] != expected:
             raise ValidationError("进程与冻结方案不一致")
         self.opts = options(self.plan["options"])
         self.network_hashes = {}
+        self.derived=self.opts["mode"] in production_derived.MODES
+        if self.derived!=("upstream" in self.plan):
+            raise ValidationError("衍生成果与上游版本未对应")
+        if self.opts["mode"] in (production_derived.TERRAIN,production_derived.ORTHO) or "camera_solution" in self.opts:
+            solution=self.plan.get("camera_solution")
+            ids=[im["id"] for im in self.plan["images"]] if self.derived else self.opts["image_ids"]
+            if (not solution or (not self.derived and solution["binding"]!=self.opts["camera_solution"]) or
+                    [i["image_id"] for i in solution["updated"]]!=ids or
+                    any(im["path"]!=c["path"] or im["camera_sha256"]!=c["sha256"] or not im["attached_camera"]
+                        for im,c in zip(self.plan["images"],solution["updated"]))):
+                raise ValidationError("生产影像与绑定的相机解不一致，请重新检查方案")
         if "control_network" in self.opts:
             from .network_adjustment import check_pair
             pair = self.plan.get("control_network")
             check_pair(pair, self.opts, self.plan["images"])
             self.network_hashes = {i["id"]: i["sha256"] for i in pair["images"]}
-        if processing_steps(self.opts, self.plan["images"]) != self.plan["steps"]:
+        frozen_steps=(production_derived.steps(self.plan) if self.derived else processing_steps(self.opts,self.plan["images"]))
+        if frozen_steps != self.plan["steps"]:
             raise ValidationError("实算依赖图与冻结方案不一致")
         self.grid = self.plan["grids"].get("output")
         self.env = self.plan["environment"]
         self.sources = self.plan["images"] + ([self.plan["reference"]] if self.plan["reference"] else [])
+        self.sources.extend({i["radius_cube"]["id"]:i["radius_cube"] for i in self.plan["images"]
+                             if i.get("radius_cube")}.values())
         self.last_check = 0
         self.stop = False
         self.mosaic_cache = None
         self.phase = None
 
     def save(self, **changes):
+        if getattr(self,"branch",None) and "checkpoint" in changes:
+            points=self.state.setdefault("branch_checkpoints",{})
+            if changes["checkpoint"] is None:
+                points.pop(self.branch,None)
+            else:
+                changes["checkpoint"]=points[self.branch]=dict(changes["checkpoint"],step_id=self.branch)
         if "activity" in changes:
             changes.setdefault("command_started_at", None)
         self.state.update(changes, updated_at=now())
@@ -242,7 +264,19 @@ class Worker:
         if attrs(binary.stat()) != self.env["tools"][tool]:
             raise ValidationError(f"{tool} 已发生变化，请重新检查工具环境")
         self.poll()
-        command = [str(binary), *arguments]
+        route = self.state.get("compute", {}).get("remote")
+        if route and self.step["id"] == route["step"]:
+            from .node_execution import perform
+            return perform(self, route, tool, arguments)
+        return self.invoke(tool, [str(binary), *arguments], self.work, self.child_env)
+
+    def invoke(self, tool, command, folder, env, *, restricted=False):
+        preexec = None
+        if restricted:
+            from .command_jobs import _restrict_writes
+            def preexec():
+                _restrict_writes(folder)
+        self.poll()
         timeout = TIMEOUTS.get(tool, 1800)
         stamp = time.monotonic()
         self.log(shlex.join(command))
@@ -255,12 +289,13 @@ class Worker:
         with tempfile.TemporaryFile(dir=self.work) as log:
             proc = subprocess.Popen(
                 command,
-                cwd=self.work,
-                env=self.child_env,
+                cwd=folder,
+                env=env,
+                preexec_fn=preexec,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                pass_fds=self.fds,
+                pass_fds=getattr(self, "scratch_lease", ()) if restricted else self.fds,
                 start_new_session=True,
             )
             try:
@@ -310,11 +345,28 @@ class Worker:
 
     def inputs(self):
         self.save(status="running", activity="检查源文件与输入摘要", active_step=None)
-        for record in self.sources:
+        if self.derived:
+            production_derived.prepare(self)
+        if "camera_solution" in self.plan:
+            from .joint_adjustment import frozen, verify_terrain
+            proof=frozen(self.run.parents[2],self.plan["task_id"],self.plan["camera_solution"]["binding"],
+                         [i["id"] for i in self.plan["images"]],verify_control=True,poll=self.poll)
+            if "locator" in self.plan["camera_solution"]:
+                proof["locator"]=self.plan["camera_solution"]["locator"]
+            if proof!=self.plan["camera_solution"]:
+                raise ValidationError("相机版本已变化，请重新检查生产方案")
+            verify_terrain(proof["surface"],full=True,poll=self.poll)
+        for index, record in enumerate(self.sources, 1):
             self.poll(True)
+            if self.state.get("recheck_pending"):
+                self.save(activity=f"复核输入 SHA-256 · {index}/{len(self.sources)} · {Path(record['path']).name}")
             source = check_source(record)
             previous = self.state["input_hashes"].get(record["id"])
             checksum = digest(source, self.poll)
+            if record.get("reference_sha256") and checksum!=record["reference_sha256"]:
+                raise ValidationError("参考地形与下载核验记录的摘要不一致，请重新核对")
+            if record.get("camera_sha256") and checksum!=record["camera_sha256"]:
+                raise ValidationError("改正相机副本与已发布版本摘要不一致")
             if record["id"] in self.network_hashes and self.network_hashes[record["id"]] != checksum:
                 raise ValidationError(f"{source.name} 与构建控制网时的 SHA-256 不一致，请重新建网")
             if previous and previous != checksum:
@@ -336,6 +388,13 @@ class Worker:
                 for f in image.get(key, {}).values():
                     check_source(f)
         self.verify_environment()
+        if self.state.get("recheck_pending"):
+            check = production_recheck.receipt(self.plan, self.state, now())
+            self.state["rechecked_inputs"] = check
+            self.state.pop("recheck_pending")
+            message = f"{len(check['times'])} 景文件状态时间变化，原始 SHA-256 复核一致"
+            self.save(activity=message)
+            self.log(message)
         self.track_inputs()
 
     def track_inputs(self):
@@ -361,6 +420,11 @@ class Worker:
         record_use(self.run.parents[2], paths, self.state["task_id"])
 
     def verify_environment(self):
+        if "camera_solution" in self.plan:
+            from .joint_adjustment import verify_terrain
+            verify_terrain(self.plan["camera_solution"]["surface"])
+            for image in self.plan["images"]:
+                check_source(image["original"])
         current = auxiliary_signatures(self.env["isisdata"], self.plan["images"], self.opts["mode"])
         if current != self.env["auxiliary"]:
             raise ValidationError("定标数据或核文件在运行期间发生变化，请重新检查方案")
@@ -380,7 +444,8 @@ class Worker:
         if verified[: len(old)] != old:
             raise ValidationError("已完成步骤丢失或被改写，后续依赖失效，请重新运行")
         point = checkpoint_info(self.state.get("checkpoint"))
-        if point and any(record["kind"] == point["kind"] for record in verified):
+        if point and any(record["kind"] == point["kind"] and record["id"] == point.get("step_id", point["kind"])
+                         for record in verified):
             # 步骤已发布而状态文件尚未更新时进程中断。
             checkpoints.clear(self, point["kind"])
             point = None
@@ -390,74 +455,115 @@ class Worker:
         self.save(completed=verified, checkpoint=point)
 
     def execute(self, step):
+        with workspace(self.run) as space:
+            report = self.prepare(step, space)
+            self.publish(step, report, self.out)
+
+    def prepare(self, step, space):
+        # Workspaces, environment and all command arguments are scoped to one step.
+        # Parallel image projections use independent contexts and return unpublished.
+        wd, self.scratch_lease = space
+        from .production import report_inputs
         self.step = step
         self.mosaic_cache = None
         self.phase = None
         self.parents = step["dependencies"]
         self.image = self.plan["images"][step["index"]] if step["index"] is not None else None
         self.commands = []
+        self.node_report = None
         self.files = []
         started = now()
         dependencies = parent_hashes(step, self.state["completed"])
         self.save(active_step=step["id"], activity=step["label"])
         self.log("开始 " + step["label"])
-        with tempfile.TemporaryDirectory(dir=self.run, prefix="working-") as wd:
-            self.work = Path(wd)
-            self.out = self.work / "publish"
-            self.out.mkdir()
-            self.child_env = isolated_environment(self.env["prefix"], self.env["isisdata"], wd, {})
-            self.child_env.update(
-                GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-                GDAL_NUM_THREADS="1",
-                GDAL_CACHEMAX="128",
-                MKL_NUM_THREADS="1",
-                NUMEXPR_NUM_THREADS="1",
-                XDG_CACHE_HOME=wd,
-                XDG_CONFIG_HOME=wd,
-                LC_ALL="C.UTF-8",
-            )
-            result = STAGES[step["kind"]](self)
-            self.poll()
-            self.verify_environment()
-            for source in self.sources:
-                check_source(source)
-            if sum(item["role"] == "product" for item in self.files) != 1:
-                raise ValidationError("缺少唯一步骤主成果")
-            report = {
-                "id": step["id"],
-                "kind": step["kind"],
-                "label": step["label"],
-                "started_at": started,
-                "finished_at": now(),
-                "plan_hash": self.state["hash"],
-                "inputs": self.state["input_hashes"],
-                "parents": dependencies,
-                "commands": self.commands,
-                "files": self.files,
-                "result": result,
-                "quality_status": "not_evaluated",
-            }
-            atomic_json(self.out / "step.json", report)
-            destination = self.run / "results" / step["id"]
-            if destination.exists() or destination.is_symlink():
-                raise ValidationError("同名成果已经存在，未覆盖")
-            self.out.rename(destination)
-            self.state["completed"].append(report)
-            self.save(active_step=None, activity="完成 " + step["label"], checkpoint=None)
-            checkpoints.clear(self, step["kind"])
-            self.log("完成 " + step["label"])
+        self.work = Path(wd)
+        self.out = self.work / "publish"
+        self.out.mkdir()
+        self.child_env = isolated_environment(self.env["prefix"], self.env["isisdata"], wd, {})
+        self.child_env.update(
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+            GDAL_NUM_THREADS="1",
+            GDAL_CACHEMAX="128",
+            MKL_NUM_THREADS="1",
+            NUMEXPR_NUM_THREADS="1",
+            XDG_CACHE_HOME=wd,
+            XDG_CONFIG_HOME=wd,
+            LC_ALL="C.UTF-8",
+        )
+        from .production_pairs import view
+        with view(self,step):
+            if getattr(self,"derived",False):
+                result=production_derived.execute(self)
+            else:
+                result=STAGES[step["kind"]](self)
+                if (step["kind"]=="ortho" and self.opts["mode"] in ("ortho","dom") and
+                        (self.opts.get("trace_m") or self.opts.get("sun_m"))):
+                    from .final_ortho import reference_audit
+                    result=reference_audit(self,result)
+        if sum(item["role"] == "product" for item in self.files) != 1:
+            raise ValidationError("缺少唯一步骤主成果")
+        report = {
+            "id": step["id"],
+            "kind": step["kind"],
+            "label": step["label"],
+            "started_at": started,
+            "finished_at": now(),
+            "plan_hash": self.state["hash"],
+            "inputs": report_inputs(self.state["input_hashes"]),
+            "parents": dependencies,
+            "commands": self.commands,
+            "files": self.files,
+            "result": result,
+            "quality_status": "not_evaluated",
+        }
+        if self.node_report:
+            report["node"] = self.node_report
+        return report
+
+    def check_publication(self):
+        self.poll()
+        self.verify_environment()
+        for source in self.sources:
+            check_source(source)
+
+    def publish(self, step, report, out):
+        self.check_publication()
+        atomic_json(out / "step.json", report)
+        destination = self.run / "results" / step["id"]
+        if destination.exists() or destination.is_symlink():
+            raise ValidationError("同名成果已经存在，未覆盖")
+        out.rename(destination)
+        self.state["completed"].append(report)
+        if getattr(self,"branch",None):
+            self.state["completed"].sort(key=lambda rec:self.branch_order[rec["id"]])
+        self.save(active_step=None, activity="完成 " + step["label"], checkpoint=None)
+        checkpoints.clear(self, step["kind"])
+        self.log("完成 " + step["label"])
 
     def run_pipeline(self):
         try:
+            if self.state.get("compute"):
+                from .compute_resources import bind
+                bind(self.state)
             self.log(f"开始第 {self.state['attempt']} 次执行，方案 {self.state['hash']}")
             self.inputs()
-            self.inspect_previous()
-            for step in self.plan["steps"][len(self.state["completed"]) :]:
-                self.poll(True)
-                self.execute(step)
+            outcome=None
+            if "pairs" in self.opts:
+                from .production_pairs import run
+                outcome=run(self)
+            else:
+                self.inspect_previous()
+                from .production_parallel import run_ordered
+                run_ordered(self, self.plan["steps"][len(self.state["completed"]):])
             with locked(self.run / "control.lock", wait=True):
                 self.poll(True)
-                self.save(status="succeeded", activity="全部步骤已完成，科学精度待评估", active_step=None)
+                activity = "全部步骤已完成，科学精度待评估"
+                if "trial" in self.opts:
+                    outcomes = [s["result"]["trial"]["success"] for s in self.state["completed"] if s["kind"]=="trial"]
+                    activity = f"试验完成 · {sum(outcomes)}/{len(outcomes)} 种方法取得区内落点"
+                    if not any(outcomes):
+                        activity += "。请检查试验范围和失败原因"
+                self.save(**(outcome or dict(status="succeeded",activity=activity)),active_step=None)
         except Stop as exc:
             self.save(
                 status=exc.status,
@@ -477,10 +583,12 @@ def main():
     os.umask(0o077)
     if not run.is_absolute() or run.resolve() != run:
         raise ValidationError("无效的工作目录")
+    shared=document(run/"state.json").get("compute",{}).get("shared")
     for fd, target in zip(fds, (run.parent.parent / "production.lock", run / "worker.lock")):
         if not os.path.samestat(os.fstat(fd), target.stat()):
             raise ValidationError("未继承本次实算锁")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode=fcntl.LOCK_SH if shared and fd==fds[0] else fcntl.LOCK_EX
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     # 子进程承接软限制，另以计时及剩余空间限制外部工具。
     for kind, limit in ((resource.RLIMIT_AS, 12 * 1024**3), (resource.RLIMIT_FSIZE, 24 * 1024**3)):

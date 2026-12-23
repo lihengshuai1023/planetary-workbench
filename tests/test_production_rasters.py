@@ -54,14 +54,14 @@ print(json.dumps([float(values[y,x])==band.GetNoDataValue() or abs(float(values[
 """
 
 
-def run_gdal(root, prefix, code, arg):
+def run_gdal(root, prefix, code, arg, *, timeout=20):
     env = child_environment(prefix)
     env.update(HOME=str(root), TMPDIR=str(root), GDAL_PAM_ENABLED="NO", PROJ_NETWORK="OFF")
     return subprocess.check_output(
         [str(Path(prefix) / "bin/python"), "-I", "-B", "-c", code, str(arg)],
         cwd=root,
         env=env,
-        timeout=20,
+        timeout=timeout,
         text=True,
     )
 
@@ -128,6 +128,24 @@ class ProductionRasterTests(unittest.TestCase):
         self.service.catalog.import_path(self.tid, str(path))
         return next(r["id"] for r in self.service.catalog.references(self.tid) if r["path"] == str(path))
 
+    def test_target_checked_on_real_grid_with_hole_and_frozen_after_change(self):
+        from planetary_workbench import production_targets as goals
+        settings = dict(goals.presets()["standard"]["values"], dom_m=15, max_gap_m2=0, repeat=2)
+        version = goals.save(self.service.store, self.tid, dict(version=0,settings=settings))["version"]
+        state = self.execute(target_version=version)
+        self.assertEqual(state["status"],"succeeded",state["error"])
+        goals.save(self.service.store,self.tid,dict(version=version,settings=None))
+        state = self.jobs.detail(self.tid, state["id"])
+        self.assertEqual(state["target_report"]["settings"], settings)
+        report = state["target_report"]["results"][0]
+        self.assertTrue(report["gap_ok"])
+        self.assertFalse(report["spacing_ok"])
+        self.assertIsNone(report["repeat_coverage"])  # 无法确认两块影像为独立观测
+        self.assertEqual(report["accuracy_status"], "not_evaluated")
+        stats = state["completed"][0]["result"]["raster"]
+        self.assertEqual(sum(stats["source_count_histogram"]),stats["area_pixels"])
+        self.assertEqual(stats["largest_gap_pixels"],0)
+
     def test_cloud_support_uses_lunar_grid_and_real_point_offset(self):
         templates = []
         for lat in (-89, 0, 89):
@@ -150,12 +168,76 @@ for i,grid in enumerate(json.loads(sys.argv[1])[1]):
     points=np.array([[.1,.1,.1,1],[.2,.2,.2,2],[*(-2*center),3],[0,0,0,0]])
     for j in range(4):d.GetRasterBand(j+1).WriteArray(points[:,j].reshape(1,4))
     d=None
-    result=helper.point_cloud(path,grid)
+    result=helper.point_cloud(path,grid,diagnostics=True)
+    counts=gdal.Open("direct-count.tif")
+    n=counts.ReadAsArray()
+    void=counts.GetRasterBand(1).GetNoDataValue()
+    mask=gdal.Open("area.tif").ReadAsArray()>0
+    assert np.array_equal(n!=void,mask)
+    assert n[mask].sum()==2 and (n[mask]==0).sum()==result["region_cells"]-result["occupied_cells"]
+    errors=gdal.Open("ray-error.tif").ReadAsArray()
+    assert np.all(errors[n==0]==np.float32(helper.NODATA))
+    assert np.isclose((n[mask]*errors[mask]).sum(),3)
+    assert result["intersection_m"]["count"]==2 and result["intersection_m"]["mean"]==1.5
+    assert result["disparity"]=={}
+    counts=None
     print(result['valid_pixels'],result['inside_points'])
 """
         source = Path(__file__).resolve().parents[1] / "planetary_workbench"
         data = run_gdal(self.root, PREFIX, code, json.dumps([str(source), templates]))
         self.assertEqual(data.strip().splitlines(), ["3 2"] * 3)
+
+    def test_preserve_valid_zero_disparity_and_require_camera_grid_provenance(self):
+        grid = make_grid(rectangle({"west":19.98,"east":20.02,"south":-89.001,"north":-88.999}),5)
+        other = make_grid(rectangle({"west":19.98,"east":20.02,"south":88.999,"north":89.001}),5)
+        code = """import sys,json,numpy as np
+from pathlib import Path
+source,grid,other=json.loads(sys.argv[1])
+sys.path.insert(0,source)
+from osgeo import gdal,osr
+gdal.UseExceptions()
+osr.UseExceptions()
+import production_raster as helper, map_headers, match_quality
+def write(key,values):
+    ds=gdal.GetDriverByName("GTiff").Create("run-"+key+".tif",5,1,len(values),gdal.GDT_Float32)
+    for i,val in enumerate(values):
+        b=ds.GetRasterBand(i+1)
+        b.SetNoDataValue(-1)
+        b.WriteArray(np.array([val],dtype="f4"))
+    ds=None
+stats=lambda:match_quality.disparity(".",helper.windows)
+write("F",[[0]*5,[0]*5,[1,1,0,1,1]])
+write("L-R-disp-diff",[[0,2,99,-1,4]])
+assert stats()["filtered"]==4 and stats()["retained_percent"] is None
+write("lMask",[[255,255,255,255,0]])
+d=stats()
+assert d["valid_left"]==4 and d["filtered"]==3 and d["retained_percent"]==75
+assert d["left_right_px"]["count"]==2 and d["left_right_px"]["above_one_px"]==1 and d["left_right_px"]["mean"]==1
+write("lMask",[[0]*5])
+assert stats()["valid_left"]==0 and stats()["left_right_px"] is None
+meta=dict(INPUT_IMAGE_FILE="left.cub",CAMERA_MODEL_TYPE="isis",DEM_FILE="terrain.tif",BUNDLE_ADJUST_PREFIX="NONE",
+          ADJUSTMENT_TRANSLATION="0,0,0",ADJUSTMENT_QUATERNION="1,0,0,0")
+def validate(success,bundle=False,template=grid,**kw):
+    ds=helper.make_tiff("proj.tif",grid)
+    ds.SetProjection(template["wkt"])
+    ds.SetMetadata(dict(meta,**kw))
+    ds=None
+    try:map_headers.check("proj.tif","left",grid,bundle)
+    except ValueError:
+        if success:raise
+    else:assert success,kw
+validate(True)
+validate(False,INPUT_IMAGE_FILE="right.cub")
+validate(False,DEM_FILE="wrong.tif")
+validate(False,template=other)
+validate(False,ADJUSTMENT_TRANSLATION="1,0,0")
+validate(False,BUNDLE_ADJUST_PREFIX="ba")
+Path("ba-left.adjust").write_text("1 2 3 1 0 0 0")
+validate(True,True,BUNDLE_ADJUST_PREFIX="ba",ADJUSTMENT_TRANSLATION="1,2,3")
+validate(False,True,BUNDLE_ADJUST_PREFIX="ba",ADJUSTMENT_TRANSLATION="1,2,4")
+"""
+        source = Path(__file__).resolve().parents[1] / "planetary_workbench"
+        run_gdal(self.root, PREFIX, code, json.dumps([str(source),grid,other]))
 
     def test_empty_pixels_are_not_published_as_success(self):
         state = self.execute(image_ids=[self.add("empty")])

@@ -107,3 +107,38 @@ def camera_label(info):
         lines.append("  End_Group")
     lines.extend(("End", ""))
     return "\n".join(lines)
+
+def embedded(path,entries,record,scale,base):
+    """Prove the unit and native frame of a scaled CDR before allowing conversion.
+
+    A geometry-only camera may still be used for bundle adjustment without
+    this evidence. For quantitative use verify every original DN at runtime.
+    """
+    import io
+    from .labels import parse_label
+    from .production_inputs import _value,_positive
+    location=("ORIGINALLABEL",)
+    offset=_positive(entries,"STARTBYTE",location)-1
+    length=_positive(entries,"BYTES",location)
+    if not 0<length<=256*1024 or offset<1 or offset+length>path.stat().st_size:
+        raise ValidationError("相机底片中的归档标签位置无效")
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        raw=stream.read(length)
+    original=parse_label(io.BytesIO(raw))[0]
+    product=record["product_id"]
+    image=("IMAGE",)
+    checks={"PDS_VERSION_ID":"PDS3","PRODUCT_ID":product,"PRODUCT_TYPE":"CDR",
+            "DATA_SET_ID":"LRO-L-LROC-3-CDR-V1.0","INSTRUMENT_HOST_ID":"LRO"}
+    if (any(_value(original,k)!=v for k,v in checks.items()) or _positive(original,"SAMPLE_BITS",image)!=16
+            or _positive(original,"LINES",image)!=record["lines"]
+            or _positive(original,"LINE_SAMPLES",image)!=record["samples"]):
+        raise ValidationError("底片原始 PDS 标签中的产品、级别或行列与相机不符")
+    info=describe_cdr(original,product,record["samples"])
+    instrument=info["groups"]["Instrument"]
+    md5=_value(original,"MD5_CHECKSUM",image) or ""
+    if (any(instrument[key].rstrip("Z")!=record[name].rstrip("Z") for key,name in
+            (("StartTime","start"),("StopTime","stop"))) or not re.fullmatch("[a-fA-F0-9]{32}",md5)
+            or scale!=info["scale"] or base!=0):
+        raise ValidationError("底片缺少一致的观测时间、像元摘要或缩放系数")
+    return {"scale":scale,"md5":md5.lower()}

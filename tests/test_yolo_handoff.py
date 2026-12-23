@@ -132,6 +132,23 @@ class YoloHandoff(CommandFixture):
         self.assertNotEqual(match["left"], match["right"])
         self.assertEqual(before, [digest(p) for p in self.paths])
 
+    def test_control_uses_matched_shas_for_same_named_orthos(self):
+        from planetary_workbench.archive_files import attrs
+        from planetary_workbench import control_craters as craters
+        run=self.execute("yolo_crater",IMAGES=self.images[:2],OUTPUT="network")
+        def view(p):
+            return dict(path=str(p),sha256=digest(p),attrs=attrs(p.stat()))
+        selected=view(self.paths[1])
+        data=craters._bound(self.service,self.tid,selected,run["id"])
+        self.assertEqual(data,output(run,"network-002.csv").read_bytes())
+        self.assertNotEqual(data,output(run,"network-001.csv").read_bytes())
+        for wrong in (view(self.paths[2]),dict(selected,sha256="a"*64),dict(selected,attrs=[])):
+            with self.assertRaises(ValidationError):
+                craters._bound(self.service,self.tid,wrong,run["id"])
+        output(run,"network-002.csv").write_bytes(output(run,"network-001.csv").read_bytes())
+        with self.assertRaises(ValidationError):
+            craters._bound(self.service,self.tid,selected,run["id"])
+
     def test_multiple_single_scene_runs_and_empty_table(self):
         selected = [self.images[0], self.images[2], self.images[3]]
         runs = [self.execute("yolo_crater", IMAGES=[image]) for image in selected]

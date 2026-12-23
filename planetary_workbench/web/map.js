@@ -176,6 +176,19 @@ const MoonMap = (() => {
       if(!coordinates.flat(3).every(Number.isFinite))return null;
       return footprint.type==='Polygon'?new ol.geom.Polygon(coordinates[0]):new ol.geom.MultiPolygon(coordinates);
     }
+    setTrek(config,enabled){
+      const generation=this.tileGeneration=(this.tileGeneration||0)+1;
+      this.tileGroup.getLayers().clear();this.trekConfig=enabled?config:null;this.tileLoaded=0;this.tileErrors=0;this.tileLayerStats={};
+      if(!enabled||!config)return;
+      const keys=geographic(this.viewKey)?['wac']:[`${this.viewKey}_wac`,`${this.viewKey}_nac`];
+      for(const id of keys){const item=config.layers.find(layer=>layer.id===id);if(!item)continue;
+        const grid=new ol.tilegrid.WMTS({extent:item.extent,origins:item.grids.map(g=>g.origin),resolutions:item.grids.map(g=>g.resolution),matrixIds:item.grids.map(g=>g.id),sizes:item.grids.map(g=>g.size),tileSize:256});
+        const source=new ol.source.WMTS({url:`/lunar-tiles/${id}/{TileMatrix}/{TileRow}/{TileCol}.png`,requestEncoding:'REST',layer:id,style:'default',matrixSet:'default028mm',format:'image/png',projection:item.projection,tileGrid:grid,wrapX:id==='wac',transition:0});
+        source.on('tileloadend',()=>{if(generation!==this.tileGeneration)return;this.tileLoaded++;this.tileLayerStats[id]=(this.tileLayerStats[id]||0)+1;this.notifyTiles();});
+        source.on('tileloaderror',()=>{if(generation!==this.tileGeneration)return;this.tileErrors++;this.notifyTiles();});
+        this.tileGroup.getLayers().push(new ol.layer.Tile({source,extent:id==='wac'?undefined:item.extent,maxResolution:id.endsWith('_nac')?2000:undefined}));
+      }
+    }
     setBasemap(metadata,enabled) {
       this.basemapMetadata=enabled?metadata:null;
       if(!enabled || !metadata){this.imageLayer.setSource(null);return;}
@@ -447,40 +460,36 @@ const MoonMap = (() => {
     notifyBasemap(source,state,url){
       if(this.imageLayer.getSource()===source)document.dispatchEvent(new CustomEvent("moon-basemap-state",{detail:{state,url}}));
     }
+    notifyTiles(){document.dispatchEvent(new CustomEvent('moon-tile-state',{detail:{loaded:this.tileLoaded,errors:this.tileErrors}}));}
     setOpacity(value){this.imageLayer.setOpacity(value);this.tileGroup.setOpacity(value);}
-    setTrek(config,enabled){
-      const generation=this.tileGeneration=(this.tileGeneration||0)+1;
-      this.tileGroup.getLayers().clear();this.trekConfig=enabled?config:null;this.tileLoaded=0;this.tileErrors=0;this.tileLayerStats={};
-      if(!enabled||!config)return;
-      const keys=geographic(this.viewKey)?['wac']:[`${this.viewKey}_wac`,`${this.viewKey}_nac`];
-      for(const id of keys){const item=config.layers.find(layer=>layer.id===id);if(!item)continue;
-        const grid=new ol.tilegrid.WMTS({extent:item.extent,origins:item.grids.map(g=>g.origin),resolutions:item.grids.map(g=>g.resolution),matrixIds:item.grids.map(g=>g.id),sizes:item.grids.map(g=>g.size),tileSize:256});
-        const source=new ol.source.WMTS({url:`/lunar-tiles/${id}/{TileMatrix}/{TileRow}/{TileCol}.png`,requestEncoding:'REST',layer:id,style:'default',matrixSet:'default028mm',format:'image/png',projection:item.projection,tileGrid:grid,wrapX:id==='wac',transition:0});
-        source.on('tileloadend',()=>{if(generation!==this.tileGeneration)return;this.tileLoaded++;this.tileLayerStats[id]=(this.tileLayerStats[id]||0)+1;document.dispatchEvent(new CustomEvent('moon-tile-state',{detail:{loaded:this.tileLoaded,errors:this.tileErrors}}));});
-        source.on('tileloaderror',()=>{if(generation!==this.tileGeneration)return;this.tileErrors++;document.dispatchEvent(new CustomEvent('moon-tile-state',{detail:{loaded:this.tileLoaded,errors:this.tileErrors}}));});
-        this.tileGroup.getLayers().push(new ol.layer.Tile({source,extent:id==='wac'?undefined:item.extent,maxResolution:id.endsWith('_nac')?2000:undefined}));
-      }
-    }
+
   }
   // 检索没有限定区域或本地元数据没有 pole 时，也能从所有分片识别极区和跨缝足迹。
   function footprintView(footprints){
-    const normal=ol.extent.createEmpty(),shifted=ol.extent.createEmpty();
+    const points=[];
     for(const g of footprints){
       if(!g||!["Polygon","MultiPolygon"].includes(g.type))throw new Error("影像缺少可用足迹");
-      for(const point of g.coordinates.flat(g.type==="Polygon"?1:2)){
-        ol.extent.extendCoordinate(normal,point);
-        ol.extent.extendCoordinate(shifted,[seamLon(point[0]),point[1]]);
-      }
+      for(const point of g.coordinates.flat(g.type==="Polygon"?1:2))points.push(point);
     }
-    if(normal[1]>=60||normal[1]>0&&footprints.every(g=>g.pole==="north"))return "north";
-    if(normal[3]<=-60||normal[3]<0&&footprints.every(g=>g.pole==="south"))return "south";
+    return pointView(points,footprints);
+  }
+  function pointView(points,footprints=null){
+    if(!points.length)return "global";
+    const normal=ol.extent.createEmpty(),shifted=ol.extent.createEmpty();
+    for(const point of points){
+      ol.extent.extendCoordinate(normal,point);
+      ol.extent.extendCoordinate(shifted,[seamLon(point[0]),point[1]]);
+    }
+    if(normal[1]>=60||normal[1]>0&&footprints?.every(g=>g.pole==="north"))return "north";
+    if(normal[3]<=-60||normal[3]<0&&footprints?.every(g=>g.pole==="south"))return "south";
     const width=ol.extent.getWidth(normal);
     return width>180&&ol.extent.getWidth(shifted)<width?"seam":"global";
   }
 
   class PairMap extends MoonView {
-    constructor(target,editor,onPosition){
+    constructor(target,editor,onPosition,{measurementDetail=false}={}){
       super();
+      this.measurementDetail=measurementDetail;
       // 高清图层在预览视野下可能下载新瓦片。只复用本地浏览图，地图状态不写回工作区。
       const local=editor?.basemapMetadata;
       this.background=["/basemap-cache/2k.jpg","/basemap-cache/4k.jpg"].includes(local?.url)
@@ -492,9 +501,10 @@ const MoonMap = (() => {
             fill:new ol.style.Fill({color:color+"30"})})
         ]
       });
+      this.tileGroup=new ol.layer.Group({layers:[]});
       this.scenes=[layer("#00ddec"),layer("#ff963d",undefined,[9,8])];
       this.map=new ol.Map({target,view:new ol.View({projection:GEO,center:[0,0],resolution:1}),
-        layers:[this.imageLayer,layer("#437dff",this.source),...this.scenes],
+        layers:[this.imageLayer,this.tileGroup,layer("#437dff",this.source),...this.scenes],
         controls:ol.control.defaults.defaults({attribution:false,rotate:false})});
       for(const [key,label] of [["in","放大足迹地图"],["out","缩小足迹地图"]]){
         const button=target.querySelector(".ol-zoom-"+key);
@@ -505,26 +515,54 @@ const MoonMap = (() => {
         if(p.every(Number.isFinite))onPosition(p);
       });
     }
-    show(footprints,region){
-      if(!footprints?.length||footprints.length>2)throw new Error("请选择一景或两景有足迹的影像");
-      const key=footprintView(footprints);
+    activate(key){
       if(key!==this.viewKey){
         this.viewKey=key;
         this.projection=geographic(key)?GEO:"MOON:"+key;
         const extent=key==="seam"?[0,-90,360,90]:ol.proj.get(this.projection).getExtent();
         this.map.setView(new ol.View({projection:this.projection,extent,constrainOnlyCenter:true,
-          center:ol.extent.getCenter(extent),enableRotation:false,minResolution:geographic(key)?.00001:.1}));
+          center:ol.extent.getCenter(extent),enableRotation:false,
+          minResolution:this.measurementDetail?(geographic(key)?.001/(R*Math.PI/180):.001):(geographic(key)?.00001:.1)}));
         this.setBasemap(this.background,true);
       }
+      for(const layer of this.scenes)layer.getSource().clear();
+    }
+    showPoints(points){
+      this.activate(pointView(points));
+      this.region=null;
+      this.renderRegion();
+      this.map.updateSize();
+      if(points.length)this.fitPoints(points);
+    }
+    fitPoints(points,includeArea=false,detail=false){
+      const bounds=ol.extent.createEmpty();
+      for(const p of points){
+        const xy=this.fromGeo(p);
+        if(xy.every(Number.isFinite))ol.extent.extendCoordinate(bounds,xy);
+      }
+      if(includeArea)ol.extent.extend(bounds,this.source.getExtent());
+      if(ol.extent.isEmpty(bounds))return;
+      this.map.updateSize();
+      const view=this.map.getView();
+      view.cancelAnimations();
+      if(detail&&this.measurementDetail){
+        const [width,height]=this.map.getSize(),pad=Math.min(width,height)*.28;
+        // 仅放大量测图形。正射与原片的像元尺度不变。
+        view.fit(bounds,{padding:[pad,pad,pad,pad],minResolution:view.getMinResolution()});
+      }else view.fit(bounds,{padding:[28,28,28,28],minResolution:geographic(this.viewKey)?.00002:.5});
+    }
+    show(footprints,region,area=null){
+      if((!footprints?.length&&!area)||footprints.length>2)throw new Error("请选择一景或两景有足迹的影像");
+      const key=area?.pole||footprintView(area?.geometry?[area.geometry]:footprints);
+      this.activate(key);
       this.region=region;
       this.renderRegion();
-      for(const layer of this.scenes)layer.getSource().clear();
       footprints.forEach((g,i)=>{
         const geometry=this.searchGeometry(g);
         if(!geometry)throw new Error("无法投影该影像足迹");
         this.scenes[i].getSource().addFeature(new ol.Feature(geometry));
       });
-      this.fit("all");
+      this.fit(area?"region":"all");
       return {global:"全球经纬",seam:"跨 ±180°",south:"月球南极",north:"月球北极"}[key];
     }
     fit(which="all"){
@@ -539,7 +577,43 @@ const MoonMap = (() => {
       view.cancelAnimations();
       view.fit(bounds,{padding:[24,24,24,24]});
     }
+    fitCells(grid,[x,y,w,h]){
+      // Same registered LAEA transform as the coverage image. Use the full
+      // cell edges, including a single-pixel gap or a window over the pole.
+      const [left,bottom,right,top]=grid.extent;
+      const dx=(right-left)/grid.width,dy=(top-bottom)/grid.height;
+      const bounds=[left+x*dx,top-(y+h)*dy,left+(x+w)*dx,top-y*dy];
+      const projection=ol.proj.get("MOON:LAEA:"+grid.key+":"+this.viewKey);
+      const projected=ol.proj.transformExtent(bounds,projection,this.projection,24);
+      if(!projected.every(Number.isFinite)||ol.extent.isEmpty(projected))return this.fit("region");
+      this.map.updateSize();
+      const view=this.map.getView();
+      view.cancelAnimations();
+      view.fit(projected,{padding:[28,28,28,28]});
+    }
+    overlay(grid,url,opacity=1,underMasks=false){
+      // 保留等面积网格原始边界。与服务器使用完全相同的月球半径，按当前地图投影重投影。
+      const code="MOON:LAEA:"+grid.key+":"+this.viewKey;
+      let projection=ol.proj.get(code);
+      if(!projection){
+        projection=new ol.proj.Projection({code,units:"m",metersPerUnit:1,extent:grid.extent,
+          getPointResolution:resolution=>resolution});
+        ol.proj.addProjection(projection);
+        const transformer=proj4(grid.proj+" +datum=none",this.projection);
+        const seam=this.viewKey==="seam";
+        ol.proj.addCoordinateTransforms(projection,this.projection,
+          p=>{const q=transformer.forward(p);return seam?[seamLon(q[0]),q[1]]:q;},
+          p=>transformer.inverse(seam&&p[0]>180?[p[0]-360,p[1]]:p));
+      }
+      const source=new ol.source.ImageStatic({url,projection,imageExtent:grid.extent,interpolate:false});
+      const entry=new ol.layer.Image({source,opacity});
+      const stack=this.map.getLayers();
+      stack.insertAt(underMasks?stack.getArray().indexOf(this.tileGroup)+1:stack.getLength()-3,entry);
+      return entry;
+    }
+    notifyTiles(){this.onTiles?.(this.tileLoaded,this.tileErrors);}
     dispose(){
+      this.setTrek(null,false);
       this.imageLayer.setSource(null);
       this.map.dispose();
     }

@@ -109,11 +109,19 @@ target.write_text("|".join(f.read_text() for f in (a,b,left,right)))
             output = subprocess.check_output(["node", "-e", """
 global.window={};
 require(process.argv[1]);
+require(require("path").join(require("path").dirname(process.argv[1]),"pipeline_graph.js"));
 const definitions=JSON.parse(require("fs").readFileSync(0,"utf-8")),steps=[];
 for(const [i,def] of definitions.entries())steps.push(window.newPipelineStep(def,i,steps,definitions));
-process.stdout.write(JSON.stringify(steps));
+const graph=window.pipelineDiagramModel.model(steps,definitions,2);
+process.stdout.write(JSON.stringify({steps,graph}));
 """, str(script)], input=json.dumps(definitions).encode(), timeout=10)
-            return self.compile(*json.loads(output))
+            body = json.loads(output)
+            compiled = self.compile(*body["steps"])
+            graph = body["graph"]
+            self.assertFalse(graph["missing"])
+            self.assertEqual(graph["calls"], len(compiled))
+            self.assertEqual([e for r in graph["rows"] for e in r["errors"]], [])
+            return compiled
 
         for bundle in ([], ["bundle_adjust"]):
             with self.subTest(bundle=bundle):

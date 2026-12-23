@@ -249,6 +249,62 @@ class AuxiliaryTests(unittest.TestCase):
             for name in ("flat_field.csv", "radiance.csv"):
                 self.assertEqual((current / folder / name).resolve(), cached / name)
 
+    def test_failed_item_does_not_block_other_files_or_switch_profile(self):
+        self.register()
+        directory=self.extra/"kplo/calibration"
+        for name in CAL_FILES:
+            (directory/name).unlink()
+        opts=dict(self.options,online=True)
+        calls=[]
+        def download(root,prefix,item):
+            name=Path(item["relative_path"]).name
+            calls.append(name)
+            if name==CAL_FILES[0]:
+                raise OSError("temporary network error")
+            return write(root/"cache"/item["relative_path"],b"abcd")
+        with patch.object(auxiliary_files,"remote_files",return_value={k:4 for k in CAL_FILES}), \
+             patch("planetary_workbench.auxiliary._download",side_effect=download):
+            p=self.submit("plan",opts)["plan"]
+            r=self.submit("apply",{"id":p["id"],"confirm":True})
+            self.assertEqual(r["status"],"failed")
+            self.assertEqual(len(r["failures"]),1)
+            self.assertEqual(len(r["completed"]),len(CAL_FILES)-1)
+            self.assertEqual(r["failures"][0]["products"],["M013142801SE"])
+            self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
+            self.assertEqual(self.submit("plan",opts)["plan"]["download_count"],1)
+        self.assertEqual(calls,list(CAL_FILES))
+
+    def test_stop_current_batch_and_recheck_without_switching(self):
+        import threading
+        self.register()
+        (self.extra/"kplo/calibration/radiance.csv").unlink()
+        opts=dict(self.options,online=True)
+        entered,release=threading.Event(),threading.Event()
+        def pause(root,prefix,item):
+            entered.set()
+            release.wait(3)
+            return write(root/"cache"/item["relative_path"],b"abcd")
+        with patch.object(auxiliary_files,"remote_files",return_value={"radiance.csv":4}), \
+             patch("planetary_workbench.auxiliary._download",side_effect=pause):
+            p=self.submit("plan",opts)["plan"]
+            self.aux.submit(self.task,"apply",{"id":p["id"],"confirm":True})
+            self.assertTrue(entered.wait(3))
+            progress=self.aux.status(self.task)
+            try:
+                self.assertEqual(progress["progress"]["size"],4)
+                with self.assertRaises(ConflictError):
+                    self.aux.submit(self.task,"stop",{"id":"other"})
+                self.aux.submit(self.task,"stop",{"id":progress["run_id"]})
+            finally:
+                release.set()
+            for _ in range(200):
+                if self.aux.status(self.task)["status"]!="running":
+                    break
+                time.sleep(.01)
+            self.assertEqual(self.aux.status(self.task)["status"],"stopped")
+            self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
+            self.assertEqual(self.submit("plan",opts)["plan"]["download_count"],0)
+
     def test_cache_limit_before_download_and_bad_length_no_switch(self):
         self.register()
         (self.extra/"kplo/calibration/radiance.csv").unlink()

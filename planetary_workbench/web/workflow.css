@@ -1,0 +1,50 @@
+#workflow-panel{padding:0 clamp(14px,2.2vw,34px) 26px;font-size:14px;container:planner / inline-size}
+#workflow-panel .wf-top,#workflow-panel .wf-topline,#workflow-panel .wf-actions,
+#workflow-panel .wf-label,#workflow-panel .wf-next,#workflow-panel .wf-layer{
+ display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0
+}
+#workflow-panel h2,#workflow-panel h3,#workflow-panel h4,#workflow-panel p{margin:0}
+#workflow-panel h2{font-size:19px}
+#workflow-panel h3{font-size:16px}
+#workflow-panel h4{font-weight:600;font-size:14px;line-height:1.55}
+#workflow-panel .wf-top{padding:18px 0 14px;position:sticky;top:0;z-index:2;background:var(--surface);border-bottom:1px solid var(--line)}
+#wf-version,#workflow-panel .wf-topline span,#workflow-panel .wf-label span{color:var(--dim);font-size:13px}
+#workflow-panel .wf-choices{display:grid;grid-template-columns:minmax(200px,1fr) minmax(260px,1.6fr);gap:14px;padding:14px 0}
+#workflow-panel .wf-choices label{display:flex;align-items:center;gap:10px;white-space:nowrap;min-width:0;font-size:13px;color:var(--dim)}
+#workflow-panel .wf-choices select{min-width:0;flex:1;text-overflow:ellipsis;font-size:14px}
+#workflow-panel p{line-height:1.6;overflow-wrap:anywhere;font-size:13px}
+#workflow-panel #wf-hint{padding:3px 0 14px}
+#workflow-panel .wf-next{background:color-mix(in srgb,var(--selected),var(--surface) 32%);border-radius:13px;padding:16px 20px;gap:14px}
+#workflow-panel .wf-next>div:first-child{flex:1 1 320px}
+#workflow-panel .wf-next p{margin-top:5px}
+#workflow-panel .wf-actions{gap:6px}
+#workflow-panel .wf-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(20px,3vw,47px);margin-top:22px}
+#workflow-panel .wf-topline{padding:0 0 12px;border-bottom:1px solid var(--line);justify-content:space-between}
+#workflow-panel .wf-card{display:grid;grid-template-columns:11px minmax(0,1fr);column-gap:11px;row-gap:9px;
+ padding:14px 0;border-bottom:1px solid var(--line);align-items:start;break-inside:avoid}
+#workflow-panel .wf-dot{width:9px;height:9px;border-radius:50%;box-sizing:border-box;border:1.5px solid var(--dim);margin-top:6px}
+#workflow-panel .wf-card.read .wf-dot{background:var(--green,#169873);border:0}
+#workflow-panel .wf-card.active .wf-dot{background:var(--accent);border:0}
+#workflow-panel .wf-card.warn .wf-dot{background:var(--caution);border:0}
+#workflow-panel .wf-summary p,#workflow-panel .wf-layer p,#workflow-panel .wf-footnote{color:var(--dim);margin-top:5px;font-variant-numeric:tabular-nums}
+#workflow-panel .wf-footnote{margin-top:12px}
+#workflow-panel .wf-summary .wf-alert{color:var(--caution)}
+#workflow-panel .wf-card>.wf-actions,#workflow-panel .wf-layer{grid-column:2/-1}
+#workflow-panel .wf-card button{padding:5px 10px;font-size:13px}
+#workflow-panel .wf-layer{background:var(--tone);padding:10px 12px;border-radius:9px;justify-content:space-between;gap:7px}
+#workflow-panel .wf-layer strong{font-size:13px;overflow-wrap:anywhere}
+#workflow-panel .wf-layer .wf-actions button{border:0;box-shadow:none;color:var(--accent);background:transparent;padding:3px 5px}
+#workflow-panel .wf-layer .wf-actions button:hover{background:var(--selected)}
+#workflow-panel .wf-reference{margin:20px 0 0;border-radius:10px}
+#workflow-panel .wf-reference p{color:var(--dim);margin:7px 2px}
+#workflow-panel .wf-reference strong{color:var(--ink)}
+@container planner (max-width:815px){
+ #workflow-panel .wf-grid{grid-template-columns:minmax(0,1fr)}
+ #workflow-panel .wf-card{grid-template-columns:11px minmax(0,1fr) auto}
+ #workflow-panel .wf-card>.wf-actions{grid-column:3;align-self:center}
+}
+@container planner (max-width:625px){
+ #workflow-panel .wf-choices{grid-template-columns:minmax(0,1fr);gap:8px}
+ #workflow-panel .wf-card{grid-template-columns:11px minmax(0,1fr)}
+ #workflow-panel .wf-card>.wf-actions{grid-column:2/-1}
+}

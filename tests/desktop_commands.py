@@ -12,7 +12,7 @@ def main(real=False):
         service.basemaps.save_preferences({"source":"2k","opacity":1.0,"show_grid":True})
         first = service.store.create_task({"name":"命令库测试"})
         second = service.store.create_task({"name":"空任务"})
-        result = run_window(service, {"task":first["id"],"other":second["id"]},
+        result = run_window(service, {"task":first["id"],"other":second["id"],"queue":"--queue" in sys.argv},
                             script_name="desktop_commands_real.js" if real else "desktop_commands.js")
         print("WebKit + ISIS 生成、登记、裁剪通过" if real else "WebKit 命令库调参、预设与任务隔离通过", result)
 

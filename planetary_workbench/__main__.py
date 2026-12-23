@@ -82,6 +82,7 @@ def main():
         finally:
             server.shutdown()
             server.server_close()
+            service.laser.close()
             service.lola.close()
             service.downloads.close()
 

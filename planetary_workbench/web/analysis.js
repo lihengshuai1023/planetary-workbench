@@ -19,7 +19,7 @@
   }
   function lock(value){
     busy=value;
-    for(const name of ["pairs-tab","terrain-tab","close","review","run","history","download","save"])el(name).disabled=value;
+    for(const name of ["pairs-tab","terrain-tab","close","review","review-select","select-all","clear-all","run","history","download","save"])el(name).disabled=value;
     for(const field of dialog.querySelectorAll("input, select, #an-tables button")) field.disabled=value||field.dataset.missing==="1";
     selectionControls();
   }
@@ -37,6 +37,8 @@
   }
   function selectionControls(){
     const count=onlinePage?.selected_count||0,showing=!el("selection").hidden;
+    el("smart").hidden=el("source").value!=="online";
+    el("smart").disabled=busy||!onlineSession;
     el("online-actions").hidden=el("pairs").hidden||el("source").value!=="online";
     const toggle=el("selection-toggle");
     toggle.textContent=showing?"返回像对列表":`查看已勾选（${count} 景）`;
@@ -48,10 +50,10 @@
   }
   function updateScope(){
     const local=el("source").value==="local", only=el("selected").checked;
-    const note=local?"检查本地 IMG / CUB。"+(onlineSession?"同景缺失字段可从当前检索补充。":""):
+    const note=local?"本地已勾选 "+(catalogPage?.selected||0)+" 景。检查 IMG / CUB。"+(onlineSession?"同景缺失字段可从当前检索补充。":""):
       (onlinePage?`当前检索已载入 ${onlinePage.total_loaded} 景，勾选 ${onlinePage.selected_count} 景。`:"请先检索影像或打开历史检索。");
     el("scope").textContent=note+(only?"跨页使用已勾选影像。":"分析全部记录，忽略列表临时筛选。")+
-      (current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
+      ((!local&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
     selectionControls();
   }
   function showSelection(show){
@@ -145,7 +147,7 @@
   el("fit").onclick=()=>fitFootprints("all");
   el("region").onclick=()=>fitFootprints("region");
   function markPairs(){
-    if(results?.source!=="online")return;
+    if(!results)return;
     for(const row of el("list").rows){
       let count=0;
       for(const box of row.querySelectorAll(".an-scene input")){
@@ -156,6 +158,7 @@
       row.classList.toggle("is-selected",count===2);
       row.classList.toggle("is-partial",count===1);
       const pick=row.querySelector(".an-pick");
+      if(!pick)continue;
       pick.textContent=["勾选两景","补选 1 景","已勾选两景"][count];
       pick.dataset.missing=count===2?"1":"0";
       pick.disabled=busy||count===2;
@@ -193,6 +196,13 @@
     return action(async()=>{
       try{
         check();
+        if(results?.source==="local"){
+          const id=scenes[0].id;
+          await api("tasks/"+task+"/selection","POST",{id,selected:checked});
+          checked?selected.add(id):selected.delete(id);
+          await loadCatalog();
+          return;
+        }
         if(!onlineSession||results&&results.search_id!==onlineSession)throw new Error("检索已切换，请重新筛选");
         const ids=scenes.map(s=>s.id);
         await selectOnline(ids,checked);
@@ -218,6 +228,27 @@
   el("prev").onclick=()=>action(()=>openSelection(Math.max(0,selectionPage.offset-50)));
   el("next").onclick=()=>action(()=>openSelection(selectionPage.offset+selectionPage.items.length));
   el("to-manifest").onclick=()=>$("batch-open").click();
+  async function markMatched(checked){
+    const data=results;
+    if(!data?.matched_scenes)return;
+    check();
+    if(data.source==="online"&&onlineSession!==data.search_id)throw Error("检索已切换，请重新筛选。");
+    await api(url()+"pairs/selection","POST",{token:data.selection_token,selected:checked});
+    if(data.source==="online"){
+      await loadOnlinePage();
+      await readSelection();
+    }else{
+      for(const p of data.items)for(const scene of [p.left,p.right])
+        checked?selected.add(scene.id):selected.delete(scene.id);
+      await loadCatalog();
+      markPairs();
+    }
+    updateScope();
+    message((checked?"已勾选":"已取消勾选")+data.matched+" 对涉及的 "+data.matched_scenes+
+      " 景"+(data.source==="local"?"本地影像":"检索影像")+"，已按影像去重，保留其他勾选。");
+  }
+  el("select-all").onclick=()=>action(()=>markMatched(true));
+  el("clear-all").onclick=()=>action(()=>markMatched(false));
   $("batch-dialog").addEventListener("manifest-saved",event=>{
     if(dialog.open)message(event.detail);
   });
@@ -229,10 +260,16 @@
   }
   function renderPairs(data){
     results=data;
+    el("select-all").textContent="全选匹配影像（"+data.matched_scenes+" 景）";
+    for(const id of ["select-all","clear-all"]){
+      el(id).hidden=!data.matched_scenes;
+      el(id).title="应用到上次筛选的全部 "+data.matched+" 对，包含未展示的像对";
+    }
+    el("effective-sort").textContent="共同有效 "+({effective_desc:"↓",effective_asc:"↑"}[data.order]||"↕");
     const online=data.source==="online";
     el("results").hidden=false;
     el("count").textContent=`读取 ${data.read} 景 · 可用 ${data.usable} 景 · 符合 ${data.matched} 对`+
-      (data.matched>data.limit?` · 展示评分前 ${data.limit} 对`:"");
+      (data.matched>data.limit?` · 按当前排序展示前 ${data.limit} 对`:"");
     const notes=Object.entries(data.skipped).map(([reason,count])=>reason+" "+count+" 景");
     if(data.supplemented)notes.push("当前检索补充 "+data.supplemented+" 景");
     if(!data.matched)notes.push("未找到符合条件的不同次观测，请核对足迹或调整门槛");
@@ -245,8 +282,8 @@
       coverage.append(node("small",fmt(item.coverage,"%")+" · "+fmt(item.common_m2/1e6," km²")));
       const ids=[item.left.id,item.right.id];
       for(const scene of [item.left,item.right]){
-        const line=node(online?"label":"div",undefined,"an-scene");
-        if(online){
+        const line=node("label",undefined,"an-scene");
+        {
           const box=node("input");
           box.type="checkbox";box.value=scene.id;
           box.setAttribute("aria-label","勾选影像 "+scene.scene);
@@ -258,7 +295,7 @@
         names.append(line);
       }
       const scenes=[item.left,item.right];
-      const apply=node("button",online?"勾选两景":"用于立体处理",online?"an-pick":"");
+      const apply=node("button",online?"勾选两景":"用于立体处理",online?"an-pick":"an-use");
       if(online)apply.onclick=()=>changeSelection(scenes,true,row);
       else apply.onclick=()=>action(async()=>{
         check();
@@ -269,7 +306,7 @@
       const position=node("button","定位","an-locate");
       position.title="在地图上查看两景足迹，保留当前勾选";
       position.onclick=()=>locate(scenes,row);
-      const view=node("button","查遮挡");
+      const view=node("button","查遮挡","an-view");
       view.disabled=!item.terrain_ready;
       view.dataset.missing=item.terrain_ready?"0":"1";
       view.title=item.terrain_ready?"在共同覆盖范围估算通视情况":"缺少星下点或轨道高度";
@@ -291,7 +328,10 @@
       const metrics=node("small",`交会 ${fmt(item.angle,"°")} · 分辨率比 ${fmt(item.ratio)} · 入射差 ${fmt(item.incidence_delta,"°")} · ${fmt(item.days," 天")}`,"an-compact");
       if(item.issues.length)metrics.append(node("span"," · "+item.issues.join("、")));
       names.append(metrics);
-      row.append(node("td",fmt(item.score)),names,coverage,node("td",fmt(item.angle,"°")),node("td",fmt(item.ratio)),
+      const effective=node("td");
+      if(online)window.effectiveUI?.pairCell(item,effective);
+      else effective.textContent=fmt(item.effective?.coverage,"%");
+      row.append(node("td",fmt(item.score)),names,coverage,effective,node("td",fmt(item.angle,"°")),node("td",fmt(item.ratio)),
         node("td",fmt(item.incidence_delta,"°")),node("td",fmt(item.days," 天")),risks,controls);
       list.append(row);
     }
@@ -313,9 +353,11 @@
   }
   el("filter").onsubmit=event=>{
     event.preventDefault();
+    const selectAll=event.submitter===el("review-select");
     const filters={};
     for(const input of el("filter").querySelectorAll("[name]"))if(input.value)filters[input.name]=input.valueAsNumber;
-    const body={source:el("source").value,search_id:onlineSession,selected:el("selected").checked,filters};
+    const body={source:el("source").value,search_id:onlineSession,selected:el("selected").checked,filters,
+      order:el("order").value,effective_status:el("effective-status").value};
     action(async()=>{
       check();
       scope();
@@ -325,12 +367,35 @@
       try{
         const result=await api(url()+"pairs","POST",body);
         if(body.source==="online")await readSelection();
+        else selected=new Set(result.selected_ids);
         message();renderPairs(result);
+        if(selectAll)await markMatched(true);
       }finally{
         generation++;el("stop").hidden=true;
       }
     });
   };
+  el("smart").onclick=()=>window.selectionUI.open("stereo");
+  el("effective-sort").onclick=()=>{
+    if(busy)return;
+    const desc=el("order").value!=="effective_desc";
+    el("order").value=desc?"effective_desc":"effective_asc";
+    el("filter").requestSubmit();
+  };
+  el("order").onchange=el("effective-status").onchange=()=>{if(results&&!busy)el("filter").requestSubmit();};
+  window.addEventListener("effective-updated",event=>{
+    if(!dialog.open||busy||el("source").value!=="online")return;
+    const change=event.detail;
+    if(change?.checked&&change.search===onlineSession&&(!results||results.search_id===onlineSession)){
+      if(!change.changed||!el("selected").checked||!results){
+        for(const id of change.checked)selected.add(id);
+        markPairs();updateScope();
+        if(!el("selection").hidden&&change.changed)action(()=>openSelection(selectionPage?.offset||0));
+        return;
+      }
+    }
+    if(results)el("filter").requestSubmit();
+  });
   el("stop").onclick=()=>api(url()+"pairs/stop","POST",{id:el("stop").dataset.id}).catch(()=>{});
   el("save").onclick=()=>download(new Blob([JSON.stringify(results,null,2)],{type:"application/json"}),"stereo-pairs.json");
   async function file(report,name){
@@ -390,6 +455,14 @@
   el("filter").oninput=scope;
   el("pairs-tab").onclick=()=>tab(false);
   el("terrain-tab").onclick=()=>tab(true);
+  window.addEventListener("smart-candidates-changed",()=>{
+    if(!dialog.open||el("source").value!=="online"||current?.id!==task)return;
+    action(async()=>{
+      await readSelection();
+      if(!el("selection").hidden)renderSelection();
+      updateScope();
+    });
+  });
   dialog.addEventListener("cancel",e=>{
     if(busy||footprintMap)e.preventDefault();
     if(!busy)closeFootprints();

@@ -60,7 +60,14 @@
     await until(()=>q("#cmd-detail h2")?.textContent==="matchcrater","缺少内置 MatchCrater");
     check(!el("custom-actions").hidden&&!q("#cmd-list [data-source=ASP]"),"来源切换失败");
     layout("browser","engine","right","list");
+    if(f.sgbm){
+      el("custom-add").click();el("custom-sgbm").click();
+      await until(()=>el("custom-stereo").checked,"读取密集匹配示例");
+      check(el("custom-fields").children.length===6&&!el("custom-contract").hidden,"缺少密集匹配接口说明");
+      el("custom-close").click();
+    }
     el("custom-add").click();
+    check(!el("custom-stereo").checked,"添加普通程序不应选中密集匹配");
     input("custom-program",f.program);input("custom-python",f.python);
     input("custom-name","check");input("custom-title","影像参数检查");input("custom-brief","读取影像字节数与配套文件，记录增益。");
     check(!el("custom-interpreter").hidden,"Python 解释器未展开");

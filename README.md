@@ -1,5 +1,9 @@
 # 行星摄影测量工作台
 
+**开发版源码 · 2026-12-23**　[多源生产图文指南](guide/09-production.md) · [增补 PDF](guide/workbench-production-zh.pdf) · [验证记录](docs/INTEGRATION.md)
+
+从源码启动可使用有效区补选、LOLA 分轨约束、多景联合平差、多像对 DEM 融合、DOM 接缝返工与质量报告。首次使用建议建立小区任务，保留原任务与成果。下方安装包和前八章手册适用于 v0.24.0 正式版。
+
 **图文操作手册（v0.24.0）**　[在线阅读（8 章）](guide/README.md)　·　[在仓库查看 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)
 
 在同一张月球地图中筛选 LROC NAC 和 ShadowCam 影像，按观测覆盖率选择数据，完成定标、控制网构建、双景立体 DEM 和 DOM 生产。也可以单独使用影像检索、下载和数据管理功能。

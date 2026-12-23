@@ -5,6 +5,7 @@ from unittest.mock import patch
 from desktop_archive import WorkbenchService, run_window
 from test_production import shadow
 from test_data_cleanup import DataCleanupTests
+from test_run_scratch import lost
 from planetary_workbench import auxiliary_files
 from planetary_workbench.auxiliary_files import CAL_FILES
 
@@ -32,6 +33,7 @@ def main(capture=None):
         product = service.catalog.references(task["id"])[0]
         service.catalog.select_one(task["id"], product["id"], True)
         tile = fixture.tile(days=70)
+        abandoned, scratch = lost(root, task["id"])
         # 首次仅能找到一项，复查时远端才列出剩余定标文件。模拟工具只写入临时文件。
         listing = {name: len(name) for name in CAL_FILES}
         config = root / "tools/etc/isis/rclone.conf"
@@ -62,6 +64,8 @@ with Path(__file__).with_name('downloads.log').open('a') as log:
         assert current != data
         assert all((current / "kplo/calibration" / name).read_text() == name for name in CAL_FILES)
         assert not tile.exists() and image.is_file() and (other / "kplo/calibration/radiance.csv").exists()
+        assert not scratch.exists() and (abandoned / "pending/keep.tif").exists()
+        assert (abandoned / "results/keep.tif").exists()
         print("桌面离线数据管理回归通过", result)
     finally:
         fixture.doCleanups()

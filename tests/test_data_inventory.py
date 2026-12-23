@@ -51,6 +51,26 @@ class InventoryTests(unittest.TestCase):
             self.assertTrue(all(item["protected"] for item in page["items"]))
             self.assertEqual(self.inventory.page(task_id=self.b, category=category)["matched"], 0)
 
+    def test_review_outputs_separate_from_temporary_and_cancelled_files(self):
+        network="1"*32
+        folder=self.root/"control"/self.a/network/"readbacks"
+        for i,status in enumerate(("succeeded","cancelled","running","succeeded"),2):
+            ident=str(i)*32
+            path=folder/ident
+            state=dict(id=ident,task_id=self.a,run_id=network,status=status)
+            if i!=5:
+                state["remeasure"]={"run":"e"*32}
+            write(path/"state.json",state)
+            for name in ("review.json","tune.csv","remeasure.jsonl","scratch-tmp/remeasure.jsonl"):
+                write(path/name,b"diagnostic")
+        self.assertTrue(self.inventory.refresh()["complete"])
+        for category,count in [("相机复核报告",2),("调参量测",2),("正射重测",1),("复核运行记录",15)]:
+            result=self.inventory.page(task_id=self.a,stage="相机复核",category=category)
+            self.assertEqual(result["matched"],count)
+            self.assertTrue(all(item["protected"] for item in result["items"]))
+        self.assertEqual(self.inventory.page(task_id=self.b,stage="相机复核")["matched"],0)
+        self.assertEqual(self.inventory.page(stage="相机复核",kind="result")["matched"],5)
+
     def test_imports_filter_and_count_hard_links_and_tasks_once(self):
         source = write(self.home / "M123456789LE.IMG", b"science")
         alias = self.home / "M123456789LC.IMG"

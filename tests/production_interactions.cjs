@@ -4,8 +4,10 @@ class Element {
   constructor(tag="",text="") {
     this.tag=tag; this.textContent=text; this.value=""; this.checked=false; this.disabled=false;
     this.dataset={}; this.listeners={}; this.classList={toggle(){}};
+    this.parentElement={nextElementSibling:{}}; this.validity={badInput:false,valid:true};
   }
   set textContent(value){this.text=value; this.children=[];}
+  get valueAsNumber(){return this.value===""?NaN:Number(this.value);}
   get textContent(){return this.text+this.children.map(c=>c.textContent).join("");}
   setAttribute(name,value){this[name]=value;}
   removeAttribute(name){delete this[name];}
@@ -13,6 +15,8 @@ class Element {
   focus(){this.focused=true;}
   scrollIntoView(){this.scrolled=true;}
   append(...children){this.children.push(...children);}
+  before(child){this.sibling=child;}
+  querySelector(name){return $(this.tag+" "+name);}
   replaceChildren(...children){this.textContent=""; this.append(...children); if(this.tag==="select")this.value="";}
   addEventListener(event,fn){(this.listeners[event]??=[]).push(fn);}
   fire(event){return Promise.all(this.listeners[event].map(fn=>fn({target:this})));}
@@ -38,6 +42,7 @@ const a="/night/image.cub",b="/day/image.cub",c="/third/raw.img",dem="/ref/terra
 const files=[a,b,c,dem].map((path,i)=>({id:String(i),path,size:1234,mtime_ns:"1000000000000000001",selected:i<2}));
 const statuses=[],starts=[];
 let lastOptions,delayPlan,run,view,gridIssue;
+let otherRuns=[];
 async function api(url,method,body) {
   if(url.endsWith("/inputs"))return structuredClone(files);
   if(url.endsWith("/plan")){
@@ -52,18 +57,22 @@ async function api(url,method,body) {
   if(url.endsWith("/production")&&method==="POST"){
     starts.push(structuredClone(body));
     run={id:"run",task_id:ctx.current.id,status:"running",count:1,completed:[],directory:"/results",
-      revision:ctx.current.revision,current_revision:ctx.current.revision,activity:"",snapshot:{steps:[],images:[],warnings:[]}};
+      revision:ctx.current.revision,current_revision:ctx.current.revision,activity:"",snapshot:{options:structuredClone(body.options),steps:[],images:[],warnings:[]}};
     return {id:run.id};
   }
-  if(url.endsWith("/production"))return {items:run?[structuredClone(run)]:[]};
+  if(url.endsWith("/production"))return {items:run?[structuredClone(run),...otherRuns]:[]};
   if(url.endsWith("/run"))return structuredClone(run);
   throw Error(url);
 }
 const ctx=vm.createContext({$,node:(...args)=>new Element(...args),api,current:null,dirty:false,saving:false,Event,
-  selectionPending:false,loadCatalog:async()=>ui.catalogChanged(),setTimeout:()=>1,clearTimeout(){},
-  window:{workbenchView:{showResults(){view="results-panel";},show(id){view=id;}}},
+  Option:class extends Element {constructor(title,value){super("option",title);this.value=value;}},
+  selectionPending:false,catalogConditions:{extension:"img"},loadCatalog:async()=>ui.catalogChanged(),setTimeout:()=>1,clearTimeout(){},
+  window:{workbenchView:{showResults(){view="results-panel";},show(id){view=id;}},
+    pairBatchUI:{edit(){},results(){}},trialsUI:{reference:()=>false,values:()=>({}),onChange(){},restore(){},update(){},options(){},compare(){}},
+    heightCheckUI:{close(){},action(){}},cameraChange:{close(){},actions(){}},terrainFusionUI:{actions(){}},domFusionUI:{actions(){}}},
   CustomEvent:class {constructor(type,{detail}){this.type=type;this.detail=detail;}},
   document:{dispatchEvent(event){assert.equal(event.type,"workbench-run");statuses.push(structuredClone(event.detail));}}});
+vm.runInContext(fs.readFileSync("planetary_workbench/web/production_progress.js","utf8"),ctx);
 vm.runInContext(fs.readFileSync("planetary_workbench/web/production.js","utf8"),ctx);
 const ui=ctx.window.productionUI;
 async function open(id,revision=1){
@@ -153,6 +162,7 @@ async function open(id,revision=1){
   run.active_step=null;
   run.status="paused"; await ui.load();
   assert.match(el("activity").textContent,/已保存 镶嵌分块 3\/4/);
+  assert.match(el("boundary").textContent,/从第 1 步.*正射镶嵌.*镶嵌分块/);
   run.checkpoint=null;
   run.snapshot.steps=[];
   run.status="succeeded";
@@ -165,6 +175,7 @@ async function open(id,revision=1){
   await el("message").children[0].click();
   assert.equal(view,"input-panel");
   assert.equal($("catalog-search").value,"/results/dem/DEM.tif");
+  assert.equal(Object.keys(ctx.catalogConditions).length,0);
   assert.ok($("catalog-search-form").submitted);
   assert.ok(el("register-network").hidden);
   run.snapshot.images=[{},{}];
@@ -179,6 +190,7 @@ async function open(id,revision=1){
   run.invalid_steps={"camera-02":"影像已变化"};
   await ui.load();
   assert.ok(el("register-network").hidden);
+  await testBatchProgress();
   run=null;
   await open("network"); await mode("dem");
   const network={run_id:"a".repeat(32),version:"b".repeat(32)};
@@ -339,3 +351,75 @@ async function open(id,revision=1){
   assert.equal($("reference-dem-selected").textContent,nextDem.path);
   console.log("Production drafts, input changes, plan checks and result navigation passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+async function testBatchProgress(){
+  // Mirror the order of a batched run using metadata only. No commands or files.
+  const images=Array.from({length:35},(_,i)=>({product_id:"M"+(100+i)+"SE"}));
+  const steps=[{id:"reference",label:"参考地形",kind:"reference",index:null}];
+  for (let i=0;i<35;i+=12)for(const kind of ["camera","ortho"])
+    images.forEach((image,index)=>{
+      if(index<i||index>=i+12)return;
+      const batch=1+Math.floor(i/12);
+      const label="第 "+batch+"/3 批 · "+(index+1)+" · "+(kind==="camera"?"相机初始化与网格检查":"地形正射投影")+" · "+image.product_id;
+      steps.push({kind,index,batch,id:kind+"-"+(index+1),label});
+    });
+  const record=step=>({...step,result:{},files:[{role:"product",name:step.id+".tif",size:64}]});
+  Object.assign(run,{id:"run",task_id:"batch",count:steps.length,completed:steps.slice(0,37).map(record),status:"running",invalid_steps:{},
+    active_step:"ortho-13",projection_steps:["ortho-13","ortho-14"],
+    activity:"并行投影 · "+steps.slice(37,39).map(s=>s.label+" · mapproject_single").join(" ｜ "),
+    snapshot:{...run.snapshot,options:{mode:"ortho"},steps,images}});
+  await open("batch",run.revision);
+  assert.match(el("boundary").textContent,/并行处理 2 景.*第 13 景.*M112SE.*第 14 景.*M113SE/);
+  assert.match(el("stage-totals").textContent,/相机检查 24\/35 景.*地形正射 12\/35 景/);
+  assert.match(el("activity").textContent,/第 13 景 · mapproject_single.*第 14 景 · mapproject_single/);
+  assert.equal(el("step-index").open,false);
+  el("step-index").open=true;
+  await input("step-query","m112");
+  assert.equal(el("timeline").children.length,2);
+  await input("step-filter","current","change");
+  assert.equal(el("timeline").children.length,1);
+  assert.match(el("timeline").textContent,/进行中.*38 · 第 2 批 · 第 13 景 · 地形正射 · M112SE/);
+  run.request="pause";
+  await ui.load();
+  assert.equal(el("pause").disabled,true);
+  assert.match(el("state").textContent,/已请求暂停.*37\/71/);
+  assert.match(el("boundary").textContent,/本组投影结束后暂停.*第 13 景.*第 14 景/);
+  run.completed.push(...steps.slice(37,39).map(record));
+  Object.assign(run,{status:"paused",request:null,activity:"已暂停"});
+  await ui.load();
+  assert.equal(el("pause").hidden,true);
+  assert.equal(el("resume").hidden,false);
+  assert.match(el("state").textContent,/已暂停.*39\/71/);
+  assert.match(el("boundary").textContent,/从第 40 步.*第 15 景.*M114SE/);
+  assert.equal(el("step-index").open,true);
+  assert.equal(el("timeline").children.length,0);
+  assert.equal(el("step-none").hidden,false);
+  await input("step-filter","finished","change");
+  assert.equal(el("timeline").children.length,2);
+  await el("timeline").children[1].click();
+  assert.ok($("prod-result-ortho-13").focused);
+  await el("step-clear").click();
+  assert.equal(el("timeline").children.length,71);
+  otherRuns=[{id:"other",status:"running",title:"其他正射",request:"pause",finished:7}];
+  await ui.load();
+  const previous=el("runs").children[0];
+  assert.match(el("running").textContent,/其他正射.*已请求暂停.*7 步/);
+  await ui.load();
+  assert.strictEqual(el("runs").children[0],previous);
+  assert.equal(el("runs").value,"run");
+  otherRuns=[];
+  run.invalid_steps={"camera-13":"输入已变更","ortho-13":"相机失效"};
+  await ui.load();
+  assert.equal(el("boundary").hidden,true);
+  assert.equal(el("resume").disabled,true);
+  await input("step-filter","invalid","change");
+  assert.equal(el("timeline").children.length,2);
+  assert.match(el("stage-totals").textContent,/相机检查 23\/35 景.*地形正射 13\/35 景/);
+  run.invalid_steps={};
+  run.status="interrupted";run.current_revision++;
+  await ui.load();
+  assert.ok(el("boundary").hidden&&el("resume").disabled);
+  run.current_revision--;run.pair_results=[];
+  await ui.load();
+  assert.match(el("boundary").textContent,/逐对/);
+}

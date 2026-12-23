@@ -2,15 +2,19 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import tempfile
+import uuid
 
 from .archive_files import attrs
+from .auditstate import atomic_json, fingerprint
 from .catalog import EXTENSIONS
 from .domain import ValidationError
-from .production import MAX_DOCUMENT, directory
+from .production import MAX_DOCUMENT, digest, directory, document
 from .production_plan import RESERVE
+from .store import now
 
 MAX_OUTPUTS = 5000
 
@@ -48,12 +52,79 @@ def _filename(number, original):
     return prefix + original[:128 - len(prefix) - len(tag)] + tag
 
 
+def _restore(worker, plan, staging, records):
+    """按展开顺序逐步回读。无有效记录的半步和损坏步骤之后的文件绝不发布。"""
+    completed = {}
+    restored = 0
+    for number, step in enumerate(plan["steps"], 1):
+        worker.poll(True)
+        path = records / f"{number:03d}.json"
+        if not path.is_file():
+            break
+        try:
+            row = document(path)
+            if (row["plan_hash"] != worker.token or row["run_id"] != worker.run.name
+                    or row["step"] != number or row["digest"] != fingerprint(row["files"])):
+                raise ValueError("步骤记录与当前流程不符")
+            files = row["files"]
+            if not isinstance(files, list) or len(files) + len(completed) > MAX_OUTPUTS:
+                raise ValueError("无效的步骤成果列表")
+            verified = {}
+            for item in files:
+                original = item["original_name"]
+                name = _filename(number, original)
+                target = staging / name
+                if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", original)
+                        or item["name"] != name or item["step"] != number
+                        or item["path"] != str(worker.run / "results" / name)
+                        or item["batch"] != step["batch"] or item["step_no"] != step["step_no"]
+                        or target.is_symlink() or not target.is_file() or attrs(target.stat()) != item["attrs"]
+                        or digest(target, worker.poll) != item["sha256"] or attrs(target.stat()) != item["attrs"]):
+                    raise ValueError(f"文件 {name} 已缺失或变化")
+                verified[number-1, original] = item
+            if len(verified) != len(files):
+                raise ValueError("步骤记录包含重名文件")
+            completed.update(verified)
+            restored = number
+        except (OSError, TypeError, KeyError, ValueError, AttributeError, ValidationError) as exc:
+            print(f"第 {number} 步断点不可用，将从此步重算 · {exc}", flush=True)
+            break
+    keep = {item["name"] for item in completed.values()}
+    # 中断可能发生在文件移动和写入步骤记录之间。只隔离自己的暂存文件，不跟随链接。
+    extra = [p for p in staging.iterdir() if p.name not in keep]
+    if staging.name == "results" and (extra or restored != len(plan["steps"])):
+        raise ValidationError("已有成果与断点记录不符，未覆盖。请点「复用流程」重新检查")
+    if extra:
+        quarantine = directory(worker.run, "stale-" + uuid.uuid4().hex, True)
+        for path in extra:
+            path.rename(quarantine / path.name)
+    for path in records.iterdir():
+        if re.fullmatch(r"\d{3}\.json", path.name) and int(path.stem) > restored and not path.is_symlink():
+            path.unlink()
+    worker.save(step=restored, completed_steps=restored, reused_steps=restored,
+                checkpoint_bytes=sum(i["size"] for i in completed.values()),
+                message=f"已复核并复用 {restored} 步")
+    return completed, restored
+
+
 def run_pipeline(worker, plan, work):
     # 各步骤的写权限只覆盖自己的临时目录，不覆盖暂存区及此前步骤的成果。
-    staging = directory(work, "publish", True)
-    completed = {}
+    records = directory(worker.run, "steps", True)
+    # 若上次在最后一次目录改名后、写终态前被中断，先核对完整的成果再恢复终态。
+    moved = (worker.run / "results").exists()
+    staging = directory(worker.run, "results" if moved else "pending", not moved)
+    worker.save(message="正在核验流程断点和成果摘要")
+    if moved and (worker.run / "pending").exists():
+        raise ValidationError("成果目录与断点同时存在，未覆盖，请复用流程重新检查")
+    completed, restored = _restore(worker, plan, staging, records)
     count = len(plan["steps"])
+    if moved:
+        worker.save(status="succeeded", outputs=list(completed.values()), checkpoint_bytes=0,
+                    finished_at=now(), message=f"已复核全部 {count} 步并恢复发布记录")
+        return
     for number, step in enumerate(plan["steps"], 1):
+        if number <= restored:
+            continue
         worker.step_label = f"{number}/{count} · {step['label']}"
         print("\n" + worker.step_label, flush=True)
         worker.poll(True)
@@ -84,9 +155,20 @@ def run_pipeline(worker, plan, work):
             print(worker.outcome, flush=True)
             worker.state.pop("detections", None)
             worker.state.pop("pair_returncodes", None)
+        atomic_json(records / f"{number:03d}.json", {
+            "run_id": worker.run.name, "plan_hash": worker.token, "step": number,
+            "files": outputs, "digest": fingerprint(outputs),
+        })
+        worker.save(completed_steps=number, checkpoint_bytes=sum(i["size"] for i in completed.values()),
+                    message=f"已保存第 {number} 步断点")
         print(f"已核验 {len(outputs)} 个文件", flush=True)
     outputs = list(completed.values())
     # 与 atomic_json 的序列化方式一致，预留终态时间和提示字段。
     if len(json.dumps(dict(worker.state, outputs=outputs), ensure_ascii=False, indent=2).encode()) > MAX_DOCUMENT - 4096:
         raise ValidationError("流程成果记录过大，请减少输入或分批运行")
-    worker.publish(staging, outputs, f"流程完成 · {count} 步 · {len(outputs)} 个文件")
+    if ({p.name for p in staging.iterdir()} != {o["name"] for o in outputs}
+            or any((staging / o["name"]).is_symlink() or attrs((staging / o["name"]).stat()) != o["attrs"]
+                   for o in outputs)):
+        raise ValidationError("暂存成果已变化，请续跑以复核并重算异常步骤")
+    worker.state["checkpoint_bytes"] = 0
+    worker.publish(staging, outputs, f"流程完成 · {count} 步 · 复用 {restored} 步 · {len(outputs)} 个文件")

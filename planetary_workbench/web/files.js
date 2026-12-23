@@ -10,12 +10,27 @@ const remoteLabels={listed_on_source_page:'来源页已列出，尚未检查',re
 let downloadCart=null,downloadCatalog=null,downloadManifest=null,downloadTicket=0,fileTicket=0,downloadBusy=false,downloadEpoch=0;
 
 const cartBoxes=()=>[...document.querySelectorAll('#download-cart-files input')];
+function chooseDownloadFiles(title,files,boxes,changed){
+  window.imagePicker.checklist({title,changed,items:files.map((f,i)=>({
+    box:boxes[i],name:f.filename,kind:cartTypes[cartType(f)]||f.role,format:f.filename.split('.').pop().toUpperCase(),
+    size:f.bytes,state:boxes[i].dataset.linked!=null?(boxes[i].dataset.linked==='true'?'已关联':'未关联'):
+      remoteLabels[f.remote_status]||f.remote_status
+  }))});
+}
+$('download-conditions').addEventListener('click',()=>{
+  const boxes=cartBoxes();
+  chooseDownloadFiles('按条件选择清单文件',downloadCart.files,boxes,()=>{
+    for(const box of boxes)box.closest('tr').classList.toggle('is-selected',box.checked);
+    updateCartMarks();
+  });
+});
 function updateCartMarks(){
   const boxes=cartBoxes(),count=boxes.filter(box=>box.checked).length;
   const all=$('download-select-all'),remove=$('download-remove');
   all.checked=count>0&&count===boxes.length;
   all.indeterminate=count>0&&count<boxes.length;
   all.disabled=downloadBusy||!boxes.length;
+  $('download-conditions').disabled=all.disabled;
   remove.disabled=downloadBusy||!count;
   remove.textContent=count?`移除所选（${count}）`:'移除所选';
 }
@@ -150,6 +165,13 @@ function updateFileSummary(){
 }
 $('file-options').addEventListener('change',updateFileSummary);
 $('file-labels').addEventListener('change',updateFileSummary);
+for(const key of ['all','none','conditions'])$('file-'+key).addEventListener('click',()=>{
+  if(!downloadCatalog||downloadCatalog.saving)return;
+  const boxes=[...document.querySelectorAll('#file-options input')];
+  if(key==='conditions')return chooseDownloadFiles('按条件选择下载产品',downloadCatalog.files,boxes,updateFileSummary);
+  for(const box of boxes)box.checked=key==='all';
+  updateFileSummary();
+});
 async function checkCatalogSizes(item,catalog,ticket,task,session){
   const epoch=downloadEpoch;
   const active=()=>ticket===fileTicket&&downloadCatalog===catalog&&$('file-dialog').open;
@@ -177,6 +199,7 @@ async function checkCatalogSizes(item,catalog,ticket,task,session){
 async function openFileCatalog(item){
   if(downloadBusy){status('正在更新下载准备，请稍候');return;}
   const task=current.id,session=onlineSession,ticket=++fileTicket;
+  $('file-selection').hidden=true;
   $('file-save').disabled=true;$('file-apply').textContent='仅加入待选文件';
   downloadCatalog=null;$('file-options').replaceChildren();$('file-apply').disabled=true;$('file-status').textContent='正在读取官方产品页的文件链接，不下载影像…';$('file-dialog').showModal();
   try{
@@ -190,6 +213,7 @@ async function openFileCatalog(item){
       const choice=node('td');choice.append(box);row.append(choice,node('td',`${file.filename} · ${fileRoles[file.role]}${file.display_only?' · 仅显示用途':''}${file.role!=='label'&&!file.label_id?' · 源页未列出同名独立标签':''}`),downloadSizeCell(file),node('td',file.caption));$('file-options').append(row);
     }
     catalog.checking=catalog.files.some(file=>file.bytes==null);
+    $('file-selection').hidden=!catalog.files.length;
     updateFileSummary();
     $('file-apply').disabled=!catalog.files.length;
     if(catalog.files.some(file=>file.bytes!=null))window.onlineSizeUpdated?.(item.id,catalog.files);
@@ -218,7 +242,7 @@ async function applySingleSelection(save){
   }
   const ticket=fileTicket,catalog=downloadCatalog;
   function lock(flag){
-    catalog.saving=flag;$('file-options').inert=flag;
+    catalog.saving=flag;$('file-options').inert=flag;$('file-selection').inert=flag;
     for(const name of ['file-labels','file-save','file-apply','file-close'])$(name).disabled=flag;
   }
   lock(true);$('file-status').textContent=save?'正在合并文件并保存清单…':'正在更新待选文件…';

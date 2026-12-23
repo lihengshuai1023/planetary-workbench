@@ -3,7 +3,7 @@
 (() => {
   const el = id => $("cmd-" + id);
   const active = run => ["queued","running"].includes(run.status);
-  const states = {queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",cancelled:"已取消",interrupted:"已中断"};
+  const states = {queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",cancelled:"已取消",interrupted:"已中断",paused:"已暂停"};
   const typeNames = {integer:"整数",double:"数值",float:"数值",boolean:"开关",string:"文本",cube:"影像立方体",filename:"文件名",integers:"整数组",doubles:"数值组",srs:"投影定义"};
   const engineOf = item => item.engine||(item.category==="工作台流程"?"workflow":"ISIS");
   const engineLabel = engine => engine==="pipeline"?"自定义流程":engine==="workflow"?"工作台流程":engine==="custom"?"自定义":engine;
@@ -60,7 +60,7 @@
     const missing=definition?.parameters.find(p=>p.mode==="run"&&p.required&&!p.blocked&&!p.options?.length);
     const issue=detectionSource()?.issue;
     el("preview").disabled=pending||!definition?.runnable||!!missing||!!issue;
-    el("start").disabled=pending||!preview?.token;
+    el("queue").disabled=el("start").disabled=pending||!preview?.token;
     el("action-note").textContent=issue||(missing?missing.empty_note||"请先准备所需的命令成果。":
       pending?"正在提交…":preview?"请核对命令和文件后再运行。":"预览后可运行，修改参数需重新预览。");
   }
@@ -532,9 +532,23 @@
     const q=el("picker-search").value.toLocaleLowerCase(),limit=50;
     const kinds=suffixes(picker.p).map(s=>s.toLowerCase());
     const detection=picker.p.name==="IMAGES"?detectionSource():null;
-    const matches=inputs.filter(f=>(!detection?.ids.length||detection.coverage.has(f.id)||checked.has(f.id))&&
-      (!el("picked-only").checked||f.selected)&&f.path.toLocaleLowerCase().includes(q)&&
+    const eligible=inputs.filter(f=>(!detection?.ids.length||detection.coverage.has(f.id)||checked.has(f.id))&&
+      (!el("picked-only").checked||f.selected)&&
       (!kinds.length||kinds.some(ext=>f.path.toLowerCase().endsWith(ext))));
+    const matches=eligible.filter(f=>f.path.toLocaleLowerCase().includes(q));
+    const set=ids=>{checked=new Set(ids);chooserPage=0;renderChoices();};
+    for(const id of ["picker-all","picker-clear","picker-conditions"])el(id).hidden=!picker.p.multiple;
+    el("picker-all").disabled=!matches.length;
+    el("picker-all").onclick=()=>{
+      try{set(window.imagePicker.combine(checked,matches.map(f=>f.id),"add",picker.p.max_items));}
+      catch(e){el("picker-count").textContent=e.message;}
+    };
+    el("picker-clear").onclick=()=>set([]);
+    el("picker-conditions").onclick=()=>{
+      const source=inputs,control=picker;
+      window.imagePicker.inputs({title:"按条件选择命令输入",items:eligible,query:el("picker-search").value,
+        chosen:checked,max:picker.p.max_items,valid:()=>picker===control&&source===inputs&&el("picker").open,change:set});
+    };
     const list=el("picker-list");list.replaceChildren();
     const update=()=>{
       const max=picker.p.max_items;
@@ -659,6 +673,13 @@
     finally{if(live(owner)&&ticket===detailTicket){pending=false;updateActions();}}
   }
   el("form").onsubmit=event=>{event.preventDefault();submit(false);};
+  el("queue").onclick=()=>{
+    try{
+      const body={name:selected,params:readParams()};
+      if(!preview||JSON.stringify(body)!==preview.snapshot)throw Error("请先按当前参数重新预览。");
+      window.computeUI.add("command",{...body,token:preview.token});
+    }catch(e){report(e);}
+  };
   el("start").onclick=()=>submit(true);
   el("restore").onclick=()=>{drawFields();message();};
 
@@ -746,6 +767,7 @@
     if(!runs.length)contents.push(node("p","本任务尚未运行命令。可在「浏览与调参」中选择命令并预览。","muted"));
     for(const run of runs){
       const card=node("article"),head=line();
+      card.dataset.run=run.id;
       const item=items.find(i=>i.name===run.name);
       head.append(node("h3",run.name));
       if(item||run.engine)head.append(node("span",engineLabel(run.engine||engineOf(item)),"cmd-tag"));
@@ -783,21 +805,30 @@
       if(active(run)){
         const cancel=button("停止",()=>runAction(run,"cancel"));
         cancel.disabled=run.cancelling||importing.has(run.id+"/cancel");head.append(cancel);
+      }else if(flow&&run.plan_hash&&["failed","interrupted","cancelled","paused"].includes(run.status)){
+        const resume=button(run.completed_steps?"从断点续跑":"重试流程",()=>runAction(run,"resume"),"primary");
+        resume.disabled=importing.has(run.id+"/resume");
+        resume.title="核验原始输入、科研环境和已完成的成果，损坏的步骤会重算。";
+        head.append(resume);
       }
       card.append(head);
       if(flow){
         const progress=node("progress");
         progress.max=run.step_count;
-        progress.value=run.status==="succeeded"?run.step_count:Math.max(0,run.step-1);
+        progress.value=run.status==="succeeded"?run.step_count:(run.completed_steps??Math.max(0,run.step-1));
         progress.setAttribute("aria-label","流程已完成步骤");
         const names=fold("流程步骤 · "+run.step_count+" 步 · "+run.input_names.length+" 景");
         names.dataset.key=run.id+"-steps";names.open=expanded.has(names.dataset.key);
         names.append(node("p",run.input_names.join("、")));
         for(const [i,name] of run.step_names.entries()){
-          const text=run.status==="succeeded"||i+1<run.step?"完成":i+1===run.step?states[run.status]:"未执行";
+          const text=i<(run.reused_steps||0)?"复用":i<progress.value?"完成":i+1===run.step?states[run.status]:"未执行";
           names.append(node("p",text+" · "+name));
         }
         if(active(run))card.append(progress);
+        if(run.plan_hash&&run.status!=="succeeded"){
+          card.append(node("p","已保存 "+progress.value+" / "+run.step_count+" 步 · 暂存 "+
+            humanBytes(run.checkpoint_bytes||0)+" · 全部完成后统一发布。","muted"));
+        }
         card.append(names);
       }
       if(run.message)card.append(node("p",run.message,run.status==="failed"?"error":"muted"));
@@ -832,6 +863,10 @@
       contents.push(card);
     }
     container.replaceChildren(...contents);container.scrollTop=scroll;
+    if(queueRun){
+      const match=contents.find(x=>x.dataset.run===queueRun);
+      if(match){match.tabIndex=-1;match.focus();match.scrollIntoView({block:"nearest"});queueRun=null;}
+    }
   }
   async function refreshHistory(){
     clearTimeout(timer);
@@ -865,8 +900,18 @@
     generation++;clearTimeout(timer);clearDetail();
     el("picker").close();el("preset-dialog").close();el("table-dialog").close();imageDialog.close();custom.close();
   }
+  let returnToGround=null,detectRequest=null;
+  el("ground-back").onclick=()=>{
+    const origin=returnToGround;
+    if(!origin||origin.task!==current?.id)return;
+    returnToGround=null;
+    window.controlUI.useInputs(origin.ids,[],{run:origin.run,version:origin.version,resume:origin});
+  };
   async function open(){
     const changed=task!==current.id;
+    if(returnToGround?.task!==current.id)returnToGround=null;
+    el("ground-back").hidden=!returnToGround;
+    const detect=detectRequest;detectRequest=null;
     close();task=current.id;
     const owner=generation;
     if(changed||requested){
@@ -877,7 +922,7 @@
     items=[];runs=[];sets=[];importing=new Set();setInputs([]);
     el("active").textContent=el("prefix").textContent=el("count").textContent="";
     el("list").replaceChildren();el("history").replaceChildren();
-    tab(showHistory);message("正在读取本机命令和任务输入…");
+    tab(showHistory||!!queueRun);message("正在读取本机命令和任务输入…");
     try{
       const catalog=await request("");
       if(!live(owner))return;
@@ -893,7 +938,10 @@
         message("当前科研环境未提供 "+selected+" 的说明，请检查环境。",true);
         el("search").value=selected;
       }
-      filterList();
+      if(detect&&returnToGround&&items.some(i=>i.name==="yolo_crater")){
+        openCrater("yolo_crater",{IMAGES:detect},
+          "已带入 "+detect.length+" 景同版正射图。运行完成后，点击「返回地形辅助构网」选择检测表。");
+      }else filterList();
       el("list").querySelector("[aria-current=true]")?.scrollIntoView({block:"nearest"});
       if(!showHistory)refreshHistory();else drawHistory();
     }catch(error){if(live(owner))report(error);}
@@ -910,7 +958,14 @@
   el("runs").onclick=()=>tab(true);el("browse").onclick=()=>tab(false);
   el("refresh").onclick=()=>showHistory?refreshHistory():open();
   el("environment").onclick=()=>$("environment").click();
-  window.commandsUI={open,close,unsaved:pipeline.unsaved,show(name){
+  let queueRun=null;
+  window.commandsUI={open,close,unsaved:pipeline.unsaved,
+    detectOrthos(ids,origin){
+      queueRun=null;requested="yolo_crater";detectRequest=ids;returnToGround=origin;
+      window.workbenchView.show("commands-panel");
+    },
+    showRun(id){queueRun=id;window.workbenchView.show("commands-panel");},
+    show(name){queueRun=null;
     requested=name;
     window.workbenchView.show("commands-panel");
   }};

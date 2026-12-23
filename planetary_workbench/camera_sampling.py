@@ -1,4 +1,4 @@
-"""对月球 ShadowCam 内嵌标签 CUB 做有界的几何采样与相机往返检查。"""
+"""对月球 ShadowCam 和 NAC 内嵌标签 CUB 做有界的几何采样与相机往返检查。"""
 
 import math
 import os
@@ -184,25 +184,28 @@ def measure(mode, cube, tool, scratch, env, samples, lines, lock_fd):
 def diagnose(cube, prefix, data, lock_fd=None):
     cube, label, campt = prepare_cube(cube, prefix)
     fields = label["fields"]
-    if fields.get("target", "").upper() != "MOON" or fields.get("instrument", "").upper() != "SHADOWCAM":
+    instrument = fields.get("instrument", "").upper()
+    if fields.get("target", "").upper() != "MOON" or instrument not in ("SHADOWCAM", "NACL", "NACR"):
         raise ValidationError(
             f"此文件的标签为 {fields.get('target') or '天体未知'} / {fields.get('instrument') or '仪器未知'}。"
-            "多点检查仅支持月球 ShadowCam CUB。NAC 影像请在「更多操作」选择「中心点相机诊断」。"
+            "多点检查支持月球 ShadowCam、NACL 或 NACR 的 ISIS CUB。请先在影像处理准备相机。"
         )
+    from .camera_trace import inspect
     samples, lines = fields["samples"], fields["lines"]
     report = {
         "id": str(uuid.uuid4()),
-        "scope": "shadowcam_camera_samples",
+        "scope": "shadowcam_camera_samples" if instrument == "SHADOWCAM" else "nac_camera_samples",
         "checked_at": now(),
         "label_fields": fields,
         "label_sha256": label["sha256"],
         "source_label": label,
+        "trace": inspect(cube),
         "isisdata": str(data) if data else None,
         "quality_status": "not_evaluated",
         "notice": "ISIS 只计算所列像元的月面几何。ASP 在月球球体上使用同一个相机做往返检查。"
         "仅反映模型内部一致性，未验证整景、绝对定位、定标或地形精度。",
     }
-    with tempfile.TemporaryDirectory(prefix="planetary-shadowcam-sampling-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="planetary-lunar-sampling-") as scratch:
         env = isolated_environment(prefix, data, scratch, report)
         report["isis"] = measure("grid", cube, campt, scratch, env, samples, lines, lock_fd)
         if report["isis"]["measured"]:

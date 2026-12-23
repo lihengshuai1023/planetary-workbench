@@ -141,6 +141,20 @@ def regular_stat(parent, name):
     return info
 
 
+def rename_new(parent, temporary, name):
+    """Atomically move a file or directory without replacing an existing destination."""
+    import ctypes
+
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if not rename:
+        raise ValidationError("该文件系统不支持无覆盖发布，未覆盖目标")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent, os.fsencode(temporary), parent, os.fsencode(name), 1):  # RENAME_NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), name)
+
+
 def publish(parent, temporary, name):
     """普通磁盘使用硬链接，挂载盘不支持硬链接时尝试 Linux 的独占重命名。"""
     try:
@@ -148,16 +162,7 @@ def publish(parent, temporary, name):
     except OSError as exc:
         if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS):
             raise
-        import ctypes
-
-        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-        if not rename:
-            raise ValidationError("该文件系统不支持无覆盖发布，已保留断点") from exc
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        if rename(parent, os.fsencode(temporary), parent, os.fsencode(name), 1):  # RENAME_NOREPLACE
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), name)
+        rename_new(parent, temporary, name)
     else:
         os.fsync(parent)
         os.unlink(temporary, dir_fd=parent)
@@ -243,7 +248,7 @@ def sha256_header(value):
     return digest
 
 
-def read_label(content):
+def label_records(content):
     """只读取有界 PDS4 File 元素，不访问所引用的文件、DTD、样式表或网络。"""
     if (
         len(content) > MAX_LABEL
@@ -284,7 +289,11 @@ def read_label(content):
             raise ValidationError("配套 XML 文件条目超过限制")
     if not records:
         raise ValidationError("XML 没有可核对的 PDS4 文件记录")
-    return records
+    return root, records
+
+
+def read_label(content):
+    return label_records(content)[1]
 
 
 def validate_header(filename, content):

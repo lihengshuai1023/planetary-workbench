@@ -152,10 +152,11 @@ def _production(run, owned):
         return
     snapshot = production.snapshot_for(run, state)
     previous = []
-    for step, report in zip(snapshot["steps"], state["completed"]):
+    from .production_pairs import match_steps
+    for step, report in zip(match_steps(snapshot,state["completed"]),state["completed"]):
         if (not re.fullmatch("[a-zA-Z0-9_.-]+", step["id"]) or step["id"] in (".", "..")
                 or any(report[k] != step[k] for k in ("id", "kind", "label"))
-                or report["plan_hash"] != state["hash"] or report["inputs"] != state["input_hashes"]
+                or report["plan_hash"] != state["hash"] or report["inputs"] != production.report_inputs(state["input_hashes"])
                 or report["parents"] != production.parent_hashes(step, previous)
                 or sum(item["role"] == "product" for item in report["files"]) != 1
                 or production.document(run / "results" / step["id"] / "step.json") != report):
@@ -215,6 +216,8 @@ def _protection(item, locked, scan):
         return "文件索引扫描不完整，无法核对所有任务的引用"
     if len(item["task_ids"]) > 1:
         return "其他任务也在使用"
+    if "计算队列引用" in item["reasons"]:
+        return "计算队列仍在引用。要一并移除，请先取消或移除对应队列项"
     if item["id"] in locked:
         return "已在数据管理中手动锁定"
     if item["nlink"] > 1:

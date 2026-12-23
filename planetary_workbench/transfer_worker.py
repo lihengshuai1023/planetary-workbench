@@ -11,6 +11,7 @@ import traceback
 import urllib.error
 from pathlib import Path
 
+from . import archive_alternate as alternate
 from . import archive_files as archive
 from . import download_manifest as source
 from .domain import ValidationError
@@ -104,6 +105,12 @@ class Transfer:
         label = archive.validate_header(file["filename"], stream.read(limit))
         sha, md5 = hash_stream(stream, info.st_size, self.poll)
         digest = sha.hexdigest()
+        if state.get("alternate"):
+            proof = state["alternate"]
+            alternate.verify(stream, file, proof, md5.hexdigest(), info.st_size)
+            if evidence.get("md5") not in (None, proof["md5"]):
+                raise ValidationError("备用归档与所选 XML 声明的整文件 MD5 不一致")
+            evidence = proof
         changed = archive.attrs(os.fstat(stream.fileno())) != archive.attrs(info)
         if changed or (expected_sha is not None and digest != expected_sha):
             raise ValidationError("回读 SHA-256 不一致或核对期间文件已经变化")
@@ -145,13 +152,14 @@ class Transfer:
         }
         checked.update(
             reused=True,
+            label_id=file.get("label_id"),
             total_bytes=final.st_size,
             quality_status="not_evaluated",
             resumed_bytes=0,
             error=None,
         )
         if previous:
-            for key in ("etag", "last_modified", "remote_sha256", "resolved_url"):
+            for key in ("etag", "last_modified", "remote_sha256", "resolved_url", "alternate"):
                 if key in previous:
                     checked[key] = previous[key]
         with os.fdopen(os.open(file["filename"], archive.READ_FLAGS, dir_fd=parent), "rb") as stream:
@@ -209,7 +217,7 @@ class Transfer:
                 file["url"], asset_url=file["url"], headers={"Accept-Encoding": "identity"}, timeout=12
             )
 
-    def fetch(self, parent, stream, file, state):
+    def fetch(self, parent, stream, file, state, proof=None):
         # 崩溃时磁盘尾部可能超出上次提交的进度，只重用有摘要证据的前缀。
         offset = state["downloaded_bytes"]
         sha, _ = hash_stream(stream, offset, self.poll)
@@ -218,10 +226,22 @@ class Transfer:
         if not archive.strong_etag(state.get("etag")) or offset >= (state.get("total_bytes") or 0):
             offset = 0
         self.poll(True)
-        with self.remote(file, state, offset) as response:
+        target = file
+        if proof:
+            target = dict(file, url=proof["url"])
+            if state.get("resolved_url") != target["url"] or not state.get("alternate"):
+                offset = 0
+        with self.remote(target, state, offset) as response:
             evidence = self.evidence(file)
-            offset, info = archive.response_info(response, file, offset, state, evidence.get("bytes"))
+            offset, info = archive.response_info(response, target, offset, state,
+                                                 proof["bytes"] if proof else evidence.get("bytes"))
             total = info["total_bytes"]
+            if proof:
+                if (total != proof["bytes"] or evidence.get("md5") not in (None, proof["md5"])):
+                    raise ValidationError("NASA PDS 与已选文件证据不符，未拼接或覆盖断点")
+                if (archive.strong_etag(state.get("etag")) and state["etag"] != info["etag"]
+                        and not state.get("remote_sha256")):
+                    raise ValidationError("来源已更换且断点文件版本不同，请核实来源后新建下载")
             if evidence.get("bytes") not in (None, total):
                 raise ValidationError("远端体积与所选 XML 声明不符")
             archive.free_space(parent, total - offset)
@@ -229,7 +249,7 @@ class Transfer:
             content_sha = archive.sha256_header(response.headers.get("Content-Digest"))
             if not offset:
                 sha = hashlib.sha256()
-            elif state.get("remote_sha256"):
+            if (offset or proof) and state.get("remote_sha256"):
                 if representation_sha and representation_sha != state["remote_sha256"]:
                     raise ValidationError("断点之前的来源摘要已变化")
                 representation_sha = state["remote_sha256"]
@@ -237,6 +257,8 @@ class Transfer:
                 raise ValidationError("断点文件出现其他链接，已停止")
             stream.seek(offset)
             stream.truncate()
+            if proof:
+                state["alternate"] = proof
             state.update(
                 info,
                 status="downloading",
@@ -278,16 +300,28 @@ class Transfer:
         self.save(state)
 
     def fetch_with_retry(self, parent, stream, file, state):
-        try:
-            return self.fetch(parent, stream, file, state)
-        except (OSError, http.client.HTTPException) as exc:
-            if not source.transient_error(exc):
-                raise
-        # fetch 的 finally 已落盘并记录前缀。完整重走身份、摘要及范围检查。
-        self.poll(True)
-        state["connection_retries"] = state.get("connection_retries", 0) + 1
-        self.save(state)
-        return self.fetch(parent, stream, file, state)
+        switched = bool(state.get("alternate"))
+        retried = False
+        while True:
+            self.poll(True)
+            try:
+                proof = alternate.inspect(file, state) if switched else None
+                return self.fetch(parent, stream, file, state, proof)
+            except (OSError, http.client.HTTPException) as exc:
+                can_switch = not switched and alternate.unreachable(exc) and alternate.candidate(file)
+                if not retried and source.transient_error(exc):
+                    retried = True
+                elif can_switch:
+                    switched = True
+                    state["alternate_attempt"] = "NASA PDS"
+                else:
+                    raise
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+            # fetch 的 finally 已落盘并记录前缀。完整重走身份、摘要及范围检查。
+            self.poll(True)
+            state["connection_retries"] = state.get("connection_retries", 0) + 1
+            self.save(state)
 
     def process(self, file, state):
         path = Path(self.job["target_directory"]) / file["relative_path"]

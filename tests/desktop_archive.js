@@ -12,6 +12,17 @@
       .map(id=>$(id).textContent).join(' / '));
   }
   function check(value,description){if(!value)throw new Error(description);}
+  async function pickXml(button,selector){
+    $(button).click();
+    $('ip-format').value='XML';
+    $('ip-format').dispatchEvent(new Event('change',{bubbles:true}));
+    if(!$('ip-operation').hidden)$('ip-operation').value='replace';
+    await expect(()=>!$('ip-apply').disabled&&$('ip-count').textContent.includes('匹配 1 个文件'),'按格式匹配 XML');
+    $('ip-apply').click();
+    await expect(()=>!$('image-picker'),'按文件格式勾选');
+    const checked=document.querySelectorAll(selector+' input:checked');
+    check(checked.length===1&&checked[0].closest('tr').textContent.toLowerCase().includes('.xml'),'勾选对应的 XML 文件');
+  }
   function show(id){
     document.querySelector('[data-section="'+id+'"]').click();
     check($(id).getClientRects().length>0,'未显示模块 '+id);
@@ -103,6 +114,10 @@
       const total=humanBytes(downloadCart.known_bytes);
       check(total.endsWith(' kB')&&$('download-cart-status').textContent.includes('合计 '+total),'清单缺少十进制合计');
       check(downloadCart.files.every(f=>$('download-cart-files').textContent.includes(humanBytes(f.bytes))),'清单缺少单文件大小');
+      await pickXml('download-conditions','#download-cart-files');
+      check($('download-select-all').indeterminate&&!$('download-remove').disabled,'部分勾选未同步清单操作');
+      $('download-select-all').click();$('download-select-all').click();
+      check($('download-remove').disabled,'未清空清单的勾选');
       const typeButton=type=>$('download-types').querySelector('button[data-type="'+type+'"]');
       for(const [type,name] of [['xml','XML'],['raw','EDR']]){
         const button=typeButton(type),label=button?.textContent+' '+button?.title;
@@ -163,6 +178,9 @@
         document.querySelectorAll('#transfer-choices input:checked').length===2,
         '仅填写目录不应回退到历史目录、改写快照或取消勾选');
       check($('transfer-selection').textContent.includes('合计 '+total),'下载前未显示合计');
+      await pickXml('transfer-conditions','#transfer-choices');
+      check($('transfer-selection').textContent.includes(humanBytes(downloadManifest.files.find(f=>f.role==='label').bytes)),'条件勾选没有更新本次下载合计');
+      $('transfer-all').click();
       $('transfer-unlinked').click();
       check(document.querySelectorAll('#transfer-choices input:checked').length===1,'未排除手选关联');
       check($('transfer-selection').textContent.includes('合计 '+humanBytes(downloadManifest.files.find(f=>f.role==='label').bytes)),

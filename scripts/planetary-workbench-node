@@ -1,0 +1,5 @@
+#!/bin/sh
+# A node administrator sets these values in the worker's login environment.
+set -eu
+base=$(CDPATH="" cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd -P)
+exec "$base/.venv/bin/python" -I -B "$base/planetary_workbench/compute_node.py" --stdio

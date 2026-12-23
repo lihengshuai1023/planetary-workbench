@@ -44,6 +44,8 @@ if sample == "70":
     sys.exit(7)
 if sample == "71":
     time.sleep(20)
+if sample == "72" and not Path(__file__).with_name("ready").exists():
+    sys.exit(9)
 """)
         self.tool.chmod(0o755)
         self.service.dependencies.configure({"prefix": str(prefix), "isisdata": None})
@@ -65,6 +67,45 @@ if sample == "71":
         body = dict(recipe=flow, ids=ids)
         check = self.call("pipelines/preview", body)
         return self.call("pipelines/start", dict(body, token=check["token"]))
+
+    @unittest.skipIf(CommandJobs.disabled_reason(), "需要命令隔离")
+    def test_retry_reuses_only_valid_steps_after_reopening(self):
+        first = self.image("retry.cub")
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                ready = self.tool.with_name("ready")
+                ready.unlink(missing_ok=True)
+                run = self.wait(self.launch(recipe(self.first, crop(previous(), "72")), [first]))
+                self.assertEqual((run["status"], run["completed_steps"]), ("failed", 1), run["log"])
+                self.assertGreater(run["checkpoint_bytes"], 0)
+                self.assertFalse(run["outputs"])
+                pending = Path(run["log_path"]).parent / "pending"
+                if corrupt:
+                    (pending / "001-out.cub").write_bytes(b"corrupt")
+                ready.touch()
+                self.service = WorkbenchService(self.service.store.data_dir)
+                self.jobs = self.service.commands
+                route = run["id"] + "/resume"
+                with self.assertRaises(KeyError):
+                    self.call(route, {}, task=self.other)
+                result = self.wait(self.call(route, {}))
+                self.assertEqual(result["status"], "succeeded", result["log"])
+                self.assertEqual(result["id"], run["id"])
+                self.assertEqual(result["reused_steps"], int(not corrupt))
+                self.assertEqual(result["log"].count("crop-2"), 1 + int(corrupt))
+                self.assertFalse(pending.exists())
+                self.assertEqual(Path(result["outputs"][-1]["path"]).read_bytes(), b"IsisCube retry.cub@2@72")
+                with self.assertRaises(ConflictError):
+                    self.call(route, {})
+
+    @unittest.skipIf(CommandJobs.disabled_reason(), "需要命令隔离")
+    def test_retry_rechecks_original_files_and_tools(self):
+        key = self.image("stale.cub")
+        run = self.wait(self.launch(recipe(self.first, crop(previous(), "72")), [key]))
+        (self.root / "stale.cub").write_bytes(b"IsisCube changed")
+        with self.assertRaises((ValidationError, ConflictError)):
+            self.call(run["id"] + "/resume", {})
+        self.assertFalse((Path(run["log_path"]).parent / "results").exists())
 
     def test_template_reusable_without_inputs_and_stale_update_or_delete(self):
         create = dict(id="", version=0, recipe=self.flow)

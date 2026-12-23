@@ -83,6 +83,72 @@ class DataCleanupTests(unittest.TestCase):
     def execute(self, plan):
         return self.cleanup.execute({'token': plan['token'], 'confirm': True})
 
+    def test_finished_control_candidates_are_optional_but_restarts_and_versions_are_not(self):
+        from planetary_workbench import control_cache
+        from planetary_workbench.auditstate import atomic_json
+        control=self.root/"control"
+        run=control/"task"/("a"*32)
+        cache=run/"cache"
+        cache.mkdir(parents=True)
+        lock=control/"slot.lock"
+        lock.touch()
+        state=dict(id=run.name,task_id="task",guided="r",status="succeeded",failed_pairs=[],
+                   resumable=False,plan_sha256="c"*64)
+        q=cache/"pair-0-1.json"
+        other=cache/"pair-1-2.json"
+        outside=cache/"pair-0-2.json"
+        version=run/"versions"/"v"/"network.json"
+        version.parent.mkdir(parents=True)
+        for p in q,other,outside,version:
+            atomic_json(p,{"demo":p.name})
+        plan=dict(schedule=dict(count=2,total=3,guided=dict(support={"width":12}),
+                  pairs=[dict(left=0,right=1,planned=True),dict(left=1,right=2,planned=True)]))
+        self.assertTrue(control_cache.publish(run,state,plan,lambda:None))
+        atomic_json(run/"state.json",state)
+        self.inventory.configure(dict(idle_days=0))
+        preview=self.preview(q,other,outside,version)
+        self.assertEqual(preview["eligible_count"],2,preview)
+        self.assertEqual(self.cleanup.recommendations()["count"],2)
+        with lock.open("rb") as stream:
+            fcntl.flock(stream,fcntl.LOCK_EX)
+            self.assertEqual(self.execute(preview)["removed_count"],0)
+        state["resumable"]=True
+        atomic_json(run/"state.json",state)
+        self.assertEqual(self.preview(q,other)["eligible_count"],0)
+        state["resumable"]=False
+        atomic_json(run/"state.json",state)
+        # A changed proposal is neither usable as evidence nor removable.
+        atomic_json(other,{"demo":"altered"})
+        preview=self.preview(q,other,outside,version)
+        self.assertEqual(preview["eligible_count"],1,preview)
+        self.assertEqual(self.execute(preview)["removed_count"],1)
+        self.assertFalse(q.exists())
+        self.assertTrue(all(p.exists() for p in [other,outside,version,cache/control_cache.INDEX]))
+        self.assertNotIn(q.name,control_cache.available(run,state))
+
+    def test_held_queue_claim_after_cleanup_preview_pins_spice_until_cancelled(self):
+        from planetary_workbench import compute_queue as cq, compute_engine as engine
+        path=self.kernel()
+        preview=self.preview(path)
+        self.assertEqual(preview["eligible_count"],1)
+        store=self.inventory.store
+        tid=store.create_task({"name":"月球长任务"})["id"]
+        spec=dict(cpu=1,ram_mib=1024,scratch_mib=512,gpu=False)
+        plan=dict(images=[dict(lro_archive=dict(ck=dict(zip(("md5","name"),path.name.split("-",1)))) )])
+        keys=engine.input_keys(self.root,plan)
+        self.assertEqual(keys,self.select(path)["ids"])
+        info=dict(engine="production",token="held",minimum=spec,_input_keys=keys)
+        with store.connection() as db:
+            cq.schema(db)
+            job=cq.create(db,tid,info,{},spec,1)
+        self.assertNotIn("_input_keys",job["info"])
+        self.assertEqual(self.execute(preview)["removed_count"],0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.preview(path)["protected_count"],1)
+        with store.connection() as db:
+            cq.save(db,job,status="cancelled")
+        self.assertEqual(self.preview(path)["eligible_count"],1)
+
     def test_idle_frequency_capacity_and_locked_sidecar(self):
         used, idle, locked, fresh = self.tile(0, 40), self.tile(1, 40), self.tile(2, 90), self.tile(3)
         summary = self.inventory.refresh()

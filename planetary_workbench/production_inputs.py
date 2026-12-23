@@ -58,7 +58,7 @@ def _positive(entries, key, path=()):
     return int(value)
 
 
-def _cube(fields, entries, size):
+def _cube(fields, entries, size, *, geometry_only=False):
     core = ("ISISCUBE", "CORE")
     if any(e["key"].startswith("^") or "MAPPING" in e["path"] for e in entries):
         raise ValidationError("相机输入须为未投影、像元内嵌的独立 CUB")
@@ -71,7 +71,10 @@ def _cube(fields, entries, size):
         height = (height + th - 1) // th * th
     elif fmt != "BANDSEQUENTIAL":
         raise ValidationError("不支持此 CUB 存储布局")
-    bpp = {"UNSIGNEDBYTE": 1, "REAL": 4}.get(fields.get("pixel_type", "").upper())
+    types = {"UNSIGNEDBYTE": 1, "REAL": 4}
+    if geometry_only:
+        types["SIGNEDWORD"] = 2
+    bpp = types.get(fields.get("pixel_type", "").upper())
     offset = _positive(entries, "STARTBYTE", core) - 1
     if fields.get("bands") != 1 or not bpp or offset + width * height * bpp > size:
         raise ValidationError("CUB 需要完整的单波段原始 ShadowCam 或 Float32 定标像元")
@@ -115,7 +118,7 @@ def _nac_img(entries, fields, size, product):
     return info
 
 
-def describe_camera(path, *, declared=False, for_calibration=False):
+def describe_camera(path, *, declared=False, for_calibration=False, geometry_only=False):
     label = read_pvl_label(path)
     if not label["attached"]:
         raise ValidationError("实算只支持内嵌标签的独立 IMG/CUB，不读取分离标签指针")
@@ -154,7 +157,8 @@ def describe_camera(path, *, declared=False, for_calibration=False):
     if path.suffix.lower() != ".cub" or label["format"] != "isis_pvl":
         raise ValidationError("仅支持 ShadowCam CUB、LROC NAC EDR / CDR IMG 和已定标的 ISIS 相机 CUB")
     archive = ("ISISCUBE", "ARCHIVE")
-    record["attached_camera"] = _cube(fields, entries, size)
+    scaled=instrument in ("NACL","NACR") and product.endswith("C") and fields["pixel_type"].upper()=="SIGNEDWORD"
+    record["attached_camera"] = _cube(fields, entries, size, geometry_only=geometry_only or scaled)
     real = fields["pixel_type"].upper() == "REAL"
     if instrument == "SHADOWCAM" and re.fullmatch(r"M\d{9}S[EC]", product):
         record.update(sensor="shadowcam", observation=product[:-1])
@@ -190,6 +194,29 @@ def describe_camera(path, *, declared=False, for_calibration=False):
         record["warnings"].append("ShadowCam 定标级别据用户确认")
     elif instrument in ("NACL", "NACR") and re.fullmatch(r"M\d{9,10}" + instrument[-1] + "[EC]", product):
         rtype = (_value(entries, "RADIOMETRICTYPE", ("ISISCUBE", "RADIOMETRY")) or "").upper()
+        if scaled and record["attached_camera"]:
+            import math
+            pixels=("ISISCUBE","CORE","PIXELS")
+            try:
+                base=float(_value(entries,"BASE",pixels))
+                scale=float(_value(entries,"MULTIPLIER",pixels))
+            except (TypeError,ValueError) as exc:
+                raise ValidationError("缩放整型相机缺少像元基值或比例因子") from exc
+            if not math.isfinite(base) or not math.isfinite(scale) or scale<=0:
+                raise ValidationError("缩放整型相机像元比例或基值无效")
+            record.update(sensor="nac",observation=product[:-2],level="geometry_only",
+                          unit=None,scale=scale,base=base)
+            from .nac_cdr import embedded
+            try:
+                evidence=embedded(path,entries,record,scale,base)
+            except ValidationError as exc:
+                if not geometry_only:
+                    raise ValidationError(f"整型 NAC 相机缺少定量依据，请提供带原始标签的 CDR 或定标浮点相机。{exc}") from exc
+                record["warnings"].append("NAC 整型 CDR 相机仅核验几何。辐射单位与定标须另行核实")
+            else:
+                record.update(level="calibrated",unit="iof",scaled_source=evidence)
+                record["warnings"].append("原始 PDS 标签声明了缩放 I/F，将逐像素核对归档摘要和浮点转换")
+            return record
         if not real or rtype not in ("RADIANCE", "ABSOLUTERADIANCE", "IOF", "I/F"):
             raise ValidationError("NAC CUB 缺少明确的 Radiometry 定标记录，请使用归档 EDR 或已定标 CUB")
         record.update(

@@ -2,6 +2,7 @@
 // Layout state belongs to this window. Switching views never submits forms or reloads a task.
 (() => {
   const icons={
+    compute:"M9 5h12M9 12h12M9 19h12M3 4h2v2H3zM3 11h2v2H3zM3 18h2v2H3z",
     health:"M2 12h5l3-8 4 16 3-8h5",
     switch:"M6 9l6-6 6 6M6 15l6 6 6-6",
     keyboard:"M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8",
@@ -284,6 +285,19 @@
     $("cart-count").textContent=count;
   }
 
+  // 窄窗口折叠低频操作，保留跨页选择、筛选和清单入口。
+  for(const toggle of document.querySelectorAll(".list-more")){
+    const panel=$(toggle.getAttribute("aria-controls"));
+    const close=()=>toggle.setAttribute("aria-expanded","false");
+    toggle.onclick=()=>toggle.setAttribute("aria-expanded",String(toggle.getAttribute("aria-expanded")!=="true"));
+    document.addEventListener("click",event=>{if(!toggle.contains(event.target))close();});
+    document.addEventListener("focusin",event=>{if(!panel.contains(event.target)&&event.target!==toggle)close();});
+    toggle.parentElement.addEventListener("keydown",event=>{
+      if(event.key==="Escape"&&toggle.getAttribute("aria-expanded")==="true"){
+        event.stopPropagation();close();toggle.focus();
+      }
+    });
+  }
   // Keep the minimum map and table heights independent of the user's custom split.
   function splitter(id,vertical,measure){
     const bar=$(id);
@@ -332,6 +346,10 @@
     const previous=workspace.dataset.view;
     if(previous==="control-panel"&&!window.controlUI.canLeave())return;
     workspace.dataset.view=id;
+    if(id==="workflow-panel")window.workflowUI?.open();
+    else if(previous==="workflow-panel")window.workflowUI?.close();
+    if(id==="compute-panel")window.computeUI?.open();
+    else if(previous==="compute-panel")window.computeUI?.close();
     if(id==="data-center")window.dataCenter?.open();
     if(id==="commands-panel")window.commandsUI?.open();
     else if(previous==="commands-panel")window.commandsUI?.close();
@@ -388,7 +406,7 @@
     for(const box of layerSwitches)box.checked=true;
     $("ref-box").open=!!task.reference_dem;$("notes-box").open=false;
     fold("query-history",false);setMode("pan");show("study-panel");
-    for(const root of document.querySelectorAll(".inspector-body,#workspace>.panel,.prod-setup,.prod-review,.data-panel .table-wrap"))root.scrollTop=0;
+    for(const root of document.querySelectorAll(".inspector-body,#workspace>.panel,.prod-setup,.prod-setup>div,.prod-review,.data-panel .table-wrap"))root.scrollTop=0;
     $("map-view").value=task.region?.pole||(task.region?.wraps?"seam":"global");
     editor.setView($("map-view").value);
     if(task.region)editor.fit();

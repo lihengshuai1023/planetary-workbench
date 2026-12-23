@@ -135,20 +135,24 @@ class TaskDelete:
         self.previews = {}
 
     @contextmanager
-    def _guard(self, task_id, *, write=True):
+    def _guard(self, task_id, *, write=True, kernels=False):
         # 和后台执行、下载、缓存清理共用相同的锁。只在任务及引用均静止时核对。
         svc = self.service
         with svc.inventory.lock, ExitStack() as stack:
             try:
-                for lock in (svc.catalog.lock, svc.searches.lock, svc.auxiliary.guard, svc.lola.lock):
+                for lock in (svc.catalog.lock, svc.searches.lock, svc.auxiliary.guard, svc.lola.lock, svc.laser.lock, svc.effective.lock, svc.smart.lock):
                     if not lock.acquire(blocking=False):
                         raise BlockingIOError()
                     stack.callback(lock.release)
                 if ((svc.searches.active or {}).get("task_id") == task_id
+                        or (svc.smart.active or {}).get("task_id")==task_id
+                        or (svc.effective.job.get("task_id")==task_id and svc.effective.job.get("running"))
                         or svc.auxiliary.jobs.get(task_id, {}).get("status") == "running"
+                        or any(job.status()["running"] for job in svc.laser.jobs.values())
                         or any(job.status()["running"] for job in svc.lola.jobs.values())):
                     raise BlockingIOError()
                 for subdir, lock in (("", "auxiliary.lock"), ("production", "production.lock"),
+                                     ("production", "delivery.lock"), ("production","horizontal.lock"),
                                      ("commands", "slot.lock"), ("control", "slot.lock")):
                     root = self.store.data_dir / subdir
                     if not write and not (root / lock).exists():
@@ -162,6 +166,12 @@ class TaskDelete:
                     jobs.execute("BEGIN IMMEDIATE")
                     inventory = stack.enter_context(data_inventory._connection(svc.inventory.path))
                     inventory.execute("BEGIN IMMEDIATE")
+                from .compute_queue import pending
+                if kernels and (any(job.get("status")=="running" for job in svc.auxiliary.jobs.values())
+                                or db.execute("SELECT 1 FROM compute_orders WHERE status IN ('ready','starting','running','linking') LIMIT 1").fetchone()):
+                    raise ConflictError("请等待辅助文件准备和计算队列结束，或先暂停调度，再操作本地按景核")
+                if pending(db,task_id):
+                    raise ConflictError("此任务的计算队列仍在调度。请先暂缓等待项、暂停或取消在算项")
                 for conn, table in ((db, "runs"), (jobs, "download_jobs")):
                     if conn.execute(f"SELECT 1 FROM {table} WHERE task_id=? AND status IN ('queued','running')",
                                     (task_id,)).fetchone():
@@ -171,7 +181,7 @@ class TaskDelete:
             except OSError as exc:
                 raise ValidationError("无法确认任务的写入锁，请检查工作台目录权限") from exc
             try:
-                yield db
+                yield inventory if kernels else db
             except OSError as exc:
                 raise ValidationError(f"文件操作未完成，请检查磁盘、目录权限或同名文件。{exc}") from exc
 

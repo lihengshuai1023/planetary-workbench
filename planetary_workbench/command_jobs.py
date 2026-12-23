@@ -12,7 +12,6 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -27,6 +26,7 @@ from .domain import ConflictError, ValidationError
 from .filechecks import inspect_reference
 from .production import ACTIVE, digest, directory, document, locked
 from .production_plan import RESERVE
+from .run_scratch import workspace
 from .store import now
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -144,7 +144,9 @@ def _state(run):
             with locked(run / "worker.lock"):
                 result = document(run / "state.json")
                 if result["status"] in ACTIVE:
-                    result.update(status="interrupted", message="后台进程中断，请重新预览后运行", finished_at=now())
+                    message = ("后台进程中断，可核验断点后续跑" if result.get("plan_hash")
+                               else "后台进程中断，请重新预览后运行")
+                    result.update(status="interrupted", message=message, finished_at=now())
                     atomic_json(run / "state.json", result)
         except BlockingIOError:
             pass
@@ -417,14 +419,46 @@ class CommandJobs:
             raise ConflictError("命令、输入、任务或科研环境已变化，请重新预览")
         return self._launch(task_id, plan, token)
 
-    def _launch(self, task_id, plan, token):
+    def resume(self, task_id, run_id, *, allocation=None):
+        """只重启服务端按原始参数重新编译且与原运行一致的流程。"""
+        from .pipelines import Flow
+
+        run = self._run(task_id, run_id)
+        state = _state(run)
+        if state.get("engine") != "pipeline" or not state.get("plan_hash"):
+            raise ValidationError("此记录没有流程断点，请复用参数重新预览")
+        if state["status"] not in ("failed", "interrupted", "cancelled", "paused"):
+            raise ConflictError("只能续跑已停止、失败或中断的流程")
+        plan = Flow(self.service, task_id, state["recipe"]).compile(state["input_ids"])
+        token = fingerprint(plan)
+        if token != state["plan_hash"] or fingerprint(document(run / "plan.json")) != token:
+            raise ConflictError("任务、输入、命令或科研环境已变化，不能续跑。请点「复用流程」重新检查")
+        return self._launch(task_id, plan, token, resume=run,allocation=allocation)
+
+    def _launch(self, task_id, plan, token, *, resume=None, allocation=None):
         """已在服务端重新编译并核对预览的单条命令或整条流程，占用同一个计算槽。"""
         folder = self._folder(task_id, True)
         try:
-            with locked(folder.parent / "slot.lock", grace=0.35) as slot:
+            with locked(folder.parent / "slot.lock", grace=0.35, shared=bool(allocation)) as slot:
+                if resume is not None:
+                    with locked(resume / "control.lock", wait=True):
+                        previous = document(resume / "state.json")
+                        if (previous["status"] not in ("failed", "interrupted", "cancelled", "paused")
+                                or previous.get("plan_hash") != token):
+                            raise ConflictError("运行状态已改变，请刷新运行记录")
+                        state = dict(previous, status="queued", message="正在核验已完成步骤",
+                                     attempts=previous.get("attempts", 1) + 1, reused_steps=0)
+                        for key in ("finished_at", "returncode", "detections", "pair_returncodes"):
+                            state.pop(key, None)
+                        (resume / "request.json").unlink(missing_ok=True)
+                        state.pop("compute",None)
+                        if allocation:
+                            state["compute"]=allocation
+                        return self._spawn(resume, state, token, slot, append=True)
                 if shutil.disk_usage(folder).free < sum(s["attrs"][2] for s in plan["sources"]) + RESERVE:
                     raise ValidationError("没有足够空间保存独立输入副本及 512 MiB 安全余量")
-                run = directory(folder, uuid.uuid4().hex, True)
+                run = folder / (allocation["run"] if allocation else uuid.uuid4().hex)
+                run.mkdir(mode=0o700)
                 atomic_json(run / "plan.json", plan)
                 state = {
                     "id": run.name, "task_id": task_id, "created_at": now(), "name": plan["name"], "engine": plan["engine"],
@@ -435,24 +469,35 @@ class CommandJobs:
                     state["argvs"] = plan["crater"]["argvs"]
                 if plan["engine"] == "pipeline":
                     from .pipeline_worker import initial_state
-                    state.update(initial_state(plan))
-                with locked(run / "worker.lock") as worker, (run / "commands.log").open("xb") as log:
-                    atomic_json(run / "state.json", state)
-                    try:
-                        proc = subprocess.Popen(
-                            [sys.executable, "-B", "-m", "planetary_workbench.command_jobs", str(run),
-                             str(slot), str(worker), token],
-                            cwd=Path(__file__).resolve().parent.parent, stdin=subprocess.DEVNULL,
-                            stdout=log, stderr=subprocess.STDOUT, pass_fds=(slot, worker), start_new_session=True,
-                        )
-                    except OSError as exc:
-                        state.update(status="failed", message="启动后台进程失败", finished_at=now())
-                        atomic_json(run / "state.json", state)
-                        raise ValidationError("命令进程未能启动") from exc
-                    threading.Thread(target=proc.wait, daemon=True).start()
-                return _view(run, state)
+                    state.update(initial_state(plan), plan_hash=token, attempts=1, completed_steps=0)
+                if allocation:
+                    state["compute"]=allocation
+                return self._spawn(run, state, token, slot)
         except BlockingIOError as exc:
             raise ConflictError("已有命令或流程运行中，请等待结束或先取消") from exc
+
+    @staticmethod
+    def _spawn(run, state, token, slot, *, append=False):
+        if (run / "commands.log").is_symlink():
+            raise ValidationError("命令日志路径已变化，请重新检查流程")
+        with locked(run / "worker.lock") as worker, (run / "commands.log").open("ab" if append else "xb") as log:
+            if append:
+                log.write(f"\n--- 第 {state['attempts']} 次执行 · {now()} ---\n".encode())
+                log.flush()
+            atomic_json(run / "state.json", state)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-m", "planetary_workbench.command_jobs", str(run),
+                     str(slot), str(worker), token],
+                    cwd=Path(__file__).resolve().parent.parent, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT, pass_fds=(slot, worker), start_new_session=True,
+                )
+            except OSError as exc:
+                state.update(status="failed", message="启动后台进程失败", finished_at=now())
+                atomic_json(run / "state.json", state)
+                raise ValidationError("命令进程未能启动") from exc
+            threading.Thread(target=proc.wait, daemon=True).start()
+        return _view(run, state)
 
     def history(self, task_id):
         self.store.get_task(task_id)
@@ -464,13 +509,15 @@ class CommandJobs:
                 result.append(_view(run, _state(run)))
         return sorted(result, key=lambda x: x["created_at"], reverse=True)
 
-    def cancel(self, task_id, run_id):
+    def cancel(self, task_id, run_id, *, pause=False):
         run = self._run(task_id, run_id)
         with locked(run / "control.lock", wait=True):
             state = _state(run)
             if state["status"] not in ACTIVE:
                 raise ConflictError("该命令已结束")
-            atomic_json(run / "request.json", {"action": "cancel", "at": now()})
+            if pause and state.get("engine")!="pipeline":
+                raise ValidationError("单条命令没有可暂停的步骤，可选择取消后重新运行")
+            atomic_json(run / "request.json", {"action": "pause" if pause else "cancel", "at": now()})
             return _view(run, state)
 
     def results_directory(self, task_id, run_id):
@@ -638,10 +685,11 @@ class Worker:
         from .production_worker import stop_group
 
         self.poll(True)
+        from .compute_resources import command_environment
         proc = subprocess.Popen(
-            argv, cwd=self.files, env=env, start_new_session=True,
+            argv, cwd=self.files, env=command_environment(self.state,env), start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=output or sys.stdout, stderr=sys.stdout,
-            preexec_fn=lambda: _restrict_writes(self.work),
+            pass_fds=getattr(self, "scratch_lease", ()), preexec_fn=lambda: _restrict_writes(self.work),
         )
         try:
             while proc.poll() is None:
@@ -756,13 +804,16 @@ class Worker:
 
     def run_command(self):
         try:
+            if self.state.get("compute"):
+                from .compute_resources import bind
+                bind(self.state)
             plan = document(self.run / "plan.json")
             if (fingerprint(plan) != self.token or plan["task_id"] != self.run.parent.name
                     or self.state["id"] != self.run.name or self.state["argv"] != plan["argv"]):
                 raise ValidationError("预览和实际命令记录不一致")
             self.poll(True)
             self.save(status="running", started_at=now(), message="正在准备输入副本")
-            with tempfile.TemporaryDirectory(dir=self.run, prefix="working-") as work:
+            with workspace(self.run) as (work, self.scratch_lease):
                 if plan["engine"] == "pipeline":
                     from .pipeline_worker import run_pipeline
                     run_pipeline(self, plan, Path(work))
@@ -773,7 +824,10 @@ class Worker:
                         message = self.outcome
                     self.publish(publish, outputs, message)
         except Cancelled:
-            self.save(status="cancelled", message="命令已取消，未发布结果", finished_at=now())
+            pause=(self.state.get("engine")=="pipeline" and (self.run/"request.json").is_file()
+                   and document(self.run/"request.json").get("action")=="pause")
+            self.save(status="paused" if pause else "cancelled",
+                      message="已暂停，继续时核对已完成步骤" if pause else "命令已取消，未发布结果", finished_at=now())
         except Exception as exc:
             message = str(exc)[:1500] or type(exc).__name__
             print(message, flush=True)
@@ -784,10 +838,12 @@ def main():
     run = Path(sys.argv[1])
     if run.resolve() != run or not RUN_ID.fullmatch(run.name):
         raise ValidationError("命令作业目录无效")
+    shared=document(run/"state.json").get("compute",{}).get("shared")
     for fd, target in zip(map(int, sys.argv[2:4]), (run.parents[1] / "slot.lock", run / "worker.lock")):
         if not os.path.samestat(os.fstat(fd), target.stat()):
             raise ValidationError("缺少命令作业锁")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode=fcntl.LOCK_SH if shared and fd==int(sys.argv[2]) else fcntl.LOCK_EX
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for kind, limit in ((resource.RLIMIT_AS, 12 * 1024**3), (resource.RLIMIT_FSIZE, 24 * 1024**3)):

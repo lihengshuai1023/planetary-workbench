@@ -1,0 +1,58 @@
+#pg-dialog{
+  --cmd-font:ui-monospace,"SFMono-Regular","DejaVu Sans Mono",monospace;
+  width:min(1170px,96vw);height:min(880px,94vh);max-height:94vh;
+  max-width:96vw;padding:0;overflow:hidden;font-size:13px;
+}
+#pg-dialog[open]{display:grid;grid-template-rows:auto auto minmax(0,1fr) auto}
+#pg-dialog .cmd-line{flex-wrap:wrap}
+#pg-dialog .pg-head,#pg-dialog .pg-foot,#pg-add{padding:13px 18px}
+#pg-dialog .pg-head{border-bottom:1px solid var(--line)}
+#pg-dialog h2,#pg-dialog h3{margin:0;overflow-wrap:anywhere}
+#pg-dialog h2{font-size:17px}
+#pg-name{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:calc(100% - 262px);margin-right:auto}
+#pg-dialog .pg-foot{border-top:1px solid var(--line)}
+#pg-dialog .pg-foot p{margin:0;line-height:1.55;flex:1 1 250px;overflow-wrap:anywhere}
+#pg-dialog .pg-foot p:not(.error){color:var(--dim)}
+#pg-dialog .pg-workspace{display:grid;grid-template-columns:minmax(278px,40%) minmax(0,1fr);min-height:0;border-top:1px solid var(--line)}
+#pg-chain,#pg-editor{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain}
+#pg-editor{padding:14px 18px}
+#pg-editor #pipeline-current{padding-top:0}
+#pg-editor #pipeline-heading{flex:1 1 100px}
+#pg-chain{position:relative;background:var(--tone);border-right:1px solid var(--line);scroll-padding-top:55px}
+.pg-caption{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;padding:13px 18px 10px;position:sticky;z-index:1;top:0;background:var(--tone)}
+#pg-limit{font-size:12px;color:var(--dim)}
+#pg-path{position:relative;padding:5px 14px 20px var(--pg-offset,24px)}
+#pg-nodes{display:grid;gap:15px}
+#pg-wires{pointer-events:none;position:absolute;inset:0;width:100%;height:100%}
+#pg-wires path{fill:none;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+#pg-wires .pg-live{stroke:var(--accent)}
+#pg-wires .pg-dim{stroke:var(--dim);opacity:.48}
+.pg-step{scroll-margin-top:58px;border:1px solid var(--line);border-radius:11px;padding:10px;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 6px;min-width:0;background:var(--surface);transition:border-color .14s}
+.pg-step.related{border-color:color-mix(in srgb,var(--accent),var(--line) 45%)}
+.pg-step.selected,.pg-step.wiring,.pg-step.target{border-color:var(--accent);background:var(--selected);box-shadow:0 0 0 1px var(--accent)}
+.pg-step.possible{border-style:dashed;border-color:var(--accent)}
+.pg-step.moving{opacity:.4}
+.pg-step .pg-select{display:flex;align-items:center;border:0;background:transparent;box-shadow:none;justify-content:flex-start;gap:9px;text-align:left;min-width:0;white-space:normal;padding:0;color:var(--ink)}
+.pg-step.selected .pg-select,.pg-step .pg-select:hover{color:var(--accent)}
+.pg-labels{display:grid;min-width:0;font-size:13px;line-height:1.45}
+.pg-labels strong{font-family:var(--cmd-font);overflow-wrap:anywhere}
+.pg-labels small{font-size:12px;color:var(--dim);font-weight:400}
+.pg-number{border-radius:8px;padding:6px 3px;min-width:28px;background:var(--tone);font-weight:600;text-align:center}
+.pg-number[draggable=true]{cursor:grab;-webkit-user-drag:element}
+.pg-step.selected .pg-number,.pg-step.wiring .pg-number{background:var(--primary);color:white}
+.pg-step .pg-link{font-size:12px;padding:4px 8px}
+.pg-ports,.pg-file,.pg-error{grid-column:1/-1;font-size:12px;white-space:pre-line;line-height:1.5;overflow-wrap:anywhere}
+.pg-ports{border-top:1px solid var(--line);padding-top:6px;color:var(--dim)}
+.pg-file{color:var(--ink)}
+#pg-limit.pg-error,.pg-error{color:var(--caution)}
+#pg-wire{padding:12px 14px;background:var(--tone);border:1px solid var(--accent);border-radius:10px;margin-bottom:12px}
+#pg-wire>p,#pg-wire>label{display:block;margin:8px 0;line-height:1.55;overflow-wrap:anywhere}
+#pg-wire>select{max-width:100%}
+#pg-apply{margin-top:10px}
+#pg-issues p{color:var(--caution);margin:0 0 8px;overflow-wrap:anywhere}
+#pg-issues button{display:block;text-align:left;white-space:normal;color:var(--caution);margin-bottom:10px;font-size:13px}
+@media(max-width:760px){
+  #pg-dialog .pg-workspace{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,43%) minmax(0,1fr)}
+  #pg-chain{border-bottom:1px solid var(--line);border-right:0}
+  #pg-dialog .pg-head,#pg-dialog .pg-foot,#pg-add,#pg-editor{padding:9px 12px}
+}

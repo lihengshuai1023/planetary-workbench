@@ -14,10 +14,15 @@ SIDES = ("left", "right")
 
 
 def pair_windows(ctx, cubes):
+    if ctx.opts.get("trial"):
+        from .stereo_trial import current_site
+        location = current_site(ctx)
+        return location["windows"], location["locations"]
     windows = ctx.opts["windows"]
     locations = []
     if ctx.opts.get("auto_margin"):
-        locations = [locate(ctx, cube, i, ctx.opts["auto_margin"]) for i, cube in enumerate(cubes)]
+        crop = getattr(ctx,"location_grid",None)
+        locations = [locate(ctx, cube, i, ctx.opts["auto_margin"],grid=crop) for i, cube in enumerate(cubes)]
         windows = [p["window"] for p in locations]
     return windows, locations
 

@@ -15,6 +15,7 @@ from .filechecks import inspect_reference
 from .labels import TRACKED, linked_xml, metadata_signature, read_label, merge_label
 from .pds4 import Observation, find_xml
 from .diagnostics import serialized_diagnostic
+from . import image_filters
 
 EXTENSIONS = {".cub", ".img", ".tif", ".tiff", ".jp2", ".fits", ".fit"}
 FIELDS = ("mission", "instrument", "product_id", "level", "observed_at", "resolution_m",
@@ -115,7 +116,7 @@ class Catalog:
                     if references is not None:
                         from .archive_files import attrs
                         if path.resolve()!=path or not path.is_file() or attrs(info)!=references[path]:
-                            raise ValidationError("文件位置或属性已变化，请重新核对")
+                            raise ValidationError("文件位置或属性已变化，请在后台下载中离线复核，或确认原文件位置后重新导入")
                     sidecar = Path(str(path)+".meta.json")
                     sidecar_info = sidecar.stat() if sidecar.is_file() else None
                     existing = db.execute("SELECT id,size,mtime_ns,metadata_signature FROM products WHERE path=?",(str(path),)).fetchone()
@@ -194,7 +195,7 @@ class Catalog:
         self.store.get_task(task_id)
         with self.store.connection() as db:
             rows=db.execute("""SELECT p.id,p.path,p.size,p.mtime_ns,p.metadata_signature,
-                json_remove(p.metadata,'$.raw_metadata','$.label_metadata.raw_label','$.label_metadata.pds4','$.embedded_label','$.raster_metadata.wkt','$.camera_diagnostic.raw_pvl','$.camera_diagnostic.log_tail','$.camera_sampling.isis.raw_pvl','$.camera_sampling.isis.log_tail','$.camera_sampling.isis.points','$.camera_sampling.asp.log_tail','$.camera_sampling.asp.points') AS metadata,p.indexed_at,p.availability,
+                json_remove(p.metadata,'$.raw_metadata','$.label_metadata.raw_label','$.label_metadata.pds4','$.embedded_label','$.raster_metadata.wkt','$.camera_diagnostic.raw_pvl','$.camera_diagnostic.log_tail','$.camera_sampling.trace','$.camera_sampling.isis.raw_pvl','$.camera_sampling.isis.log_tail','$.camera_sampling.isis.points','$.camera_sampling.asp.log_tail','$.camera_sampling.asp.points') AS metadata,p.indexed_at,p.availability,
                 p.availability_checked_at,p.availability_detail,tp.selected FROM products p JOIN task_products tp
                 ON p.id=tp.product_id WHERE tp.task_id=? ORDER BY p.path""",(task_id,)).fetchall()
         result=[]
@@ -240,10 +241,11 @@ class Catalog:
                 item=dict(row);item['label_review']=json.loads(item['label_review']);result.append(item)
             return result
 
-    def page(self,task_id,query="",offset=0,limit=100):
-        self.store.get_task(task_id)
-        if not isinstance(query,str) or len(query)>200 or type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=100:
-            raise ValidationError("无效的目录搜索或分页参数")
+    @staticmethod
+    def _matching(db, task_id, query, conditions):
+        if not isinstance(query, str) or len(query) > 200:
+            raise ValidationError("本地输入搜索文字应在 200 字以内")
+        filters = image_filters.validate(conditions, local=True)
         escaped=query.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
         pattern=f"%{escaped}%"
         base="FROM products p JOIN task_products tp ON p.id=tp.product_id WHERE tp.task_id=?"
@@ -251,12 +253,65 @@ class Catalog:
                                       ("product_id", "mission", "instrument", "logical_identifier", "title")]
         condition = " AND (" + " OR ".join(column + " LIKE ? ESCAPE '\\'" for column in search_fields) + ")"
         parameters = [task_id] + [pattern]*len(search_fields)
+        if not query:
+            condition, parameters = "", [task_id]
+        if filters:
+            db.create_function("image_match", 8, lambda *row: image_filters.local_match(filters, *row),
+                               deterministic=True)
+            condition += """ AND image_match(p.path,json_extract(p.metadata,'$.product_id'),
+                json_extract(p.metadata,'$.instrument'),json_extract(p.metadata,'$.level'),p.size,
+                p.availability,json_extract(p.metadata,'$.resolution_m'),json_extract(p.metadata,'$.observed_at'))"""
+        return base+condition, parameters
+
+    def select_matching(self, task_id, payload):
+        operation, filters = image_filters.request(payload, {"q", "conditions"})
+        self.store.get_task(task_id)
         with self.store.connection() as db:
+            db.execute("BEGIN" if operation == "count" else "BEGIN IMMEDIATE")
+            sql, args = self._matching(db, task_id, filters.get("q", ""), filters.get("conditions"))
+            matches = [r[0] for r in db.execute("SELECT p.id "+sql+" ORDER BY p.path", args)]
+            if operation == "count":
+                # 其他面板仅取 ID，与各自可用的输入取交集，不改变目录勾选。
+                return dict(matched=len(matches), ids=matches)
+            return self._mark(db, task_id, matches, operation)
+
+    @staticmethod
+    def _mark(db, task_id, ids, operation):
+        if ids:
+            if operation == "replace":
+                db.execute("UPDATE task_products SET selected=0 WHERE task_id=?", (task_id,))
+            db.execute("""UPDATE task_products SET selected=? WHERE task_id=?
+                AND product_id IN (SELECT value FROM json_each(?))""",
+                       (int(operation != "remove"), task_id, json.dumps(ids)))
+        selected = db.execute("SELECT count(*) FROM task_products WHERE task_id=? AND selected=1",
+                              (task_id,)).fetchone()[0]
+        return dict(selected=selected, matched=len(ids))
+
+    def mark_ids(self, task_id, ids, selected):
+        if (type(selected) is not bool or not isinstance(ids, list) or not 1 <= len(ids) <= 10000
+                or not all(isinstance(v, str) for v in ids)):
+            raise ValidationError("请选择有效的本地输入")
+        self.store.get_task(task_id)
+        with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            targets = set(ids)
+            if not targets.issubset(r[0] for r in db.execute(
+                    "SELECT product_id FROM task_products WHERE task_id=?", (task_id,))):
+                raise ValidationError("所选产品不属于当前任务")
+            return self._mark(db, task_id, list(targets), "add" if selected else "remove")
+
+    def page(self,task_id,query="",offset=0,limit=100,conditions=None):
+        self.store.get_task(task_id)
+        if type(offset) is not int or not 0<=offset<2**63 or type(limit) is not int or not 1<=limit<=100:
+            raise ValidationError("无效的目录搜索或分页参数")
+        with self.store.connection() as db:
+            db.execute("BEGIN")
+            base,parameters=self._matching(db, task_id, query, conditions)
             total,selected=db.execute("SELECT count(*),coalesce(sum(selected),0) FROM task_products WHERE task_id=?",(task_id,)).fetchone()
-            matched=db.execute("SELECT count(*) "+base+condition,parameters).fetchone()[0]
+            matched=db.execute("SELECT count(*) "+base,parameters).fetchone()[0]
             rows=db.execute("""SELECT p.id,p.path,p.size,p.mtime_ns,p.indexed_at,
                 p.availability,p.availability_checked_at,p.availability_detail,
-                json_remove(p.metadata,'$.raw_metadata','$.label_metadata.raw_label','$.label_metadata.pds4','$.embedded_label','$.raster_metadata.wkt','$.camera_diagnostic.raw_pvl','$.camera_diagnostic.log_tail','$.camera_sampling.isis.raw_pvl','$.camera_sampling.isis.log_tail','$.camera_sampling.isis.points','$.camera_sampling.asp.log_tail','$.camera_sampling.asp.points') AS metadata,tp.selected """+base+condition+" ORDER BY p.path LIMIT ? OFFSET ?",parameters+[limit,offset]).fetchall()
+                json_remove(p.metadata,'$.raw_metadata','$.label_metadata.raw_label','$.label_metadata.pds4','$.embedded_label','$.raster_metadata.wkt','$.camera_diagnostic.raw_pvl','$.camera_diagnostic.log_tail','$.camera_sampling.trace','$.camera_sampling.isis.raw_pvl','$.camera_sampling.isis.log_tail','$.camera_sampling.isis.points','$.camera_sampling.asp.log_tail','$.camera_sampling.asp.points') AS metadata,tp.selected """+base+" ORDER BY p.path LIMIT ? OFFSET ?",parameters+[limit,offset]).fetchall()
         items=[]
         for row in rows:
             item=dict(row);item["metadata"]=json.loads(item["metadata"]);item["selected"]=bool(item["selected"]);items.append(item)
@@ -345,6 +400,42 @@ class Catalog:
                 (json.dumps(metadata,ensure_ascii=False),product_id,product['size'],product['mtime_ns'],product['metadata_signature'],json.dumps(product['metadata'],ensure_ascii=False)))
             if not cursor.rowcount:raise ValidationError('索引并发变化，未覆盖新记录，请重试')
         return self.detail(task_id,product_id)
+
+    def camera_versions(self, task_id, product_id):
+        """仅取同一任务中的已检查产品，同一区域不同时间的观测不能混算。"""
+        from .camera_trace import compare
+
+        base = self.detail(task_id, product_id)
+        sample = base["metadata"].get("camera_sampling", {})
+        fields = sample.get("label_fields", {})
+        if not sample.get("trace",{}).get("grid_id"):
+            raise ValidationError("请为当前影像重新执行「相机多点检查」，取得姿轨表记录")
+        def fresh(item, report):
+            return (item["size"]==report.get("input_size") and item["mtime_ns"]==report.get("input_mtime_ns")
+                    and inspect_reference(item, include_metadata=True)["status"]=="attributes_match")
+
+        if not fresh(base, sample):
+            raise ValidationError("此影像或关联标签已变化，请重新导入并检查相机")
+        results, stale = [], 0
+        with self.store.connection() as db:
+            rows = db.execute("""
+                SELECT p.* FROM products p JOIN task_products tp ON p.id=tp.product_id
+                 WHERE tp.task_id=? AND p.id<>?
+                   AND json_extract(p.metadata, '$.camera_sampling.label_fields.observed_at')=?
+                   AND json_extract(p.metadata, '$.camera_sampling.label_fields.instrument')=?
+                 ORDER BY p.path
+                """,(task_id,product_id,fields.get("observed_at"),fields.get("instrument")))
+            for row in rows:
+                other = dict(row)
+                other["metadata"] = json.loads(other["metadata"])
+                report = other["metadata"]["camera_sampling"]
+                match = compare(sample,report)
+                if match is not None:
+                    if not fresh(other, report):
+                        stale += 1
+                    else:
+                        results.append(dict(match,path=other["path"],id=other["id"]))
+        return {"records":results, "stale":stale, "sample_id":sample["id"]}
 
     @serialized_diagnostic
     def camera_diagnostic(self,task_id,product_id,environment,*,sampling=False,_diagnostic_fd=None):

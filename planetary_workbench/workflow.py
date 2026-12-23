@@ -58,16 +58,16 @@ def plan(task, products, environment, target=None, reference_dem=None):
     for key in order:
         label,dependencies,tool=NODES[key]
         mode=STAGE_MODES.get(key)
-        status="not_implemented" if key=="bundle" else "separate_run"
+        status="separate_run"
         blockers=[]
         if key=="bundle":
-            blockers.append("多景联合平差待实现。双景相对平差已在影像处理接入，可使用筛选后的同名点")
+            blockers.append("在控制网中选定有相机表的原幅 CUB 量测版本，检查锚景和共同形状面，再运行联合平差")
         if key=="overlap":
             blockers.append("可在本地输入的立体像对中评估共同覆盖和观测几何")
         if key=="seeding":
-            blockers.append("在控制网中选择 2–12 景有共同纹理的本地影像，可独立构建")
+            blockers.append("在控制网中选择 2–64 景有共同纹理的本地影像，可独立构建")
         if key=="control_filter":
-            blockers.append("在控制网中检查同名点分布和模型偏差，另存筛选版本后可用于双景相对平差")
+            blockers.append("在控制网中检查同名点分布和模型偏差，另存筛选版本后可用于双景或多景相对平差")
         if not selected:
             blockers.append("尚未选择输入产品")
         if key=="input_audit" and problem_count:
@@ -91,7 +91,7 @@ def plan(task, products, environment, target=None, reference_dem=None):
             if camera_passed:blockers.append(f'{camera_passed} 个输入有历史单点诊断成功记录，不能代替全景覆盖、相机版本和质量验证')
             if len(selected)>camera_failed+camera_passed:blockers.append(f'{len(selected)-camera_failed-camera_passed} 个输入尚无中心点相机诊断记录')
         result.append({"id":key,"label":label,"dependencies":dependencies,"tool":tool,
-                       "panel":"control-panel" if key in ("seeding","control_filter") else None,
+                       "panel":"control-panel" if key in ("seeding","control_filter","bundle") else None,
                        "execution_status":status,"production_mode":mode,"quality_status":"not_evaluated",
                        "blockers":blockers})
     return {"target":target,"nodes":result,"selected_inputs":len(selected),"known_problem_inputs":problem_count,

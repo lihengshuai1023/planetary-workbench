@@ -45,11 +45,12 @@ def ground_points(region):
     return list(dict.fromkeys(result))
 
 
-def parse_window(text, requested, width, height, margin):
+def parse_window(text, requested, width, height, margin, *, corrected=None):
     parts = re.split(r"(?im)^[ \t]*End_Group[ \t]*\r?$", text)
     if len(parts) != len(requested) + 1 or parts[-1].strip().upper() not in ("", "END"):
         raise ValidationError("地面反算的点数不符，无法确定匹配窗口")
     points = []
+    ground=[]
     for raw, (lat, lon) in zip(parts, requested):
         pvl = (raw.strip() + "\nEnd_Group\nEnd\n").encode("ascii")
         entries, _, _ = parse_label(io.BytesIO(pvl))
@@ -57,6 +58,7 @@ def parse_window(text, requested, width, height, margin):
         for e in entries:
             if e["path"] == ["GROUNDPOINT"] and e["key"] in (
                 "ERROR",
+                "LOCALRADIUS",
                 "SAMPLE",
                 "LINE",
                 "PLANETOCENTRICLATITUDE",
@@ -82,9 +84,23 @@ def parse_window(text, requested, width, height, margin):
         ):
             raise ValidationError("反算地面坐标与输入不一致，请手动指定匹配窗口")
         points.append((x - 1, y - 1))
+        if corrected:
+            try:
+                r,unit=values["LOCALRADIUS"].split()
+                r=float(r)
+                if not abs(r-1737400)<25000 or unit.lower() not in ("<meters>","<m>"):
+                    raise ValueError()
+            except (KeyError,ValueError) as exc:
+                raise ValidationError("相机缺少有效月面半径，无法检查改正后窗口") from exc
+            theta,phi=math.radians(a),math.radians(b)
+            ground.append([r*math.cos(theta)*math.cos(phi),r*math.cos(theta)*math.sin(phi),r*math.sin(theta)])
+    evidence={}
+    if corrected and points:
+        points,evidence=corrected(ground,points)
     if len(points) < 3:
         raise ValidationError("可反算的研究区采样点不足。请核对两景重叠或手动指定匹配窗口")
-    xs, ys = zip(*points)
+    # Padding expands a crop but cannot be an observed projection.
+    xs, ys = zip(*points,*evidence.pop('bounds_padding',()))
     x0 = max(0, math.floor(min(xs)) - margin)
     y0 = max(0, math.floor(min(ys)) - margin)
     x1 = min(width, math.ceil(max(xs)) + 1 + margin)
@@ -97,14 +113,38 @@ def parse_window(text, requested, width, height, margin):
         "projected": len(points),
         "inside": sum(0 <= x < width and 0 <= y < height for x, y in points),
         "margin_px": margin,
+        **evidence,
     }
 
 
-def locate(ctx, cube, index, margin):
+def grid_points(grid):
+    """已冻结月球投影的小窗，按裁切后的内点及边界采样。"""
+    from pyproj import Proj
+    from shapely.geometry import Point, box, shape
+
+    region = shape(grid["mask"]).intersection(box(*grid["extent"]))
+    if region.is_empty or region.area<=0:
+        raise ValidationError("试验区与研究区没有共同面积，请重新定位")
+    west,south,east,north=region.bounds
+    points = [(west+(east-west)*i/6,south+(north-south)*j/6) for i in range(7) for j in range(7)]
+    points = [p for p in points if region.covers(Point(p))]
+    for part in getattr(region,"geoms",[region]):
+        if part.geom_type!="Polygon":
+            continue
+        ring=part.exterior
+        points.extend(ring.interpolate(i/16,normalized=True).coords[0] for i in range(16))
+        points.append(part.representative_point().coords[0])
+    inverse = Proj(grid["proj"])
+    coords=[inverse(*p,inverse=True) for p in points]
+    valid=list(dict.fromkeys((lat,lon%360) for lon,lat in coords if abs(lat)<90 and math.isfinite(lon)))
+    return valid[::max(1,math.ceil(len(valid)/80))]
+
+
+def locate(ctx, cube, index, margin, *, grid=None):
     from .production_inputs import describe_camera
 
     data = describe_camera(ctx.work / cube, declared=True)
-    points = ground_points(ctx.plan["region"])
+    points = grid_points(grid) if grid else ground_points(ctx.plan["region"])
     (ctx.work / "ground.csv").write_text("".join(f"{lat},{lon}\n" for lat, lon in points), encoding="ascii")
     report = ctx.work / f"positions{index}.pvl"
     ctx.command(
@@ -120,4 +160,9 @@ def locate(ctx, cube, index, margin):
     )
     if not report.is_file() or report.stat().st_size > 512 * 1024:
         raise ValidationError("地面反算报告缺失或过大")
-    return parse_window(report.read_text(), points, data["samples"], data["lines"], margin)
+    from .production_cameras import active,project_window
+    callback=None
+    if active(ctx):
+        def callback(xyz,nominal):
+            return project_window(ctx,cube,index,xyz,nominal)
+    return parse_window(report.read_text(), points, data["samples"], data["lines"], margin,corrected=callback)

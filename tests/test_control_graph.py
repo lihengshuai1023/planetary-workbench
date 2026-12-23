@@ -21,6 +21,13 @@ def scene(count=2, size=6):
 
 
 class ControlGraphTests(unittest.TestCase):
+    def test_three_is_reserved_for_guided_measurements(self):
+        with self.assertRaises(ValidationError):
+            graph.build(scene(), {"min_pair":3})
+        with self.assertRaises(ValidationError):
+            graph.filters({"min_pair":2}, 2, guided=True)
+        self.assertEqual(graph.filters({"min_pair":3}, 2, guided=True)["min_pair"],3)
+
     def test_merge_cycles_conflicts_islands_and_quality(self):
         raw = scene(4)
         for pair in raw["pairs"]:
@@ -98,4 +105,5 @@ class ControlGraphTests(unittest.TestCase):
         nodes = {step["id"]:step for step in result["nodes"]}
         self.assertEqual(nodes["control_filter"]["panel"], "control-panel")
         self.assertEqual(nodes["seeding"]["execution_status"], "separate_run")
-        self.assertEqual(nodes["bundle"]["execution_status"], "not_implemented")
+        self.assertEqual(nodes["bundle"]["execution_status"], "separate_run")
+        self.assertEqual(nodes["bundle"]["panel"], "control-panel")

@@ -5,7 +5,7 @@ if(fragment.has("token")){sessionStorage.setItem("workbench-token",fragment.get(
 let current=null,dirty=false,saving=false,goals={},regionDraft=null,products=[],editor=null,undo=[],redo=[];
 let runTimer=null;
 let taskTicket=0;
-let catalogOffset=0,catalogPage=null,selectionPending=false;
+let catalogOffset=0,catalogPage=null,selectionPending=false,catalogConditions={};
 let catalogRequest=0,catalogFootprintRequest=0,catalogFootprintSession;
 let basemapCatalog=[],basemapPoll=null,trekConfig=null;
 let displaySave=Promise.resolve();
@@ -20,7 +20,7 @@ async function api(path,method="GET",body){
   const response=await fetch(`/api/${path}`,{method,headers:{Authorization:`Bearer ${sessionStorage.getItem("workbench-token")||""}`,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   if(!response.ok){
     const error=await response.json();
-    throw Object.assign(new Error(error.error||`请求失败 (${response.status})`),{grid_issue:error.grid_issue});
+    throw Object.assign(new Error(error.error||`请求失败 (${response.status})`),{grid_issue:error.grid_issue,sight_issue:error.sight_issue,rematch_issue:error.rematch_issue});
   }
   return response.headers.get("Content-Type").startsWith("text/csv")?response.text():response.json();
 }
@@ -103,22 +103,22 @@ async function openTask(id){
   const ticket=++taskTicket,task=await api(`tasks/${id}`);
   if(ticket!==taskTicket)return;
   if(current?.id!==id){
-    $("catalog-search").value="";catalogOffset=0;regionPart=0;regionRing=0;
+    $("catalog-search").value="";catalogConditions={};catalogOffset=0;regionPart=0;regionRing=0;
     products=[];catalogPage=null;$("products").replaceChildren();editor.setCatalog([]);
     catalogSelectionControls();
     $("catalog-summary").textContent="正在读取本地输入…";
     $("catalog-path").value="";$("catalog-recursive").checked=false;
   }
   current=task;dirty=false;undo=[];redo=[];
-  clearOnline();resetTransfers();window.productionUI?.reset(task);
+  clearOnline();resetTransfers();window.computeUI?.reset(task);window.productionUI?.reset(task);
   $("welcome").hidden=true;$("workspace").hidden=false;
   showTaskHeader(task);
   for(const key of ["name","goal","notes"])$(key).value=task[key];
   referenceDemDraft=clone(task.reference_dem||null);renderReferenceDem();
   if(!task.region)for(const [key,value]of Object.entries({west:-15,east:15,south:-85,north:-75}))$(key).value=value;
-  setRegion(fromStored(task.region),false);$("workflow-nodes").replaceChildren();
+  setRegion(fromStored(task.region),false);window.workflowUI?.reset();
   window.workbenchView.open(task);
-  await Promise.all([taskList(),loadCatalog({notifyProduction:false}),loadRuns(),loadOnlineHistory(),refreshTransfers(),loadLocations(),window.productionUI?.load()]);
+  await Promise.all([taskList(),loadCatalog({notifyProduction:false}),loadRuns(),loadOnlineHistory(),refreshTransfers(),loadLocations(),window.targetsUI?.load(id),window.productionUI?.load()]);
   if(ticket!==taskTicket)return;
   status("任务已打开 · "+task.name);
 }
@@ -164,17 +164,19 @@ async function saveTask(){
     }else edited();
     const changed=previous.revision!==saved.revision;
     if(changed){
-      $("workflow-nodes").replaceChildren();
       updateOnlineRevision(saved.revision);
     }
     if(changed||previouslyDirty){
+      window.workflowUI?.saved();
       window.productionUI?.reset(saved);
       await Promise.all([taskList(),loadRuns(),window.productionUI?.load()]);
     }
     status("已保存任务 · 配置版本 "+saved.revision+(changed?"":"（无变更）")+(dirty?" · 仍有新更改待保存":""));
+    return !dirty;
   }catch(error){
     $("validation").textContent=error.message;fail(error);
     window.workbenchView.show("study-panel");$("validation").scrollIntoView({block:"nearest"});
+    return false;
   }finally{saving=false;$("save").disabled=false;}
 }
 function currentSearchRegion(){
@@ -281,7 +283,7 @@ document.addEventListener("moon-basemap-state",event=>{
 });
 function showProduct(record){
   const root=$('product-summary');root.replaceChildren();const meta=record.metadata,label=meta.label_metadata;
-  if(meta.camera_sampling)showSampling(root,meta.camera_sampling);
+  if(meta.camera_sampling)showSampling(root,meta.camera_sampling,record.id);
   if(meta.camera_diagnostic){const camera=meta.camera_diagnostic;root.append(node('h3',camera.status==='passed_single_point'?'历史中心点相机诊断成功 · 不是全景质量验证':'历史中心点相机诊断失败'));
     root.append(node('p',`检查时间：${new Date(camera.checked_at).toLocaleString('zh-CN')}`,'muted'));
     if(camera.point)root.append(node('p',`像元 (${camera.point.sample}, ${camera.point.line}) · 纬度 ${camera.point.latitude}° · 东经 ${camera.point.longitude}° · 样本分辨率 ${camera.point.sample_resolution_m} m/像元`));
@@ -362,9 +364,16 @@ $("create-form").addEventListener("submit",async event=>{
 function catalogSelectionControls(){
   const {selected=0,total=0,matched=0}=catalogPage||{};
   $("catalog-process").disabled=selectionPending||!catalogPage;
+  $("local-camera").disabled=selectionPending||!catalogPage||!!$("local-camera").dataset.busy;
+  $("local-camera-hint").hidden=true;
   $("catalog-select-all").textContent=matched<total?`全选 ${total} 项`:"全选";
   $("catalog-select-all").disabled=selectionPending||selected===total;
   $("catalog-clear-all").disabled=selectionPending||!selected;
+  const count=Object.keys(catalogConditions).length;
+  $("catalog-conditions").textContent=count?"按条件选择 · "+count:"按条件选择";
+  $("catalog-conditions").toggleAttribute("data-active",!!count);
+  $("catalog-conditions").disabled=$("catalog-select-matches").disabled=selectionPending||!total;
+  $("catalog-reset").disabled=selectionPending||!catalogPage;
   for(const box of $("products").querySelectorAll("input[type=checkbox]"))box.disabled=selectionPending;
 }
 async function changeCatalogSelection(payload,check){
@@ -387,14 +396,48 @@ async function changeCatalogSelection(payload,check){
 }
 $("catalog-select-all").onclick=()=>changeCatalogSelection({all:true});
 $("catalog-clear-all").onclick=()=>changeCatalogSelection({all:false});
+async function markCatalogMatches(values,operation){
+  if(selectionPending||!catalogPage)throw Error("本地输入正在更新，请稍后再选。");
+  const owner=current.id,filters=window.imagePicker.localParams(values);
+  selectionPending=true;catalogSelectionControls();
+  try{
+    const r=await api("tasks/"+owner+"/catalog-match","POST",{operation,filters});
+    if(current?.id!==owner)return;
+    if(r.matched){
+      $("catalog-search").value=filters.q;catalogConditions=filters.conditions;catalogOffset=0;
+    }
+    await loadCatalog();
+    if(current?.id===owner){
+      status(r.matched?"跨页匹配 "+r.matched+" 景 · 本地勾选 "+r.selected+" 景":"没有匹配的本地输入，原勾选已保留");
+      return r;
+    }
+  }finally{selectionPending=false;catalogSelectionControls();}
+}
+const catalogValues=()=>({q:$("catalog-search").value,...catalogConditions});
+$("catalog-select-matches").onclick=()=>markCatalogMatches(catalogValues(),"add").catch(fail);
+$("catalog-reset").onclick=()=>{
+  catalogConditions={};$("catalog-search").value="";catalogOffset=0;loadCatalog().catch(fail);
+};
+function openCatalogConditions(after){
+  const picker=window.imagePicker;
+  picker.open({title:"按条件选择本地影像",fields:picker.localFields,initial:catalogValues(),
+    note:" 只读取本任务索引。勾选后同步筛选列表。",selected:catalogPage.selected,
+    valid:()=>!selectionPending,preview:picker.localPreview,apply:async(values,op)=>{
+      const report=await markCatalogMatches(values,op);
+      if(report?.matched)await after?.(report);
+    }});
+}
+$("catalog-conditions").onclick=()=>openCatalogConditions();
 function supportsCameraSampling(metadata){
   // 相机诊断使用内嵌标签。只有读取过标签或完成诊断后才提供多点检查。
   const fields=metadata.camera_diagnostic?.label_fields||metadata.camera_sampling?.label_fields||metadata.label_metadata?.fields;
-  return fields?.instrument?.toUpperCase()==="SHADOWCAM"&&fields.target?.toUpperCase()==="MOON";
+  return ["SHADOWCAM","NACL","NACR"].includes(fields?.instrument?.toUpperCase())&&fields?.target?.toUpperCase()==="MOON";
 }
 async function loadCatalog({notifyProduction=true}={}){
-  const ticket=++catalogRequest,taskId=current.id,page=await api(`tasks/${taskId}/catalog-page?q=${encodeURIComponent($("catalog-search").value)}&offset=${catalogOffset}`);
+  const extra=Object.keys(catalogConditions).length?"&conditions="+encodeURIComponent(JSON.stringify(catalogConditions)):"";
+  const ticket=++catalogRequest,taskId=current.id,page=await api(`tasks/${taskId}/catalog-page?q=${encodeURIComponent($("catalog-search").value)}&offset=${catalogOffset}${extra}`);
   if(current.id!==taskId||ticket!==catalogRequest)return;
+  if(catalogOffset&&!page.items.length){catalogOffset=0;return loadCatalog({notifyProduction});}
   const wrapper=$("products").closest(".table-wrap");
   const scrollTop=catalogPage?.offset===page.offset?wrapper.scrollTop:0;
   const expanded=new Set([...$("products").querySelectorAll("details[open]")].map(item=>item.dataset.id));
@@ -440,9 +483,9 @@ async function loadCatalog({notifyProduction=true}={}){
     tr.append(state);$("products").append(tr);}
   wrapper.scrollTop=scrollTop;
   renderReferenceDem();
-  if(notifyProduction)window.productionUI?.catalogChanged();
+  const inputRefresh=notifyProduction?window.productionUI?.catalogChanged():null;
   catalogSelectionControls();$("catalog-prev").disabled=page.offset===0;$("catalog-next").disabled=!page.has_more;
-  await loadCatalogFootprints();
+  await Promise.all([loadCatalogFootprints(),inputRefresh]);
 }
 async function loadCatalogFootprints(){
   // 本地选择跨页生效。同景检索记录只能补充已勾选的本地文件，切换检索后重新匹配。
@@ -494,7 +537,7 @@ $("catalog-form").addEventListener("submit",async event=>{event.preventDefault()
   const taskId=current.id;
   try{const result=await api(`tasks/${taskId}/catalog`,"POST",{path:$("catalog-path").value,recursive:$("catalog-recursive").checked});
     if(current?.id!==taskId)return;
-    if(result.added){$("catalog-search").value="";catalogOffset=0;}
+    if(result.added){$("catalog-search").value="";catalogConditions={};catalogOffset=0;}
     await loadCatalog();
     $("catalog-result").textContent=`新增 ${result.added} · 更新 ${result.updated} · 未变化 ${result.unchanged}${result.pds4?' · 读取 PDS4 '+result.pds4+' 景':''} · ${result.truncated?"扫描已达限制，请缩小目录":"扫描完成"} · 新增文件未勾选，已保留原有勾选${result.errors.length?"；问题："+result.errors.join("；"):""}`;
   }catch(error){$("catalog-result").textContent=error.message;fail(error);}finally{button.disabled=false;}});
@@ -553,19 +596,6 @@ regionForm.addEventListener('invalid',event=>{
 },true);
 $("history").addEventListener("click",async()=>{try{const history=await api(`tasks/${current.id}/history`);$("history-list").replaceChildren();
   for(const snapshot of history){const row=node("div",undefined,"history-row");row.append(node("span",`版本 ${snapshot.revision} · ${new Date(snapshot.updated_at).toLocaleString("zh-CN")} · ${snapshot.name}`));const branch=node("button","从此版本新建分支");branch.addEventListener("click",async()=>{if(!canLeave())return;const name=prompt("新任务分支名称",`${snapshot.name} · 分支`);if(!name)return;try{const task=await api(`tasks/${current.id}/branch`,"POST",{revision:snapshot.revision,name});$("history-dialog").close();await openTask(task.id);}catch(error){fail(error);}});row.append(branch);$("history-list").append(row);}$("history-dialog").showModal();}catch(error){fail(error);}});
-$("workflow-plan").addEventListener("click",async()=>{try{if(dirty)throw new Error("请先保存任务，以已保存的目标生成依赖规划");const plan=await api(`tasks/${current.id}/workflow`,"POST",{});$("workflow-nodes").replaceChildren(node("p",plan.notice,"section-note"));
-  const samples=plan.historical_camera_sampling;
-  if(samples&&(samples.measured||samples.partial||samples.failed))$('workflow-nodes').append(node('p',`已选影像的历史相机采样 · 完成 ${samples.measured} · 部分结果 ${samples.partial} · 失败 ${samples.failed} · 未检查 ${samples.not_checked}。全景质量仍需验证。`,'section-note'));
-  if(plan.reference_dem?.configured){$('workflow-nodes').append(node('p',`参考 DEM：${plan.reference_dem.preparation_ready?'头部与高程声明已记录，边界采样在栅格范围内；空值及科学质量未验证':plan.reference_dem.blockers.join('；')}`,'section-note'));}
-  for(const step of plan.nodes){const block=node("details");block.append(node("summary",`${step.label} · ${step.execution_status==="separate_run"?"可单独检查或运行":"未接入"}${step.dependencies.length?" · 前置："+step.dependencies.join(", "):""}`));
-    for(const reason of step.blockers)block.append(node("p",reason,"section-note"));
-    if(step.panel==="control-panel"){
-      const button=node("button","打开控制网");
-      button.addEventListener("click",()=>window.workbenchView.show(step.panel));
-      block.append(button);
-    }
-    $("workflow-nodes").append(block);
-  }status(`已规划 ${plan.nodes.length} 个依赖节点 · ${plan.selected_inputs} 个所选输入 · 完整依赖图仅供规划`);}catch(error){fail(error);}});
 for(const button of document.querySelectorAll("[data-close]"))button.addEventListener("click",()=>$(button.dataset.close).close());
 async function loadRuns(){
   if(runTimer)clearTimeout(runTimer);if(!current)return;
@@ -595,7 +625,7 @@ window.prepareDesktopClose=()=>{
   window.removeEventListener("beforeunload",protectDraft);
   window.setupUI.stop();
   for(const timer of [runTimer,basemapPoll,transferTimer])clearTimeout(timer);
-  ++transferTicket;batchStop=true;window.productionUI?.close();window.controlUI?.close();
+  ++transferTicket;batchStop=true;window.computeUI?.close();window.productionUI?.close();window.controlUI?.close();
   editor?.map.dispose();
 };
 async function start(){

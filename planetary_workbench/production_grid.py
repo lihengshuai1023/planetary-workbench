@@ -11,19 +11,26 @@ MAX_PIXELS = 100_000_000
 MAX_EDGE = 32768
 MAX_POINTS = 32768
 MAX_RESOLUTION = 1000
+MAX_TILED_EDGE = 131072
+MAX_TILED_PIXELS = 2_000_000_000
+MAX_TILES = 512
+TILE_SIZES = (128, 256, 512, 1024, 2048, 4096, 8192)
 
 
 def interpolation_grid(grid):
     """给 ASP 反投影保留真实高程邻域，最终交付仍使用原研究区边界。"""
-    padding = 4
+    padding = grid.get("reference_padding",4)
     d = padding * grid["resolution_m"]
     x0, y0, x1, y1 = grid["extent"]
-    return {
+    padded={
         **grid,
         "extent": [round(v, 4) for v in (x0 - d, y0 - d, x1 + d, y1 + d)],
         "width": grid["width"] + 2 * padding,
         "height": grid["height"] + 2 * padding,
     }
+    if grid.get("tiling"):
+        padded["tiling"]=layout(padded,grid["tiling"]["edge"])
+    return padded
 
 
 def pixel_size(value):
@@ -196,14 +203,50 @@ class GridLimitError(ValidationError):
         field = "DEM 米/像元" if kind == "dem" else "影像米/像元"
         self.issue = dict(kind=kind, width=width, height=height, resolution_m=res,
                           max_edge=MAX_EDGE, max_pixels=MAX_PIXELS, suggestion=suggestion)
+        if max(width, height) <= MAX_TILED_EDGE and width*height <= MAX_TILED_PIXELS:
+            self.issue["tiling"] = layout(grid, 8192)
         message = f"输出网格 {width} × {height} 超出范围。"
         if suggestion:
             message += f"建议将「{field}」从 {res:g} 改为 {suggestion['resolution_m']:g}，再检查方案。"
-        super().__init__(message + f"如需保留 {res:g} 米/像元，请在「研究区」缩小范围并保存。")
+        if "tiling" in self.issue:
+            message+=f"保留 {res:g} 米/像元可选择分块处理（预计 {self.issue['tiling']['count']} 块），或在「研究区」缩小范围并保存。"
+        else:
+            message+=f"如需保留 {res:g} 米/像元，请在「研究区」缩小范围并保存。"
+        super().__init__(message)
 
 
-def make_grid(region, resolution, *, kind=None):
+def layout(grid, edge):
+    if type(edge) is not int or edge not in TILE_SIZES:
+        raise ValidationError("请使用 128–8192 之间的二次幂作为分块边长")
+    width, height = grid["width"], grid["height"]
+    cols, rows = math.ceil(width / edge), math.ceil(height / edge)
+    if max(width, height) > MAX_TILED_EDGE or width * height > MAX_TILED_PIXELS:
+        raise ValidationError("分块合并后单边最多 131072 像元，总量最多 20 亿像元。请增大米/像元值或缩小研究区")
+    if cols * rows > MAX_TILES:
+        raise ValidationError(f"预计 {cols*rows} 块，超过 {MAX_TILES} 块。请增大分块边长或缩小研究区")
+    return dict(edge=edge, cols=cols, rows=rows, count=cols * rows)
+
+
+def tiles(grid, *, halo=4):
+    """在同一投影的整数像元边界上切分。相邻块仅在采样时共享外扩邻域。"""
+    edge = grid["tiling"]["edge"]
+    res = grid["resolution_m"]
+    west, _, _, north = grid["extent"]
+    for y in range(0, grid["height"], edge):
+        for x in range(0, grid["width"], edge):
+            w, h = min(edge, grid["width"]-x), min(edge, grid["height"]-y)
+            x0, y0 = max(0, x-halo), max(0, y-halo)
+            x1, y1 = min(grid["width"], x+w+halo), min(grid["height"], y+h+halo)
+            extent = [round(value, 4) for value in (
+                west+x0*res, north-y1*res, west+x1*res, north-y0*res)]
+            yield {"window": [x, y, w, h], "extent": extent, "resolution_m": res, "proj": grid["proj"]}
+
+
+def make_grid(region, resolution, *, kind=None, tile_size=None):
     grid = _project_grid(region, resolution)
+    if tile_size is not None:
+        grid["tiling"] = layout(grid, tile_size)
+        return grid
     if not _fits(grid):
         if kind:
             raise GridLimitError(kind, grid, _suggest_grid(region, grid))

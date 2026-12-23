@@ -94,6 +94,18 @@
     click("dc-cancel");q("#dc-log button").click();
     await until(()=>$("dc-dialog").open&&$("dc-targets").textContent.includes("已清理"),"历史详情");
     q("#dc-dialog [data-close]").click();
+    await until(()=>ready()&&!$("dc-scratch").hidden&&q("#dc-leftovers input"),"遗留的副本");
+    if(q("#dc-leftovers input").checked||!$("dc-leftover-review").disabled)throw Error("不应默认勾选遗留的临时文件");
+    click("dc-leftover-pick");
+    $("dc-scratch").scrollIntoView({block:"center"});
+    await capture("scratch");
+    click("dc-leftover-review");
+    await until(()=>$("dc-dialog").open&&!$("dc-confirm").disabled,"核对临时文件");
+    if(!$("dc-targets").textContent.includes("保留作业")||!$("dc-targets").textContent.includes("input-001.cub"))
+      throw Error("临时文件明细");
+    click("dc-confirm");
+    await until(()=>ready()&&$("dc-scratch").hidden&&$("dc-impact").textContent.includes("清理 1 项"),"清理遗留副本");
+    click("dc-cancel");
     await fillMissing();
     state.ok=true;
   }catch(error){state.error=error.message;state.stack=error.stack;}

@@ -1,0 +1,20 @@
+"use strict";
+const assert=require("node:assert/strict");
+global.window={};
+require("../planetary_workbench/web/control_routes.js");
+const route=window.controlRoutes;
+const pair=(left,right,sole_track)=>({left,right,sole_track});
+const graph={components:[[0,1,2,3,4],[5],[6,7]],links:[
+  pair(0,1,"A"),pair(1,2,"A"),pair(0,2,"A"),pair(2,3),pair(3,4),pair(6,7)]};
+const lost=route(graph,{edge:graph.links[0]});
+assert.deepEqual(lost.preview([pair(0,3),pair(0,4),pair(5,6)]),{selected:2,before:3,after:2});
+assert.equal(lost.preview([pair(0,4),pair(1,3)]).after,1);
+assert.equal(lost.matches(pair(0,6)),false);
+const bridge=route(graph,{edge:graph.links[3]});
+assert.deepEqual(bridge.preview([pair(0,4)]),{selected:1,before:2,after:1});
+const cut=route(graph,{scene:{index:2,degree:3}});
+assert.deepEqual(cut.preview([pair(0,2),pair(2,4),pair(1,4),pair(0,5)]),{selected:1,before:2,after:1});
+const orphan=route(graph,{scene:{index:5,degree:0}});
+assert.deepEqual(orphan.preview([pair(1,5),pair(5,7),pair(1,6)]),{selected:2,isolated:true});
+assert.equal(graph.links.length,6);
+console.log("控制网定向补试通过");

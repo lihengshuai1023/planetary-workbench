@@ -125,15 +125,18 @@ window.createCustomEditor = function({request, refresh, report, button, option})
     el("name").readOnly=edit;el("name").value=spec.id||"";
     for(const key of ["program","python","prefix","title","brief"])el(key).value=spec[key]||"";
     el("kind").value=spec.python?"python":"executable";
+    el("stereo").checked=!!spec.stereo;el("sgbm").hidden=edit;
+    el("contract").hidden=!spec.stereo;
     syncKind();showError("");fields.replaceChildren();
     for(const p of spec.parameters||[])append(p);
-    order();dialog.showModal();form.querySelector(".cmd-custom-body").scrollTop=0;
+    order();if(!dialog.open)dialog.showModal();form.querySelector(".cmd-custom-body").scrollTop=0;
     el("program").focus();
   }
   function read(){
     const spec={id:el("name").value.trim(),parameters:rows().map(readRow)};
     for(const key of ["program","prefix","title","brief"])spec[key]=el(key).value.trim();
     spec.python=el("kind").value==="python"?el("python").value.trim():"";
+    if(el("stereo").checked)spec.stereo=true;
     return spec;
   }
   function working(busy){
@@ -156,13 +159,26 @@ window.createCustomEditor = function({request, refresh, report, button, option})
   };
   el("program").onblur=suggestName;
   el("add").onclick=()=>launch();
+  el("stereo").onchange=()=>el("contract").hidden=!el("stereo").checked;
+  el("sgbm").onclick=async()=>{
+    if(rows().length||["name","program","title","python","prefix","brief"].some(k=>el(k).value)){
+      if(!confirm("用示例替换当前未保存的表单内容？"))return;
+    }
+    const ticket=owner;
+    el("sgbm").disabled=true;
+    try{
+      const spec=await request("sgbm-example");
+      if(dialog.open&&ticket===owner){launch(spec);el("heading").textContent="核对 SGBM 示例与运行环境";}
+    }catch(e){if(ticket===owner)showError(e.message);}
+    finally{el("sgbm").disabled=false;}
+  };
   el("append").onclick=()=>append({},true);
   el("input").onclick=()=>append({type:"input",required:true},true);
   el("output").onclick=()=>append({type:"output",required:true},true);
   el("close").onclick=()=>dialog.close();
   dialog.oncancel=event=>{if(saving)event.preventDefault();};
   function validImport(spec){
-    const fields={id:"string",title:"string",program:"string",python:"string",prefix:"string",brief:"string",parameters:"list"};
+    const fields={id:"string",title:"string",program:"string",python:"string",prefix:"string",brief:"string",parameters:"list",stereo:"boolean"};
     const args={name:"string",type:"string",flag:"string",brief:"string",required:"boolean",multiple:"boolean",
       options:"strings",suffixes:"strings",minimum:"number",maximum:"number",preset:"string"};
     const object=(obj,keys)=>obj&&typeof obj==="object"&&!Array.isArray(obj)&&Object.entries(obj).every(([k,v])=>

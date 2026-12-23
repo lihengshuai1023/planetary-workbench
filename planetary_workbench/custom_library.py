@@ -11,7 +11,7 @@ from .command_library import _LOCKED, _value
 from .domain import ConflictError, ValidationError
 
 
-_SPEC = {"id", "title", "brief", "program", "python", "prefix", "parameters"}
+_SPEC = {"id", "title", "brief", "program", "python", "prefix", "parameters", "stereo"}
 _PARAM = {"name", "type", "brief", "flag", "required", "multiple", "preset", "minimum",
           "maximum", "options", "suffixes"}
 _FILES = ("input", "file", "output")
@@ -160,6 +160,11 @@ def _definition(spec):
     flags = [p["flag"] for p in parameters if p["flag"]]
     if len(set(flags)) != len(flags):
         raise ValidationError("命令行选项不可重复")
+    if type(spec.get("stereo",False)) is not bool:
+        raise ValidationError("密集匹配用途请使用开关")
+    if spec.get("stereo"):
+        from .stereo_custom import contract
+        contract(parameters)
     reason = _availability(program, python, prefix)
     argv = [str(python), "-B", str(program)] if python else [str(program)]
     return dict(name="custom_" + code, title=title, brief=brief, category="自定义程序",
@@ -183,7 +188,8 @@ def commands(store):
         _init(db)
         rows = db.execute("SELECT name,spec FROM custom_commands ORDER BY name").fetchall()
     keys = ("name", "title", "brief", "category", "engine", "runnable", "reason")
-    return [{key: entry[key] for key in keys} for entry in (_load(*row) for row in rows)]
+    return [{**{key: entry[key] for key in keys}, **({"stereo":True} if entry["spec"].get("stereo") else {})}
+            for entry in (_load(*row) for row in rows)]
 
 
 def detail(store, name):

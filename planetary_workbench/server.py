@@ -15,12 +15,15 @@ from .domain import ConflictError, ValidationError
 from .basemap import basemap_status
 from .importers import import_geojson
 from .production_grid import GridLimitError
+from .production_rematch import RematchBaselineError
+from .pair_geometry import SightRangeError
 
 WEB_ROOT = Path(__file__).parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8")}
 STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
+    ('image-picker.js','text/javascript; charset=utf-8'),
     ('search.js','text/javascript; charset=utf-8'),
     ('camera.js','text/javascript; charset=utf-8'),
     ('files.js','text/javascript; charset=utf-8'),
@@ -33,15 +36,52 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('setup.js','text/javascript; charset=utf-8'),
     ('setup.css','text/css; charset=utf-8'),
     ('browser.js','text/javascript; charset=utf-8'),
+    ('sensor.js','text/javascript; charset=utf-8'),
+    ('sensor.css','text/css; charset=utf-8'),
+    ('trials.js','text/javascript; charset=utf-8'),
+    ('terrain_fusion.js','text/javascript; charset=utf-8'),
+    ('height_check.js','text/javascript; charset=utf-8'),
+    ('derived_tools.js','text/javascript; charset=utf-8'),
+    ('dom_fusion.js','text/javascript; charset=utf-8'),
+    ('production_pairs.js','text/javascript; charset=utf-8'),
+    ('camera_change.js','text/javascript; charset=utf-8'),
+    ('pair_survey.js','text/javascript; charset=utf-8'),
+    ('pair_survey.css','text/css; charset=utf-8'),
+    ('result_refresh.js','text/javascript; charset=utf-8'),
+    ('result_pair_review.js','text/javascript; charset=utf-8'),
+    ('result_rework.js','text/javascript; charset=utf-8'),
+    ('result_issues.js','text/javascript; charset=utf-8'),
+    ('result_terrain.js','text/javascript; charset=utf-8'),
+    ('result_delivery.js','text/javascript; charset=utf-8'),
+    ('result_planar.js','text/javascript; charset=utf-8'),
+    ('result_spots.js','text/javascript; charset=utf-8'),
+    ('result_sources.js','text/javascript; charset=utf-8'),
+    ('result_view.js','text/javascript; charset=utf-8'),
+    ('result_view.css','text/css; charset=utf-8'),
+    ('compute_chain.js','text/javascript; charset=utf-8'),
+    ('compute.js','text/javascript; charset=utf-8'),
+    ('compute.css','text/css; charset=utf-8'),
+    ('production_progress.js','text/javascript; charset=utf-8'),
     ('production.js','text/javascript; charset=utf-8'),
+    ('workflow.js','text/javascript; charset=utf-8'),
+    ('workflow.css','text/css; charset=utf-8'),
     ('production.css','text/css; charset=utf-8'),
     ('reference.js','text/javascript; charset=utf-8'),
+    ('laser.js','text/javascript; charset=utf-8'),
+    ('laser.css','text/css; charset=utf-8'),
     ('reference.css','text/css; charset=utf-8'),
     ('data-center.js','text/javascript; charset=utf-8'),
     ('data-center.css','text/css; charset=utf-8'),
+    ('effective.js','text/javascript; charset=utf-8'),
+    ('selection.js','text/javascript; charset=utf-8'),
+    ('targets.js','text/javascript; charset=utf-8'),
+    ('targets.css','text/css; charset=utf-8'),
+    ('effective.css','text/css; charset=utf-8'),
     ('analysis.js','text/javascript; charset=utf-8'),
     ('analysis.css','text/css; charset=utf-8'),
     ('custom.js','text/javascript; charset=utf-8'),
+    ('pipeline_graph.css','text/css; charset=utf-8'),
+    ('pipeline_graph.js','text/javascript; charset=utf-8'),
     ('pipelines.js','text/javascript; charset=utf-8'),
     ('pipelines.css','text/css; charset=utf-8'),
     ('pipeline_fields.js','text/javascript; charset=utf-8'),
@@ -50,6 +90,16 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('pipeline_inputs.css','text/css; charset=utf-8'),
     ('commands.js','text/javascript; charset=utf-8'),
     ('commands.css','text/css; charset=utf-8'),
+    ('joint_observations.js','text/javascript; charset=utf-8'),
+    ('joint_support.js','text/javascript; charset=utf-8'),
+    ('control_craters.js','text/javascript; charset=utf-8'),
+    ('control_bundle.js','text/javascript; charset=utf-8'),
+    ('fine_review.js','text/javascript; charset=utf-8'),
+    ('control_replay.js','text/javascript; charset=utf-8'),
+    ('control_routes.js','text/javascript; charset=utf-8'),
+    ('control_connectivity.js','text/javascript; charset=utf-8'),
+    ('control_support.js','text/javascript; charset=utf-8'),
+    ('control_edit.js','text/javascript; charset=utf-8'),
     ('control.js','text/javascript; charset=utf-8'),
     ('control.css','text/css; charset=utf-8'),
     ("map.js","text/javascript; charset=utf-8"),
@@ -73,11 +123,18 @@ class LocalServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
+    def server_close(self):
+        if hasattr(self.service,'results'):
+            self.service.results.close()
+        super().server_close()
+
     @property
     def launch_url(self):
         return f"{self.origin}/#token={self.token}"
 
     def start(self):
+        if hasattr(self.service,"compute"):
+            self.service.compute.ensure()
         thread = threading.Thread(target=self.serve_forever, name="workbench-api", daemon=True)
         thread.start()
         return thread
@@ -136,6 +193,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_payload(401, {"error": "会话已失效，请使用启动器重新打开"})
             return False
         return True
+
+    @staticmethod
+    def image_conditions(query):
+        if "conditions" not in query:
+            return {}
+        try:
+            fields = json.loads(query["conditions"][0])
+            if not isinstance(fields, dict):
+                raise ValueError()
+            return fields
+        except (ValueError, RecursionError):
+            raise ValidationError("影像筛选条件格式无效") from None
 
     def read_json(self,limit=65536):
         if self.headers.get("Transfer-Encoding"):
@@ -212,6 +281,13 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 5 and parts[:3] == ["", "api", "tasks"] and self.command == "POST" and parts[4] in ("delete-preview", "delete"):
             op = service.task_delete.preview if parts[4] == "delete-preview" else service.task_delete.execute
             result = op(parts[3], self.read_json())
+        elif len(parts)==6 and parts[:3]==["","api","tasks"] and parts[4]=="laser":
+            if self.command=="GET" and parts[5] in ("status","history"):
+                result=(service.laser.status if parts[5]=="status" else service.laser.history)(parts[3])
+            elif self.command=="POST":
+                result=service.laser.submit(parts[3],parts[5],self.read_json())
+            else:
+                raise ValidationError("请核对激光点请求")
         elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["reference-dem"]:
             from .reference_import import import_dem, list_dems
             parts = path.split("/")
@@ -247,12 +323,117 @@ class Handler(BaseHTTPRequestHandler):
                 result = nets.overview(task_id)
             elif self.command == "GET" and action == ["runs"]:
                 result = nets.history(task_id)
+            elif len(action)>=2 and action[1]=="readbacks":
+                from . import joint_transfer_jobs as review
+                run=nets._folder(task_id,action[0])
+                if self.command=="GET" and len(action)==2:
+                    result=review.choices(service,task_id,run)
+                elif self.command=="POST" and action[2:]==["preview"]:
+                    result=review.transfer.preview(nets.root,task_id,run.name,self.read_json(4096))
+                elif self.command=="POST" and len(action)==2:
+                    result=review.start(nets.root,task_id,run,self.read_json(4096))
+                elif self.command=="POST" and len(action)==4 and action[3]=="compare":
+                    result=review.compare(run,action[2],self.read_json(4096))
+                elif (self.command=="POST" and len(action)==7 and action[3]=="compare"
+                      and action[6] in ("A","B")):
+                    result=review.compare(run,action[2],dict(baseline=action[4],token=action[5]),
+                                          spatial=(service,self.read_json(4096),action[6]))
+                elif (self.command=="GET" and len(action)==7 and action[3]=="compare"
+                      and action[6]=="pairs.csv"):
+                    data=review.compare(run,action[2],dict(baseline=action[4],token=action[5]),export=True)
+                    self.send_payload(200,data,"text/csv; charset=utf-8")
+                    return
+                elif self.command=="POST" and len(action)==4 and action[3] in ("remeasure","remeasure-windows","remeasure-map","remeasure-nearby.csv"):
+                    from . import joint_fine_report as fine
+                    work=review.work_for(run,action[2])
+                    args=self.read_json(4096)
+                    if action[3]=="remeasure":
+                        result=fine.page(work,args)
+                    elif action[3]=="remeasure-nearby.csv":
+                        data=fine.spatial(service,work,args,export_local=True)
+                        self.send_payload(200,data,"text/csv; charset=utf-8")
+                        return
+                    elif action[3]=="remeasure-map":
+                        result=fine.spatial(service,work,args)
+                    else:
+                        result=fine.windows(service,work,args)
+                elif self.command=="GET" and len(action)==5 and action[4]=="remeasure.csv":
+                    from . import joint_fine_report as fine
+                    data=fine.export(review.work_for(run,action[2]),action[3])
+                    self.send_payload(200,data,"text/csv; charset=utf-8")
+                    return
+                elif self.command=="POST" and len(action)==4 and action[3]=="nearby.csv":
+                    data=review.support(service,review.work_for(run,action[2]),self.read_json(4096),export_local=True)
+                    self.send_payload(200,data,"text/csv; charset=utf-8")
+                    return
+                elif self.command=="POST" and len(action)==4 and action[3]=="support":
+                    result=review.support(service,review.work_for(run,action[2]),self.read_json(4096))
+                elif self.command=="POST" and len(action)==4 and action[3]=="cancel" and self.read_json()=={}:
+                    result=review.cancel(review.work_for(run,action[2]))
+                elif self.command=="GET" and len(action)==3:
+                    result=review.detail(review.work_for(run,action[2]))
+                elif self.command=="GET" and len(action)==4 and action[3]=="tune.csv":
+                    data=review.detail(review.work_for(run,action[2]),export=True)
+                    self.send_payload(200,data,"text/csv; charset=utf-8")
+                    return
+                else:
+                    raise ValidationError("未知的相机复核操作")
+            elif len(action)>=2 and action[1]=="solutions":
+                joint=service.adjustments
+                run=action[0]
+                if self.command=="GET" and len(action)==2:
+                    result=joint.history(task_id,run)
+                elif self.command=="POST" and action[2:]==["preview"]:
+                    result=joint.preview(task_id,run,self.read_json())
+                elif self.command=="POST" and len(action)==2:
+                    result=joint.start(task_id,run,self.read_json())
+                elif self.command=="POST" and len(action)==4 and action[3]=="support":
+                    from . import joint_support
+                    result=joint_support.inspect(joint,task_id,run,action[2],self.read_json())
+                elif self.command=="POST" and len(action)==4 and action[3]=="compare":
+                    result=joint.compare(task_id,run,action[2],self.read_json())
+                elif self.command=="POST" and len(action)==4 and action[3]=="cancel" and self.read_json()=={}:
+                    result=joint.cancel(task_id,run,action[2])
+                elif self.command=="GET" and len(action)==3:
+                    result=joint.detail(task_id,run,action[2])
+                elif self.command=="GET" and len(action)==4:
+                    self.send_payload(200,joint.export(task_id,run,*action[2:]),"text/csv; charset=utf-8")
+                    return
+                else:
+                    raise ValidationError("未知联合平差操作")
+            elif self.command == "POST" and action == ["partition"]:
+                from .control_partition import suggest
+                result=suggest(service,task_id,self.read_json())
+            elif self.command == "POST" and action == ["crater-inputs"]:
+                from .control_craters import available
+                result=available(service,task_id,self.read_json())
+            elif self.command == "POST" and action == ["import"]:
+                result = nets.start_import(task_id,self.read_json(14*1024**2))
+            elif self.command == "POST" and action == ["plan"]:
+                result = nets.preview(task_id,self.read_json(14*1024**2))
             elif self.command == "POST" and not action:
-                result = nets.start(task_id, self.read_json())
+                result = nets.start(task_id, self.read_json(14*1024**2))
+            elif self.command == "POST" and len(action)==2 and action[1]=="retry" and self.read_json()=={}:
+                result = nets.retry(task_id, action[0])
             elif self.command == "POST" and len(action)==2 and action[1]=="cancel" and self.read_json()=={}:
                 result = nets.cancel(task_id,action[0])
+            elif self.command == "POST" and len(action)==2 and action[1]=="review":
+                result = nets.review(task_id,action[0],self.read_json())
+            elif self.command == "POST" and len(action)==2 and action[1]=="support":
+                from . import control_support
+                result=control_support.inspect(nets,task_id,action[0],self.read_json(4096))
+            elif self.command == "POST" and len(action)==2 and action[1]=="supplement":
+                result = nets.supplement(task_id,action[0],self.read_json(128*1024))
+            elif self.command == "POST" and len(action)==2 and action[1] in ("point","patch","edit","pair-windows"):
+                handler = {"point":nets.inspect_point, "patch":nets.patch, "edit":nets.edit,
+                           "pair-windows":nets.paired_windows}[action[1]]
+                result = handler(task_id, action[0], self.read_json(256*1024))
+                if action[1]=="edit" and "version" in result:
+                    from .control_network import page
+                    result = page(result)
             elif self.command == "POST" and len(action)==2 and action[1]=="filter":
-                result = nets.filter(task_id,action[0],self.read_json(2*1024**2))
+                from .control_network import page
+                result = page(nets.filter(task_id,action[0],self.read_json(2*1024**2)))
             elif self.command == "GET" and len(action)==2:
                 result = nets.detail(task_id,*action)
             elif self.command == "GET" and len(action)==3:
@@ -274,12 +455,47 @@ class Handler(BaseHTTPRequestHandler):
             from . import terrain_analysis
             parts = path.split("/")
             task_id, action = parts[3], parts[5:]
-            if action == ["pairs"] and self.command == "GET":
+            if action == ["targets"] and self.command in ("GET","POST"):
+                from . import production_targets as targets
+                record = (targets.get(service.store,task_id) if self.command == "GET"
+                          else targets.save(service.store,task_id,self.read_json()))
+                result = dict(record, presets=targets.presets())
+            elif action == ["camera-review"] and self.command in ("GET","POST"):
+                monitor=service.smart.cameras
+                result=(monitor.status(task_id) if self.command=="GET" else
+                        monitor.run(task_id,self.read_json(256*1024)))
+            elif action == ["camera-review-inputs"] and self.command=="POST":
+                from . import pair_initial
+                result=pair_initial.inspect(service,task_id,self.read_json())
+            elif action == ["camera-review-map"] and self.command=="POST":
+                result=service.smart.cameras.view(task_id,self.read_json())
+            elif action == ["camera-review-image"] and self.command=="POST":
+                result=service.smart.cameras.picture(task_id,self.read_json())
+            elif action == ["camera-review-saved"] and self.command=="POST":
+                result=service.smart.cameras.saved(task_id,self.read_json())
+            elif action == ["camera-review-apply"] and self.command=="POST":
+                result=service.smart.cameras.apply(task_id,self.read_json())
+            elif action == ["smart-history"] and self.command=="GET":
+                from .selection_apply import history
+                result=history(service,task_id)
+            elif len(action)==2 and action[0]=="smart-history" and self.command=="GET":
+                from .selection_apply import saved
+                if not action[1].isdecimal() or len(action[1])>18:
+                    raise ValidationError("请选择有效的方案版本")
+                result=saved(service,task_id,version=int(action[1]))
+            elif action == ["smart-plan"] and self.command in ("GET","POST"):
+                from .selection_apply import saved
+                if self.command=="POST" and self.read_json()!={}:
+                    raise ValidationError("选片复核不接受替换文件")
+                result=saved(service,task_id,refresh=self.command=="POST")
+            elif action == ["pairs"] and self.command == "GET":
                 result = service.pairs.status(task_id)
             elif action == ["pairs"] and self.command == "POST":
                 result = service.pairs.run(task_id, self.read_json())
             elif action == ["pairs","stop"] and self.command == "POST":
                 result = service.pairs.stop(task_id, self.read_json())
+            elif action == ["pairs","selection"] and self.command == "POST":
+                result = service.pairs.mark(task_id, self.read_json())
             elif action == ["terrain"] and self.command == "GET":
                 result = terrain_analysis.history(service,task_id)
             elif action == ["terrain"] and self.command == "POST":
@@ -300,6 +516,14 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.auxiliary.submit(parts[3], parts[5], self.read_json())
             else:
                 raise ValidationError("未知辅助数据操作")
+        elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['compute']:
+            parts=path.split('/')
+            if len(parts)==5 and self.command=='GET':
+                result=service.compute.status(parts[3])
+            elif len(parts)==6 and self.command=='POST':
+                result=service.compute.request(parts[3],parts[5],self.read_json())
+            else:
+                raise ValidationError("未知计算队列操作")
         elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['production']:
             parts=path.split('/')
             task_id=parts[3]
@@ -321,9 +545,24 @@ class Handler(BaseHTTPRequestHandler):
                         WHERE t.task_id=? ORDER BY p.path""", (task_id,))]
             elif len(parts)==6 and self.command=='GET':
                 result=jobs.detail(task_id,parts[5])
+            elif len(parts)==7 and parts[6]=='weight-sources' and self.command=='GET':
+                from . import terrain_prior
+                service.store.get_task(task_id)
+                result=terrain_prior.catalog(service.store.data_dir,task_id,parts[5])
+            elif len(parts)==7 and parts[6]=='camera-change' and self.command in ('GET','POST'):
+                from . import camera_change
+                result=(camera_change.catalog(service,task_id,parts[5]) if self.command=='GET' else
+                        camera_change.preview(service,task_id,parts[5],self.read_json(4096)))
             elif len(parts)==7 and self.command=='POST':
                 if self.read_json()!={}:raise ValidationError('运行控制不接受替换参数或命令')
                 result=jobs.control(task_id,parts[5],parts[6])
+            elif len(parts)==8 and parts[6]=='view' and self.command=='POST':
+                result=service.results.request(task_id,parts[5],parts[7],self.read_json(256*1024))
+                if parts[7]=='tile':
+                    self.send_payload(200,result,'image/png')
+                    return
+            elif len(parts)==8 and parts[7]=='sensor-quality' and self.command=='GET':
+                result=jobs.quality(task_id,parts[5],parts[6])
             elif len(parts)==8 and parts[7]=='preview.png' and self.command=='GET':
                 self.send_payload(200,jobs.preview(task_id,parts[5],parts[6]),'image/png')
                 return
@@ -371,16 +610,40 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:raise ValidationError('无效的检索分页')
                 if len(parts)==7 and parts[6]=='selection' and self.command=='GET':
                     result=service.searches.selection(task_id,search_id,offset)
+                elif len(parts)==7 and parts[6]=='selection' and self.command=='POST':
+                    result=service.searches.select_matching(task_id,search_id,self.read_json())
                 elif len(parts)==6 and self.command=='GET':
-                    try:minimum=float(query['min_coverage'][0]) if 'min_coverage' in query else None
+                    try:
+                        minimum=float(query['min_coverage'][0]) if 'min_coverage' in query else None
+                        min_effective=float(query['min_effective'][0]) if 'min_effective' in query else None
                     except ValueError:raise ValidationError('无效的最低研究区覆盖率')
                     result=service.searches.page(task_id,search_id,offset,query.get('q',[''])[0],
                                                  query.get('relation',['all'])[0],minimum,query.get('order',['source'])[0],
-                                                 query.get('product_type',[''])[0])
+                                                 query.get('product_type',[''])[0],min_effective,query.get('effective_status',['all'])[0],
+                                                 self.image_conditions(query))
                     sizes = service.downloads.cached_sizes(task_id, search_id, [v["id"] for v in result["items"]])
                     for item in result["items"]:
                         if item["id"] in sizes:
                             item["size_files"] = sizes[item["id"]]
+                elif len(parts)==7 and parts[6]=='smart' and self.command=='GET':
+                    result=service.smart.status(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='smart' and self.command=='POST':
+                    result=service.smart.run(task_id,search_id,self.read_json(256*1024))
+                elif len(parts)==7 and parts[6]=='smart-apply' and self.command=='POST':
+                    result=service.smart.apply(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='smart-plan' and self.command in ('GET','POST'):
+                    from .selection_apply import saved
+                    if self.command=='POST' and self.read_json()!={}:
+                        raise ValidationError("选片复核不接受替换文件")
+                    result=saved(service,task_id,search_id,refresh=self.command=='POST')
+                elif len(parts)==7 and parts[6]=='effective' and self.command=='GET':
+                    result=service.effective.status(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='effective' and self.command=='POST':
+                    result=service.effective.request(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='effective-projection' and self.command=='POST':
+                    result=service.effective.prepare_projection(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='effective-view' and self.command=='POST':
+                    result=service.effective.view(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='file-sizes' and self.command=='POST':
                     result=service.downloads.sizes(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='review-region' and self.command=='POST':
@@ -506,7 +769,9 @@ class Handler(BaseHTTPRequestHandler):
                 query=parse_qs(urlsplit(self.path).query)
                 try:offset=int(query.get("offset",["0"])[0]);limit=int(query.get("limit",["100"])[0])
                 except ValueError:raise ValidationError("无效的分页参数")
-                result=service.catalog.page(task_id,query.get("q",[""])[0],offset,limit)
+                result=service.catalog.page(task_id,query.get("q",[""])[0],offset,limit,self.image_conditions(query))
+            elif operation=="catalog-match" and self.command=="POST":
+                result=service.catalog.select_matching(task_id,self.read_json())
             elif operation=="footprints" and self.command=="GET":
                 query=parse_qs(urlsplit(self.path).query)
                 result=service.catalog.footprints(task_id,query.get("search_id",[None])[0])
@@ -553,6 +818,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload,dict):
                     raise ValidationError("分支请求必须为对象")
                 result=service.store.branch(task_id,payload.get("revision"),payload.get("name"))
+            elif operation=="workflow-board" and self.command=="POST":
+                from .workflow_board import board
+                result = board(service, task_id, self.read_json())
             elif operation=="workflow" and self.command=="POST":
                 payload=self.read_json()
                 if not isinstance(payload,dict) or payload.get("target") is not None and not isinstance(payload["target"],str):
@@ -579,6 +847,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self.read_json()!={}:raise ValidationError('相机诊断不接受命令、路径或自定义采样参数')
                 result=service.catalog.camera_diagnostic(task_id,run_id,service.environment(),sampling=parts[6]=='camera-sampling')
                 self.send_payload(200,result);return
+            if kind=='products' and len(parts)==7 and parts[6]=='camera-versions' and self.command=='GET':
+                self.send_payload(200, service.catalog.camera_versions(task_id,run_id))
+                return
             if kind=='products' and len(parts)==7 and parts[6]=='camera-repair-plan' and self.command=='POST':
                 if self.read_json()!={}:raise ValidationError('相机缺项计划只依据已保存诊断，不接受自定义路径或命令')
                 product=service.catalog.detail(task_id,run_id)
@@ -632,12 +903,15 @@ class Handler(BaseHTTPRequestHandler):
         if action == "recommendations" and not payload:
             return service.cleanup.recommendations()
         if action == "page" and payload.keys() <= {
-            "q", "kind", "stage", "category", "task_id", "instrument", "offset", "limit", "status"
+            "q", "kind", "stage", "category", "task_id", "instrument", "offset", "limit", "status",
+            "include_ids", "cleanup"
         }:
             return service.inventory.page(**payload)
         operations = {"settings": service.inventory.configure, "lock": service.inventory.set_locked,
                       "duplicates": service.cleanup.duplicates, "preview": service.cleanup.preview,
-                      "execute": service.cleanup.execute}
+                      "execute": service.cleanup.execute, "kernel-preview": service.kernel_trash.preview,
+                      "kernel-move": service.kernel_trash.move, "kernel-restore": service.kernel_trash.restore,
+                      "kernel-purge": service.kernel_trash.purge}
         if action not in operations:
             raise ValidationError("不支持的数据管理操作")
         return operations[action](payload)
@@ -650,6 +924,10 @@ class Handler(BaseHTTPRequestHandler):
             payload = {"error": str(exc)}
             if isinstance(exc, GridLimitError):
                 payload["grid_issue"] = exc.issue
+            if isinstance(exc, RematchBaselineError):
+                payload["rematch_issue"] = {"baseline": True}
+            if isinstance(exc, SightRangeError):
+                payload["sight_issue"] = {"distance":exc.suggested}
             self.send_payload(409 if isinstance(exc, ConflictError) else 400, payload)
         except KeyError:
             self.send_payload(404, {"error": "任务不存在"})

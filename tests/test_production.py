@@ -3,6 +3,7 @@
 import hashlib
 import io
 import math
+import os
 import sys
 import tempfile
 import time
@@ -413,6 +414,27 @@ Path('calibrated.cub').write_bytes(label+bytes(4*3072*8))""",
         self.assertFalse(state["completed"])
         self.assertFalse(list(Path(state["directory"]).iterdir()))
 
+    def test_batch_17_inputs_keep_order_and_shared_digest(self):
+        self.fixtures(delay=0)
+        ids=[self.pid]
+        for i in range(1,17):
+            product=f"M{13142801+i:09d}SE"
+            ids.append(self.add_input(shadow(self.root/(product+".cub"),product)))
+        opts=dict(self.opts,image_ids=ids,batch_size=7)
+        plan=self.jobs.plan(self.tid,opts)["snapshot"]
+        self.assertEqual([s["batch"] for s in plan["steps"]],[1]*7+[2]*7+[3]*3)
+        self.assertEqual(options(dict(self.opts,image_ids=ids))["batch_size"],12)
+        run=self.jobs.start(self.tid,self.payload(opts))
+        result=wait_for(self.jobs,self.tid,run["id"],timeout=40)
+        self.assertEqual(result["status"],"succeeded",result["error"])
+        self.assertEqual(result["invalid_steps"],{})
+        self.assertEqual([s["id"] for s in result["completed"]],[f"calibrate-{k:02d}" for k in range(1,18)])
+        digests={s["inputs"]["group_sha256"] for s in result["completed"]}
+        self.assertEqual(len(digests),1)
+        self.assertEqual(len(result["input_hashes"]),17)
+        reopened=WorkbenchService(self.path)
+        self.assertEqual(reopened.production.detail(self.tid,run["id"])["invalid_steps"],{})
+
     def test_success_digest_registration_and_replaced_product(self):
         self.fixtures()
         before = self.file.read_bytes()
@@ -512,8 +534,12 @@ subprocess.run([sys.executable,"-c",{code!r}],process_group=0,check=True)""",
         run = self.jobs.start(self.tid, self.payload(self.opts | {"image_ids": [self.pid, second]}))
         wait_for(self.jobs, self.tid, run["id"], terminal=False)
         self.jobs.control(self.tid, run["id"], "pause")
+        row = self.jobs.list(self.tid)["items"][0]
+        if row["status"] == "running":
+            self.assertEqual(row["request"], "pause")
         paused = wait_for(self.jobs, self.tid, run["id"])
         self.assertEqual(paused["status"], "paused")
+        self.assertNotIn("request", self.jobs.list(self.tid)["items"][0])
         self.assertEqual(len(paused["completed"]), 1)
         return paused
 
@@ -526,6 +552,56 @@ subprocess.run([sys.executable,"-c",{code!r}],process_group=0,check=True)""",
         self.assertEqual(end["attempt"], 2)
         self.assertEqual(len(end["completed"]), 2)
         self.assertEqual(paused["completed"][0], end["completed"][0])
+
+    def test_resume_after_external_hardlink_removed_rechecks_all_bytes(self):
+        alias = self.root / "archived.cub"
+        alias.hardlink_to(self.file)
+        paused = self.pause_run()
+        original = Path(paused["directory"]).parent / "snapshot.json"
+        frozen = original.read_bytes()
+        alias.unlink()
+        before = self.jobs.detail(self.tid, paused["id"])
+        self.assertIn(paused["completed"][0]["id"], before["invalid_steps"])
+        self.assertEqual(before["recheck_count"], 1)
+        self.jobs.control(self.tid, paused["id"], "resume")
+        end = wait_for(self.jobs, self.tid, paused["id"])
+        self.assertEqual(end["status"], "succeeded", end.get("error"))
+        self.assertEqual(end["invalid_steps"], {})
+        self.assertEqual(end["completed"][0], paused["completed"][0])
+        self.assertEqual(original.read_bytes(), frozen)
+        self.assertEqual(end["hash"], paused["hash"])
+        self.assertNotIn("recheck_pending", end)
+        check = end["rechecked_inputs"]
+        self.assertEqual(check["hashes"], {self.pid: hashlib.sha256(self.file.read_bytes()).hexdigest()})
+        self.assertEqual(check["times"], {self.pid: self.file.stat().st_ctime_ns})
+        alias.hardlink_to(self.file)
+        detail = self.jobs.detail(self.tid, end["id"])
+        self.assertIn(paused["completed"][0]["id"], detail["invalid_steps"])
+        self.assertEqual(detail["recheck_count"], 1)
+        self.jobs.control(self.tid, end["id"], "resume")
+        checked = wait_for(self.jobs, self.tid, paused["id"])
+        self.assertEqual(checked["status"], "succeeded", checked.get("error"))
+        self.assertFalse(checked["invalid_steps"])
+        self.assertEqual(checked["completed"], end["completed"])
+        self.assertEqual(checked["rechecked_inputs"]["times"], {self.pid: self.file.stat().st_ctime_ns})
+        with self.assertRaises(ConflictError):
+            self.jobs.control(self.tid, end["id"], "resume")
+
+    def test_resume_rejects_byte_change_even_with_restored_size_and_mtime(self):
+        paused = self.pause_run()
+        stat = self.file.stat()
+        with self.file.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b"1")
+        os.utime(self.file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.jobs.control(self.tid, paused["id"], "resume")
+        end = wait_for(self.jobs, self.tid, paused["id"])
+        self.assertEqual(end["status"], "failed")
+        self.assertIn("内容与原运行不一致", end["error"])
+        self.assertNotIn("rechecked_inputs", end)
+        self.assertTrue(end["invalid_steps"])
+        self.assertEqual(end["completed"], paused["completed"])
+        self.assertFalse((Path(paused["directory"]) / "calibrate-02").exists())
 
     def test_corrupt_completed_step_does_not_feed_later_steps(self):
         paused = self.pause_run()

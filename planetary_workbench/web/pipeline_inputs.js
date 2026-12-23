@@ -77,7 +77,13 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
   const clearPicks=button("取消全选",()=>{checked.clear();renderPicker();});
   all.title="包括其他页符合筛选的文件";
   none.title="取消所有符合筛选的文件，保留筛选外的勾选";
-  filters.append(query,pageAll,all,none,clearPicks);
+  const conditional=named(button("按条件选择",()=>{
+    const source=rows;
+    window.imagePicker.inputs({title:"按条件选择流程输入",items:rows,chosen:checked,query:query.value,
+      max:maxInputs,valid:()=>source===rows&&!picker.hidden&&!locked&&!importing,
+      change:ids=>{checked=new Set(ids);pickPage=0;renderPicker();}});
+  }),"picker-conditions");
+  filters.append(query,pageAll,all,conditional,none,clearPicks);
   const pageText=node("span","","muted");
   const previous=button("上一页",()=>{pickPage--;renderPicker();});
   const next=button("下一页",()=>{pickPage++;renderPicker();});

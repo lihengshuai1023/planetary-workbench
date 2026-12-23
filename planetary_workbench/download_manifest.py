@@ -53,12 +53,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValidationError('官方来源重定向不属于当前观测的明确规范页，未跟随')
 
 
+def lroc_archive_url(original):
+    if not isinstance(original,str):return None
+    match=re.fullmatch(r'https://pds\.lroc\.im-ldi\.com/data/(LRO-L-LROC-(?:2-EDR|3-CDR))-V1\.0/(.+)',original)
+    if not match:return None
+    return 'https://pds.mcp.nasa.gov/data/store/img/lunar_reconnaissance_orbiter/pds4/lroc/'+match[1].lower()+'/'+match[2]
+
+
 def lroc_archive_redirect(original,newurl):
-    if not isinstance(original,str):return False
-    match=re.fullmatch(r'https://pds\.lroc\.im-ldi\.com/data/(LRO-L-LROC-[23]-(?:EDR|CDR))-V1\.0/(.+)',original)
-    if not match:return False
-    expected='https://pds.mcp.nasa.gov/data/store/img/lunar_reconnaissance_orbiter/pds4/lroc/'+match[1].lower()+'/'+match[2]
-    return newurl==expected
+    expected=lroc_archive_url(original)
+    return expected is not None and newurl==expected
 
 
 def request(url,method='GET',timeout=15,canonical_url=None,asset_url=None,headers=None):

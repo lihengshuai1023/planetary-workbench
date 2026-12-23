@@ -38,15 +38,15 @@ def binding(ctx, parameters):
 
 
 def _root(ctx, kind):
-    return directory(directory(ctx.run, "checkpoints", True), kind, True)
+    return directory(directory(ctx.run, "checkpoints", True), getattr(ctx,"branch",None) or kind, True)
 
 
 def clear(ctx, kind):
     """仅在步骤已原子发布后清除本工作台的内部副本，旧运行没有检查点。"""
-    if kind not in ("stereo", "mosaic"):
+    if kind not in ("stereo", "mosaic", "dem", "ortho", "geometry"):
         return
     base = ctx.run / "checkpoints"
-    folder = base / kind
+    folder = base / (getattr(ctx,"branch",None) or kind)
     if folder.is_dir() and folder.resolve() == folder:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -137,7 +137,7 @@ def _save(ctx, key, stage, previous, reused):
             "files": files,
             "links": links,
             "commands": [
-                c for c in ctx.commands if Path(c["argv"][0]).name in ("stereo", "parallel_stereo")
+                c for c in ctx.commands if c.get("matcher_stage") or Path(c["argv"][0]).name in ("stereo", "parallel_stereo")
             ],
         }
         path = folder / "index.json"

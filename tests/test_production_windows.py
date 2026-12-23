@@ -57,6 +57,16 @@ class MatchingWindows(unittest.TestCase):
         self.assertEqual(loc["window"][0], 0)
         self.assertEqual(loc["inside"], 2)
 
+    def test_unprojectable_edge_padding_expands_crop_without_fake_hits(self):
+        data=self.data.replace("Error =","LocalRadius = 1737400 <meters>\n  Error =")
+        def corrected(xyz,points):
+            self.assertEqual(len(xyz),3)
+            return points,dict(bounds_padding=[(4,100),(203,1664)])
+        rec=parse_window(data,self.points,300,1800,64,corrected=corrected)
+        self.assertEqual((rec["projected"],rec["inside"]),(3,3))
+        self.assertEqual(rec["window"],[0,36,300,1693])
+        self.assertNotIn("bounds_padding",rec)
+
     def test_no_silent_full_image_fallback(self):
         for corrupt in (
             self.data.replace("103.5", "nan"),

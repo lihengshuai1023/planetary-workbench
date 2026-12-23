@@ -122,6 +122,10 @@ $('transfer-open').addEventListener('click',()=>{
   updateTransferSelection();$('transfer-dialog').showModal();
 });
 $('transfer-choices').addEventListener('change',updateTransferSelection);
+$('transfer-conditions').addEventListener('click',()=>{
+  if(transferPlan&&!transferBusy)chooseDownloadFiles('按条件选择本次下载文件',transferPlan.files,
+    [...document.querySelectorAll('#transfer-choices input')],updateTransferSelection);
+});
 for(const op of ['all','none','unlinked'])$('transfer-'+op).addEventListener('click',()=>{
   for(const box of document.querySelectorAll('#transfer-choices input')){
     if(op==='unlinked'){if(box.dataset.linked==='true')box.checked=false;}
@@ -177,11 +181,15 @@ function renderTransfer(job){
   if(job.request)message='正在保存进度，网络请求返回后停止。';
   transferMessage(job.error||message,!!job.error);
   const canContinue=['paused','interrupted','cancelled'].includes(job.status);
+  const byId=new Map(job.files.map(file=>[file.id,file]));
+  const ready=job.files.filter(file=>canIndex(file)&&file.status==='completed'&&
+    (!byId.has(file.label_id)||byId.get(file.label_id).status==='completed'));
   const enabled={pause:running&&!job.request,resume:canContinue,retry:job.status==='failed',
     cancel:(running||job.status==='paused')&&!job.request,verify:job.status==='completed',
-    import:job.status==='completed'&&job.files.some(canIndex)};
+    import:ready.length>0};
   for(const button of document.querySelectorAll('#transfer-actions [data-action]')){
     button.hidden=!enabled[button.dataset.action];button.disabled=false;
+    if(button.dataset.action==='import')button.textContent=job.status==='completed'?'登记影像到本地输入':'先登记已核验影像（'+ready.length+'）';
     if(button.dataset.action==='cancel')button.textContent='取消'+phase;
     if(button.dataset.action==='retry')button.textContent=verify?'重新复核':'重试失败文件';
   }
@@ -193,7 +201,10 @@ function renderTransfer(job){
     const check=node('td',verificationLabels[f.verification]||'未检查');
     if(f.sha256){
       const more=node('details');more.append(node('summary','查看摘要'),node('code','SHA-256  '+f.sha256));
-      if(f.label_md5)more.append(node('code','MD5  '+f.label_md5));check.append(more);
+      if(f.label_md5)more.append(node('code','MD5  '+f.label_md5));
+      if(f.alternate)more.append(node('code',f.alternate.lid+'::'+f.alternate.version),
+        node('code','NASA PDS 标签 SHA-256  '+f.alternate.label_sha256));
+      check.append(more);
     }
     title.append(node('small',fileRoles[f.role]+(f.display_only?' · 仅显示用途':'')));
     title.title=f.relative_path;
@@ -201,8 +212,14 @@ function renderTransfer(job){
       stateCell.textContent=verify?'复核通过':'已复用';
       stateCell.append(node('small',verify?'下载时已复用':'跳过重复下载'));
     }else if(f.resumed_bytes)size.append(node('small','断点续传 '+humanBytes(f.resumed_bytes)));
-    if(f.connection_retries)size.append(node('small','断线重试 '+f.connection_retries+' 次'));
+    if(f.connection_retries)size.append(node('small','请求重试 '+f.connection_retries+' 次'));
+    if(f.alternate){
+      const proof=f.alternate,ok=f.status==='completed'&&f.verification==='pds4_md5';
+      stateCell.append(node('small','NASA PDS · '+proof.product+' · '+proof.product_version));
+      if(ok)check.append(node('small','已核对同卷影像、级别和内嵌版本'));
+    }else if(f.alternate_attempt)stateCell.append(node('small','原归档不可达，尝试核对 NASA PDS'));
     if(f.error)stateCell.append(node('small',f.error,'error'));
+    if(job.status!=='completed'&&ready.includes(f))stateCell.append(node('small','可先登记'));
     tr.append(title,size,stateCell,check);fragment.append(tr);
   }
   $('transfer-files').replaceChildren(fragment);
@@ -275,8 +292,9 @@ async function refreshImportedCatalog(result){
 function reportIndexResult(result,show){
   const warning=result.errors.length?'，问题 '+result.errors.join('、'):'';
   const text=`新增任务引用 ${result.linked} 个，已有引用保留原勾选状态，新引用默认不勾选${warning}`;
-  if(result.linked&&!warning)window.workbenchView?.show('input-panel');
-  show(text,!!warning);status(text);
+  const skip=result.skipped_groups?'，暂留 '+result.skipped_groups+' 组 · '+result.skip_reasons[0]:'';
+  if(result.linked&&!warning&&!result.partial_batch&&!skip)window.workbenchView?.show('input-panel');
+  show(text+skip,!!warning);status(text+skip);
 }
 $('transfer-report').addEventListener('click',()=>{
   if(!transferJob)return;

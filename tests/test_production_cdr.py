@@ -147,4 +147,12 @@ class CdrInputs(unittest.TestCase):
                 self.assertAlmostEqual(stats["cdr_scale_checked"], 1 / 32767)
                 self.assertAlmostEqual(stats["max"], 1)
                 self.assertAlmostEqual(stats["min"], -20 / 32767)
+                quality = jobs.quality(tid, rid, "cdr-01")
+                self.assertEqual(sum(quality["special"].values()), 5)
+                self.assertEqual(quality["unit"], "iof")
+                self.assertEqual(stats["sensor_quality"]["special"], quality["special"])
                 self.assertFalse(jobs.register(tid, rid, "cdr-01")["errors"])
+                file = Path(state["directory"]) / "cdr-01" / "sensor-quality.json"
+                file.write_text("{}")
+                with self.assertRaisesRegex(ValidationError, "sensor-quality"):
+                    jobs.quality(tid, rid, "cdr-01")

@@ -43,7 +43,15 @@
 #dc-files .dc-table td:nth-child(4){min-width:101px}
 #dc-files .dc-table td:nth-child(6){white-space:nowrap}
 #dc-files .dc-table td:nth-child(7){min-width:112px}
-#dc-files .dc-table td:nth-child(8){min-width:131px}
+#dc-files .dc-table td:nth-child(8){min-width:188px;max-width:320px}
+#dc-rows button.link{margin:0 0 0 4px;padding:1px 4px;border:0;min-height:24px;box-shadow:none;background:transparent;color:var(--accent);font-size:.88rem}
+#dc-rows button.link:hover{text-decoration:underline}
+#dc-files th label{display:flex;align-items:center;gap:4px;margin:0;cursor:pointer}
+#dc-files .dc-guidance{margin:6px 0 8px;padding:6px 10px;background:var(--tone);border-radius:var(--radius)}
+#dc-help{flex:1 1 340px;font-size:13px}
+#dc-explain{margin:8px 0;line-height:1.55;overflow-wrap:anywhere}
+#dc-explain:empty{display:none}
+#dc-dialog #dc-purge-kernels{color:var(--danger)}
 .dc-table table{width:100%;text-align:left;border-spacing:0;border-collapse:separate;font-size:13px;font-variant-numeric:tabular-nums}
 .dc-table td,.dc-table th{padding:9px 11px;border:0;border-bottom:1px solid var(--line);min-width:78px;vertical-align:middle;overflow-wrap:anywhere}
 .dc-table th{position:sticky;top:0;z-index:1;white-space:nowrap;background:var(--tone)}
@@ -57,8 +65,18 @@
 .dc-table td>button{font-size:12px;padding:3px 6px}
 #dc-dialog{width:min(900px,90vw)}
 #dc-dialog .button-row{margin-top:17px}
-#dc-dialog-note{max-width:72%}
+#dc-dialog-note{margin:12px 0 0;overflow-wrap:anywhere}
+#dc-dialog-note:empty{display:none}
+#dc-dialog .button-row{flex-wrap:wrap}
 #dc-dialog .dc-table{max-height:50vh}
+#dc-files .dc-compact{display:none}
+@media(max-width:1150px){
+ #dc-files .dc-table :is(td,th):nth-child(7),#dc-files .dc-table :is(td,th):nth-child(5){display:none}
+ #dc-files .dc-compact{display:block}
+ #dc-files .dc-table .dc-path{min-width:160px}
+ #dc-files .dc-table td:nth-child(8){min-width:172px}
+ #dc-files .dc-tools{gap:6px}
+}
 #dc-log:empty,#dc-groups:empty{display:none}
 #dc-groups details{padding:7px 0}
 @media(max-width:1200px){

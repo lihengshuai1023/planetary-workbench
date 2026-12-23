@@ -9,20 +9,48 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
   const editor=el("editor"),review=el("review");
   const files=window.createPipelineInputs({root:el("inputs"),request,button,changed:()=>change(false),refreshInputs,
     quickRun:()=>{if(valid(ticket)&&id&&!modified&&!$("cmd-browser").hidden)run(true,true);}});
+  function focusField(key){
+    const field=el("param-"+key);
+    if(!field)return false;
+    const search=el("fields").querySelector('.pf-search input');
+    if(search?.value){search.value="";search.oninput();}
+    const group=field.closest("details");
+    if(group)group.open=true;
+    field.focus();field.scrollIntoView({block:"center",inline:"nearest"});
+    return true;
+  }
+  const diagram=window.createPipelineDiagram({button,option,focusField,
+    read:()=>({recipe,definitions,index,modified,n:files.ids().length}),
+    restore:(original,i,defs,dirty)=>{
+      recipe=original;index=i;definitions=defs;modified=dirty;
+      change(false);redraw();
+    },
+    select:i=>{index=i;redraw();},
+    order:selectOrder,
+    bind:(i,key,source)=>{
+      index=i;
+      const step=recipe.steps[i];
+      if(step.name==="matchcrater"&&key==="DETECTIONS")delete step.params.CSV_DIR;
+      delete step.params[key];step.bindings[key]=source;
+      change();redraw();
+    }
+  });
   const valid=t=>t===ticket&&visible()&&current?.id===task;
   function note(text="",error=false){
     el("note").textContent=text;el("note").classList.toggle("error",error);
+    if(diagram.active())diagram.showNote(text,error);
   }
   function controls(){
     const disabled=busy||files.busy();
-    editor.inert=disabled;
+    editor.inert=disabled;diagram.lock(disabled);
+    el("graph").disabled=disabled;
     files.setQuickAllowed(!!id&&!modified&&recipe.steps.every((s,i)=>definitions[i]?.runnable));
     el("new").disabled=disabled;
     el("save").disabled=disabled||!recipe.steps.length;
     el("copy").hidden=el("delete").hidden=!id;
     el("add").disabled=busy||!el("command").value||recipe.steps.length>=32;
     el("preview").disabled=disabled||files.pending()||!recipe.steps.length;
-    el("start").disabled=disabled||files.pending()||!preview;
+    el("queue").disabled=el("start").disabled=disabled||files.pending()||!preview;
     el("up").disabled=index<=0;
     el("down").disabled=index===recipe.steps.length-1;
     el("save").textContent=modified&&id?"保存更改":"保存流程";
@@ -41,8 +69,10 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
     note(files.pending()?"请先确认或取消输入选择，再检查流程。":n?scope+
       (modified?" · 流程未保存":""):"请先添加处理命令");
     controls();
+    if(diagram.active())diagram.refresh();
   }
   function hide(){
+    diagram.close(true,true);
     ticket++;
     if(visible()){
       if(files.busy())files.reset(getInputs(),files.ids());
@@ -94,7 +124,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
       window.drawPipelineFields({root:el("fields"),definition:def,step:s,index,steps,definitions,button,option,
         changed:()=>change()});
     }
-    list();controls();
+    list();controls();diagram.refresh(true);
   }
   function selectOrder(order,next){
     // 重排时按原步骤身份更新引用，不能将连接静默指向另一个命令。
@@ -118,6 +148,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
     }
     index=next;change();redraw();
     if(lost)note("已清除对原步骤的引用，请重新设置后续步骤的输入。",true);
+    return true;
   }
   function move(delta){
     const order=recipe.steps.map((_,i)=>i),next=index+delta;
@@ -168,11 +199,31 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
     recipe.steps.push(s);definitions.push(def);index=pos;
     change();redraw();
   }
+  function locateError(message){
+    if(/流程名称|同名流程/.test(message)){el("title").focus();return;}
+    const match=message.match(/^第\s*(\d+)\s*步\s*·|^(?:第\s*\d+\s*景\s*·\s*|整组\s*·\s*)?(\d+)\.\s*[a-z][a-z0-9_]*\s*·/);
+    if(!match)return;
+    const i=Number(match[1]||match[2])-1;
+    if(!recipe.steps[i])return;
+    index=i;redraw();
+    const labels=new Set(message.slice(match[0].length).match(/[a-zA-Z_][a-zA-Z0-9_]*/g));
+    const fields=definitions[i]?.parameters||[];
+    for(const key of labels)if(focusField(key))return;
+    if(message.includes("输出")){
+      const out=fields.filter(p=>p.mode==="output"&&!p.blocked);
+      if(out.length===1&&focusField(out[0].name))return;
+    }
+    el("heading").scrollIntoView({block:"nearest"});
+  }
   async function action(fn){
     if(busy||files.busy())return;
     const t=ticket;lock(true);
     try{await fn(()=>valid(t));}
-    catch(error){if(valid(t)){change(false);note(error.message,true);}}
+    catch(error){
+      if(valid(t)){
+        lock(false);change(false);locateError(error.message);note(error.message,true);
+      }
+    }
     finally{if(valid(t))lock(false);}
   }
   function save(){
@@ -217,6 +268,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
       change(false);started(job);
     });
   }
+  el("graph").onclick=()=>diagram.open();
   el("new").onclick=()=>open();
   el("search").oninput=commands;
   el("search").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)el("add").click();};
@@ -252,6 +304,11 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
     templates=templates.filter(t=>t.id!==id);id="";version=0;modified=false;
     recipe=blank();definitions=[];index=-1;files.reset(getInputs());enter();note("已删除流程模板");
   });
+  el("queue").onclick=()=>{
+    const body={recipe,ids:files.ids()};
+    if(!preview||JSON.stringify(body)!==preview.snapshot){note("请按当前输入和步骤重新检查流程。",true);return;}
+    window.computeUI.add("pipeline",{...body,token:preview.token});
+  };
   el("preview").onclick=()=>run(false);el("start").onclick=()=>run(true);
   function refreshFiles(){
     files.reset(getInputs(),files.ids());change(false);
@@ -262,6 +319,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,activat
       if(recipe.steps.length)readDefinitions();
     },
     reset(owner,items,saved){
+      diagram.close(true,true);
       if(task!==owner){
         recipe=blank();id="";version=0;index=-1;modified=false;definitions=[];
         files.reset(getInputs());

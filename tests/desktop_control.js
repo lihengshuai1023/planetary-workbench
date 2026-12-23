@@ -21,6 +21,13 @@
     el("selected").click();
     check(el("chosen").children.length===4,"已勾选影像没有全部带入");
     el("clear").click();check(el("start").disabled,"空输入允许构建");
+    el("conditions").click();
+    $("ip-extension").value="cub";$("ip-extension").dispatchEvent(new Event("change",{bubbles:true}));
+    await until(()=>!$("ip-apply").disabled&&$("ip-count").textContent.includes("匹配 1 景"),"按格式选取控制网输入");
+    $("ip-apply").click();
+    await until(()=>!$("image-picker")&&el("chosen").children.length===1,"控制网输入条件勾选");
+    el("all").click();check(el("chosen").children.length===4,"控制网跨页全选可用影像");
+    el("clear").click();
     q("#cn-choices input").click();check(el("chosen").children.length===1,"手工选择");
     el("selected").click();el("features").value=750;
     await capture("control-build");
@@ -33,7 +40,50 @@
     state.summary=el("summary").textContent;
     click("summary","质量详情");
     check(el("report").open&&el("report").textContent.includes("P95"),"质量明细");
-    el("report-close").click();
+    const graph=id=>$("cng-"+id);
+    el("connectivity").click();
+    await until(()=>graph("dialog").open&&!graph("body").hidden&&graph("nodes").childElementCount===4,"原网关系未显示");
+    check(graph("stage").hidden&&graph("focus").textContent.includes("孤立景"),"原始网没有孤立景提示");
+    check(!graph("unknown").hidden&&graph("filter").querySelector('[value="cross"]').disabled,"缺少传感器信息时仍提供跨源判断");
+    graph("focus").querySelector("button").click();
+    check(graph("focus").textContent.includes("孤立景")&&graph("count").textContent==="0 条连接","孤立景误报有连接");
+    await capture("control-connectivity");
+    graph("clear").click();
+    graph("list").querySelector(".cng-row button").click();
+    await until(()=>!graph("dialog").open&&!el("report").open&&el("canvases").children.length===2,"未跳转到量测像对");
+    el("grid").click();
+    click("summary","质量详情");
+    const cs=id=>$("cns-"+id),ready=()=>cs("dialog").open&&!cs("body").hidden;
+    const supportChange=(id,value)=>{cs(id).value=value;cs(id).dispatchEvent(new Event("change"));};
+    click("report-body","原图分布");
+    await until(ready,"原图分布没有打开");
+    const supported=[...cs("peer").options].find(o=>o.value&&!o.textContent.includes("· 0 点"));
+    if(!supported){
+      supportChange("image",1);await until(ready,"换到有拟合点的影像");
+    }
+    check(cs("info").textContent.includes("最长连续空行")&&q("#cns-list .cns-row"),"未读取原图中的拟合量测");
+    check(cs("inspector").scrollWidth<=cs("inspector").clientWidth+1,"支撑列表横向溢出");
+    await capture("control-support");
+    const peer=[...cs("peer").options].find(o=>o.value&&o.textContent.includes("· 0 点"));
+    if(peer){
+      supportChange("peer",peer.value);await until(ready,"查看没有关联的对端");
+      check(!q("#cns-list .cns-row")&&cs("info").textContent.includes("桥接"),"孤立影像应提示补点");
+    }
+    supportChange("peer","");await until(ready,"恢复全部拟合点");
+    supportChange("divisions",32);await until(ready,"细网格统计");
+    cs("view").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight"}));
+    cs("view").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"}));
+    await until(()=>ready()&&!cs("add").hidden,"查看一格量测");
+    cs("add").click();
+    await until(()=>$("cme-dialog").open&&q("#cme-panes [data-field=loading]").textContent.includes("定位像元"),"按所选网格定位补点");
+    check(!q("#cme-panes [data-field=sample]").value&&!hasDraft(),"点击网格不应自动增加虚假量测");
+    $("cme-close").click();
+    click("summary","质量详情");click("report-body","原图分布");await until(ready,"再次打开全景分布");
+    if(!q("#cns-list .cns-row")){supportChange("image",1);await until(ready,"换景");}
+    const selected=q("#cns-list strong").textContent;
+    q("#cns-list .cns-row button").click();q("#cns-list .cns-row button:last-child").click();
+    await until(()=>$("cme-dialog").open&&$("cme-code").textContent===selected,"原图分布跳转到量测");
+    $("cme-close").click();
     change("state","kept");check(el("point").textContent.includes("保留"),"查看保留点");
     await capture("control-grid");
     el("pair").click();check(el("canvases").children.length===2,"联动像对数量错误");
@@ -67,6 +117,31 @@
     }finally{HTMLAnchorElement.prototype.click=original;URL.createObjectURL=create;}
     change("history",el("history").options[2].value);
     await until(()=>el("summary").textContent===state.summary,"原版本被覆盖");
+    const c=k=>$("cme-"+k),windowReady=()=>[...document.querySelectorAll("#cme-dialog [data-field=loading]")].every(n=>n.textContent.includes("定位像元"));
+    const field=(n,k)=>document.querySelectorAll("#cme-dialog [data-field="+k+"]")[n];
+    const code=el("point").querySelector("strong").textContent;
+    click("point","原图量测");
+    await until(()=>c("dialog").open&&windowReady(),"原图小窗未加载");
+    const start=field(0,"sample").valueAsNumber,other=field(1,"sample").valueAsNumber;
+    field(0,"canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight"}));
+    check(field(0,"sample").valueAsNumber===start+.1&&field(1,"sample").valueAsNumber===other,"联动时串改了量测");
+    check(hasDraft()&&c("save").disabled,"未预览时保存被允许");
+    c("undo").click();check(field(0,"sample").valueAsNumber===start&&!hasDraft(),"撤销");
+    c("redo").click();c("review").click();
+    await until(()=>!c("save").disabled||c("result").classList.contains("error"),"修改检查");
+    check(!c("save").disabled,c("result").textContent);
+    check(c("dialog").scrollWidth<=c("dialog").clientWidth+1&&c("scroll").scrollWidth<=c("scroll").clientWidth+1,"量测窗口横向溢出");
+    await capture("control-measure");
+    c("save").click();
+    await until(()=>!c("dialog").open&&el("history").options.length===4,"另存量测版本");
+    check(el("point").querySelector("strong").textContent===code,"移动失去原点编号");
+    change("edits",code);
+    await until(()=>c("dialog").open&&windowReady(),"重开人工点");
+    check(field(0,"sample").valueAsNumber===start+.1,"修改未保留");
+    c("purpose").value="check";c("purpose").dispatchEvent(new Event("change"));
+    c("review").click();await until(()=>!c("save").disabled,"终检留出预览");
+    c("save").click();await until(()=>!c("dialog").open&&el("history").options.length===5,"终检留出保存");
+    check(el("edits").textContent.includes("终检"),"终检点无法找回");
     await openTask(f.other);q('[data-section="control-panel"]').click();
     await until(()=>el("choices").textContent.includes("本地输入"),"切换空白任务");
     check(!el("canvases").children.length&&el("review").hidden&&el("inspect-tab").disabled,"任务间串数据");

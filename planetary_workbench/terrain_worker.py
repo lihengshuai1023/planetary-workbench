@@ -72,7 +72,8 @@ def trace(grid, heights, inside, pad, view, distance):
         x,y = xx[pos],yy[pos]
         up = frame.unit(left+(x+.5)*step,top-(y+.5)*step)
         radius = R+z[pos].astype(np.float64)
-        tangent,slope,end = rays(up,radius,view)
+        local={"observer":view["observers"][pos]} if "observers" in view else view
+        tangent,slope,end = rays(up,radius,local)
         blocked = np.zeros(len(pos),dtype=bool)
         # 星下点低于当地地平线时，有限追踪距离不能证明整条光路可见。
         unknown = slope < 0

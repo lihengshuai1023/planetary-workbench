@@ -218,7 +218,7 @@ def _online(data_dir, scene, kind, tables, probes):
     return {**item, "path": None, "kind": kind, "relative_path": _relative(kind, item["name"])}
 
 
-def plan(data_dir, prefix, roots, images, online=False):
+def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None):
     """只读核对。仅明确允许联网时可取官方索引或范围头，不下载整份核。"""
     if type(online) is not bool:
         raise ValidationError("联网选项无效")
@@ -240,6 +240,7 @@ def plan(data_dir, prefix, roots, images, online=False):
         local = {kind: _local(data_dir, roots, kind) for kind in kinds}
         candidates, available, validated = [], defaultdict(list), {}
         for scene in group:
+            poll()
             for kind in kinds:
                 for item in local[kind]:
                     rank = _rank(scene, kind, item)
@@ -259,6 +260,7 @@ def plan(data_dir, prefix, roots, images, online=False):
         else:
             warnings.append(mission + " 等待补齐闰秒或航天器时钟核，当前仅按文件日期筛选候选")
         for scene in group:
+            poll()
             product = scene["product_id"]
             pending, missing = False, []
             scene["files"] = {}
@@ -271,6 +273,7 @@ def plan(data_dir, prefix, roots, images, online=False):
                     _, chosen = max(items, key=lambda pair: (pair[1]["source"] == "local", pair[0]))
                     pending |= len(support) < 2
                 elif online:
+                    poll()
                     try:
                         chosen = _online(data_dir, scene, kind, tables, probes)
                         pending = True
@@ -291,7 +294,11 @@ def plan(data_dir, prefix, roots, images, online=False):
                     continue
                 files[relative]["products"].append(product)
             if missing:
-                detail = "缺少能覆盖整景的核 " + "、".join(missing)
+                titles={"lrolc":"NAC 相机姿态","lrosc":"LRO 航天器姿态","lrorg":"LRO 轨道",
+                        "kplo_sc":"KPLO 姿态","kplo_d":"KPLO 轨道"}
+                detail = "缺少能覆盖整景的核 " + "、".join(f"{titles[k]}（{k}）" for k in missing)
+                detail += "。"+("请核对观测起止时间或登记本地核目录。" if online else "请点击「联网补齐缺项」。")
+                scene["missing_kinds"]=missing
                 blockers.append(product + " " + detail)
                 scene.update(status="missing", detail=detail)
             elif pending:
@@ -302,14 +309,33 @@ def plan(data_dir, prefix, roots, images, online=False):
             "warnings": list(dict.fromkeys(warnings)), "blockers": list(dict.fromkeys(blockers))}
 
 
-def obtain(data_dir, prefix, item, poll=lambda: None):
+def partial_bytes(data_dir,item):
+    if item.get("path"):
+        return 0
+    if item.get("source")=="naif" and item.get("kind") in lro.KINDS:
+        target=lro._target(lro.folder_for(data_dir),item)
+        path=target.with_suffix(target.suffix+".part")
+    elif item.get("source")=="isis" and item.get("kind") in kplo.KINDS:
+        path=kplo.partial(Path(data_dir)/"kplo-spice",item)
+    else:
+        return 0
+    try:
+        stat=path.stat()
+        if (path.resolve()==path and path.is_file() and stat.st_nlink==1 and stat.st_size<=item["size"]):
+            return stat.st_size
+    except OSError:
+        pass
+    return 0
+
+
+def obtain(data_dir, prefix, item, poll=lambda: None, progress=lambda *_: None):
     """仅允许由两个固定来源生成的确切文件路径。"""
     if item["relative_path"] != _relative(item["kind"], item["name"]):
         raise ValidationError("核文件相对路径不一致")
     if item["source"] == "naif" and item["kind"] in lro.KINDS:
-        return lro.obtain(lro.folder_for(data_dir), item, poll, lambda *_: None)
+        return lro.obtain(lro.folder_for(data_dir), item, poll, progress)
     if item["source"] == "isis" and item["kind"] in kplo.KINDS:
-        return kplo.obtain(data_dir, item, poll)
+        return kplo.obtain(data_dir, item, poll, progress)
     raise ValidationError("无效的核下载来源")
 
 

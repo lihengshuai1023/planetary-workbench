@@ -1,0 +1,59 @@
+#lx-dialog {width:min(1160px,96vw);max-width:96vw;height:min(815px,94vh);max-height:94vh;padding:0;overflow:hidden;font-size:13px}
+#lx-dialog[open]{display:flex;flex-direction:column}
+#lx-dialog :is(input,select,button,label){font-size:13px}
+#lx-dialog p{margin:8px 0;line-height:1.55;overflow-wrap:anywhere}
+#lx-dialog summary{cursor:pointer}
+.lx-row,#lx-dialog footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#lx-dialog header,#lx-dialog footer{padding:12px 17px;flex:none}
+#lx-history{width:clamp(220px,33%,400px)}
+#lx-content{flex:1;min-height:0;display:grid;grid-template-columns:clamp(296px,32%,367px) minmax(0,1fr);border-block:1px solid var(--line)}
+#lx-tools,#lx-view{min-height:0;min-width:0;overflow:auto;padding:13px 16px 17px}
+#lx-tools{background:var(--canvas);border-right:1px solid var(--line);scroll-padding:15px}
+#lx-tools label{margin-top:10px}
+#lx-tools .check{white-space:normal;align-items:start;line-height:1.55}
+#lx-tools .check input{margin-top:2px}
+#lx-tools .path-field{margin-top:6px}
+#lx-tools .path-field input{min-width:0}
+.lx-cols{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+#lx-tools .primary{width:100%;margin-top:10px}
+#lx-tools details{margin:10px 0}
+#lx-estimated,#lx-badge,#lx-summary>p{background:var(--tone);padding:9px 12px;border-radius:var(--radius)}
+#lx-estimated{margin-top:13px}
+#lx-view{display:flex;flex-direction:column;gap:11px}
+#lx-metrics{display:grid;grid-template-columns:repeat(4,1fr);font-variant-numeric:tabular-nums}
+#lx-metrics>div{padding:2px 12px;color:var(--dim);border-left:1px solid var(--line)}
+#lx-metrics>div:first-child{border:0;padding-left:0}
+#lx-metrics strong{display:block;color:var(--ink);font-size:18px;margin-top:2px}
+#lx-map-shell{flex:1;position:relative;min-height:270px;border-radius:var(--radius);overflow:hidden;background:#171a20}
+#lx-map{position:absolute;inset:0}
+#lx-mapbar{position:absolute;top:10px;right:10px}
+#lx-mapbar button,#lx-cursor{background:#111822d9;border-color:#ffffff44;color:#fff}
+#lx-cursor{position:absolute;bottom:8px;left:10px;border-radius:6px;padding:4px 8px;pointer-events:none}
+#lx-cursor:empty{display:none}
+#lx-dialog #lx-note{margin:0}
+#lx-empty{color:white;position:absolute;top:36%;text-align:center;width:100%}
+#lx-legend{gap:8px 15px}
+#lx-legend label{margin:0;display:inline-flex;align-items:center;gap:5px}
+.lx-dot{width:10px;height:10px;border-radius:50%;display:inline-block;box-shadow:inset 0 0 0 1px #0002}
+#lx-track-tools{margin-top:13px}
+#lx-track-tools :is(input,select){min-width:0;flex:1}
+#lx-orbits{max-height:148px;overflow:auto;margin-top:8px;border-block:1px solid var(--line)}
+#lx-orbits button{width:100%;display:flex;align-items:center;gap:7px;background:none;box-shadow:none;border:0;color:var(--ink);border-radius:4px}
+#lx-orbits button:hover{background:var(--hover)}
+#lx-orbits button[aria-pressed=true]{background:var(--selected)}
+#lx-summary>div{display:flex;align-items:center;gap:7px;margin:9px 0;font-variant-numeric:tabular-nums}
+#lx-status{flex:1;overflow-wrap:anywhere;max-height:65px;overflow:auto;color:var(--dim)}
+#lx-status.error{color:var(--danger)}
+#lx-meter{max-width:18vw;accent-color:var(--accent)}
+#lx-dialog footer:has(#lx-status:empty){display:none}
+@media(max-width:800px){#lx-dialog header{padding:6px 10px}#lx-history{max-width:190px}#lx-metrics{grid-template-columns:1fr 1fr;gap:5px}#lx-view{padding:8px}}
+
+#lx-scale{position:absolute;bottom:12px;right:12px;text-align:center;background:#111822b5;color:white;border:1px solid #fff;border-top:none;pointer-events:none;font-size:12px;white-space:nowrap}
+#lx-trek[aria-pressed=true]{background:var(--primary)}
+#lx-metrics strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#lx-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
+#lx-reuse-box{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:14px}
+#lx-local-choices{background:var(--tone);padding:4px 12px 12px;border-radius:var(--radius);margin-bottom:8px}
+#lx-local-source{max-width:100%;text-overflow:ellipsis}
+#lx-local-info{overflow-wrap:anywhere}
+#lx-dialog #lx-reuse{margin-top:2px}

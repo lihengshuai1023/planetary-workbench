@@ -34,6 +34,14 @@ class TaskStore:
                 notes TEXT NOT NULL, region TEXT, revision INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
             # 保留原记录和引用，让其他任务的共享保护、历史分支及恢复继续有效。
+            db.execute("""CREATE TABLE IF NOT EXISTS production_targets (
+                task_id TEXT NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, saved_at TEXT NOT NULL,
+                settings TEXT NOT NULL, PRIMARY KEY(task_id,version))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS camera_preflight (
+                task_id TEXT NOT NULL REFERENCES tasks(id), digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
+                membership TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(task_id,digest))""")
+            db.execute("""CREATE INDEX IF NOT EXISTS preflight_by_images
+                ON camera_preflight(task_id,membership,created_ms DESC)""")
             db.execute("""CREATE TABLE IF NOT EXISTS deleted_tasks (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id), deleted_at TEXT NOT NULL,
                 manifest TEXT NOT NULL)""")

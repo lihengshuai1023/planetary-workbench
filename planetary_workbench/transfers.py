@@ -11,7 +11,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .archive_files import target_path, verified_files
+from .archive_files import attrs, target_path, verified_files
 from .domain import ConflictError, ValidationError
 from .store import now
 
@@ -272,6 +272,7 @@ class TransferManager:
                     }
                     state.update(
                         status="pending",
+                        label_id=file.get("label_id"),
                         reused=False,
                         downloaded_bytes=0,
                         total_bytes=file.get("bytes"),
@@ -362,16 +363,50 @@ class TransferManager:
 
     def import_images(self, task_id, job_id, catalog):
         job = self.get(task_id, job_id)
-        if job["status"] != "completed":
-            raise ValidationError("请先完成下载及内容核对")
-        references = {
-            Path(job["target_directory"]) / f["relative_path"]: f["file_attrs"]
-            for f in job["files"]
-            if f["status"] == "completed"
-            and not f["display_only"]
-            and f["role"] in ("raw", "calibrated", "map_projected")
-        }
-        return catalog.import_references(task_id, references)
+        # 正在传输或单项失败均允许登记其余已完成的组。标签只在本批明确选择时为必要项。
+        document = self.planner.get(task_id, job["search_id"], job["manifest_id"])
+        ids = [f["id"] for f in job["files"]]
+        destination = target_path(job["target_directory"])
+        if plan_digest(document, destination, ids) != job["plan_sha256"]:
+            raise ValidationError("清单、下载位置或选择已变化，请核对来源后重新登记")
+        files = {f["id"]: f for f in verified_files(document, ids)}
+        states = {s["id"]: s for s in job["files"]}
+
+        def checked(fid, *, companion=False):
+            state = states[fid]
+            file = files[fid]
+            path = Path(destination) / file["relative_path"]
+            if (state["status"] != "completed" or not state.get("sha256")
+                    or state.get("verification") in (None, "not_checked", "failed")
+                    or any(state.get(k) != file[k] for k in ("url","relative_path","filename","role","display_only"))):
+                raise ValidationError(file["filename"]+" 尚未核验完成")
+            # 主影像在目录事务中按冻结属性逐项拦截，保留旧接口的 errors 列表。
+            # 配套标签不会作为独立影像登记，在此先核对其身份。
+            if not companion:
+                return path
+            try:
+                if path.resolve(strict=True) == path and path.is_file() and attrs(path.stat()) == state.get("file_attrs"):
+                    return path
+            except (OSError,RuntimeError):
+                pass
+            raise ValidationError(file["filename"]+" 移动或发生变化，请离线复核")
+
+        references, skipped = {}, []
+        for fid,file in files.items():
+            if file["display_only"] or file["role"] not in ("raw","calibrated","map_projected"):
+                continue
+            try:
+                path = checked(fid)
+                if file.get("label_id") in files:
+                    checked(file["label_id"], companion=True)
+                references[path] = states[fid]["file_attrs"]
+            except ValidationError as exc:
+                skipped.append(str(exc))
+        if not references and skipped:
+            raise ValidationError("暂无完整影像组，"+skipped[0]+"。请等待或重试失败项")
+        result = catalog.import_references(task_id, references)
+        return dict(result, skipped_groups=len(skipped), skip_reasons=skipped[:10],
+                    partial_batch=job["status"] != "completed")
 
     def list(self, task_id, manifest_id=None, *, overview=False):
         self.tasks.get_task(task_id)

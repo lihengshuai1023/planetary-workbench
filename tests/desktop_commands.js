@@ -33,6 +33,10 @@
   files.push({id:"tif",path:"/demo/terrain.TIF",selected:false,size:5641});
   let runs=[],presets=[],registered=false,previewBody=null;
   api=async(path,method,body)=>{
+    if(path==="tasks/"+f.task+"/catalog-match"&&body?.operation==="count"){
+      const ids=files.filter(file=>file.path.includes(body.filters.q)).map(file=>file.id);
+      return {matched:ids.length,ids};
+    }
     const match=path.match(/^tasks\/([^/]+)\/commands(?:\/(.*))?$/);
     if(!match)return original(path,method,body);
     const [,id,action]=match;
@@ -100,6 +104,14 @@
     input("search","example");await until(()=>el("param-LIST"),"搜索命令");
     el("param-FROM").click();el("picker-next").click();q("#cmd-picker-list input").click();el("picker-apply").click();
     el("param-LIST").click();
+    el("picker-all").click();
+    check(el("picker-count").textContent.includes("已选 56"),"命令参数没有全选其他页");
+    el("picker-clear").click();el("picker-conditions").click();
+    $("ip-q").value="input5";$("ip-q").dispatchEvent(new Event("input",{bubbles:true}));
+    await until(()=>!$("ip-apply").disabled&&$("ip-count").textContent.includes("匹配 6 景"),"匹配跨页命令输入");
+    $("ip-apply").click();
+    await until(()=>!$("image-picker")&&el("picker-count").textContent.includes("已选 6"),"按条件选择命令输入");
+    el("picker-clear").click();
     q("#cmd-picker-list input").click();el("picker-next").click();q("#cmd-picker-list input").click();el("picker-apply").click();
     input("param-COUNT","3");input("param-TO","result.cub");input("param-MODE","B");
     el("presets").click();input("preset-name","测试参数");el("preset-save").click();

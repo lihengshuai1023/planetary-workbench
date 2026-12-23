@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from .auditstate import atomic_json
+from . import production_tiles, stereo_trial, production_cameras
 from .camera_sampling import MAX_PVL, grid_points, parse_grid
 from .domain import ValidationError
 from .production import document
@@ -45,6 +46,14 @@ def _validate(ctx, kind, sources, unit, surface="", grid=None, terrain=None, *, 
         "terrain": terrain,
         "blend": ctx.opts.get("blend") if kind == "mosaic" else None,
     }
+    if kind=="stereo":
+        request["diagnostics"] = True
+    if kind=="cube" and (ctx.step["kind"]!="camera" or not ctx.parents):
+        request["sensor"]=ctx.image["sensor"]
+    if kind in ("ortho", "geometry", "sphere"):
+        request["source_product"] = ctx.image["product_id"]
+    if kind=="cube" and ctx.step["kind"]=="camera" and ctx.image.get("scaled_source"):
+        request["cdr"] = ctx.image["scaled_source"]
     if ctx.step["kind"] == "cdr":
         request["cdr"] = {"offset": ctx.image["pixel_offset"], "scale": ctx.image["cdr"]["scale"]}
     if kind == "mosaic":
@@ -77,6 +86,8 @@ def _cube(ctx, filename, image, *, camera):
     ):
         raise ValidationError("输出 CUB 的身份、行列数、定标级别或相机表不符")
     stats = _validate(ctx, "cube", [filename], image["unit"])
+    if stats.get("sensor_quality"):
+        ctx.deliver("quality.json","sensor-quality.json","sensor_quality")
     if (stats["width"], stats["height"]) != (expected, image["lines"]):
         raise ValidationError("GDAL 与内嵌标签对影像尺寸的识别不一致")
     suffix = "-camera.cub" if camera else "-iof.cub" if image["level"] == "cdr" else "-calibrated.cub"
@@ -125,7 +136,18 @@ def camera(ctx):
         ctx.input(image, "source.cub")
     method = "attached"
     kernels = {}
-    if not image["attached_camera"]:
+    if image.get("scaled_source"):
+        from .camera_native import pointing_hash
+        from .nac_cdr import camera_label
+        info={"groups":{"Radiometry":{"RadiometricType":"IOF","CalibrationSource":"LROC_CDR",
+                                      "SourceProductId":image["product_id"]}}}
+        (ctx.work/"radiometry.pvl").write_text(camera_label(info),encoding="ascii")
+        ctx.command("cubeatt","from=source.cub","to=camera.cub+Real")
+        ctx.command("editlab","from=camera.cub","options=addtemp","tempfile=radiometry.pvl")
+        if pointing_hash(ctx.work/"source.cub")!=pointing_hash(ctx.work/"camera.cub"):
+            raise ValidationError("整型转换后相机指向表发生变化，请检查 CDR 与 ISIS 配置")
+        method="scaled_cdr"
+    elif not image["attached_camera"]:
         args = ["from=camera.cub", "shape=ellipsoid", "web=no", "attach=yes"]
         ctx.copy(ctx.work / "source.cub", "camera.cub")
         method = "spiceinit"
@@ -175,94 +197,55 @@ def camera(ctx):
     pvl = ctx.work / "points.pvl"
     if not pvl.is_file() or pvl.stat().st_size > MAX_PVL:
         raise ValidationError("相机网格报告缺失或过大")
-    sampling = parse_grid(pvl.read_text(), samples, lines)
+    text=pvl.read_text()
+    sampling = parse_grid(text, samples, lines)
     if sampling["status"] != "measured":
-        raise ValidationError("相机网格检查未通过，" + sampling["error"])
-    if any(abs(p["local_radius_m"] - 1737400) > 25000 for p in sampling["points"]):
+        from .terrain_gaps import verify
+        terrain=(ctx.plan.get("camera_solution") or {}).get("surface") or image.get("radius_cube",{})
+        scoped=(ctx.opts["mode"] not in ("dem","stereo_dom") or ctx.opts.get("auto_margin") or ctx.opts.get("windows"))
+        if (not scoped or not image.get("attached_camera") or terrain.get("kind")!="radius_cube"
+                or not verify(ctx,terrain["path"],text,sampling)):
+            raise ValidationError("相机网格检查未通过，" + sampling["error"]+"。请核对形状面范围、核文件和相机版本。局部地形请选择研究区匹配窗口")
+    if any(abs(p["local_radius_m"] - 1737400) > 25000 for p in sampling["points"] if not p.get("error")):
         raise ValidationError("相机点的局部半径不符合月球范围")
+    from .camera_trace import inspect
+    sampling["trace"] = inspect(ctx.work / "camera.cub")
+    # _cube publishes (moves) the CUB. Verify the live copy before delivery.
+    binding={}
+    if image.get("camera_sha256"):
+        from .camera_native import pointing_hash
+        ref=ctx.plan["camera_solution"]["updated"][ctx.step["index"]]
+        if pointing_hash(ctx.work/"camera.cub")!=ref["updated_pointing"]:
+            raise ValidationError("未实际载入所选版本的指向表")
+        binding=dict(camera_solution=ctx.plan["camera_solution"]["binding"],pointing_sha256=ref["updated_pointing"])
+        method=ref["correction"]
+        if production_cameras.active(ctx):
+            binding.update(production_cameras.attach(ctx,ref))
     result = _cube(ctx, "camera.cub", image, camera=True)
-    return {**result, "camera_method": method, "kernel_overrides": kernels, "sampling": sampling}
+    return {**result, **binding, "camera_method": method, "kernel_overrides": kernels, "sampling": sampling}
 
 
 def stereo(ctx):
-    from .production_checkpoints import run_stereo
-
-    matching = ctx.opts["matching"]
-    args = ["-t", "isis", "--alignment-method", "affineepipolar", "--stereo-algorithm", matching]
-    if matching == "asp_mgm":
-        # ASP 要求 MGM 由 parallel_stereo 按块调用。合并为独立 TIFF 后再归档。
-        tool = "parallel_stereo"
-        args.extend(
-            [
-                "--processes",
-                "1",
-                "--threads-singleprocess",
-                "2",
-                "--threads-multiprocess",
-                "2",
-                "--job-size-w",
-                "1024",
-                "--job-size-h",
-                "1024",
-                "--corr-memory-limit-mb",
-                "2048",
-                "--keep-only",
-                "essential",
-            ]
-        )
-    else:
-        tool = "stereo"
-        args.extend(["--threads", "2"])
-    if ctx.opts["bundle"]:
-        for i in range(2):
-            adjusted_camera(ctx, i)
-        args.extend(["--bundle-adjust-prefix", "ba"])
-        record = next(item["result"] for item in ctx.state["completed"] if item["id"] == "bundle")
-        windows, locations = record["windows"], record["locations"]
-    else:
-        ctx.dependency(0, "left.cub")
-        ctx.dependency(1, "right.cub")
-        windows, locations = pair_windows(ctx, ("left.cub", "right.cub"))
-        if windows:
-            for side, window in zip(("left", "right"), windows):
-                args.extend(["--" + side + "-image-crop-win", *map(str, window)])
-    reused = run_stereo(ctx, tool, [*args, "left.cub", "right.cub", "pair/run"])
-    stats = _validate(
-        ctx, "stereo", ["pair/run-PC.tif"], "xyz_m", grid=ctx.plan["grids"].get("dem", ctx.grid)
-    )
-    ctx.deliver("pair/run-PC.tif", "stereo-PC.tif")
-    return {
-        "cloud": stats,
-        "alignment": "affineepipolar",
-        "algorithm": matching,
-        "reused_stages": reused,
-        "relative_adjustment": ctx.opts["bundle"],
-        "windows": windows,
-        "locations": locations,
-    }
+    from .stereo_trial import execute
+    return execute(ctx, ctx.opts["matching"], False)
 
 
 def dem(ctx):
     grid = ctx.plan["grids"].get("dem", ctx.grid)
-    cloud = next(step for step in ctx.state["completed"] if step["id"] == "stereo")["result"]["cloud"]
+    parent = getattr(ctx, "parents", ("stereo",))[0]
+    cloud = next(step for step in ctx.state["completed"] if step["id"] == parent)["result"]["cloud"]
     if not cloud["inside_points"]:
         raise ValidationError(
             "匹配点全部落在研究区外，无法生成该区域的 DEM。请核对双景重叠和阴影，或换用另一种匹配算法"
         )
     ctx.dependency(0, "stereo-PC.tif")
     padded = interpolation_grid(grid) if ctx.opts["mode"] == "stereo_dom" else grid
-    ctx.command(
-        "point2dem",
-        "--threads",
-        "2",
-        "--errorimage",
-        "--datum",
-        "D_MOON",
-        *target_grid(padded),
-        "-o",
-        "terrain",
-        "stereo-PC.tif",
-    )
+    def create(tile, stem):
+        ctx.command("point2dem", "--threads", "2", "--errorimage", "--datum", "D_MOON",
+                    *target_grid(tile), "-o", stem, "stereo-PC.tif")
+
+    production_tiles.run(ctx, padded, {"-DEM.tif": "terrain-DEM.tif",
+                                       "-IntersectionErr.tif": "terrain-IntersectionErr.tif"}, create)
     stats = _validate(ctx, "dem", ["terrain-DEM.tif"], "m", "sphere_1737400", grid)
     if stats["valid_pixels"] == 1 and stats["area_pixels"] > 1:
         raise ValidationError("研究区内仅有一个有效高程像元，无法形成连续地形。请检查双景重叠和匹配质量")
@@ -296,24 +279,21 @@ def project(ctx):
     else:
         cube = "camera.cub"
         ctx.dependency(0, cube)
+        adjustments=production_cameras.apply(ctx,[(0,ctx.step["index"],cube)])
     terrain = None
     surface = "D_MOON"
     if ctx.step["kind"] == "ortho":
         terrain = "terrain.tif"
-        ctx.dependency(1, terrain, "interpolation" if ctx.opts["mode"] == "stereo_dom" else "product")
-        surface = "stereo_dem" if ctx.opts["mode"] == "stereo_dom" else "reference_dem"
-    ctx.command(
-        "mapproject_single",
-        "-t",
-        "isis",
-        "--threads",
-        "1",
-        *adjustments,
-        *target_grid(ctx.grid),
-        terrain or "D_MOON",
-        cube,
-        "projected.tif",
-    )
+        if ctx.opts["mode"]=="final_ortho":
+            surface = "final_dem" if ctx.opts["surface"]=="product" else "stereo_dem"
+        else:
+            ctx.dependency(1, terrain, "interpolation" if ctx.opts["mode"] == "stereo_dom" else "product")
+            surface = "stereo_dem" if ctx.opts["mode"] == "stereo_dom" else "reference_dem"
+    def create(tile, stem):
+        ctx.command("mapproject_single", "-t", "isis", "--threads", "1", *adjustments,
+                    *target_grid(tile), terrain or "D_MOON", cube, stem+".tif")
+
+    production_tiles.run(ctx, ctx.grid, {".tif": "projected.tif"}, create)
     unit = ctx.image["unit"]
     stats = _validate(ctx, ctx.step["kind"], ["projected.tif"], unit, surface, ctx.grid, terrain)
     ctx.deliver("product.tif", ctx.image["product_id"] + ("-ortho.tif" if terrain else "-sphere.tif"))
@@ -344,6 +324,8 @@ STAGES = {
     "cdr": import_cdr,
     "camera": camera,
     "bundle": solve,
+    "trial_site": stereo_trial.prepare,
+    "trial": stereo_trial.run,
     "stereo": stereo,
     "dem": dem,
     "reference": reference,

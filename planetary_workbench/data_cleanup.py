@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import time
 from collections import defaultdict
@@ -13,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import kplo_kernels, lro_kernels
+from . import kplo_kernels, lro_kernels, laser_sources, run_scratch, control_cache
 from .archive_files import READ_FLAGS, attrs, directory, regular_stat
 from .data_inventory import _connection, _key as _file_id
 from .domain import ConflictError, ValidationError
@@ -104,12 +105,16 @@ def _disallow(entry):
     if not entry or entry['status'] != 'present':
         return '索引记录缺失、已变化或不可用'
     if entry['locked']:
-        return '手动锁定'
-    if entry['task_ids']:
+        return '手动锁定。请先解锁后重新预览。'
+    if entry.get('cleanup') == 'kernel':
+        return '这是本地按景核。请单独使用「回收按景核」核对路径并确认。'
+    if entry.get('cleanup') == 'protected' and entry.get('cleanup_hint'):
+        return entry['cleanup_hint']
+    if entry['task_ids'] and not entry.get('scratch') and not entry.get('supplement'):
         return '有关联任务或续算依赖'
     if entry['protected']:
         return '、'.join(entry['reasons']) or '受保护文件'
-    if not (entry['managed'] and entry['cache'] and entry['nlink'] == 1):
+    if not (entry['managed'] and (entry['cache'] or entry.get('scratch')) and entry['nlink'] == 1):
         return '仅允许清理工作台中可重新获取的独立缓存'
     if _file_id(entry['path']) != entry['id']:
         return '缓存路径与编号不一致'
@@ -153,6 +158,17 @@ class DataCleanup:
         if reason:
             raise ValidationError(reason)
         path = Path(entry['path'])
+        if entry.get("supplement"):
+            if (not control_cache.matches(path) or path.parent.name!="cache"
+                    or path.parents[3]!=self.root/"control" or entry["task_ids"]!=[path.parents[2].name]
+                    or entry["stage"]!=control_cache.STAGE or not re.fullmatch("[0-9a-f]{32}",path.parents[1].name)):
+                raise ValidationError("控制网补试缓存来源不符")
+            return [entry]
+        if entry.get("scratch"):
+            work = run_scratch.workspace_for(self.root, path)
+            if work is None or entry['task_ids'] != [work.parent.parent.name] or entry['stage'] != run_scratch.STAGE:
+                raise ValidationError("临时作业记录不匹配")
+            return [entry]
         if path.is_relative_to(self.tiles.root):
             self._tile_url(path)
             record = rows.get(_file_id(path.with_suffix('.json')))
@@ -160,6 +176,8 @@ class DataCleanup:
             if reason:
                 raise ValidationError('瓦片来源记录受保护或缺失，' + reason)
             return [entry, record]
+        if laser_sources.cache_product(self.root,path):
+            return [entry]
         if path.parent == self.root / 'lro-spice':
             digest, _, name = path.name.partition('-')
             lro_kernels._target(path.parent, {'name': name, 'md5': digest})
@@ -175,15 +193,19 @@ class DataCleanup:
             rows = {row['id']: row for row in self.inventory.entries()}
         current = time.time()
         cache_bytes = 0
-        seen, candidates = set(), []
+        seen, candidates, scratch = set(), [], []
         for row in rows.values():
+            if row.get("scratch") and not _disallow(row):
+                scratch.append(dict(row, estimated_bytes=row["allocated_bytes"],
+                                    reason="进程中断后遗留的临时副本", idle_days=_idle(row, current)))
+                continue
             if not row['cache']:
                 continue
             key = (row['dev'], row['ino'])
             if key not in seen:
                 cache_bytes += row['size']
                 seen.add(key)
-            if not row['managed'] or row['protected'] or row['path'].endswith('.json'):
+            if not row['managed'] or row['protected'] or row['path'].endswith('.json') and not row.get("supplement"):
                 continue
             try:
                 bundle = self._bundle(row, rows)
@@ -195,7 +217,9 @@ class DataCleanup:
             if _file_id(pending) in rows:
                 continue
             if not tile:
-                proof = (path.parent / 'index.json' if path.parent.name == 'lro-spice'
+                proof = (path.parent / control_cache.INDEX if row.get("supplement")
+                         else path.parent / 'complete.json' if laser_sources.cache_product(self.root,path)
+                         else path.parent / 'index.json' if path.parent.name == 'lro-spice'
                          else path.with_name(path.name + '.etag.json'))
                 if rows.get(_file_id(proof), {}).get('status') != 'present':
                     continue
@@ -214,7 +238,10 @@ class DataCleanup:
                                       reason='已达闲置天数' if expired else '缓存容量超限'))
             total += 1
             logical += sum(v['size'] for v in bundle)
-        return {'items': suggested, 'count': total, 'suggested_bytes': sum(v['estimated_bytes'] for v in suggested),
+        scratch.sort(key=lambda item: (-item["estimated_bytes"], item["path"]))
+        return {'scratch': scratch[:LIMIT], 'scratch_count': len(scratch),
+                'scratch_bytes': sum(i["estimated_bytes"] for i in scratch[:LIMIT]),
+                'items': suggested, 'count': total, 'suggested_bytes': sum(v['estimated_bytes'] for v in suggested),
                 'excess_bytes': excess, 'idle_days': settings['idle_days'], 'cache_limit_bytes': limit,
                 'cache_bytes': cache_bytes}
 
@@ -294,6 +321,23 @@ class DataCleanup:
     def _verified(self, bundle):
         path = Path(bundle[0]['path'])
         with directory(path.parent) as parent, ExitStack() as stack:
+            if bundle[0].get("scratch"):
+                work = run_scratch.workspace_for(self.root, path)
+                if work is None:
+                    raise ValidationError("临时作业路径不匹配")
+                window = stack.enter_context(run_scratch.inactive(work))
+                observed = regular_stat(parent, path.name)
+                if not run_scratch.eligible(observed, window):
+                    raise ValidationError("文件可能是作业结束后添加的，已保留")
+                stream = stack.enter_context(os.fdopen(os.open(path.name, READ_FLAGS, dir_fd=parent), "rb"))
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _check(os.fstat(stream.fileno()), bundle[0])
+                _check(regular_stat(parent, path.name), bundle[0])
+                with directory(path.parent) as current:
+                    if not os.path.samestat(os.fstat(current), os.fstat(parent)):
+                        raise ValidationError("临时文件目录已更换")
+                yield parent
+                return
             tile = len(bundle) == 2
             if tile:
                 stack.enter_context(_exclusive(parent, path.with_suffix('.lock').name))
@@ -302,6 +346,18 @@ class DataCleanup:
                 raise ValidationError('发现未完成的缓存写入')
             if tile:
                 self._validate_tile(parent, path, bundle)
+            elif bundle[0].get("supplement"):
+                with directory(path.parents[1]) as run:
+                    state=_metadata(run,"state.json",16*1024**2)
+                index=_metadata(parent,control_cache.INDEX,128*1024)
+                sha=control_cache.verified(path.parents[1],state,index).get(path.name)
+                if not sha or sha!=bundle[0]["supplement"] or sha!=_digest(parent,bundle[0]):
+                    raise ValidationError("补试缓存与完成记录不符，保留文件")
+            elif laser_sources.cache_product(self.root,path):
+                info=_metadata(parent,'complete.json',65536)
+                sha=laser_sources.cache_hash(path,info)
+                if sha!=_digest(parent,bundle[0]):
+                    raise ValidationError("激光点原始缓存摘要与下载记录不一致")
             else:
                 self._validate_kernel(parent, path, bundle[0])
             with directory(path.parent) as current:
@@ -328,13 +384,28 @@ class DataCleanup:
         with ExitStack() as stack:
             before = self._selected_rows(ids)
             blocked = ''
-            if any(row['managed'] and row['cache'] for row in before.values()):
+            scratch = any(row.get("scratch") for row in before.values())
+            if scratch or any(row['managed'] and row['cache'] for row in before.values()):
                 try:
                     root = stack.enter_context(directory(self.root))
                     stack.enter_context(_exclusive(root, 'auxiliary.lock', create=True))
                     production = stack.enter_context(directory(self.root / 'production', create=True))
                     stack.enter_context(_exclusive(production, 'production.lock', create=True))
-                except (OSError, ValidationError):
+                    if any(row.get("supplement") for row in before.values()):
+                        control=stack.enter_context(directory(self.root / "control"))
+                        stack.enter_context(_exclusive(control,"slot.lock"))
+                    if scratch:
+                        commands = stack.enter_context(directory(self.root / 'commands', create=True))
+                        stack.enter_context(_exclusive(commands, 'slot.lock', create=True))
+                    for task in sorted({p.parents[2] for p in (Path(v["path"]) for v in before.values())
+                                        if laser_sources.cache_product(self.root,p)}):
+                        folder=stack.enter_context(directory(task))
+                        stack.enter_context(_exclusive(folder,"laser.lock"))
+                    # Queue claims use this same database. Do not let a new
+                    # reservation land between the last rescan and the unlink.
+                    db=stack.enter_context(self.inventory.store.connection())
+                    db.execute("BEGIN IMMEDIATE")
+                except (OSError, ValidationError, sqlite3.Error):
                     blocked = '实算或辅助准备正在使用缓存，或无法核实写入锁'
             if not blocked and not self.inventory.refresh().get('complete'):
                 blocked = '扫描不完整，无法确认所有文件依赖'
@@ -367,7 +438,11 @@ class DataCleanup:
                         snapshots[key] = _version(bundle)
                         item.update(eligible=True, estimated_bytes=sum(v['allocated_bytes'] for v in bundle),
                                     related_paths=[v['path'] for v in bundle[1:]],
-                                    reason='清理瓦片及来源记录，下次浏览重新获取' if len(bundle) == 2
+                                    reason='清理中断时的临时文件，保留作业、断点和已发布成果' if old.get("scratch")
+                                    else '清理正射匹配缓存，保留控制网和全部量测，下次补试将重新匹配此对' if old.get("supplement")
+                                    else '清理瓦片及来源记录，下次浏览重新获取' if len(bundle) == 2
+                                    else '清理可再获取的激光点下载缓存，保留已裁点集和冻结记录'
+                                    if laser_sources.cache_product(self.root,Path(bundle[0]["path"]))
                                     else '清理 SPICE 核，下次处理需要重新下载')
                 except (OSError, ValueError, RecursionError) as exc:
                     item['reason'] = _reason(exc)
@@ -382,12 +457,8 @@ class DataCleanup:
                     'items': [dict(v) for v in items], 'estimated_bytes': sum(v['estimated_bytes'] for v in items),
                     'eligible_count': len(snapshots), 'protected_count': len(items) - len(snapshots)}
 
-    @contextmanager
     def _journal(self):
-        with _connection(self.inventory.path) as db:
-            db.execute('''CREATE TABLE IF NOT EXISTS cleanup_history (
-                id TEXT PRIMARY KEY, created_at TEXT NOT NULL, summary TEXT NOT NULL, items TEXT NOT NULL)''')
-            yield db
+        return _connection(self.inventory.path)
 
     def history(self, record_id=None):
         with self.inventory.lock, self._journal() as db:
@@ -399,7 +470,11 @@ class DataCleanup:
                     raise ValidationError('未找到这次清理记录')
                 return dict(json.loads(row[0]), items=json.loads(row[1]))
             return [json.loads(row[0]) for row in db.execute(
-                'SELECT summary FROM cleanup_history ORDER BY created_at DESC LIMIT 50')]
+                '''SELECT summary FROM cleanup_history WHERE id IN
+                   (SELECT id FROM cleanup_history ORDER BY created_at DESC LIMIT 50)
+                   OR json_extract(summary,'$.trashed_count')>0 OR
+                   (json_extract(summary,'$.operation')='kernel' AND json_extract(summary,'$.status')='running')
+                   ORDER BY created_at DESC''')]
 
     def execute(self, payload):
         if (not isinstance(payload, dict) or set(payload) != {'token', 'confirm'}
@@ -454,7 +529,8 @@ class DataCleanup:
 
 
 def _version(bundle):
-    return tuple(tuple(row[k] for k in ('id', 'path', *IDENTITY, 'nlink', 'last_used', 'use_count')) for row in bundle)
+    return tuple((row.get('scratch', False),row.get('supplement'), *(row[k] for k in (
+        'id', 'path', *IDENTITY, 'nlink', 'last_used', 'use_count'))) for row in bundle)
 
 
 def _record(db, result):

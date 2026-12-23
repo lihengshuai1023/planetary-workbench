@@ -91,6 +91,7 @@ def run(root, args):
     service = WorkbenchService(root / "state")
     service.basemaps.save_preferences({"source": "2k", "opacity": 1.0, "show_grid": True})
     fixture = prepare(service, root)
+    fixture['queue']=args.queue
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", args.dark)
     size = Gtk.Window.set_default_size
     capture, failed = snapshots(args.capture) if args.capture else (None, [])
@@ -116,6 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--width", type=int, default=1440)
     parser.add_argument("--height", type=int, default=900)
+    parser.add_argument("--queue", action="store_true")
     parser.add_argument("--dark", action="store_true")
     with tempfile.TemporaryDirectory(prefix="workbench-pipeline-") as directory:
         with patch.dict(os.environ, HOME=directory, WORKBENCH_RENDERER="software", ISISDATA=""):

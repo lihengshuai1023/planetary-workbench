@@ -1,5 +1,9 @@
 # 行星摄影测量工作台 · 图文操作手册
 
+### [09　开发版增补 · 多源生产与局部返工](09-production.md)
+
+[增补 PDF（8 页）](workbench-production-zh.pdf)　·　智能选片与补缺、LOLA 分轨、控制网复核、多像对 DEM、DOM 接缝、暂停续跑与交付。前八章及原版 PDF 适用于 v0.24.0。
+
 适用于 v0.24.0 轻量版和完整版 · Ubuntu 26.04 x86_64
 
 [在仓库查看 PDF](planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载完整 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)　·　[程序下载与校验](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.24.0)　·　[仓库首页](https://github.com/lihengshuai1023/planetary-workbench)

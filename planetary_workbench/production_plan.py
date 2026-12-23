@@ -9,7 +9,7 @@ from .archive_files import attrs
 from .auditstate import fingerprint
 from .domain import ValidationError
 from .network_adjustment import check_pair, network_reference
-from .production_grid import make_grid, pixel_size
+from .production_grid import TILE_SIZES, make_grid, pixel_size
 from .production_inputs import check_source, describe_camera, reference, shadow_kernels
 from .raster_metadata import assess_header, probe_raster, reference_status
 
@@ -26,6 +26,8 @@ MODES = {
 STEREO = ("dem", "stereo_dom")
 MOSAIC = ("dom", "stereo_dom", "mosaic")
 MAX_SCENES = 12
+# 覆盖计数 GeoTIFF 使用 UInt8。每个批次最多 12 景，单次最多 20 个满批。
+MAX_BATCH_IMAGES = MAX_SCENES * 20
 RESERVE = 512 * 1024**2
 
 
@@ -47,24 +49,45 @@ def calibration_settings(values):
 
 
 def options(raw):
+    from . import production_derived
+    if isinstance(raw,dict) and raw.get("mode") in production_derived.MODES:
+        return production_derived.options(raw)
     if not isinstance(raw, dict) or not isinstance(raw.get("mode"), str) or raw["mode"] not in MODES:
         raise ValidationError("请选择处理阶段")
     mode = raw["mode"]
     ids = raw.get("image_ids")
     if (
         not isinstance(ids, list)
-        or not 1 <= len(ids) <= MAX_SCENES
+        or not 1 <= len(ids) <= MAX_BATCH_IMAGES
         or any(not isinstance(i, str) or not 1 <= len(i) <= 128 for i in ids)
         or len(set(ids)) != len(ids)
     ):
-        raise ValidationError(f"请按顺序选择 1–{MAX_SCENES} 个不同的本任务输入")
-    if mode in STEREO and len(ids) != 2:
+        raise ValidationError(f"请选择 1–{MAX_BATCH_IMAGES} 个不同的本任务输入。更多影像请分次提交")
+    if mode in STEREO and len(ids) != 2 and "pairs" not in raw:
         raise ValidationError("立体处理需要两次不同观测的影像，依次为左片、右片")
     result = {"mode": mode, "image_ids": ids}
+    if "pairs" not in raw and (len(ids) > MAX_SCENES or "batch_size" in raw):
+        size = raw.get("batch_size", MAX_SCENES)
+        if mode in STEREO or type(size) is not int or not 1 <= size <= MAX_SCENES:
+            raise ValidationError("仅非立体处理支持按 1–12 景分组")
+        result["batch_size"] = size
     if mode != "mosaic" and "isis" in raw:
         result["isis"] = calibration_settings(raw["isis"])
     if mode not in ("calibrate", "camera"):
         result["resolution_m"] = pixel_size(raw.get("resolution_m"))
+        if "tile_size" in raw:
+            if type(raw["tile_size"]) is not int or raw["tile_size"] not in TILE_SIZES:
+                raise ValidationError("分块边长须选用 128–8192 之间的二次幂")
+            result["tile_size"] = raw["tile_size"]
+    if mode in ("ortho","dom"):
+        step=result["resolution_m"]
+        for key,title in (("trace_m","相机通视"),("sun_m","太阳方向")):
+            if key not in raw:
+                continue
+            distance=raw[key]
+            if type(distance) not in (int,float) or (distance!=0 and not step<=distance<=min(20000.,512*step)):
+                raise ValidationError(f"{title}检查距离请填 {step:g}–{min(20000.,512*step):g} 米，或填 0 关闭")
+            result[key]=distance
     if mode == "stereo_dom":
         result["dem_resolution_m"] = pixel_size(raw.get("dem_resolution_m"))
     if mode == "mosaic":
@@ -84,10 +107,7 @@ def options(raw):
             raise ValidationError("重叠区仅支持均值或按输入顺序取首个有效值")
         result["blend"] = blend
     if mode in STEREO:
-        matching = raw.get("matching", "asp_bm")
-        if matching not in ("asp_bm", "asp_mgm"):
-            raise ValidationError("立体匹配只支持 ASP BM 或 ASP MGM")
-        result["matching"] = matching
+        from .stereo_trial import validate
         if type(raw.get("bundle", False)) is not bool:
             raise ValidationError("双景相对平差选项须为布尔值")
         result["bundle"] = raw.get("bundle", False)
@@ -112,10 +132,34 @@ def options(raw):
             if type(margin) is not int or not 64 <= margin <= 8192:
                 raise ValidationError("自动匹配窗口外扩量须为 64–8192 之间的整数像元")
             result["auto_margin"] = margin
+        validate(raw, result)
         if "control_network" in raw:
             if not result["bundle"] or windows is not None or margin is not None:
                 raise ValidationError("使用控制网时请启用双景相对平差并选择两景全幅")
             result["control_network"] = network_reference(raw["control_network"])
+    if "camera_solution" in raw:
+        binding=raw["camera_solution"]
+        if (mode in ("calibrate","mosaic") or result.get("bundle") or "control_network" in result or
+                result.get("nac_spice") or "isis" in result):
+            raise ValidationError("已绑定改正相机，不能再定标、初始化姿轨或做双景平差")
+        if (not isinstance(binding,dict) or set(binding)!={"run_id","version","id","solution_sha256"} or
+                any(not isinstance(v,str) or len(v)!=(64 if k=="solution_sha256" else 32) or
+                    set(v)-set("0123456789abcdef") for k,v in binding.items())):
+            raise ValidationError("相机版本引用不完整，请从控制网重新选择")
+        result["camera_solution"]=binding
+    if "pairs" in raw:
+        from .production_pairs import settings
+        settings(raw,result)
+        if "camera_review" in raw:
+            from .pair_survey import KEY
+            if not isinstance(raw["camera_review"],str) or not KEY.fullmatch(raw["camera_review"]):
+                raise ValidationError("请重新选择已保存的相机复核版本")
+            result["camera_review"]=raw["camera_review"]
+    if "target_version" in raw:
+        result["target_version"] = raw["target_version"]
+    if "camera_change" in raw:
+        from .camera_change import settings
+        result["camera_change"]=settings(raw["camera_change"],result)
     if set(raw) - set(result):
         raise ValidationError("当前处理阶段包含不支持的参数")
     return result
@@ -159,10 +203,10 @@ def build_steps(mode, images, matching="asp_bm", bundle=False, crop=False):
         elif image["level"] == "cdr":
             parents = [add("cdr", "CDR 转换与 I/F 核对", ["pds2isis", "editlab", "python"], idx=idx)]
         if mode != "calibrate":
-            tools = [] if image["attached_camera"] else ["spiceinit"]
+            tools = ["cubeatt","editlab"] if image.get("scaled_source") else [] if image["attached_camera"] else ["spiceinit"]
             cameras.append(add("camera", "相机初始化与网格检查", tools + ["campt", "python"], parents, idx))
     if mode in STEREO:
-        tool = "parallel_stereo" if matching == "asp_mgm" else "stereo"
+        tool = "parallel_stereo" if matching in ("asp_mgm","local_mgm","map_mgm") else "stereo"
         if bundle:
             tools = ["crop", "campt", "bundle_adjust"] if crop else ["bundle_adjust"]
             adjusted = add("bundle", "双景相对平差与残差检查", tools, cameras)
@@ -189,13 +233,36 @@ def build_steps(mode, images, matching="asp_bm", bundle=False, crop=False):
 
 
 def processing_steps(opts, images):
-    return build_steps(
+    if "pairs" in opts:
+        from .production_pairs import steps as grouped
+        return grouped(opts,images)
+    steps = build_steps(
         opts["mode"],
         images,
         opts.get("matching"),
         opts.get("bundle", False),
         bool(opts.get("auto_margin") or opts.get("windows")),
     )
+    if opts["mode"] in STEREO:
+        from .stereo_trial import adapt
+        return adapt(steps,opts)
+    if opts.get("sun_m"):
+        for step in steps:
+            if step["kind"]=="ortho":
+                step["tools"].append("campt")
+    size = opts.get("batch_size", MAX_SCENES)
+    if len(images) <= size:
+        return steps
+    # 保留原来的全局影像序号、依赖及图幅优先级。一次对齐地形、逐批处理、统一镶嵌。
+    batches = (len(images) + size - 1) // size
+    ordered = [step for step in steps if step["kind"] == "reference"]
+    for batch in range(batches):
+        for step in steps:
+            if step["index"] is not None and step["index"] // size == batch:
+                step["batch"] = batch + 1
+                step["label"] = f"第 {batch+1}/{batches} 批 · " + step["label"]
+                ordered.append(step)
+    return ordered + [step for step in steps if step["kind"] == "mosaic"]
 
 
 def _get_product(catalog, task_id, key):
@@ -205,7 +272,7 @@ def _get_product(catalog, task_id, key):
         raise ValidationError("找不到当前任务的输入，请刷新本地目录") from exc
 
 
-def _images(task, catalog, opts, prefix):
+def _images(task, catalog, opts, prefix, camera_solution=None):
     images = []
     dem_id = (task.get("reference_dem") or {}).get("product_id")
     for key in opts["image_ids"]:
@@ -213,6 +280,12 @@ def _images(task, catalog, opts, prefix):
             raise ValidationError("参考地形不能同时作为待处理影像")
         product = _get_product(catalog, task["id"], key)
         record = reference(product)
+        if camera_solution:
+            corrected=camera_solution["updated"][len(images)]
+            if key!=corrected["image_id"] or corrected["correction"] not in ("embedded_jigsaw","asp_translation"):
+                raise ValidationError("改正相机与所选底片不符")
+            record.update(original=record.copy(),path=corrected["path"],attrs=corrected["attrs"],
+                          size=corrected["size"],camera_sha256=corrected["sha256"])
         path = Path(record["path"])
         try:
             if opts["mode"] == "mosaic":
@@ -232,15 +305,19 @@ def _images(task, catalog, opts, prefix):
                     raise ValidationError("伴随元数据和已读取的标签冲突，请核对来源")
                 record.update(describe_camera(path, declared=opts.get("confirm_calibrated", False),
                                               for_calibration=opts["mode"] == "calibrate"))
+                if camera_solution and (not record["attached_camera"] or record["level"]!="calibrated"
+                        or record["product_id"]!=corrected["product_id"]):
+                    raise ValidationError("相机解须为带姿轨的同版原幅定标影像")
                 if opts["mode"] == "calibrate" and record["level"] not in ("edr", "cdr"):
                     raise ValidationError("该产品不是原始 EDR，无需重复定标")
         except ValidationError as exc:
-            raise ValidationError(f"{path.name} · {exc}") from exc
+            label=corrected["product_id"] if camera_solution else path.name
+            raise ValidationError(f"{label} · {exc}") from exc
         check_source(record)
         images.append(record)
     if len({tuple(i["attrs"][:2]) for i in images}) != len(images):
         raise ValidationError("所选影像中有指向同一文件的重复引用")
-    if opts["mode"] in STEREO:
+    if opts["mode"] in STEREO and "pairs" not in opts:
         a, b = images
         if a["sensor"] != b["sensor"] or a["observation"] == b["observation"] or a["start"] == b["start"]:
             raise ValidationError("立体对须来自同一仪器系列的两次不同观测，不能使用同次观测的 NAC 左右片")
@@ -305,7 +382,7 @@ def _environment(report, steps, images, mode, warnings, blockers):
             tools[name] = attrs(path.stat())
         else:
             blockers.append("所选科研环境未找到 " + name)
-    if mode != "mosaic":
+    if mode not in ("mosaic", "height_check", "dom_fusion"):
         if not data or not data.is_dir():
             blockers.append("请在「基础配置」中接入 ISISDATA")
         else:
@@ -340,17 +417,44 @@ def _environment(report, steps, images, mode, warnings, blockers):
 
 
 def estimate(images, opts, grids):
+    if "pairs" in opts:
+        from .production_pairs import estimate as grouped
+        return grouped(images,opts,grids)
     pixels = sum(i.get("samples", 0) * i.get("lines", 0) for i in images)
     # 原片隔离、定标/相机成果、重投影和临时瓦片。立体中间文件随纹理和搜索范围变化。
     total = sum(i["size"] for i in images) + pixels * 16
     total += sum(g["width"] * g["height"] for g in grids.values()) * (len(images) + 4) * 8
+    if opts["mode"] in ("dom","ortho") and (opts.get("sun_m") or opts.get("trace_m")):
+        from .production_grid import interpolation_grid
+        grid=grids["output"]
+        terrain=interpolation_grid(grid)
+        total+=terrain["width"]*terrain["height"]*28
+        layers=1+int(bool(opts.get("trace_m")))+2*int(bool(opts.get("sun_m")))
+        total+=(grid["width"]*grid["height"]*layers*5+1024*1024)*len(images)
     if opts["mode"] in STEREO:
         pair_pixels = sum(w[2] * w[3] for w in opts["windows"]) if opts["windows"] else pixels
-        total += pair_pixels * 96
+        if "trial" in opts:
+            from .stereo_trial import LIMIT
+            # 各方法串行且只保留紧凑诊断；按允许的小窗上限预留，避免把多次试验算成多套全幅。
+            pair_pixels = min(pair_pixels, 2*LIMIT**2)
+        if "map_spacing_m" in opts:
+            from .stereo_trial import resample
+            grid = grids.get("dem",grids["output"])
+            mapped = resample(grid,opts["map_spacing_m"],128)
+            area = mapped["width"]*mapped["height"]
+            if "trial" in opts:
+                area = min(area,LIMIT**2)
+            elif area>100_000_000 or max(mapped["width"],mapped["height"])>32768:
+                raise ValidationError("参考地形预投影超出匹配规模，请缩小研究区或增大预投影米/像元值")
+            pair_pixels = max(pair_pixels,area*2)
+        total += pair_pixels * (144 if opts.get("custom_match") else 96)
     return total + RESERVE
 
 
 def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
+    from . import production_derived
+    if isinstance(raw,dict) and raw.get("mode") in production_derived.MODES:
+        return production_derived.plan(catalog,report,task_id,raw)
     opts = options(raw)
     mode = opts["mode"]
     task = catalog.store.get_task(task_id)
@@ -359,11 +463,13 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         raise ValidationError("请先在「基础配置」中定位含 GDAL 的 ISIS / ASP 科研环境")
     grids = {}
     if "resolution_m" in opts:
-        grids["output"] = make_grid(task["region"], opts["resolution_m"], kind="dem" if mode == "dem" else "image")
+        grids["output"] = make_grid(task["region"], opts["resolution_m"], kind="dem" if mode == "dem" else "image",
+                                    tile_size=opts.get("tile_size"))
     if "dem_resolution_m" in opts:
-        grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem")
+        grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"))
     terrain = None
-    if mode in ("ortho", "dom"):
+    from .stereo_trial import needs_reference
+    if mode in ("ortho", "dom") or needs_reference(opts):
         config = task.get("reference_dem")
         dem = _get_product(catalog, task_id, config["product_id"]) if config else None
         review = reference_status(task, dem)
@@ -371,7 +477,11 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
             raise ValidationError("请先在任务中绑定和检查参考 DEM。" + "，".join(review["blockers"]))
         terrain = reference(dem)
         terrain["height_reference"] = config["height_reference"]
-    images = _images(task, catalog, opts, prefix)
+    solution=None
+    if opts.get("camera_solution"):
+        from .joint_adjustment import frozen
+        solution=frozen(catalog.store.data_dir,task_id,opts["camera_solution"],opts["image_ids"])
+    images = _images(task, catalog, opts, prefix,solution)
     pair = None
     if "control_network" in opts:
         if frozen_network is None:
@@ -387,9 +497,22 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         if key.split(".")[0] not in tools:
             raise ValidationError(f"本次流程不执行 {key.split('.')[0]}，请移除无关的自定义定标参数")
     warnings = [i["name"] + " · " + w for i in images for w in i.get("warnings", [])]
+    if solution:
+        translated=any(r["correction"]=="asp_translation" for r in solution["updated"])
+        label="原相机与配套 ASP 平移文件" if translated else "内嵌相机改正"
+        warnings.append(f"使用联合平差版本 {solution['binding']['id'][:8]} 的{label}。跳过重复姿轨初始化和双景平差")
+        if translated and opts.get("auto_margin"):
+            from .camera_native import describe_runtime
+            solution["locator"]=describe_runtime(report,tools=())
     if any(i["level"] == "cdr" for i in images):
         warnings.append("NAC CDR 已定标，按原始标签的缩放系数恢复 I/F，不再进行辐射定标或回波校正")
     blockers = []
+    audit=mode in ("ortho","dom") and (opts.get("trace_m") or opts.get("sun_m"))
+    if audit:
+        from . import final_ortho
+        final_ortho.reference_grid(grids["output"],opts,warnings)
+    if "pairs" in opts:
+        warnings.append(f"共 {len(opts['pairs'])} 对、去重后 {len(images)} 景。每景准备一次，按像对单独保存断点与 DEM。共用影像的高度误差可能相关")
     if mode == "geometry":
         warnings.append("只按半径 1737400 m 的月球球体校正，不消除地形起伏造成的位移")
     if mode in STEREO:
@@ -402,24 +525,47 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
             warnings.append(
                 "使用窗口内同名点做双景相对平差。未接入地面控制点，重投影残差和交会误差不能代替绝对精度"
             )
-        else:
+        elif not solution:
             warnings.append("使用已有相机做双景匹配，未做平差。交会误差不能代替高程精度或外部控制点检核")
-        if opts["matching"] == "asp_mgm":
+        from .stereo_trial import methods_for
+        if "trial" in opts:
+            warnings.append("本次仅试匹配，逐个比较所选方法并输出落点与交会诊断。不会生成正式 DEM 或 DOM")
+        if "map_spacing_m" in opts:
+            warnings.append("预投影复用任务参考 DEM 与当前相机，保留 ASP 头及反算来源。请核实地形在研究区外也有有效余量")
+        if any(m.endswith("mgm") for m in methods_for(opts)):
             warnings.append(
                 "MGM 按瓦片顺序处理，相关运算内存目标为每瓦片 2048 MiB。纹理、光照和阴影会影响匹配"
             )
         if opts.get("auto_margin"):
             warnings.append(
-                f"按相机反算研究区，左右片各向外扩 {opts['auto_margin']} 像元。高差较大时可增大外扩量。磁盘按全幅估算"
+                f"按相机反算研究区，左右片各向外扩 {opts['auto_margin']} 像元。高差较大时可增大外扩量。"
+                + ("预留原片工作副本和每边最多 4096 像元的小窗" if "trial" in opts else "磁盘按全幅估算")
             )
         elif not opts.get("windows") and not pair:
             warnings.append("立体匹配将读取两景全幅，最后按研究区生成 DEM。大景可先指定左右匹配窗口")
-    if mode in MOSAIC:
+    if mode in MOSAIC and "trial" not in opts:
         warnings.append("按有效像元镶嵌，不自动进行跨景辐射平衡或人工接缝编辑")
     data = next((a["path"] for a in report["auxiliary"] if a["name"] == "ISISDATA"), None)
     if data and mode not in ("calibrate", "mosaic"):
         from .scene_kernels import attach
 
+        if not solution:
+            from .camera_native import surface
+            from .labels import parse_label
+            from .production_inputs import _value
+            for image in images:
+                if not image["attached_camera"]:
+                    continue
+                with check_source(image).open("rb") as f:
+                    label=_value(parse_label(f)[0],"SHAPEMODEL",("ISISCUBE","KERNELS"))
+                if not label or label.lower() in ("null","ellipsoid"):
+                    continue
+                try:
+                    radius=surface(label,data)
+                except ValidationError:
+                    # Other ISIS models retain the original all-points requirement.
+                    continue
+                image["radius_cube"]=dict(radius,id="terrain-"+fingerprint(radius))
         attach(report["selected_prefix"], data, images)
     lro = [i for i in images if i.get("sensor") == "nac" and not i["attached_camera"]
            and not i.get("scene_kernels")]
@@ -435,6 +581,8 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         )
     environment = _environment(report, steps, images, mode, warnings, blockers)
     minimum = estimate(images, opts, grids) + archive_bytes
+    if terrain and mode in STEREO:
+        minimum += terrain["size"]
     free = shutil.disk_usage(catalog.store.data_dir).free
     if free < minimum:
         blockers.append("工作台所在磁盘的可用空间不足，请缩小范围、减小立体窗口或分批运行")
@@ -446,7 +594,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         "revision": task["revision"],
         "region": task.get("region"),
         "options": opts,
-        "title": MODES[mode],
+        "title": f"多像对重建 · {len(opts['pairs'])} 对" if "pairs" in opts else "立体试匹配" if "trial" in opts else MODES[mode],
         "images": images,
         "reference": terrain,
         "grids": grids,
@@ -460,6 +608,34 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
             "reserve_bytes": RESERVE,
         },
     }
+    if audit:
+        from . import height_native
+        snapshot["geometry"]=height_native.describe(report)
+        snapshot["algorithm"]=final_ortho.signatures()
+    if solution:
+        snapshot["camera_solution"]=solution
+    if "camera_change" in opts:
+        from .camera_change import certify
+        change=certify(catalog.store.data_dir,task,opts)
+        snapshot["camera_change"]=change
+        old=change["previous"]["id"][:8]
+        warnings.append(f"由运行 {change['source'][:8]} 更换相机 {old}。该运行的步骤与算法断点全部另算。原成果保留，需按新版重建下游产品并重新检验。")
+    if "camera_review" in opts:
+        from .pair_survey import certified
+        review=certified(catalog,task,opts,solution)
+        snapshot["camera_review"]=review
+        if not review["satisfied"]:
+            warnings.append("平差后抽样预计满足所选条件的区域仅为 %.2f%%，尚未达到覆盖次数、范围或缺口目标。可先补选像对" % review["coverage"])
+    if "custom_match" in opts:
+        from .stereo_custom import freeze as freeze_matcher
+        matcher=freeze_matcher(catalog.store,opts["custom_match"])
+        snapshot["matcher"]=matcher
+        warnings.append("将运行已登记的自定义程序「"+matcher["title"]+"」，双向交换左右片，最大往返差 "+
+                        str(matcher["lr_px"])+" 像元。请核对程序路径与参数，仅运行可信本机程序")
+    if "target_version" in opts:
+        from .production_targets import freeze, predict
+        snapshot["targets"] = freeze(catalog.store, task_id, opts["target_version"])
+        predict(snapshot)
     if pair:
         snapshot["control_network"] = pair
     return {

@@ -12,6 +12,7 @@ from collections import defaultdict
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from . import run_scratch, control_cache
 from .domain import ValidationError
 from .labels import candidates, linked_xml
 from .store import now
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS activity (
     id TEXT PRIMARY KEY, last_used TEXT, use_count INTEGER DEFAULT 0, locked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS activity_tasks (
     id TEXT, task_id TEXT, PRIMARY KEY(id,task_id));
+CREATE TABLE IF NOT EXISTS cleanup_history (
+    id TEXT PRIMARY KEY, created_at TEXT NOT NULL, summary TEXT NOT NULL, items TEXT NOT NULL);
 """
 SELECT = """SELECT f.document, a.last_used, coalesce(a.use_count,0), coalesce(a.locked,0)
             FROM files f LEFT JOIN activity a ON a.id=f.id"""
@@ -39,7 +42,7 @@ ORDER = """ ORDER BY CASE f.kind WHEN 'image' THEN 1 WHEN 'download' THEN 2 WHEN
             WHEN 'other' THEN 7 ELSE 8 END, f.path LIMIT ? OFFSET ?"""
 STAGES = {"calibrate": "辐射定标", "cdr": "CDR 转换", "camera": "相机初始化", "reference": "参考地形",
           "bundle": "相对平差", "stereo": "立体匹配", "dem": "DEM 生成", "ortho": "地形正射",
-          "geometry": "几何校正", "mosaic": "正射镶嵌"}
+          "geometry": "几何校正", "mosaic": "正射镶嵌", "terrain_pair": "立体质量检查", "height_check": "高程检验", "dom_fusion":"DOM 融合"}
 SPICE = {".bc": "CK", ".bsp": "SPK", ".tf": "FK", ".ti": "IK", ".tsc": "SCLK",
          ".tls": "LSK", ".bpc": "PCK", ".tpc": "PCK", ".tm": "MK"}
 SENSORS = {"lro": "LROC NAC", "nac": "LROC NAC", "kplo": "ShadowCam", "shadowcam": "ShadowCam"}
@@ -127,8 +130,50 @@ def _entry(row):
     item = json.loads(doc)
     if locked:
         item["reasons"].append("手动锁定")
+        item["cleanup"]="locked"
+        item["cleanup_hint"]="已手动锁定。解锁后再检查其他保护条件。"
     item.update(last_used=last, use_count=count, locked=bool(locked), protected=bool(item["reasons"]))
     return item
+
+
+def _scene_kernel(path, mission):
+    """只认工作台已有官方按景下载器支持的 CK/SPK，不扩展到基础核或任意路径。"""
+    from . import kplo_kernels, lro_kernels
+    if mission not in ("kplo", "lro") or path.parent.name not in ("ck", "spk"):
+        return False
+    try:
+        (kplo_kernels.url if mission=="kplo" else lro_kernels._url)(path.name)
+    except ValidationError:
+        return False
+    return path.parent.name == ("ck" if path.suffix==".bc" else "spk")
+
+
+def _cleanup_info(item):
+    reasons = item["reasons"]
+    if item["status"] != "present":
+        return "protected", "文件缺失或已变化。请核对原路径，更新索引。"
+    if "硬链接共享文件" in reasons:
+        return "protected", "文件有多个硬链接，需先核对共享位置。"
+    if "计算队列引用" in reasons:
+        return "protected", "计算队列正在引用，请先核对相关队列项。"
+    if item.get("resume_runs"):
+        return "protected", "、".join(item["resume_runs"]) + "。续算需核验整个目录。请在「运行与成果」完成相关运行，再更新索引。"
+    if item.get("external_kernel"):
+        return "kernel", "本地按景核。确认其他软件未使用后，可单独移入回收站。"
+    if not reasons and (item["managed"] and item["cache"] or item.get("scratch")):
+        if item["path"].endswith(".json") and not (item.get("supplement") or item.get("scratch")):
+            return "companion", "随对应的 PNG 瓦片一同清理。"
+        return "cache", "可预览清理，确认前会复核文件和依赖。"
+    if item["kind"]=="spice":
+        if "相机核引用" in reasons or "生产快照引用" in reasons or "任务引用" in reasons:
+            return "protected", "任务直接引用了这个核文件，请在运行记录中核对。"
+        if "本地辅助数据" in reasons:
+            return "protected", "ISIS 基础核、共享目录或已有引用。仅支持单独回收未占用的按景 CK / SPK。"
+    if "已登记输入" in reasons:
+        return "protected", "原始输入受保护。清理缓存会保留本地原件。"
+    if item["kind"] in ("download", "result", "intermediate"):
+        return "protected", "任务文件受保护，请在任务管理中核对归属和保留范围。"
+    return "protected", "、".join(reasons) or "未核实清理权限，保留文件。"
 
 
 def _meta(db, key, fallback=None):
@@ -243,12 +288,14 @@ class DataInventory:
             return result
 
     def page(self, q="", task_id="", kind="", stage="", instrument="", category="", status="",
-             offset=0, limit=50):
+             offset=0, limit=50, cleanup="", include_ids=False):
         filters = dict(kind=kind, stage=stage, instrument=instrument, category=category, status=status)
         if (type(limit) is not int or not 1 <= limit <= 500 or type(offset) is not int
                 or not 0 <= offset < 2**63 or any(not isinstance(s, str) or len(s) > 2048
                                                 for s in [q, task_id, *filters.values()])):
             raise ValidationError("索引筛选条件或分页参数无效，每页最多 500 项")
+        if type(include_ids) is not bool or cleanup not in ("", "cache", "kernel", "protected", "companion", "locked"):
+            raise ValidationError("请选择支持的清理状态")
         clauses, args = [], []
         if task_id:
             clauses.append("f.id IN (SELECT id FROM file_tasks WHERE task_id=?)")
@@ -260,15 +307,25 @@ class DataInventory:
             if value:
                 clauses.append(f"f.{field}=?")
                 args.append(value)
+        disposition = "CASE WHEN a.locked=1 THEN 'locked' ELSE coalesce(json_extract(f.document,'$.cleanup'),'protected') END"
+        if cleanup:
+            clauses.append(disposition+"=?")
+            args.append(cleanup)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with _connection(self.path) as db:
             db.execute("BEGIN")
             summary = _summary(db, self.data_dir)
-            matched = db.execute("SELECT count(*) FROM files f" + where, args).fetchone()[0]
+            source = " FROM files f LEFT JOIN activity a ON a.id=f.id" + where
+            counts = dict(db.execute("SELECT "+disposition+" AS eligibility,count(*)"+source+" GROUP BY eligibility",args))
+            matched = sum(counts.values())
             rows = db.execute(SELECT + where + ORDER, args + [limit, offset])
-            return dict(items=[_entry(r) for r in rows], matched=matched, total=summary["total"], offset=offset,
+            result = dict(items=[_entry(r) for r in rows], matched=matched, total=summary["total"], offset=offset,
+                        cleanup_counts=counts,
                         limit=limit, summary=summary, facets=_meta(db, "facets", dict(
                             tasks=[], kinds=[], stages=[], instruments=[], categories=[])))
+            if include_ids:
+                result["matches"] = list(db.execute("SELECT f.id,"+disposition+source+" ORDER BY f.path",args))
+            return result
 
     def refresh(self):
         with self.lock:
@@ -309,6 +366,9 @@ class _Scan:
         self.tasks = {}
         self.isis_roots = set()
         self.protected_dirs = defaultdict(set)
+        self.resume_dirs = defaultdict(set)
+        self.linked_dirs = set()
+        self.work_windows = {}
         self.problems = []
 
     def problem(self, path, error):
@@ -317,7 +377,7 @@ class _Scan:
 
     def collect(self):
         for scan in (self._catalog, self._downloads, self._production, self._terrain, self._commands,
-                     self._control, self._sources, self._cache):
+                     self._control, self._lasers, self._sources, self._cache):
             try:
                 scan()
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error) as exc:
@@ -490,21 +550,103 @@ class _Scan:
             path = self.root / "lro-spice" / (item["md5"] + "-" + item["name"])
             self._add(path, task, reason="生产快照引用", **scene, **_auxiliary(path, "lro"))
 
+    def _lasers(self):
+        from .laser_sources import cache_product
+        root=self.root/"laser"
+        if not root.exists():
+            return
+        for path in self._walk(root):
+            parts=path.relative_to(root).parts
+            if len(parts)<2:
+                continue
+            task=parts[0]
+            if task==".inspections":
+                self._add(path,None,"other","LOLA 激光点","同源终检记录",category="终检使用记录")
+                continue
+            if cache_product(self.root,path):
+                self._add(path,None,"cache","LOLA 激光点",category="南极点云" if path.suffix==".xyzi" else "ODE 原表",
+                          instrument="LOLA",cache=True,managed=True)
+            else:
+                points=parts[1]=="datasets"
+                self._add(path,task,"result" if points else "other","LOLA 激光点",
+                          "冻结点集或分组" if points else "激光来源与进度",instrument="LOLA",
+                          category="光斑与分组" if points else "光斑索引")
+            if path.name=="index.json" and parts[1]=="datasets":
+                meta=self._read(path)
+                if meta:
+                    for k in ("path","nrb","index"):
+                        local=meta["options"].get(k)
+                        if local:
+                            self._add(Path(local),task,"auxiliary","LOLA 激光点","手动导入",
+                                      instrument="LOLA",category="用户光斑资料")
+
     def _control(self):
         root = self.root / "control"
         if not root.exists():
             return
+        optional={}
+        reviews={}
         for path in self._walk(root):
             parts = path.relative_to(root).parts
             if len(parts) < 3 or not re.fullmatch("[0-9a-f]{32}", parts[1]):
                 continue
-            if parts[2]=="versions" and path.name=="network.json":
+            if parts[2]=="solutions":
+                final=len(parts)>5 and parts[4]=="output"
+                self._add(path,parts[0],"result" if final else "other","联合平差",
+                          "相机解及检核记录" if final else "平差作业记录",
+                          category="改正相机" if final and path.suffix==".cub" else "联合平差")
+            elif parts[2]=="readbacks" and len(parts)>=5 and re.fullmatch("[0-9a-f]{32}",parts[3]):
+                folder=root.joinpath(*parts[:4])
+                if folder not in reviews:
+                    reviews[folder]=self._read(folder/"state.json",optional=True) or {}
+                state=reviews[folder]
+                saved=(len(parts)==5 and state.get("status")=="succeeded" and
+                       state.get("id")==parts[3] and state.get("run_id")==parts[1] and state.get("task_id")==parts[0])
+                categories={"review.json":"相机复核报告","tune.csv":"调参量测"}
+                if state.get("remeasure"):
+                    categories["remeasure.jsonl"]="正射重测"
+                category=categories.get(path.name) if saved else None
+                self._add(path,parts[0],"result" if category else "other","相机复核",
+                          "调参对照与位置记录" if category else "相机复核作业记录",
+                          category=category or "复核运行记录")
+            elif parts[2]=="versions" and path.suffix==".json":
                 self._add(path, parts[0], "result", "控制网筛选", "控制网成果", category="控制网")
+            elif parts[2]=="cache":
+                if len(parts)==4 and control_cache.matches(path):
+                    run=path.parents[1]
+                    if run not in optional:
+                        state=self._read(run/"state.json",optional=True)
+                        optional[run]=(control_cache.verified(run,state,self._read(path.parent/control_cache.INDEX,optional=True))
+                                       if state.get("supplement_index") else {})
+                    if path.name in optional[run]:
+                        self._add(path,parts[0],"cache",control_cache.STAGE,
+                                  cache=True,managed=True,category="正射匹配候选")
+                        self.files[_key(path)]["supplement"]=optional[run][path.name]
+                        continue
+                self._add(path, parts[0], "intermediate", "控制网构建", "匹配续算断点", category="控制网断点")
             elif parts[2]=="source":
                 self._add(path, parts[0], "intermediate", "控制网构建", "控制网筛选依赖",
                           category="原始匹配" if path.suffix==".json" else "匹配预览")
             else:
                 self._add(path, parts[0], "other", "控制网构建", "控制网作业记录", category="运行记录")
+
+    def _scratch(self, path, task):
+        work = run_scratch.workspace_for(self.root, path)
+        if work is None or _key(path) in self.files:
+            return False
+        if work not in self.work_windows:
+            try:
+                with run_scratch.inactive(work) as window:
+                    self.work_windows[work] = window
+            except (ValueError, OSError, RecursionError, TypeError):
+                self.work_windows[work] = None
+        window = self.work_windows[work]
+        if not window or not run_scratch.eligible(path.lstat(), window):
+            return False
+        self._add(path, task, "intermediate", run_scratch.STAGE, managed=True,
+                  category="影像处理临时副本" if work.parents[2].name == "production" else "命令临时副本")
+        self.files[_key(path)]["scratch"] = True
+        return True
 
     def _commands(self):
         root = self.root / "commands"
@@ -513,6 +655,12 @@ class _Scan:
         for path in self._walk(root):
             parts = path.relative_to(root).parts
             if len(parts) >= 3 and re.fullmatch("[a-f0-9]{32}", parts[1]):
+                if parts[2].startswith("working-") and self._scratch(path, parts[0]):
+                    continue
+                if parts[2] == "pending" or parts[2].startswith("stale-"):
+                    stage = "流程断点" if parts[2] == "pending" else "失效的流程断点"
+                    self._add(path, parts[0], "intermediate", "命令库", stage, category=stage)
+                    continue
                 result = parts[2] == "results"
                 self._add(path, parts[0], "result" if result else "other", "命令库",
                           "命令成果" if result else "命令作业与记录", category=path.suffix[1:].upper() or "其他")
@@ -552,6 +700,26 @@ class _Scan:
             scenes.append(info)
             self._add(path, task, "image", "本地输入", "生产快照引用", expected=image.get("attrs"), **info)
             self._image_kernels(image, task, info)
+        if plan.get("scenes") and plan.get("options",{}).get("mode")=="dom_fusion":
+            scenes=[{"observation":s["observation"],"instrument":s["sensor"],"products":[s["product"]]}
+                    for s in plan["scenes"]]
+        weight=plan.get("weight_source",{})
+        for entry in (weight,weight.get("tune",{})):
+            for upstream in entry.get("source",{}).get("files",[]):
+                self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                          "局部调权基线或调参记录","已用于后续处理",expected=upstream["attrs"])
+        for upstream in plan.get("rematch",{}).get("source",{}).get("files",[]):
+            self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                      "重匹配依据的原融合版","已用于后续处理",expected=upstream["attrs"])
+        for upstream in plan.get("rework",{}).get("source",{}).get("files",[]):
+            self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                      "返工父版","已用于后续处理",expected=upstream["attrs"])
+        for upstream in plan.get("refresh",{}).get("source",{}).get("files",[]):
+            self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                      "更新前的对照版本","已用于后续处理",expected=upstream["attrs"])
+        for upstream in plan.get("upstream",{}).get("files",[]):
+            self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                      "上游成果","已用于后续处理",expected=upstream["attrs"])
         if plan.get("reference"):
             ref = plan["reference"]
             self._add(Path(ref["path"]), task, "image", "参考地形", "生产快照引用",
@@ -561,7 +729,13 @@ class _Scan:
             root = Path(environment["isisdata"])
             self.isis_roots.add(root)
             for name in environment.get("auxiliary", {}):
-                self._link(root / name, task)
+                self._link(root / name, task, production=True)
+                if state.get("status")!="succeeded":
+                    title = self.tasks.get(task,task)
+                    status = {"paused":"已暂停","failed":"失败待重试","interrupted":"已中断",
+                              "cancelled":"已取消，可重试","partial":"部分完成"}.get(state.get("status"), "运行中或待核对")
+                    self.resume_dirs[(root/name).resolve()].add(
+                        (task, run.name, f"任务「{title}」 · {run.name[:8]} · {status}"))
         steps = {s["id"]: s for s in plan.get("steps", [])}
         reports = {r["id"]: r for r in state.get("completed", [])}
         for key, report in reports.items():
@@ -569,6 +743,11 @@ class _Scan:
             stage = STAGES.get(step.get("kind"), "影像处理")
             idx = step.get("index")
             inputs = scenes if idx is None else scenes[idx:idx + 1]
+            if step.get("pair") or step.get("scene_indices"):
+                indices=step["pair"]["indices"] if step.get("pair") else step["scene_indices"]
+                if len(indices)!=2 or any(type(i) is not int or not 0<=i<len(scenes) for i in indices):
+                    raise ValueError("像对与生产输入不匹配")
+                inputs=[scenes[i] for i in indices]
             observations = "、".join(dict.fromkeys(i["observation"] for i in inputs))
             sensors = "、".join(dict.fromkeys(i["instrument"] for i in inputs if i["instrument"]))
             for item in report.get("files", []):
@@ -584,17 +763,25 @@ class _Scan:
             if _key(path) in self.files:
                 continue
             record = path.suffix in (".log", ".json")
+            if path.relative_to(run).parts[0].startswith("working-") and self._scratch(path, task):
+                continue
+            if path.relative_to(run).parts[0]=="superseded":
+                self._add(path,task,"intermediate","已隔离的成果","像对续算时核验未通过，保留原件供排查",
+                          category=path.suffix[1:].upper() or "其他")
+                continue
             self._add(path, task, "other" if record else "intermediate",
                       "处理记录" if record else "处理中间文件", "运行与续算记录",
                       category=path.suffix[1:].upper() or "其他")
 
-    def _link(self, path, task=None, products=()):
+    def _link(self, path, task=None, products=(), *, production=False):
         """记录文件链接与整个目录别名，目录引用在生成索引时按祖先路径匹配。"""
         if not path.is_absolute():
             raise ValueError("辅助数据路径必须为绝对路径")
         target = path.resolve()
         if target.is_dir():
             self.protected_dirs[target].add(task)
+            if not production:
+                self.linked_dirs.add(target)
         else:
             self._add(target, task, reason="辅助数据引用", products=products, **_auxiliary(target))
 
@@ -609,6 +796,9 @@ class _Scan:
             data = next((v["path"] for v in report["auxiliary"] if v["name"] == "ISISDATA"), None)
         if data:
             roots.add(Path(data))
+        explicit_roots=set(map(Path,config.get("roots",())))
+        if data:
+            explicit_roots.add(Path(data))
         views = folder / "views"
         manifests = {}
         if views.is_dir() and not views.is_symlink():
@@ -633,6 +823,11 @@ class _Scan:
                         scanned.add(directory)
                         for path in self._walk(directory):
                             self._add(path, None, reason="本地辅助数据", **_auxiliary(path, mission))
+                            if (sub=="kernels" and len(path.parents)>3 and path.parent.parent==directory and not path.is_relative_to(self.root)
+                                    and path.parents[3] in explicit_roots and path.parents[2].name==mission
+                                    and directory.name=="kernels" and _scene_kernel(path,mission)
+                                    and path.resolve()==path and _key(path) in self.files):
+                                self.files[_key(path)]["scene_kernel"]=True
         for part in ("imports", "cache"):
             directory = folder / part
             if directory.is_dir():
@@ -697,24 +892,94 @@ class _Scan:
                       "" if managed else "受保护缓存", category=path.suffix[1:].upper() or "其他",
                       cache=True, managed=managed)
 
+    def _fixed_references(self):
+        """保护命令模板的固定路径与已运行命令的输入，包含目录引用。"""
+        candidates = {Path(v["path"]): v for v in self.files.values()
+                      if v.get("scratch") or v.get("scene_kernel") or v["managed"] and v["cache"]}
+        if not candidates:
+            return
+        paths = set()
+
+        def track(value):
+            if isinstance(value, str) and value.startswith("/"):
+                paths.add(Path(value).resolve())
+            elif isinstance(value, dict):
+                for item in value.values():
+                    track(item)
+            elif isinstance(value, list):
+                for item in value:
+                    track(item)
+
+        with self.store.connection() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_pipelines'").fetchone():
+                for raw, in db.execute("SELECT data FROM command_pipelines"):
+                    track(json.loads(raw))
+        for item in self.files.values():
+            if item["name"] != "plan.json" or item["stage"] != "命令库":
+                continue
+            path = Path(item["path"])
+            if len(path.relative_to(self.root / "commands").parts) == 3:
+                plan = self._read(path)
+                track(plan.get("sources"))
+                track(plan.get("params"))
+                for step in plan.get("steps", []):
+                    track(step.get("sources"))
+                    track(step.get("params"))
+        if paths:
+            for path, item in candidates.items():
+                if path in paths or any(parent in paths for parent in path.parents):
+                    item["reasons"].add("保存的流程或命令输入")
+
+    def _queue(self):
+        # An accepted plan may need a kernel before any worker snapshot exists.
+        # Standalone inventory databases from earlier versions have no queue.
+        with self.store.connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_inputs'").fetchone():
+                return
+            for key,task in db.execute("""SELECT i.file_id,o.task_id FROM compute_inputs i
+                    JOIN compute_orders o ON i.order_id=o.id
+                    WHERE o.status NOT IN ('cancelled','succeeded','stale')"""):
+                item=self.files.get(key)
+                if item is not None:
+                    item["reasons"].add("计算队列引用")
+                    item["task_ids"].add(task)
+
     def finish(self):
+        try:
+            self._queue()
+            self._fixed_references()
+        except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+            self.problem(self.root,exc)
         groups = {}
         facets = {name: set() for name in ("kind", "instrument", "stage", "category")}
         missing = 0
         for item in self.files.values():
             tasks = item["task_ids"]
+            external = item.pop("scene_kernel",False) and not tasks
+            runs = set()
             if self.protected_dirs:
                 for parent in Path(item["path"]).parents:
+                    if parent in self.linked_dirs:
+                        external=False
+                    runs.update(self.resume_dirs.get(parent, ()))
                     if parent in self.protected_dirs:
                         item["reasons"].add("辅助目录引用")
                         tasks.update(t for t in self.protected_dirs[parent] if t)
+            if runs:
+                item["resume_runs"] = sorted(label for _, _, label in runs)
+                item["resume_links"] = [dict(task_id=task, run_id=run, label=label)
+                                        for task, run, label in sorted(runs) if task in self.tasks]
+            if (external and not runs and item["status"]=="present" and item["nlink"]==1 and len(tasks)<=1
+                    and item["reasons"]=={"本地辅助数据","辅助目录引用"}):
+                item["external_kernel"]=True
             if len(tasks) > 1:
                 item["reasons"].add("多任务共享")
-            elif tasks and not item["reasons"]:
+            elif tasks and not item["reasons"] and not item.get("scratch") and not item.get("supplement"):
                 item["reasons"].add("任务引用")
             item["task_ids"] = sorted(tasks)
             item["task_names"] = [self.tasks.get(t, t) for t in item["task_ids"]]
             item["reasons"] = sorted(item["reasons"])
+            item["cleanup"], item["cleanup_hint"] = _cleanup_info(item)
             if "product_ids" in item:
                 item["product_ids"] = sorted(item["product_ids"])
                 if not item["observation"]:

@@ -92,6 +92,8 @@ def dispatch(service, task, action, method, read):
             return jobs.start(task,read())
         if len(action)==2 and action[-1]=="cancel" and read()=={}:
             return jobs.cancel(task,action[0])
+        if len(action)==2 and action[-1]=="resume" and read()=={}:
+            return jobs.resume(task,action[0])
         if len(action)==2 and action[-1]=="register":
             return jobs.register(task,action[0],read())
     if method=="GET" and action==["presets"]:
@@ -102,6 +104,12 @@ def dispatch(service, task, action, method, read):
     if method=="POST" and action==["presets"]:
         return presets(service.store,prefix,"save",read())
     disabled = jobs.disabled_reason()
+    if method=="GET" and action==["dense-matchers"]:
+        from .stereo_custom import available
+        return available(service.store, disabled)
+    if method=="GET" and action==["sgbm-example"]:
+        from .stereo_custom import example
+        return example(prefix)
 
     def available(item):
         return {**item,"runnable":False,"reason":disabled} if disabled and item["runnable"] else item

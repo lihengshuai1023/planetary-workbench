@@ -18,6 +18,13 @@
   function assert(value,label){if(!value)throw Error(label);}
   try{
     await openTask(fixture.task);
+    document.querySelector("[data-section=results-panel]").click();
+    await wait(()=>$("prod-runs").value===fixture.prior&&$("prod-error").textContent.includes("SHA-256"),"原片状态时间变化");
+    assert(!$("prod-resume").hidden&&!$("prod-resume").disabled&&$("prod-resume").textContent==="复核输入与成果","找不到复核入口");
+    await snap("prod-recheck");
+    $("prod-resume").click();
+    await wait(()=>$("prod-resume").hidden&&$("prod-state").textContent.includes("运行完成")&&
+      !$("prod-error").textContent&&document.querySelector("#prod-results img")?.naturalWidth>0,"复核原成果并重开预览");
     document.querySelector("[data-section=production-panel]").click();
     $("prod-mode").value="stereo_dom";
     $("prod-mode").dispatchEvent(new Event("change"));
@@ -56,7 +63,7 @@
     $("prod-plan").click();
     await wait(()=>!$("prod-start").disabled,"重新检查方案");
     $("prod-start").click();
-    await wait(()=>$("prod-state").textContent.includes("运行完成"),"后台实际运行");
+    await wait(()=>$("prod-runs").value!==fixture.prior&&$("prod-state").textContent.includes("运行完成"),"后台实际运行");
     assert(!$("results-panel").hidden&&$("production-panel").hidden,"启动后没有切换到运行与成果");
     await wait(()=>document.querySelector("#prod-results img")?.naturalWidth>0,"显示经过身份验证的预览");
     assert($("prod-results").textContent.includes("DOM.tif"),"未生成 DOM");

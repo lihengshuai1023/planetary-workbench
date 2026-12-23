@@ -50,6 +50,9 @@ def main(capture=None):
             service.catalog.import_path(tid, str(root/image))
         originals = {p:digest(p) for p in root.rglob("*") if p.is_file() and "state" not in p.parts}
         fixture = dict(task=tid, program=str(script), python=sys.executable, aux=str(aux), image=image, images=images)
+        if prefix := os.environ.get("PLANETARY_TEST_GDAL_PREFIX"):
+            service.dependencies.configure({"prefix":prefix,"isisdata":None})
+            fixture["sgbm"]=True
         result = run_window(service, fixture, capture, script_name="desktop_custom.js")
         assert all(digest(p)==expected for p,expected in originals.items())
         runs = service.commands.history(tid)

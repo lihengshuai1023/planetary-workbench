@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import runpy
 import struct
 import sys
 import tempfile
@@ -80,7 +81,7 @@ def make_tiff(name, grid, dtype=gdal.GDT_Float32):
     )
     output.SetGeoTransform(geotransform(grid))
     output.SetProjection(grid["wkt"])
-    output.GetRasterBand(1).SetNoDataValue(0 if dtype == gdal.GDT_Byte else NODATA)
+    output.GetRasterBand(1).SetNoDataValue({gdal.GDT_Byte:0, gdal.GDT_UInt32:4294967295}.get(dtype,NODATA))
     return output
 
 
@@ -134,18 +135,42 @@ def align(name, grid, work_name, resampling="bilinear"):
     return warped
 
 
-def summarize(ds, mask=None, height=False, cdr=None):
+def strips(ds):
+    # 同宽分条，连通分量可以跨越分块边缘。控制单次读取的内存。
+    step = max(1, min(128, 1048576 // ds.RasterXSize))
+    for y in range(0, ds.RasterYSize, step):
+        yield (0, y, ds.RasterXSize, min(step, ds.RasterYSize - y))
+
+
+def summarize(ds, mask=None, height=False, cdr=None, quality=None):
     n, inside = 0, 0
-    if cdr:
+    original=None
+    if cdr and "md5" in cdr:
+        original=gdal.OpenEx("source.cub",gdal.OF_READONLY|gdal.OF_RASTER,allowed_drivers=["ISIS3"])
+        if (not original or original.RasterCount!=1 or original.RasterXSize!=ds.RasterXSize or
+                original.RasterYSize!=ds.RasterYSize or original.GetRasterBand(1).DataType!=gdal.GDT_Int16
+                or original.GetRasterBand(1).GetScale()!=cdr["scale"] or original.GetRasterBand(1).GetOffset() not in (None,0)):
+            raise ValueError("整型相机 CDR 的 GDAL 比例或尺寸与归档标签不一致")
+        checksum=hashlib.md5(usedforsecurity=False)
+    elif cdr:
         raw = np.memmap(
             "cdr.IMG", dtype="<i2", mode="r", offset=cdr["offset"], shape=(ds.RasterYSize, ds.RasterXSize)
         )
     low, high, total = math.inf, -math.inf, 0.0
-    for window in windows(ds):
+    if mask is not None:
+        # 也支持以科学环境的 python -I 独立启动。
+        gaps = runpy.run_path(str(Path(__file__).with_name("coverage_metrics.py")))["GapCounter"]()
+    for window in strips(ds) if mask is not None or original is not None else windows(ds):
         values, valid = pixels(ds, window)
+        if quality is not None:
+            quality.feed(*window[:2],values,valid)
         if cdr:
             x, y, w, h = window
-            dn = raw[y : y + h, x : x + w]
+            if original is not None:
+                dn=original.GetRasterBand(1).ReadAsArray(*window)
+                checksum.update(dn.astype("<i2",copy=False).tobytes())
+            else:
+                dn = raw[y : y + h, x : x + w]
             if not np.array_equal(valid, dn >= -32752):
                 raise ValueError("CDR 导入前后的空值或特殊像元位置不一致")
             if not np.allclose(values[valid], dn[valid] * cdr["scale"], rtol=2e-7, atol=0):
@@ -153,6 +178,7 @@ def summarize(ds, mask=None, height=False, cdr=None):
         if mask is not None:
             area = mask.GetRasterBand(1).ReadAsArray(*window) == 1
             inside += int(area.sum())
+            gaps.feed(area & ~valid)
             valid &= area
         else:
             inside += valid.size
@@ -161,6 +187,8 @@ def summarize(ds, mask=None, height=False, cdr=None):
             n += int(block.size)
             low, high = min(low, float(block.min())), max(high, float(block.max()))
             total += block.sum(dtype=np.float64)
+    if original is not None and checksum.hexdigest()!=cdr["md5"]:
+        raise ValueError("相机 CUB 整型像元摘要与内嵌 PDS 归档不符，不能按原始 CDR 继续")
     if not inside:
         raise ValueError("研究区内没有像元中心，请减小米/像元值或扩大范围")
     if not n:
@@ -176,6 +204,7 @@ def summarize(ds, mask=None, height=False, cdr=None):
         "min": low,
         "max": high,
         "mean": float(total / n),
+        **(gaps.report(ds.GetGeoTransform()[1]) if mask is not None else {}),
     }
 
 
@@ -308,6 +337,8 @@ def render(req):
             "PIXEL_VALUES": req["unit"],
         }
     )
+    if req.get("source_product"):
+        out.SetMetadataItem("SOURCE_PRODUCT_ID", req["source_product"])
     if heights:
         out.SetMetadataItem("HEIGHT_REFERENCE", "sphere_1737400")
     if heights or kind == "error":
@@ -317,6 +348,7 @@ def render(req):
         count.SetMetadata({"WORKBENCH_PRODUCT": "count", "WORKBENCH_RUN": req["run_id"]})
     contributors = [0] * len(sources)
     overlap = 0
+    histogram = np.zeros(len(sources) + 1, dtype=np.int64)
     cache = MosaicCache(req) if kind == "mosaic" and "checkpoint_key" in req else None
     for index, window in enumerate(windows(out)):
         x, y = window[:2]
@@ -331,6 +363,7 @@ def render(req):
         overlap += int((n > 1).sum())
         out.GetRasterBand(1).WriteArray(total, x, y)
         if count is not None:
+            histogram += np.bincount(n.ravel(), minlength=len(histogram))
             count.GetRasterBand(1).WriteArray(n, x, y)
     if count is not None:
         count.FlushCache()
@@ -343,6 +376,9 @@ def render(req):
     ):
         raise ValueError("输出文件网格与冻结方案不一致")
     stats = summarize(result, mask, heights)
+    if kind == "mosaic":
+        histogram[0] = stats["missing_pixels"]
+        stats["source_count_histogram"] = histogram.tolist()
     if cache:
         stats.update(reused_tiles=cache.reused, tile_count=cache.total)
     if kind == "reference":
@@ -361,7 +397,7 @@ def render(req):
     return stats
 
 
-def point_cells(xyz, radii, grid):
+def point_cells(xyz, radii, grid, *, indices=False):
     """向量化与 production_grid 相同的月球投影，取各三维点所在的 DEM 像元。"""
     x, y, z = xyz
     radius = grid["radius_m"]
@@ -380,10 +416,11 @@ def point_cells(xyz, radii, grid):
     keep = (east >= x0) & (east < x1) & (north > y0) & (north <= y1)
     cols = np.floor((east[keep] - x0) / grid["resolution_m"]).astype(np.int64)
     rows = np.floor((y1 - north[keep]) / grid["resolution_m"]).astype(np.int64)
-    return np.minimum(rows, grid["height"] - 1), np.minimum(cols, grid["width"] - 1)
+    rc = np.minimum(rows, grid["height"] - 1), np.minimum(cols, grid["width"] - 1)
+    return (*rc,keep) if indices else rc
 
 
-def point_cloud(name, grid=None):
+def point_cloud(name, grid=None, *, diagnostics=False):
     """ASP 的 Float32 XYZ 保存相对 POINT_OFFSET 的残差，零向量为空点。"""
     ds = gdal.OpenEx(name, gdal.OF_RASTER | gdal.OF_READONLY, allowed_drivers=["GTiff"])
     if not ds or ds.RasterCount != 4 or ds.RasterXSize * ds.RasterYSize > 720_000_000:
@@ -392,8 +429,20 @@ def point_cloud(name, grid=None):
     offset = np.array([float(v) for v in raw.split()] if raw else [0.0, 0.0, 0.0])
     if offset.shape != (3,) or not np.isfinite(offset).all():
         raise ValueError("点云原点偏移无效")
+    support = None
     if grid:
-        area = area_mask(grid).ReadAsArray()
+        if diagnostics:
+            helpers = runpy.run_path(str(Path(__file__).with_name("match_quality.py")))
+            support = helpers["PointSupport"](grid)
+        if grid.get("tiling"):
+            # 大范围格网逐块读入磁盘映射。标记命中时只改临时掩膜。
+            mask = area_mask(grid)
+            area = np.memmap("occupied.bin", mode="w+", dtype=np.uint8,
+                             shape=(grid["height"], grid["width"]))
+            for x, y, w, h in windows(mask):
+                area[y:y+h, x:x+w] = mask.ReadAsArray(x, y, w, h)
+        else:
+            area = area_mask(grid).ReadAsArray()
         region_pixels = int(np.count_nonzero(area))
         if not region_pixels:
             raise ValueError("研究区内没有 DEM 像元中心，请减小米/像元值或扩大范围")
@@ -407,9 +456,11 @@ def point_cloud(name, grid=None):
         n += int(lunar.sum())
         total += float(block[3, valid][lunar].sum())
         if grid:
-            rows, cols = point_cells(xyz[:, lunar], radii[lunar], grid)
+            rows, cols, keep = point_cells(xyz[:, lunar], radii[lunar], grid, indices=True)
             hits = area[rows, cols] > 0
             inside += int(hits.sum())
+            if support is not None:
+                support.add(rows[hits],cols[hits],block[3,valid][lunar][keep][hits])
             area[rows[hits], cols[hits]] = 2
     if not n:
         raise ValueError("点云没有落在月球参考半径附近的有效三维点")
@@ -424,10 +475,61 @@ def point_cloud(name, grid=None):
         "point_offset": offset.tolist(),
     }
     if grid:
-        result.update(
-            inside_points=inside, occupied_cells=int(np.count_nonzero(area == 2)), region_cells=region_pixels
-        )
+        occupied = sum(int(np.count_nonzero(area[y:y+64] == 2)) for y in range(0, len(area), 64))
+        result.update(inside_points=inside, occupied_cells=occupied, region_cells=region_pixels)
+        if support is not None:
+            result["intersection_m"] = support.save(area,make_tiff,windows)
+            result["disparity"] = helpers["disparity"](Path(name).parent,windows)
+            result["direct_percent"] = round(occupied*100/region_pixels,5)
+            result["points_per_m2"] = inside/(region_pixels*grid["resolution_m"]**2)
     return result
+
+
+def _projection_parameters(srs):
+    """消除极点为真比例纬线与极点比例因子 1 之间的等价写法，保留中央经线及半球。"""
+    params=dict(part[1:].split("=",1) for part in srs.ExportToProj4().split() if "=" in part)
+    if params.get("proj")=="stere" and params.get("lat_ts") in ("90","-90") and params["lat_ts"]==params.get("lat_0"):
+        params.pop("lat_ts")
+        params.setdefault("k","1")
+    return params
+
+
+def stitch(req):
+    """逐块裁掉外扩邻域，块边界完全由原始网格决定，保持 NoData。"""
+    grid = req["grid"]
+    edge, step = grid["tiling"]["edge"], grid["resolution_m"]
+    expected = [[x, y, min(edge, grid["width"]-x), min(edge, grid["height"]-y)]
+                for y in range(0, grid["height"], edge) for x in range(0, grid["width"], edge)]
+    if [tile["window"] for tile in req["tiles"]] != expected:
+        raise ValueError("分块不完整或顺序有误，无法合并")
+    expected_srs=osr.SpatialReference()
+    expected_srs.ImportFromWkt(grid["wkt"])
+    # ASP 与工作台对同一月球基准使用不同名称，比较规范化投影及参数。
+    canonical=_projection_parameters(expected_srs)
+    for index, target in enumerate(req["outputs"]):
+        out = make_tiff(target, grid)
+        for tile in req["tiles"]:
+            name = tile["names"][index]
+            x, y, w, h = tile["window"]
+            src = open_raster(name)
+            actual=src.GetSpatialRef()
+            if not actual.IsSame(expected_srs) and (not canonical or _projection_parameters(actual)!=canonical):
+                raise ValueError(f"{name} 与冻结的月球投影不符，未拼接")
+            geo = src.GetGeoTransform()
+            if not np.allclose([geo[1], -geo[5]], [step, step], rtol=1e-7, atol=1e-8):
+                raise ValueError("分块分辨率与冻结网格不符")
+            west, north = grid["extent"][0]+x*step, grid["extent"][3]-y*step
+            col, row = (west-geo[0])/step, (geo[3]-north)/step
+            if (abs(col-round(col))>1e-5 or abs(row-round(row))>1e-5
+                    or min(round(col),round(row))<0
+                    or round(col)+w>src.RasterXSize or round(row)+h>src.RasterYSize):
+                raise ValueError(f"{name} 的像元边界与冻结网格不符，已停止合并")
+            for i in range(0, h, BLOCK_SIZE):
+                for j in range(0, w, BLOCK_SIZE):
+                    values, valid = pixels(src, (round(col)+j, round(row)+i, min(BLOCK_SIZE,w-j), min(BLOCK_SIZE,h-i)))
+                    out.GetRasterBand(1).WriteArray(np.where(valid,values,NODATA).astype(np.float32),x+j,y+i)
+        out.FlushCache()
+        out = None
 
 
 def main():
@@ -436,11 +538,24 @@ def main():
     osr.UseExceptions()
     gdal.SetCacheMax(128 * 1024**2)
     req = json.loads(Path("request.json").read_text())
+    if req["kind"] == "stitch":
+        stitch(req)
+        return
     if req["kind"] == "stereo":
-        stats = point_cloud(req["sources"][0], req["grid"])
+        stats = point_cloud(req["sources"][0], req["grid"], diagnostics=req.get("diagnostics",False))
     elif req["kind"] == "cube":
         ds = open_raster(req["sources"][0], cube=True)
-        stats = summarize(ds, cdr=req.get("cdr"))
+        qc = None
+        if req.get("sensor") in ("nac","shadowcam"):
+            qc = runpy.run_path(str(Path(__file__).with_name("sensor_quality.py")))["CubeQuality"](
+                ds.RasterXSize,ds.RasterYSize,req["sensor"],req["unit"])
+        stats = summarize(ds, cdr=req.get("cdr"),quality=qc)
+        if qc:
+            summary,quality = qc.report()
+            if sum(summary["special"].values())+stats["valid_pixels"]!=stats["area_pixels"]:
+                raise ValueError("特殊像元数量与有效掩膜不一致")
+            stats["sensor_quality"] = summary
+            Path("quality.json").write_text(json.dumps(quality,separators=(",",":"),allow_nan=False))
         if req.get("cdr"):
             stats["cdr_scale_checked"] = req["cdr"]["scale"]
         stats["preview"] = preview(ds)

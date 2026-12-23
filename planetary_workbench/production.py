@@ -21,7 +21,7 @@ from .production_plan import make_plan
 from .store import now
 
 ACTIVE = ("queued", "running")
-RETRYABLE = ("paused", "interrupted", "failed", "cancelled")
+RETRYABLE = ("paused", "interrupted", "failed", "cancelled", "partial")
 MAX_DOCUMENT = 16 * 1024**2
 
 
@@ -60,7 +60,7 @@ def artifact(folder, item, *, full=False, poll=lambda: None):
     name = item["name"]
     path = folder / name
     if (
-        not re.fullmatch(r"[A-Za-z0-9_-]+\.(cub|tif|png|adjust|csv|match)", name)
+        not re.fullmatch(r"(?:[A-Za-z0-9_-]+\.(?:cub|tif|png|adjust|csv|match)|(?:sensor-quality|trial-site|trial)\.json|stereo-align-[LR]\.txt)", name)
         or path.resolve() != path
         or not path.is_file()
         or attrs(path.stat()) != item["attrs"]
@@ -72,14 +72,14 @@ def artifact(folder, item, *, full=False, poll=lambda: None):
 
 
 @contextmanager
-def locked(path, *, wait=False, grace=0):
+def locked(path, *, wait=False, grace=0, shared=False):
     fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
         # 原子写出终态后，旧 worker 仍需完成目录同步和关闭文件描述符。
         deadline = time.monotonic() + grace
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if wait else fcntl.LOCK_NB))
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -93,7 +93,7 @@ def locked(path, *, wait=False, grace=0):
 
 def checkpoint_info(point):
     """旧运行没有此字段。损坏的可选进度不影响核验已正式发布的成果。"""
-    if not isinstance(point, dict) or point.get("kind") not in ("stereo", "mosaic"):
+    if not isinstance(point, dict) or point.get("kind") not in ("stereo", "mosaic", "dem", "ortho", "geometry"):
         return None
     if not isinstance(point.get("label"), str) or not all(
         type(point.get(k)) is int and point[k] >= 0 for k in ("completed", "total", "reused", "bytes")
@@ -145,13 +145,19 @@ def parent_hashes(step, completed):
     return result
 
 
+def report_inputs(hashes):
+    # 大批次只保存整组摘要，避免每一个步骤都写入几百项重复清单。
+    from .production_plan import MAX_SCENES
+    return hashes if len(hashes) <= MAX_SCENES + 1 else {"group_sha256": fingerprint(hashes)}
+
+
 def inspect_report(run, state, step, previous, *, full=False, poll=lambda: None):
     folder = directory(directory(run, "results"), step["id"])
     report = document(folder / "step.json")
     if (
         any(report.get(k) != step[k] for k in ("id", "kind", "label"))
         or report.get("plan_hash") != state["hash"]
-        or report.get("inputs") != state["input_hashes"]
+        or report.get("inputs") != report_inputs(state["input_hashes"])
         or report.get("parents") != parent_hashes(step, previous)
         or sum(f["role"] == "product" for f in report.get("files", [])) != 1
     ):
@@ -163,9 +169,22 @@ def inspect_report(run, state, step, previous, *, full=False, poll=lambda: None)
 
 def invalid_steps(run, state, snapshot):
     """快速核对步骤记录和文件属性，只沿实际依赖关系传播失效。"""
+    from .production_pairs import match_steps
+    from .production_recheck import verified
+    snapshot = verified(snapshot, state)
     invalid = {}
+    sequence=match_steps(snapshot,state["completed"])
+    if "upstream" in snapshot:
+        from .production_derived import verify_parent
+        try:
+            verify_parent(run,snapshot)
+            for image in snapshot["images"]:
+                check_source(image)
+                check_source(image["original"])
+        except (ValidationError,OSError,KeyError,TypeError,ValueError) as exc:
+            return {s["id"]:"上游版本或依赖失效 · "+str(exc) for s in sequence}
     for i, record in enumerate(state["completed"]):
-        step = snapshot["steps"][i]
+        step = sequence[i]
         key = step["id"]
         if record.get("id") != key:
             raise ValidationError("实算步骤与已冻结的顺序不一致")
@@ -174,6 +193,21 @@ def invalid_steps(run, state, snapshot):
             invalid[key] = "前置成果失效 · " + "、".join(missing)
             continue
         try:
+            if step["kind"]=="camera":
+                image=snapshot["images"][step["index"]]
+                surface=(snapshot.get("camera_solution") or {}).get("surface") or image.get("radius_cube",{})
+                if snapshot.get("camera_solution"):
+                    ref=snapshot["camera_solution"]["updated"][step["index"]]
+                    if ref.get("correction")=="asp_translation":
+                        from .height_solution import verify_adjustment
+                        verify_adjustment(Path(ref["adjust_path"]),ref)
+                        side=[r for r in record["files"] if r["role"]=="camera_adjustment"]
+                        if len(side)!=1 or side[0]["sha256"]!=ref["adjustment"]["sha256"]:
+                            raise ValidationError("相机步骤缺少已核验的平移文件")
+                if surface.get("kind")=="radius_cube":
+                    check_source(surface)
+            if step["kind"] in ("trial","trial_site","stereo") and snapshot.get("reference"):
+                check_source(snapshot["reference"])
             if not step["dependencies"]:
                 if step["kind"] == "reference":
                     check_source(snapshot["reference"])
@@ -238,12 +272,16 @@ class Production:
         return directory(self._task_folder(task_id), run_id)
 
     def plan(self, task_id, options):
-        return make_plan(self.catalog, self.dependencies.report(), task_id, options)
+        from .production_parallel import candidate
+        plan = make_plan(self.catalog, self.dependencies.report(), task_id, options)
+        if plan["runnable"] and candidate(plan["snapshot"]):
+            plan["parallel_projections"] = 2
+        return plan
 
     def list(self, task_id):
         task = self.store.get_task(task_id)
         folder = self.store.data_dir / "production" / task_id
-        runs = []
+        runs, issues = [], []
         if folder.exists():
             for path in self._task_folder(task_id).iterdir():
                 if (
@@ -252,18 +290,44 @@ class Production:
                     or not (path / "state.json").exists()
                 ):
                     continue
-                state = read_status(path)
-                if state["task_id"] == task_id and state["id"] == path.name:
-                    runs.append(summary(state))
-        runs.sort(key=lambda i: i["created_at"], reverse=True)
-        return {"items": runs, "revision": task["revision"]}
+                try:
+                    state = read_status(path)
+                    if (state["task_id"] != task_id or state["id"] != path.name
+                            or not isinstance(state["created_at"], str) or not isinstance(state["completed"], list)):
+                        raise ValidationError("运行记录与目录不符")
+                    item = summary(state)
+                    if state["status"] in ACTIVE:
+                        item["request"] = request_for(path)
+                    runs.append(item)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    issues.append(f"运行 {path.name[:8]} 的状态记录无法读取，请检查任务目录")
+        runs.sort(key=lambda i: (i["created_at"], i["id"]), reverse=True)
+        result = {"items": runs, "revision": task["revision"]}
+        if issues:
+            result["issues"] = issues
+        return result
 
     def detail(self, task_id, run_id):
         run = self._run(task_id, run_id)
         state = read_status(run)
         snapshot = snapshot_for(run, state)
         state["invalid_steps"] = invalid_steps(run, state, snapshot)
+        if state["invalid_steps"] and state["status"] not in ACTIVE:
+            from .production_recheck import changed
+            state["recheck_count"] = changed(snapshot, state)
         state["snapshot"] = snapshot
+        if "pairs" in snapshot["options"]:
+            from .production_pairs import status
+            state["pair_results"]=status(snapshot,state,state["invalid_steps"])
+        if snapshot.get("camera_review") or snapshot.get("selection_forecast"):
+            from .pair_evidence import report
+            state["selection_evidence"]=report(snapshot,state,state["invalid_steps"],state.get("pair_results"))
+        if "trial" in snapshot["options"]:
+            from .stereo_trial import compare
+            state["trial_comparison"] = compare(state["completed"], state["invalid_steps"])
+        elif snapshot.get("targets"):
+            from .production_targets import check
+            state["target_report"] = check(snapshot, state["completed"], state["invalid_steps"])
         state["directory"] = str(run / "results")
         state["current_revision"] = self.store.get_task(task_id)["revision"]
         state["request"] = request_for(run) if state["status"] in ACTIVE else None
@@ -304,18 +368,19 @@ class Production:
             raise ValidationError(state["error"]) from exc
         threading.Thread(target=proc.wait, daemon=True).start()
 
-    def start(self, task_id, payload):
+    def start(self, task_id, payload, *, allocation=None):
         if not isinstance(payload, dict) or set(payload) != {"options", "hash"}:
             raise ValidationError("请先检查并确认处理方案")
         folder = self._task_folder(task_id, True)
         try:
-            with locked(folder.parent / "production.lock", grace=0.35) as slot:
+            with locked(folder.parent / "production.lock", grace=0.35,
+                        shared=bool(allocation and allocation["shared"])) as slot:
                 plan = self.plan(task_id, payload["options"])
                 if payload["hash"] != plan["hash"]:
                     raise ConflictError("任务、工具或输入已改变，请重新检查方案")
                 if not plan["runnable"]:
                     raise ValidationError("。".join(plan["blockers"]))
-                run = folder / uuid.uuid4().hex
+                run = folder / (allocation["run"] if allocation else uuid.uuid4().hex)
                 run.mkdir(mode=0o700)
                 (run / "results").mkdir(mode=0o700)
                 snapshot = plan["snapshot"]
@@ -339,13 +404,15 @@ class Production:
                     "activity": "等待后台进程",
                     "active_step": None,
                 }
+                if allocation:
+                    state["compute"]=allocation
                 with locked(run / "worker.lock") as worker:
                     self._launch(run, state, slot, worker)
         except BlockingIOError as exc:
             raise ConflictError("工作台已有实算任务正在运行，请等待或暂停当前任务") from exc
         return summary(state)
 
-    def control(self, task_id, run_id, action):
+    def control(self, task_id, run_id, action, *, allocation=None):
         run = self._run(task_id, run_id)
         if action in ("cancel", "pause"):
             with locked(run / "control.lock", wait=True):
@@ -356,21 +423,38 @@ class Production:
                     raise ConflictError("正在取消本次运行")
                 atomic_json(run / "request.json", {"action": action, "at": now()})
                 return {**summary(state), "request": action}
-        if action != "resume":
+        retry=re.fullmatch("retry-([0-9a-f]{16})",action) if isinstance(action,str) else None
+        if action != "resume" and not retry:
             raise ValidationError("不支持该实算操作")
         try:
             with (
-                locked(run.parent.parent / "production.lock", grace=0.35) as slot,
+                locked(run.parent.parent / "production.lock", grace=0.35, shared=bool(allocation and allocation["shared"])) as slot,
                 locked(run / "worker.lock", grace=0.35) as worker,
             ):
                 state = document(run / "state.json")
-                if state["status"] not in RETRYABLE and state["status"] not in ACTIVE:
-                    raise ConflictError("已完成的运行无需继续")
                 snapshot = snapshot_for(run, state)
+                batch="pairs" in snapshot["options"]
+                invalid=invalid_steps(run,state,snapshot) if batch else {}
+                if state["status"] not in RETRYABLE and state["status"] not in ACTIVE and not invalid:
+                    from .production_recheck import changed
+                    if (state["status"] != "succeeded" or batch or len(state["completed"]) != state["count"]
+                            or not changed(snapshot, state) or not invalid_steps(run, state, snapshot)):
+                        raise ConflictError("已完成的运行无需继续")
+                if retry:
+                    from .production_pairs import status
+                    if not batch or not any(p["id"]==retry[1] and p["status"] in ("failed","invalid")
+                                            for p in status(snapshot,state,invalid)):
+                        raise ValidationError("请选择当前运行中已失败或失效的像对")
+                if batch:
+                    state.update(retry_pair=retry[1] if retry else None,
+                                 pending_errors={**state.get("pending_errors",{}),**state.get("branch_errors",{}),**invalid})
                 plan = make_plan(self.catalog, self.dependencies.report(), task_id, snapshot["options"],
                                  frozen_network=snapshot.get("control_network"))
+                state.pop("recheck_pending", None)
                 if state["hash"] != plan["hash"]:
-                    raise ConflictError("原任务、输入或科研环境已变化，请检查新方案，旧成果保留")
+                    from .production_recheck import proposal
+                    times = proposal(snapshot, state, plan["snapshot"])
+                    state["recheck_pending"] = dict(times=times, plan=plan["hash"], attempt=state["attempt"] + 1)
                 if not plan["runnable"]:
                     raise ValidationError("。".join(plan["blockers"]))
                 (run / "request.json").unlink(missing_ok=True)
@@ -379,13 +463,31 @@ class Production:
                     updated_at=now(),
                     attempt=state["attempt"] + 1,
                     error=None,
-                    activity="重新核对输入与已完成成果",
+                    activity=("文件状态时间变化，正在复核 SHA-256 和已完成成果"
+                              if state.get("recheck_pending") else "重新核对输入与已完成成果"),
                     active_step=None,
                 )
+                state.pop("projection_steps", None)
+                state.pop("compute",None)
+                if allocation:
+                    state["compute"]=allocation
                 self._launch(run, state, slot, worker)
         except BlockingIOError as exc:
             raise ConflictError("后台仍有实算进程运行，请稍后再试") from exc
         return summary(state)
+
+    def quality(self, task_id, run_id, step_id):
+        run = self._run(task_id,run_id)
+        state = read_status(run)
+        invalid = invalid_steps(run,state,snapshot_for(run,state))
+        if step_id in invalid:
+            raise ValidationError(invalid[step_id])
+        for step in state["completed"]:
+            if step["id"]==step_id:
+                for item in step["files"]:
+                    if item["role"]=="sensor_quality":
+                        return document(artifact(directory(run/"results",step_id),item,full=True))
+        raise KeyError("该步骤没有原像质量图。请查看同一次运行的定标或相机步骤")
 
     def preview(self, task_id, run_id, step_id):
         run = self._run(task_id, run_id)
@@ -420,6 +522,10 @@ class Production:
         if step_id in invalid:
             raise ValidationError(invalid[step_id])
         step = steps[step_id]
+        if step.get("result",{}).get("candidate"):
+            raise ValidationError("局部匹配候选含外扩，未按选择范围合并。请登记本次重新融合后的 DEM")
+        if step.get("result",{}).get("raster",{}).get("valid_pixels")==0:
+            raise ValidationError("这份成果没有有效像元。请检查覆盖范围、冲突或质量门槛后再登记")
         folder = directory(run / "results", step_id)
         primary = next(f for f in step["files"] if f["role"] == "product")
         path = artifact(folder, primary, full=True)

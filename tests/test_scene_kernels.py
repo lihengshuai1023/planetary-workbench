@@ -242,6 +242,33 @@ class SceneTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 kplo.url(key)
 
+    def test_interrupted_download_resumes_only_same_version(self):
+        from planetary_workbench.auxiliary import AuxiliaryStopped
+        name=FILES["kplo_sc"]
+        blob=b"DAF/CK  "+bytes(701230)
+        item=dict(source="isis",name=name,relative_path=sk._relative("kplo_sc",name),
+                  kind="kplo_sc",size=len(blob),etag=md5(blob))
+        def interrupt(name,pos,size):
+            if pos:
+                raise AuxiliaryStopped()
+        with patch.object(lro,"_open",return_value=Response(blob)),self.assertRaises(AuxiliaryStopped):
+            sk.obtain(self.root,self.root,item,progress=interrupt)
+        offset=sk.partial_bytes(self.root,item)
+        self.assertGreater(offset,0)
+        self.assertEqual(sk.partial_bytes(self.root,dict(item,etag="a"*32)),0)
+        with patch.object(lro,"_open",return_value=Response(blob)),self.assertRaisesRegex(ValidationError,"续传范围"):
+            sk.obtain(self.root,self.root,item)
+        self.assertEqual(sk.partial_bytes(self.root,item),offset)
+        response=Response(blob[offset:],item["etag"])
+        response.status=206
+        response.headers.update({"Content-Range":f"bytes {offset}-{len(blob)-1}/{len(blob)}"})
+        with patch.object(lro,"_open",return_value=response) as remote:
+            path=sk.obtain(self.root,self.root,item)
+        self.assertEqual(remote.call_args.args[1]["Range"],f"bytes={offset}-{len(blob)-1}")
+        self.assertEqual(path.read_bytes(),blob)
+        self.assertTrue(kplo.matches(path))
+        self.assertEqual(sk.partial_bytes(self.root,item),0)
+
     def test_multipart_etag(self):
         first = b"x" * 8 * 1024**2
         second = b"y" * 100

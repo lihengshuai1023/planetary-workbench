@@ -98,6 +98,7 @@
       }
     }
   }
+  window.pipelinePorts={stages,outputNames,accepts,runSources};
   window.newPipelineStep=(definition,index,steps,definitions)=>{
     const step={name:definition.name,params:{},bindings:{}};
     const fields=definition.parameters.filter(p=>!p.blocked);

@@ -3,7 +3,8 @@
 import hashlib
 import os
 import re
-import tempfile
+import http.client
+import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -106,8 +107,51 @@ def matches(path, poll=lambda: None):
         return False
 
 
-def obtain(data_dir, item, poll):
-    source = url(item["name"])
+def partial(folder, item):
+    # ETag 连同名称标识一个具体的归档版本，不能续接到另外一份同名核。
+    url(item["name"])
+    if not ETAG.fullmatch(item["etag"]):
+        raise ValidationError("KPLO 核文件 ETag 无效")
+    return folder / (item["etag"]+"-"+item["name"]+".part")
+
+
+def _resume(stream, item, poll, progress):
+    etag, size = item["etag"], item["size"]
+    for attempt in range(3):
+        poll()
+        start = stream.tell()
+        if start == size:
+            return
+        headers = {"If-Match": f'"{etag}"'}
+        if start:
+            headers["Range"] = f"bytes={start}-{size-1}"
+        try:
+            with lro._open(url(item["name"]), headers) as response:
+                expected = f"bytes {start}-{size-1}/{size}"
+                if (response.headers.get("ETag","").strip('"') != etag or
+                        (start and (response.status != 206 or response.headers.get("Content-Range") != expected))
+                        or (not start and response.status != 200)):
+                    raise ValidationError("USGS 核文件版本或续传范围变化，未拼接，请重新检查")
+                while stream.tell()<size:
+                    poll()
+                    progress(item["name"],stream.tell(),size)
+                    piece=response.read(min(256*1024,size-stream.tell()))
+                    if not piece:
+                        raise http.client.IncompleteRead(b"",size-stream.tell())
+                    stream.write(piece)
+                if response.read(1):
+                    raise ValidationError("USGS 核文件超过归档长度，未通过校验")
+                return
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408,429) and exc.code<500 or attempt==2:
+                raise ValidationError(f"USGS 归档响应 HTTP {exc.code}，重新检查后可续传") from exc
+        except (http.client.HTTPException,OSError) as exc:
+            if attempt==2:
+                raise ValidationError(f"USGS 下载中断，已保留 {stream.tell()} 字节，可重试续传") from exc
+
+
+def obtain(data_dir, item, poll, progress=lambda *_:None):
+    url(item["name"])
     size, etag = item["size"], item["etag"]
     if type(size) is not int or not 1024 <= size <= lro.MAX_FILE or not ETAG.fullmatch(etag):
         raise ValidationError("KPLO 核文件体积或 ETag 无效")
@@ -124,18 +168,25 @@ def obtain(data_dir, item, poll):
                     return target
         raise ValidationError("已有 KPLO 核缓存不符合官方校验，请核对后移走 " + str(target))
     poll()
-    reserve_auxiliary(data_dir, size)
-    with tempfile.NamedTemporaryFile(dir=folder, suffix=".part") as stream:
-        with lro._open(source, {"If-Match": f'"{etag}"'}) as response:
-            if (response.status != 200 or response.headers.get("ETag", "").strip('"') != etag
-                    or not _digest(response, size, etag, poll, stream)):
-                raise ValidationError("USGS 核文件校验不通过，请重新检查")
+    part = partial(folder, item)
+    if part.is_symlink() or (part.exists() and (not part.is_file() or part.stat().st_nlink!=1)):
+        raise ValidationError("KPLO 核文件暂存路径无效")
+    with part.open("a+b") as stream:
+        if stream.tell()>size:
+            raise ValidationError("KPLO 暂存文件超出预计长度，请在数据管理中核对后清理")
+        reserve_auxiliary(data_dir, size-stream.tell())
+        _resume(stream,item,poll,progress)
         stream.flush()
+        os.fsync(stream.fileno())
         stream.seek(0)
         magic = b"DAF/CK" if item["name"].endswith(".bc") else b"DAF/SPK"
-        if not stream.read(8).startswith(magic):
-            raise ValidationError("KPLO 核文件头无效")
-        os.fsync(stream.fileno())
-        os.link(stream.name, target)
+        recognized=stream.read(8).startswith(magic)
+        stream.seek(0)
+        if not recognized or not _digest(stream,size,etag,poll):
+            part.unlink()
+            raise ValidationError("USGS 核文件校验不通过，已丢弃未通过的暂存副本，请重新检查")
+        poll()
+        os.link(part, target)
+    part.unlink()
     atomic_json(target.with_suffix(target.suffix + ".etag.json"), {"size": size, "etag": etag})
     return target

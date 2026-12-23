@@ -1,9 +1,30 @@
 """Linux 桌面宿主；WebKit 界面只通过本地接口访问应用服务。"""
 
 import json
+import re
 import sys
 import os
 from pathlib import Path
+
+
+_EXPORT_NAMES = frozenset({
+    "moon-region.json", "moon-region.zip", "online-search.csv", "task-catalog.csv",
+    "download-manifest.json", "download-manifest.csv", "download-report.json",
+    "shadowcam-sampling.json", "lunar-camera-sampling.json", "production-report.json",
+    "stereo-pairs.json", "terrain-visibility.tif", "command-preset.json", "custom-command.json",
+    "control-network.json", "control-network.csv", "LOLA-points.csv", "lunar-profile.csv",
+    "lunar-source-changes.csv", "lunar-seams.csv",
+})
+_CAMERA_EXPORT = re.compile(
+    r"camera-(?:contrast-[0-9a-f]{8}-[0-9a-f]{8}|review-[0-9a-f]{8}|[0-9a-f]{8}-(?:residuals|measurements|rays|height|predictions|ground))\.csv"
+)
+
+
+def export_name(suggested):
+    """Preserve the UI's product/version label without accepting arbitrary paths."""
+    if isinstance(suggested, str) and (suggested in _EXPORT_NAMES or _CAMERA_EXPORT.fullmatch(suggested)):
+        return suggested
+    return "task-catalog.csv"
 
 
 class DesktopUnavailable(RuntimeError):
@@ -175,7 +196,7 @@ def run_desktop(server, smoke_test=False):
 
     view.connect("decide-policy", navigation)
     def region_file_chooser(_view,request):
-        if list(request.get_mime_types() or ()) == ["application/json"]:
+        if not request.get_select_multiple() or list(request.get_mime_types() or ()) == ["application/json"]:
             return False
         from .region_files import expand_region_files
         chooser=Gtk.FileChooserDialog(title='选择月球区域（选择 SHP 会自动查找同名配套）',parent=window,action=Gtk.FileChooserAction.OPEN)
@@ -201,12 +222,14 @@ def run_desktop(server, smoke_test=False):
         target = message.get_js_value().to_string()
         file_titles = {
             'aux-file':'选择辅助文件', 'catalog-file':'选择影像或 PDS4 标签',
+            'lx-path':'选择光斑表 CSV 或 PGDA 点云 XYZI', 'lx-nrb':'选择 NAIF 升交点轨号表 NRB',
+            'lx-index':'选择 PDS 产品索引 rdrindex.tab',
             'dem-path':'选择月球参考 DEM（GeoTIFF）', 'pipeline-file':'选择流程影像或 PDS4 标签',
             'cmd-custom-program':'选择本机可执行文件或 Python 脚本',
             'cmd-custom-python':'选择 Python 解释器', 'cmd-custom-aux':'选择配套文件',
             'ext-yolo-python':'选择检测环境中的 Python 解释器', 'ext-matchcrater':'选择 MatchCrater 可执行文件',
         }
-        if (closing or target not in ('location-path', 'transfer-target', 'catalog-path', 'download-target', 'dem-directory',
+        if (closing or target not in ('rv-output', 'location-path', 'transfer-target', 'catalog-path', 'download-target', 'dem-directory',
                                       'environment-prefix', 'environment-data', 'ext-directory', 'ext-yolo-dir',
                                       'aux-root', 'pipeline-path', 'cmd-custom-prefix', 'cmd-custom-directory', *file_titles)
                 or not (view.get_uri() or '').startswith(server.origin+'/')):
@@ -245,7 +268,13 @@ def run_desktop(server, smoke_test=False):
             return
         try:
             requested=message.get_js_value().to_string()
-            if requested.startswith('commands/'):
+            if requested.startswith('delivery/'):
+                _,task_id,run_id,job_id=requested.split('/')
+                record=server.service.results.delivery.request(task_id,run_id,'status',{})
+                if record.get('status')!='succeeded' or record.get('id')!=job_id:
+                    return
+                folder=Path(record['path'])
+            elif requested.startswith('commands/'):
                 _,task_id,run_id=requested.split('/')
                 folder=server.service.commands.results_directory(task_id,run_id)
             else:
@@ -261,13 +290,13 @@ def run_desktop(server, smoke_test=False):
     def download_started(_context,download):
         def destination(_download,suggested):
             if smoke_test:
-                target={'moon-region.json':smoke_region_json,'moon-region.zip':smoke_region_zip,'online-search.csv':smoke_online_csv,'download-manifest.json':smoke_manifest_json,'download-manifest.csv':smoke_manifest_csv,'shadowcam-sampling.json':smoke_sampling}.get(suggested,smoke_export)
+                target={'moon-region.json':smoke_region_json,'moon-region.zip':smoke_region_zip,'online-search.csv':smoke_online_csv,'download-manifest.json':smoke_manifest_json,'download-manifest.csv':smoke_manifest_csv,'shadowcam-sampling.json':smoke_sampling,'lunar-camera-sampling.json':smoke_sampling}.get(suggested,smoke_export)
                 download.set_destination(target.as_uri())
                 download.connect('finished',lambda *_:completed_downloads.add(target.name))
                 return True
             chooser=Gtk.FileChooserDialog(title="保存导出文件",parent=window,action=Gtk.FileChooserAction.SAVE)
             chooser.add_buttons("取消",Gtk.ResponseType.CANCEL,"保存",Gtk.ResponseType.ACCEPT)
-            chooser.set_current_name(suggested if suggested in ('moon-region.json','moon-region.zip','online-search.csv','download-manifest.json','download-manifest.csv','download-report.json','shadowcam-sampling.json','production-report.json','stereo-pairs.json','terrain-visibility.tif','command-preset.json','custom-command.json','control-network.json','control-network.csv') else 'task-catalog.csv')
+            chooser.set_current_name(export_name(suggested))
             chooser.set_do_overwrite_confirmation(True)
             answer=chooser.run()
             filename=chooser.get_filename()
