@@ -4,7 +4,7 @@
 
 从源码启动可使用有效区补选、LOLA 分轨约束、多景联合平差、多像对 DEM 融合、DOM 接缝返工与质量报告。首次使用建议建立小区任务，保留原任务与成果。下方安装包和前八章手册适用于 v0.24.0 正式版。
 
-**图文操作手册（v0.24.0）**　[在线阅读（8 章）](guide/README.md)　·　[在仓库查看 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)
+**图文操作手册（v0.24.0）**　[正式版第 1–8 章](guide/README.md)　·　[在仓库查看 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)
 
 在同一张月球地图中筛选 LROC NAC 和 ShadowCam 影像，按观测覆盖率选择数据，完成定标、控制网构建、双景立体 DEM 和 DOM 生产。也可以单独使用影像检索、下载和数据管理功能。
 
@@ -54,7 +54,7 @@ chmod +x launch.sh
 - **立体像对**　点「定位」查看两景在研究区的位置。共享影像的勾选状态会同步更新。「查看已勾选」汇总跨页影像，可逐景定位或取消勾选。
 - **下载清单**　检索页和像对窗口都能保存清单。需要分批挑选文件时先点「仅加入待选文件」。按类别移除 XML、LBL、EDR、CDR 或浏览图等文件后，重新生成并保存即可。移除不会删除磁盘文件。
 - **本地输入**　新导入的影像默认不勾选。「全选」和「取消全选」包含本任务其他页和筛选外的本地文件。地图随当前页面更新，缺少足迹的影像会提示。
-- **影像处理**　双景立体需要左右各一景，其他目标单次最多处理 12 景。网格超限时可以直接填入建议的米/像元值，或缩小研究区，保存后重新检查方案。
+- **影像处理**　双景立体需要左右各一景，其他目标的上限以「本次输入」为准。支持分批的目标可点「分批载入」，每批 1–12 景。网格超限时可以直接填入建议的米/像元值，或缩小研究区，保存后重新检查方案。
 
 ### 选取参考 DEM
 
