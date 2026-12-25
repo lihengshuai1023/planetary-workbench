@@ -97,6 +97,55 @@ class ProductionRasterTests(unittest.TestCase):
         run = self.jobs.start(self.tid, {"options": opts, "hash": plan["hash"]})
         return wait_for(self.jobs, self.tid, run["id"], timeout=25)
 
+    def test_mosaic_outside_and_source_tracking(self):
+        state = self.execute()
+        product = self.jobs.register(self.tid, state["id"], "mosaic")["product_id"]
+        meta = self.service.catalog.detail(self.tid, product)["metadata"]
+        self.assertEqual(meta["production_source"]["inputs"], self.ids)
+        preview = self.service.control.preview(self.tid, dict(ids=[self.ids[0],product]))
+        self.assertIn("同源", preview["lineage_warning"])
+        with self.service.store.connection() as db:
+            db.execute("UPDATE products SET metadata=json_remove(metadata,'$.production_source') WHERE id=?",(product,))
+        page=self.service.catalog.page(self.tid)
+        old=next(v for v in page["items"] if v["id"]==product)
+        self.assertEqual(old["inferred_source"]["inputs"],self.ids)
+        self.assertIn("同源",self.service.control.preview(self.tid,dict(ids=[self.ids[0],product]))["lineage_warning"])
+        self.service.store.update_task(self.tid, {"revision":2, "task":{"name":"南极"},
+            "region":{"kind":"rectangle","bounds":dict(west=-15,east=15,south=-85,north=-75)}})
+        self.assertEqual(self.jobs.detail(self.tid,state["id"])["registered_steps"], ["mosaic"])
+        with self.assertRaisesRegex(ValidationError, "不相交"):
+            self.jobs.plan(self.tid, self.options | dict(resolution_m=500))
+
+    def test_polar_mosaic_check_and_uncertain_bounds_do_not_change_checkpoint(self):
+        from unittest.mock import patch
+        from planetary_workbench.production_plan import mosaic_overlap
+        grid=make_grid(rectangle(dict(west=-15,east=15,south=-85,north=-75)),100)
+        native=make_grid(rectangle(dict(west=26.86,east=29.27,south=-89.12,north=-89.08)),100)
+        header=dict(wkt=native["wkt"],width=native["width"],height=native["height"],
+                    geotransform=[native["extent"][0],100,0,native["extent"][3],0,-100])
+        self.assertIs(mosaic_overlap(header,grid),False)
+        self.assertIs(mosaic_overlap(header,native),True)
+        self.assertIsNone(mosaic_overlap(header|dict(geotransform=None),grid))
+        normal=self.jobs.plan(self.tid,self.options)
+        with patch("planetary_workbench.production_plan.mosaic_overlap",side_effect=[None,False]):
+            uncertain=self.jobs.plan(self.tid,self.options)
+        self.assertEqual(normal["hash"],uncertain["hash"])
+        self.assertIn("待核验","".join(uncertain["extent_warnings"]))
+        self.assertIn("不相交","".join(uncertain["extent_warnings"]))
+
+    def test_unreadable_header_persists_after_file_check(self):
+        path=self.root/"unreadable.tif"
+        path.write_bytes(b"tiff invalid")
+        catalog=self.service.catalog
+        catalog.import_path(self.tid,str(path))
+        key=next(i["id"] for i in catalog.references(self.tid) if i["path"]==str(path))
+        with self.assertRaises(ValidationError):
+            catalog.inspect_raster(self.tid,key,PREFIX)
+        catalog.check(self.tid,[key])
+        self.assertTrue(catalog.detail(self.tid,key)["metadata"]["raster_failure"]["read_error"])
+        with self.assertRaisesRegex(ValidationError,"上次读取栅格失败"):
+            self.service.control.preview(self.tid,dict(ids=[self.ids[0],key]))
+
     def test_mosaic_mask_preserves_holes_and_has_correct_overlap_and_order(self):
         for blend, target in (("mean", 4), ("first", -4)):
             with self.subTest(blend=blend):

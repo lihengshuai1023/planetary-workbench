@@ -24,10 +24,10 @@ def run():
         for path in req["identify"]:
             try:
                 ds = gdal.OpenEx(path, flags, allowed_drivers=["GTiff"])
-                result.append([ds.GetMetadataItem(k) for k in ("SOURCE_PRODUCT_ID", "WORKBENCH_PRODUCT")])
+                result.append([ds.GetMetadataItem(k) for k in ("SOURCE_PRODUCT_ID", "WORKBENCH_PRODUCT", "WORKBENCH_RUN")])
                 ds = None
             except (RuntimeError, OSError, AttributeError):
-                result.append([None,None])
+                result.append([None,None,None])
         print(json.dumps(result))
         return
     path = req["path"]

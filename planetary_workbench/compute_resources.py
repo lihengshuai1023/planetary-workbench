@@ -133,6 +133,9 @@ def gpu_mode(engine,plan):
         return "none"
     auto=False
     for step in plan.get("steps") or [plan]:
+        if engine=="pipeline" and "reuse" in step:
+            # 只读取已发布的上游文件，不执行该步也不占用它的显卡。
+            continue
         for key,v in step["params"].items():
             if key.upper() in ("DEVICE","CUDA","GPU","ACCELERATOR") and str(v).lower().startswith("cuda"):
                 return "required"

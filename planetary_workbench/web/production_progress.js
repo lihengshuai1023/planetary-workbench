@@ -3,7 +3,7 @@
 (() => {
   const el = name => $("prod-"+name);
   const stages = {camera:"相机检查",ortho:"地形正射",geometry:"球体校正",calibrate:"辐射定标",cdr:"CDR 转换"};
-  const outcomes = {current:"进行中",finished:"已保存",pending:"待处理",invalid:"需检查",skipped:"跳过"};
+  const outcomes = {current:"进行中",finished:"已保存",failed:"失败",blocked:"未执行",pending:"待处理",invalid:"需检查",skipped:"跳过"};
   let identity, rows=[], signature;
   function describe(run,busy) {
     const {steps,images}=run.snapshot, done=new Map(run.completed.map(r=>[r.id,r]));
@@ -12,8 +12,11 @@
     return steps.map((step,i)=>{
       const report=done.get(step.id);
       const error=run.invalid_steps?.[step.id]||run.branch_errors?.[step.id]||report?.result?.trial?.failure;
-      const state=error?"invalid":report?"finished":standby.has(step.id)?"skipped":
-        inFlight.has(step.id)?"current":"pending";
+      const failed=run.status==="failed";
+      const culprit=!!run.branch_errors?.[step.id]||failed&&!report&&
+        (run.active_step===step.id||(!run.active_step&&steps.length===1));
+      const state=culprit?"failed":error?"invalid":report?"finished":standby.has(step.id)?"skipped":
+        inFlight.has(step.id)?"current":failed||run.status==="cancelled"?"blocked":"pending";
       const image=Number.isInteger(step.index)&&images[step.index];
       let label=step.label;
       if (image&&stages[step.kind]) {
@@ -108,7 +111,7 @@
     if(stamp===signature)return;
     el("step-index").hidden=!rows.length;
     el("step-tools").hidden=rows.length<=8;
-    const issues=rows.filter(r=>r.state==="invalid").length;
+    const issues=rows.filter(r=>["failed","invalid"].includes(r.state)).length;
     el("step-summary").textContent="处理步骤（"+rows.length+"）"+(issues?" · "+issues+" 步需检查":"")+
       (rows.some(r=>r.saved)?" · 点已保存的步骤查看成果":"");
     update();

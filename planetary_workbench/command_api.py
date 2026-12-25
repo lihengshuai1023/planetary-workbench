@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import asp_library, command_custom
+from . import asp_library, command_custom, gdal_library
 from .domain import ValidationError
 
 _WORKFLOWS = {
@@ -117,6 +117,7 @@ def dispatch(service, task, action, method, read):
     if method=="GET" and not action:
         items = [available(dict(i,engine="ISIS")) for i in command_library.commands(prefix) if not asp_library.recognizes(i["name"])]
         items.extend(available(i) for i in asp_library.commands(prefix))
+        items.extend(available(i) for i in gdal_library.commands(prefix))
         items.extend(available(i) for i in command_custom.commands(service.store, prefix))
         items.extend(workflow(name) for name in _WORKFLOWS)
         inputs = [{k:p[k] for k in ("id","path","size","selected")} for p in service.catalog.list(task)]

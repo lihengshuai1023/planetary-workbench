@@ -57,6 +57,21 @@ class WorkflowBoard(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValidationError):
                 board(self.app, self.tid, body)
 
+    def test_mosaic_route_and_matching_audit(self):
+        from planetary_workbench.jobs import snapshot_for
+        import json
+        frozen=snapshot_for(self.before,self.inputs)
+        with self.store.connection() as db:
+            db.execute("""INSERT INTO runs(id,task_id,snapshot,status,created_at,checked_count,total_count)
+                          VALUES (?,?,?,'completed','2026-12-24',2,2)""",("audit", self.tid,json.dumps(frozen)))
+        data=board(self.app,self.tid,dict(route="mosaic"))
+        self.assertEqual([n["id"] for n in data["nodes"]],["input_audit","mosaic"])
+        self.assertEqual(data["selected_tiffs"],0)
+        self.assertEqual(data["audit"]["count"],2)
+        self.assertTrue(data["audit"]["current"])
+        self.app.catalog.select_all(self.tid,False)
+        self.assertFalse(board(self.app,self.tid,dict(route="catalog"))["audit"]["current"])
+
     def test_latest_or_bound_version_and_no_reconciliation_side_effects(self):
         folder = self.store.data_dir / "control" / self.tid / ("a"*32)
         work = folder / "solutions" / ("b"*32)

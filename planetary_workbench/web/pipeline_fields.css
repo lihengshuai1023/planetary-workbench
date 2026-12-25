@@ -5,6 +5,8 @@
 .pipeline-fields .pf-control,.pipeline-fields .pf-detail{display:grid;min-width:0;gap:6px}
 .pipeline-fields .pf-detail:empty{display:none}
 .pipeline-fields .pf-control>.cmd-line input,.pipeline-fields .pf-detail>.cmd-line input{flex:1}
+.pipeline-fields .pf-expression>:first-child{flex:1;min-width:0}
+.pipeline-fields .pf-expression button{font-size:12px;padding:5px 8px;color:var(--accent)}
 .pipeline-fields .pf-position{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--dim)}
 .pipeline-fields .pf-position input{width:100px}
 .pipeline-fields .pf-search{flex-wrap:wrap;margin-block:7px}

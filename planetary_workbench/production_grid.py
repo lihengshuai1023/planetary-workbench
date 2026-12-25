@@ -4,7 +4,7 @@ import math
 from itertools import pairwise
 
 from .domain import MOON_CRS, ValidationError
-from .meridian_regions import POLAR_KINDS, projected_geometry
+from .meridian_regions import POLAR_KINDS, high_latitude, polar_lonlat_bounds, projected_geometry
 
 RADIUS = MOON_CRS["radius_m"]
 MAX_PIXELS = 100_000_000
@@ -50,8 +50,8 @@ def projection(bounds):
     west, east = bounds["west"], bounds["east"]
     south, north = bounds["south"], bounds["north"]
     lon, lat = region_center(bounds)
-    if east - west + (360 if west > east else 0) > 180 or north - south > 90:
-        raise ValidationError("研究区跨度过大，请分区处理")
+    if not high_latitude(bounds) and (east - west + (360 if west > east else 0) > 180 or north - south > 90):
+        raise ValidationError("此范围无法统一投影。请缩小至经度跨度 ≤180°、纬度跨度 ≤90°，或在南北纬 60° 以外选择极区")
     return _projection(lon, lat)
 
 
@@ -74,7 +74,9 @@ def _projection(lon, lat):
 
         def project(x, y):
             rho = 2 * RADIUS * math.tan(math.radians(90 - pole * y) / 2)
-            return [rho * math.sin(math.radians(x)), -pole * rho * math.cos(math.radians(x))]
+            # ±180° 必须精确重合。轴上舍入残差也会让向外取整多出一列或一行。
+            return [0.0 if x % 180 == 0 else rho * math.sin(math.radians(x)),
+                    0.0 if x % 180 == 90 else -pole * rho * math.cos(math.radians(x))]
     else:
         name = "Moon_Equidistant_Cylindrical"
         proj = f"+proj=eqc +lat_ts={lat} +lon_0={lon}"
@@ -147,8 +149,15 @@ def _project_grid(region, resolution):
         native = projected_geometry(region)
         polygons = [native["coordinates"]] if native["type"] == "Polygon" else native["coordinates"]
         points = [p for part in polygons for r in part for p in r]
+    elif band := polar_lonlat_bounds(region):
+        pole, paths = band
+        name, proj, wkt, project = polar_projection(pole)
+        center = [0, 90 if pole == "north" else -90]
+        polygons, points = _geographic_mask(paths, project, res)
     else:
         bounds = region["bounds"]
+        if high_latitude(bounds) and bounds["east"] - bounds["west"] > 180:
+            raise ValidationError("高纬区域跨越半周，请在「研究区」明确选择经纬度矩形或极区绘制后重新保存")
         name, proj, wkt, project = projection(bounds)
         center = region_center(bounds)
         polygons, points = _geographic_mask(region.get("unwrapped", region["geometry"]), project, res)
@@ -255,3 +264,70 @@ def make_grid(region, resolution, *, kind=None, tile_size=None):
             f"（每边不超过 {MAX_EDGE}，合计不超过 {MAX_PIXELS:,} 像元）"
         )
     return grid
+
+
+def recommend_tiles(service, task_id, raw):
+    """只换算分区意图。分析与生产的投影、像元和读取邻域可以不同。"""
+    from . import effective_coverage, partitions
+    from .production_plan import grid_options
+
+    if not isinstance(raw, dict) or raw.get("mode") not in ("geometry", "ortho", "dom", "dem", "stereo_dom"):
+        raise ValidationError("请先选择几何校正、正射或立体成果。已有正射影像镶嵌固定使用 512 像元窗口")
+    mode = raw["mode"]
+    opts = grid_options(raw)
+    if "tile_size" in raw or raw.keys() - opts.keys() - {"mode"}:
+        raise ValidationError("仅能按当前生产格距及检查距离推荐分块")
+    task = service.store.get_task(task_id)
+    region = task.get("region")
+    grids = {"dem" if mode == "dem" else "image": _project_grid(region, opts["resolution_m"])}
+    if mode == "stereo_dom":
+        grids["dem"] = _project_grid(region, opts["dem_resolution_m"])
+    saved = effective_coverage.settings(service.searches, task_id, region)
+    prefs = partitions.validate(saved)
+
+    # 光照、通视检查还会增大参考地形的邻域，沿用实际正射方案的推算规则。
+    if opts.get("trace_m") or opts.get("sun_m"):
+        from .final_ortho import reference_grid
+        output = grids["image"]
+        trial = dict(output, tiling=layout(output, TILE_SIZES[-1]))
+        reference_grid(trial, opts, [])
+        output["reference_padding"] = trial["reference_padding"]
+
+    plans = {}
+    for edge in TILE_SIZES:
+        try:
+            items = []
+            for kind, grid in grids.items():
+                blocks = layout(grid, edge)
+                span = min(edge, max(grid["width"], grid["height"]))
+                entry = dict(blocks, kind=kind, resolution_m=grid["resolution_m"],
+                             max_length_m=round(span * grid["resolution_m"], 4))
+                if mode in ("dom", "ortho") or (mode == "stereo_dom" and kind == "dem"):
+                    entry["support"] = interpolation_grid(dict(grid, tiling=blocks))["tiling"]
+                items.append(entry)
+            plans[edge] = items
+        except ValidationError:
+            if edge == TILE_SIZES[-1]:
+                raise
+
+    # 现有生产流程只接受一个方形像元块边长，影像与 DEM 必须同时可行。
+    warning = ""
+    if prefs["mode"] == "size":
+        limit = prefs["size_km"] * 1000 / max(g["resolution_m"] for g in grids.values())
+        chosen = max((edge for edge in plans if edge <= limit), default=min(plans))
+        source = f"有效区分块边长 {prefs['size_km']:g} 公里"
+        if any(item["max_length_m"] > prefs["size_km"] * 1000 for item in plans[chosen]):
+            warning = "原边长过小。受可选边长和块数上限约束，只能推荐更大的生产块。"
+    elif prefs["mode"] == "grid":
+        # 对每一格网的行、列分别比较相对差异，避免长边单独决定结果。
+        def score(edge):
+            return sum(math.log(item[axis]/prefs[axis])**2 for item in plans[edge] for axis in ("rows", "cols"))
+        chosen = min(plans, key=score)
+        source = f"有效区分区 {prefs['rows']} 行 × {prefs['cols']} 列"
+        if score(chosen):
+            warning = "统一的方形像元块无法完全复现原行列数，下方为最接近的可用布局。"
+    else:
+        chosen = min(edge for edge in plans if edge >= 4096)
+        source = "有效区采用自动分区" if saved else "已保存的研究区暂无有效区分区记录，按生产网格自动推荐"
+    return dict(revision=task["revision"], source=source, edits=len(prefs["edits"]), warning=warning,
+                tile_size=chosen, grids=plans[chosen])

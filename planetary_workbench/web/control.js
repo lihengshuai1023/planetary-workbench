@@ -125,6 +125,13 @@
       const remove=btn("移除",()=>{chosen.delete(id);showChosen();});
       r.append(title,remove);el("chosen").append(r);
     }
+    const ancestry=new Set(),related=[];
+    for(const id of chosen){
+      const file=files.get(id),sources=[id,...(file.source_ids||[])];
+      if(sources.some(key=>ancestry.has(key)))related.push(file.name);
+      for(const key of sources)ancestry.add(key);
+    }
+    if(related.length)el("chosen").append(node("p","同源提醒 · "+related.slice(0,3).join("、")+" 与前面影像有共同来源。可用于配准验证，不能当作独立观测。","error"));
     el("initial-min_views").max=Math.max(2,chosen.size);
     el("clear").disabled=!chosen.size;
     el("build-note").textContent=prefix?
@@ -483,6 +490,10 @@
     el("build-note").textContent=`尝试 ${data.schedule.count} / ${data.schedule.total} 对 · `+(data.schedule.guided?"按同版正射匹配":data.schedule.unlocated.length+" 景足迹未知");
     el("report").querySelector("h2").textContent="匹配范围预览";
     el("report-body").replaceChildren(showPlan(data.schedule,null));
+    if(data.lineage_warning){
+      el("report-body").prepend(node("p",data.lineage_warning,"warning"));
+      el("build-note").textContent+=" · "+data.lineage_warning;
+    }
     el("report").showModal();
   }
   el("setup").oninput=()=>{planReview=null;el("build-note").textContent="设置已改变，构建前可重新预览。";};
@@ -1287,6 +1298,7 @@
     const back=handOff?.ground?.resume;
     ground=handOff?.ground?{run:handOff.ground.run,version:handOff.ground.version,ids:back?.allIds||requested}:!handOff&&!changed?ground:null;
     handOff=null;close();task=current.id;
+    window.jointUI.showOffer(task);
     const owner=epoch;
     if(changed){
       chosen.clear();el("setup").reset();el("find").value="";el("overlay").checked=el("link").checked=true;page=0;

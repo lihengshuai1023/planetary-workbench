@@ -117,8 +117,9 @@ def evidence(service,task,refs,prefix):
             i=by_id[row["id"]]
             shapes[i]=row["metadata"]["footprint"]
             origins[i]="search"
-    key=coverage_grid.key(task.get("region"))
-    masks=effective_coverage.read(service.searches,task["id"],key,masks=True,ids=set(scenes.values()))
+    key=effective_coverage.active_key(service.searches,task["id"],task.get("region"))
+    masks=effective_coverage.read(service.searches,task["id"],key,masks=True,ids=set(scenes.values()),
+                                  mask_fields=("texture",))
     textures={i:masks[k]["texture"] for i,k in scenes.items() if masks.get(k,{}).get("texture") is not None}
     return shapes,origins,textures
 

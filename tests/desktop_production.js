@@ -41,8 +41,15 @@
     document.querySelector("[data-section=input-panel]").click();
     $("catalog-select-all").click();
     await wait(()=>!selectionPending&&catalogPage.selected===2,"手动全选正射影像");
+    assert(!$("catalog-unlink").disabled,"未提供移除当前任务输入的入口");
     $("catalog-process").click();
     await wait(()=>!$("production-panel").hidden&&$("prod-chosen").children.length===2,"本地选择带入镶嵌");
+    document.querySelector("[data-section=workflow-panel]").click();
+    await wait(()=>!$("wf-route").disabled&&$("wf-route").querySelector('option[value="mosaic"]'),"规划支持已有正射镶嵌");
+    $("wf-route").value="mosaic";$("wf-route").dispatchEvent(new Event("change"));
+    await wait(()=>!$("workflow-plan").disabled&&$("wf-route").value==="mosaic"&&
+      $("workflow-nodes").textContent.includes("已选 TIFF 2 项"),"规划区分已有正射和原片");
+    document.querySelector("[data-section=production-panel]").click();
     $("prod-res").value="30";
     $("prod-res").dispatchEvent(new Event("input"));
     assert($("prod-chosen").children.length===2,"已勾选影像没有进入镶嵌输入");

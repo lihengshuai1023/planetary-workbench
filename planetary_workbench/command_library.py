@@ -468,8 +468,8 @@ for _names, _why in [
     ("qnet qview qmos qtie ipce cneteditor", "需要独立图形窗口，请在 ISIS 桌面环境打开该工具。"),
     ("spiceserver isiscomplete isisui isisminer isisdataeval kerneldbgen csspckgen dempack "
      "messckgen messspkgen", "系统、服务或脚本工具仅供查阅，命令库不启动外部服务或脚本。"),
-    ("cnet2dem cnet2mat cnetadd cnetbin2pvl cnetcheck cnetcombinept cnetdiff cnetedit cnetextract "
-     "cnethist cnetmerge cnetnewradii cnetpvl2bin cnetref cnetsplit cnetstats cnettable cnetthinner "
+    ("cnet2dem cnet2mat cnetadd cnetcombinept cnetdiff cnetedit cnetextract "
+     "cnethist cnetmerge cnetnewradii cnetref cnetsplit cnetstats cnettable cnetthinner "
      "cnetwinnow fplanemap jigsaw mat2cnet pointreg slither warp", "需要控制网或量测文件。当前命令库只接收任务影像，双景平差可使用影像处理页。"),
     ("autoseed appjit csv2table dsk2isis jitterfit kernfilter m3loc2net lrolola2isis overlapstats "
      "pvldiff prtloganalyzer sumspice lrowacpho phohillier interestcube errors", "需要专门的辅助文件，当前命令库只接收任务影像。"),
@@ -492,6 +492,73 @@ _LOCKED = {"WEB", "URL", "PORT", "SERVER", "HOST", "COMMAND", "SCRIPT", "EXECUTA
            "DIRECTORY", "DATADIR", "OUTPUTDIR", "OPATH", "TOPATH", "FILE_PREFIX", "FILE_BASE",
            "WORKDIR", "PROJSTRING", "USEPROJ", "PREFERENCES", "ISISDATA", "SHAPEMODELPATH"}
 _MAX_XML = 1024 * 1024
+
+# 只为已核对过的 ISIS 接口开放非影像输入。控制网文件始终通过工作副本传入。
+_NET_BIN = [".net", ".bin"]
+_NET_TEXT = [".pvl", ".cnet"]
+_CONTROL = {
+    "cnetpvl2bin": ("FROM", _NET_TEXT, _NET_BIN),
+    "cnetbin2pvl": ("FROM", _NET_BIN, _NET_TEXT),
+    "cnetcheck": ("CNET", _NET_BIN, None),
+}
+_KERNELS = {
+    "CK": [".bc"], "SPK": [".bsp"], "LS": [".tls"], "PCK": [".tpc", ".bpc"],
+    "TSPK": [".bsp"], "IK": [".ti"], "SCLK": [".tsc"], "FK": [".tf"], "IAK": [".ti"],
+}
+
+
+def _adapt_native(name, params):
+    fields = {p["name"]: p for p in params}
+
+    def matches(key, kind, mode):
+        p = fields.get(key)
+        return p and (p["type"], p["mode"]) == (kind, mode)
+
+    for p in params:
+        if p["type"] == "cube" and p["mode"] == "output":
+            options = ["+Tile"]
+            if p["pixel_type"].lower() in ("", "real"):
+                options.extend(["+Real", "+Real+Tile"])
+            p["cube_attributes"] = options
+            p["description"] += " 文件名后可追加 " + " 或 ".join(options) + "。下游引用 .cub 文件名。"
+    if name == "editlab" and matches("VALUE", "string", "value"):
+        fields["VALUE"]["signed_number"] = True
+    if name == "spiceinit":
+        if matches("WEB", "boolean", "value") and fields["WEB"]["default"] == "false":
+            fields["WEB"]["offline_only"] = True
+        for key, extensions in _KERNELS.items():
+            if matches(key, "filename", "input"):
+                fields[key].update(mode="file", suffixes=extensions, persistent=True,
+                                   brief=fields[key]["brief"] + "（可指定本机 " + " / ".join(extensions) + "）")
+        if matches("MODEL", "cube", "input"):
+            fields["MODEL"].update(persistent=True, brief="已登记的半径模型 CUB，路径需长期保留")
+        if "EXTRA" in fields:
+            fields["EXTRA"].update(disabled=True, blocked="请按内核类型指定本地文件")
+    if name in _CONTROL:
+        key, src, dst = _CONTROL[name]
+        if (not matches(key, "filename", "input") or (dst and not matches("TO", "filename", "output"))
+                or (not dst and not (matches("FROMLIST", "filename", "input")
+                                     and matches("PREFIX", "string", "output")))):
+            return "本机控制网接口与已核对的参数类型不一致，请检查 ISIS 版本。"
+        fields[key].update(mode="file", suffixes=src, brief="控制网文件 · " + " / ".join(src))
+        if dst:
+            fields["TO"].update(suffixes=dst, brief="输出控制网 · " + " / ".join(dst))
+        else:
+            fields["FROMLIST"].update(suffixes=[".cub"], brief="选择控制网中的相机 CUB，自动生成副本列表")
+            # 仅有相应问题时才会生成各类报告。PREFIX 自身不是产物文件名。
+            fields["PREFIX"].update(mode="value", report_prefix=True, brief="报告文件名前缀，例如 qa_")
+    return ""
+
+
+def split_output(value, field):
+    """ISIS 输出目录不含像元类型和存储选项，下游只引用真实文件名。"""
+    if isinstance(value, str) and "+" in value:
+        base, _, attrs = value.partition("+")
+        for option in field.get("cube_attributes", ()):
+            if base.lower().endswith(".cub") and option.lower() == "+" + attrs.lower():
+                return base, option
+        raise ValidationError(field["name"] + " 请使用简单文件名，CUB 属性只接受本参数注明的选项")
+    return value, ""
 
 
 def _text(node):
@@ -587,7 +654,7 @@ def _read(path, available, signature):
             p["brief"] = hint
             if not p["description"]:
                 p["description"] = p["original_brief"]
-    reason = _READ_ONLY.get(name, "")
+    reason = _READ_ONLY.get(name, "") or _adapt_native(name, params)
     if name not in _TITLES:
         reason = "当前版本尚未审核此命令，可查阅说明及参数。"
     elif root.get("name", "").strip().lower() != name:
@@ -596,7 +663,7 @@ def _read(path, available, signature):
         reason = "当前安装中没有对应的常规可执行文件。"
     elif not reason:
         invalid = any(not _KEY.fullmatch(p["name"]) or p["type"] not in _TYPES
-                      or p["mode"] not in ("input", "output", "value")
+                      or p["mode"] not in ("input", "output", "value", "file")
                       or (p["mode"] == "value") == (p["type"] in ("cube", "filename"))
                       or (p["blocked"] and (p["required"] or p["default"] == "true")) for p in params)
         if invalid or len(names) != len(params) or not params:
@@ -661,6 +728,9 @@ def commands(prefix):
 
 
 def detail(prefix, name):
+    from . import gdal_library
+    if gdal_library.recognizes(name):
+        return gdal_library.detail(prefix, name)
     from . import asp_library
     if asp_library.recognizes(name):
         return asp_library.detail(prefix, name)
@@ -682,6 +752,9 @@ def detail(prefix, name):
 def _value(param, value):
     """仅接受表单标量。文件名与输入 ID 不作为命令行路径直接使用。"""
     name, kind = param["name"], param["type"]
+    if (param.get("offline_only") and name == "WEB" and isinstance(value, str)
+            and _BOOL.get(value.lower()) == "false"):
+        return "false"
     if param.get("blocked") or name in _LOCKED:
         raise ValidationError(f"{name} 涉及网络或外部路径，不能手动指定")
     if param.get("multiple"):
@@ -696,9 +769,24 @@ def _value(param, value):
         if not _ID.fullmatch(value):
             raise ValidationError(f"{name} 请从当前任务选择影像")
         return value
+    if param["mode"] == "file":
+        path = Path(value)
+        # 流程静态检查会传入 /文件名；只有实际预览才核查文件是否存在。
+        if (not path.is_absolute() or value != str(path) or value.startswith("//") or ".." in path.parts
+                or path.parts[1:2] in (("proc",), ("sys",), ("dev",))
+                or path.suffix.lower() not in param["suffixes"]):
+            raise ValidationError(name + " 请选择本机文件的绝对路径，扩展名为 " + " / ".join(param["suffixes"]))
+        return value
     if param["mode"] == "output":
-        if not _OUTPUT.fullmatch(value) or ".." in value or value.endswith("."):
+        filename, option = split_output(value, param)
+        if not _OUTPUT.fullmatch(filename) or ".." in filename or filename.endswith("."):
             raise ValidationError(f"{name} 输出只能是简单文件名，以英文字母或数字开头，可包含 . - _")
+        if param.get("suffixes") and Path(filename).suffix and Path(filename).suffix.lower() not in param["suffixes"]:
+            raise ValidationError(name + " 输出应使用 " + " / ".join(param["suffixes"]) + " 扩展名")
+        return filename + option
+    if param.get("report_prefix"):
+        if not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,63}",value) or value.lower().startswith(("input-", "filelist-")):
+            raise ValidationError("PREFIX 请使用英文字母或数字开头的简短前缀，如 qa_")
         return value
     if kind == "boolean":
         if value.lower() not in _BOOL:
@@ -733,6 +821,8 @@ def _value(param, value):
                 raise ValidationError(f"{name} 仅允许数学表达式")
         elif value in ("I/F", "DN/S", "DN/US") and value in param["options"]:
             return value
+        elif param.get("signed_number") and _NUMBER.fullmatch(value) and math.isfinite(float(value)):
+            return value
         elif (not re.fullmatch(r"[\w .:+,()%-]+", value) or ".." in value or value.startswith("-")):
             raise ValidationError(f"{name} 不接受路径、脚本或命令行开关")
     return value
@@ -755,6 +845,9 @@ def _disabled(fields, values, explicit):
 
 def validate(definition, params):
     """按引擎复核表单。ISIS 返回显式值，ASP 还会填入表单标注的建议值。"""
+    if isinstance(definition,dict) and definition.get("engine")=="GDAL" and definition.get("runnable"):
+        from . import gdal_library
+        return gdal_library.validate(definition, params)
     if isinstance(definition,dict) and definition.get("engine")=="ASP" and definition.get("runnable"):
         from .asp_schema import validate as validate_asp
         return validate_asp(definition, params)

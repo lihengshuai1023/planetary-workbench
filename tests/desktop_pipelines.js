@@ -43,10 +43,56 @@
     edit("param-TO",output);
     edit("param-SAMPLE",sample);
   }
+  function answer(yes,action){
+    let question="";
+    const old=window.confirm;
+    window.confirm=text=>{question=text;return yes;};
+    try{action();}finally{window.confirm=old;}
+    return question;
+  }
+  async function checkDraft(){
+    const engine=key=>q('#cmd-engine [data-engine="'+key+'"]').click();
+    const crop=async()=>{
+      q('#cmd-list [data-command="crop"]').click();
+      await until(()=>$("cmd-param-SAMPLE")&&$("cmd-add-step"),"命令库调参后加入流程");
+    };
+    await crop();
+    $("cmd-param-SAMPLE").value="7";
+    $("cmd-add-step").click();
+    await until(()=>ready("discard")&&el("param-SAMPLE")?.value==="7","首步参数与草稿");
+    edit("title","临时裁剪");
+    engine("ISIS");engine("workflow");
+    await until(()=>ready("title")&&el("title").value==="临时裁剪","返回流程应优先显示草稿");
+    check(el("param-SAMPLE").value==="7"&&el("delete").hidden,"未保存草稿的操作");
+    q('#cmd-list [data-command="gdal_mosaic"]').click();
+    await until(()=>$("cmd-edit-pipeline"),"内置说明与自定义流程编辑入口");
+    $("cmd-edit-pipeline").click();
+    check(ready("discard")&&el("param-SAMPLE").value==="7","内置说明页返回原流程");
+    engine("ISIS");await crop();$("cmd-add-step").click();
+    await until(()=>el("steps").children.length===2&&el("param-FROM")?.value==="step:0","追加命令自动串接");
+    await capture("pipeline-draft");
+    const removeFirst=()=>q("#pipeline-steps .pipeline-unlink").click();
+    const warning=answer(false,removeFirst);
+    check(warning.includes("FROM")&&el("steps").children.length===2,"取消移除应保留依赖");
+    answer(true,removeFirst);
+    check(el("steps").children.length===1&&!el("param-FROM").value,"移除上游后禁止静默改接");
+    click("undo-remove");
+    check(el("steps").children.length===2&&el("param-FROM").value==="step:0","撤销应恢复下游输入");
+    el("steps").querySelector("[aria-pressed]").click();
+    check(el("param-SAMPLE").value==="7"&&!ready("undo-remove"),"撤销应恢复原参数且不能重复撤销");
+    answer(true,removeFirst);
+    click("remove");
+    check(!ready("save")&&!ready("preview")&&ready("discard"),"清空步骤后仍应能丢弃草稿");
+    answer(false,()=>click("discard"));
+    check(el("title").value==="临时裁剪","取消丢弃应保留草稿");
+    answer(true,()=>q("#pipeline-list .pipeline-clear").click());
+    check(!hasDraft()&&!el("title").value&&!q("#pipeline-list .pipeline-entry")&&!ready("undo-remove"),"侧栏丢弃草稿");
+  }
   try{
     await openTask(fixture.task);
     q('[data-section="commands-panel"]').click();
     await until(()=>q('#cmd-list [data-command="crop"]'),"等待临时命令库");
+    await checkDraft();
     q('#cmd-engine [data-engine="workflow"]').click();
     await until(()=>ready("new"),"进入流程");
     click("new");
@@ -88,7 +134,7 @@
     q('[data-section="commands-panel"]').click();
     await until(()=>ready("param-SAMPLE")&&el("param-SAMPLE").value==="4","离开后找回未保存的流程步骤和参数");
     edit("param-SAMPLE","2.5");
-    el("steps").firstElementChild.click();
+    el("steps").querySelector("[aria-pressed]").click();
     click("save");
     await until(()=>ready("save")&&el("note").classList.contains("error"),"错误定位到第 2 步");
     check(el("heading").textContent.includes("第 2 步")&&document.activeElement===el("param-SAMPLE"),
@@ -97,6 +143,24 @@
     click("save");
     await until(()=>ready("import-open")&&el("list").textContent.includes(fixture.title),"保存可复用流程");
     check(!hasDraft(),"流程已保存仍提示未保存");
+    click("remove");
+    check(el("steps").children.length===1&&el("discard").textContent==="放弃更改","编辑已保存模板");
+    click("undo-remove");
+    check(!hasDraft()&&el("steps").children.length===2,"撤销移除后应恢复已保存状态");
+    click("remove");
+    answer(true,()=>click("discard"));
+    await until(()=>ready("copy")&&el("steps").children.length===2&&!hasDraft(),"放弃更改恢复原模板");
+    click("copy");edit("title","待删除副本");click("save");
+    await until(()=>ready("copy")&&!hasDraft()&&el("list").children.length===2,"另存模板");
+    click("new");edit("title","保留此草稿");
+    const removeCopy=()=>[...el("list").children].find(b=>b.textContent.includes("待删除副本")).querySelector(".pipeline-clear").click();
+    check(answer(false,removeCopy).includes("所有任务")&&el("list").children.length===3,"跨任务删除应提示并允许取消");
+    answer(true,removeCopy);
+    await until(()=>ready("discard")&&el("list").children.length===2,"只删除指定的模板");
+    check(el("title").value==="保留此草稿"&&hasDraft(),"删除别的模板不影响当前草稿");
+    answer(true,()=>click("discard"));
+    el("list").querySelector(".pipeline-open").click();
+    await until(()=>ready("copy")&&el("title").value===fixture.title,"重开保留的模板");
     click("import-open");edit("path",fixture.folder);
     await capture("pipeline-import");
     click("import");
@@ -167,12 +231,33 @@
     $("cmd-browse").click();
     const confirmOld=window.confirm;
     window.confirm=()=>true;
-    try{el("list").lastElementChild.click();}finally{window.confirm=confirmOld;}
+    try{el("list").lastElementChild.querySelector(".pipeline-open").click();}finally{window.confirm=confirmOld;}
     await until(()=>ready("import-open")&&!rows().length&&el("title").value===fixture.title,"重开已保存的模板");
     click("import-open");edit("path",fixture.folder);
     click("import-run");
     await until(()=>document.querySelectorAll("#cmd-history .cmd-tag.succeeded").length===3,"导入后自动检查、逐景执行");
     check(!hasDraft(),"自动运行不应修改已保存模板");
+    $("cmd-browse").click();
+    click("new");
+    q('#cmd-engine [data-engine="ISIS"]').click();
+    q('#cmd-list [data-command="crop"]').click();
+    await until(()=>$("cmd-param-FROM")&&$("cmd-add-step"),"从命令选择输入");
+    $("cmd-param-FROM").click();
+    q("#cmd-picker-list input").click();
+    $("cmd-picker-apply").click();
+    $("cmd-add-step").click();
+    check(rows().length===1&&el("param-FROM").value==="each","第一步应带入命令页选中的影像");
+    answer(true,()=>click("discard"));
+    check(!rows().length&&!hasDraft(),"丢弃草稿后不应沿用本批输入");
+    el("list").querySelector(".pipeline-open").click();
+    await until(()=>ready("copy")&&el("steps").children.length===2,"重新打开模板");
+    click("copy");click("save");
+    await until(()=>ready("delete")&&el("list").children.length===2,"保存待删除的模板副本");
+    answer(true,()=>click("remove"));
+    check(answer(false,()=>click("delete")).includes("未保存")&&hasDraft(),"删除修改中的模板应提示未保存更改");
+    answer(true,()=>click("delete"));
+    await until(()=>ready("new")&&el("list").children.length===1&&!hasDraft(),"删除当前模板");
+    check(!ready("undo-remove")&&!el("steps").children.length&&!el("title").value,"删除模板后清除编辑状态");
     state.ok=true;
   }catch(error){
     state.error=[String(error),error.stack,$("cmd-message").textContent,el("input-message")?.textContent,

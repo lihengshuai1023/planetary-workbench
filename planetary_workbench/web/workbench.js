@@ -48,6 +48,27 @@
   }
   const workspace=$("workspace"),deck=$("deck"),nav=[...document.querySelectorAll("[data-section]")];
   const moduleNames=new Map(nav.map(b=>[b.dataset.section,b.textContent.trim()]));
+  // Keep a short, window-only record so transient feedback can be read again.
+  const messages=[];
+  function rememberStatus(text,error){
+    if(!text)return;
+    const section=current?moduleNames.get(workspace.dataset.view):"任务列表";
+    const last=messages[0];
+    if(last?.text===text&&last.error===error&&last.section===section)messages.shift();
+    messages.unshift({text,error,section:current?section+" · "+current.name+" · "+current.id.slice(0,8):section,time:new Date().toLocaleTimeString("zh-CN",{hour12:false})});
+    if(messages.length>30)messages.pop();
+    $("status-recent").disabled=false;
+  }
+  $("status-recent").onclick=()=>{
+    $("status-items").replaceChildren(...messages.map(({time,section,text,error})=>{
+      const row=node("li");
+      row.append(node("small",[time,section,error?"错误":""].filter(Boolean).join(" · "),error?"error":"muted"),
+        node("div",text));
+      return row;
+    }));
+    $("status-history").showModal();
+    $("status-items").scrollTop=0;
+  };
   const compact=matchMedia("(max-width: 1120px)");
   const states={queued:"等待处理",running:"处理中",paused:"已暂停",interrupted:"已中断",
     failed:"处理失败",cancelled:"已取消",succeeded:"处理完成"};
@@ -75,6 +96,12 @@
     filter.focus();filter.select();
   }
   $("switch-task").onclick=findTask;
+  $("usage-help").onclick=()=>$("usage-guide").showModal();
+  $("task-home").onclick=()=>{
+    if(!canLeave())return;
+    window.removeEventListener("beforeunload",protectDraft);
+    location.reload();
+  };
   function select(id){
     if(id!==current?.id&&!canLeave())return;
     if(picker.open)picker.close();
@@ -133,15 +160,15 @@
       const button=node("button"),label=node("span",undefined,"task-label"),badge=node("span",undefined,"goal-symbol");
       const date=new Date(task.updated_at),selected=task.id===current?.id;
       button.title=task.name;button.classList.toggle("selected",selected);
-      button.dataset.search=(task.name+" "+goals[task.goal]).toLowerCase();
+      button.dataset.search=(task.name+" "+goals[task.goal]+" "+task.id).toLowerCase();
       button.dataset.goal=task.goal;
       badge.dataset.icon=symbols[task.goal]||"folder";badge.append(icon(badge.dataset.icon));
-      label.append(node("strong",task.name),node("small",goals[task.goal]));
-      const time=node("time",selected?"当前任务":date.toLocaleDateString("zh-CN"));
+      label.append(node("strong",task.name),node("small",goals[task.goal]+" · "+task.id.slice(0,8)));
+      const time=node("time",selected?"当前任务":date.toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}));
       time.title="更新于 "+date.toLocaleString("zh-CN");
       if(selected){
         button.setAttribute("aria-current","true");
-        label.append(node("span","","task-state"));
+        label.append(node("span","","task-state"),node("small","返回「任务库」后可删除"));
       }
       const arrow=node("span");arrow.dataset.icon="next";arrow.append(icon("next"));
       button.append(badge,label,time,arrow);
@@ -156,6 +183,12 @@
   const hints={pan:"拖动平移 · 滚轮缩放",rectangle:"点击两个对角点绘制矩形",
     polygon:"逐点绘制 · 双击完成",edit:"拖动或插入顶点 · Alt + 点击删除"};
   function setMode(mode){
+    if(mode==="edit"&&MoonMap.wideCap(regionDraft)){
+      setMode("pan");
+      $("west").focus();
+      status("请在研究区的经纬度栏调整高纬宽扇区，保留跨经线的完整范围。");
+      return;
+    }
     if(mode==="edit"&&editor.viewKey!==editor.editView())editor.fit();
     if(editor.mode!==mode)editor.setMode(mode);
     for(const b of document.querySelectorAll("[data-mode]"))b.setAttribute("aria-pressed",String(b.dataset.mode===mode));
@@ -176,7 +209,9 @@
       editor[key].setVisible(allowed&&box.checked);
     }
     editor.previewLayer.setVisible(online);
-    $("fit-selected").hidden=!local||!editor.catalogLayer.getVisible()||!editor.products?.length;
+    window.searchWorkspace?.legend();
+    $("fit-selected").hidden=online ? !editor.searchLayer.getVisible()||!(editor.searchProducts?.length||editor.searchCenters?.length) :
+      !local||!editor.catalogLayer.getVisible()||!editor.products?.length;
   }
   for(const box of layerSwitches){
     box.onchange=()=>{
@@ -193,9 +228,11 @@
     $(id).onclick=()=>fold(id,$(id).getAttribute("aria-expanded")!=="true");
   }
   // A larger map or table is a view of the same deck. The split sizes and selections are retained.
+  let preferLocalList=false;
   const expansion=[[$("map-focus"),"map","地图"],[$("online-focus"),"list","列表"],[$("catalog-focus"),"list","列表"]];
   function expand(view=""){
     deck.dataset.focus=view;
+    if(workspace.dataset.view==="input-panel")preferLocalList=view==="list";
     for(const [button,target,label] of expansion){
       const on=target===view;
       const title=on?"还原分栏":"展开"+label;
@@ -204,6 +241,7 @@
       button.title=title+(target==="map"?" (F)":"");
       button.querySelector("path").setAttribute("d",icons[on?"shrink":"expand"]);
     }
+    if($("catalog-no-map"))$("catalog-no-map").textContent=$("catalog-focus").title;
     fold("basemap-button",false);
     layout();
   }
@@ -254,9 +292,12 @@
     }
   });
   function previewFootprint(item){
-    editor.setPreview(item?.footprint);
+    const bounds=item&&footprintBounds(item);
+    editor.setPreview(bounds?null:item?.footprint);
     $("preview-close").hidden=!item;
-    $("preview-title").textContent=item?"预览  "+(item.scene_id||item.product_id):"";
+    if(!item)window.searchWorkspace?.dismiss();
+    const label=bounds?"仅定位范围":item?.footprint_audit?.status==="estimated"?"估算足迹":"预览";
+    $("preview-title").textContent=item?label+"  "+(item.scene_id||item.product_id):"";
     $("pole-detail").hidden=["global","seam"].includes(editor.viewKey);
   }
   function closePreview(){
@@ -272,7 +313,16 @@
   $("fit-region").addEventListener("click",closePreview);
   $("fit-selected").onclick=()=>{
     try{
-      editor.fitCatalog();
+      if(workspace.dataset.view==="online-search-panel"){
+        editor.fitChecked();
+        window.searchWorkspace?.legend();
+        const n=editor.searchProducts.length,missing=onlinePage.selected_count-n;
+        const centers=editor.searchCenters?.length||0;
+        status([n?n+" 景勾选足迹":"",centers?centers+" 景仅显示目录中心，足迹待核验":"",
+          missing>centers?(missing-centers)+" 景无法定位":""].filter(Boolean).join(" · ")+
+          (editor.estimatedCount?" · 含 "+editor.estimatedCount+" 景估算足迹":"")+
+          (editor.searchDistribution?" · 颜色表示足迹叠加次数，放大查看轮廓":""));
+      }else editor.fitCatalog();
       $("pole-detail").hidden=["global","seam"].includes(editor.viewKey);
     }catch(error){fail(error);}
   };
@@ -283,6 +333,7 @@
   function cartChanged(count){
     $("cart-count").hidden=$("cart-shortcut").hidden=!count;
     $("cart-count").textContent=count;
+    window.searchWorkspace?.cart(count);
   }
 
   // 窄窗口折叠低频操作，保留跨页选择、筛选和清单入口。
@@ -307,6 +358,7 @@
     function resize(size){
       const {min,max,initial}=measure();
       const clamped=Math.max(min,Math.min(max,size??initial));
+      if(vertical)deck.toggleAttribute("data-wide",deck.clientWidth-clamped>=1010);
       deck.style.setProperty(vertical?"--inspector":"--results",clamped+"px");
       bar.setAttribute("aria-valuenow",String(Math.round(clamped)));
       bar.setAttribute("aria-valuemin",String(min));bar.setAttribute("aria-valuemax",String(max));
@@ -345,6 +397,9 @@
     const study=id==="study-panel",query=id==="online-search-panel",local=id==="input-panel";
     const previous=workspace.dataset.view;
     if(previous==="control-panel"&&!window.controlUI.canLeave())return;
+    if(previous!==id&&$("status").classList.contains("error")){
+      $("status").classList.remove("error");$("status").textContent="";
+    }
     workspace.dataset.view=id;
     if(id==="workflow-panel")window.workflowUI?.open();
     else if(previous==="workflow-panel")window.workflowUI?.close();
@@ -372,11 +427,13 @@
     $("edit-tools").hidden=!study;$("edit-region").hidden=study;
     fold("basemap-button",false);
     if(!study&&editor.mode!=="pan")setMode("pan");
+    window.searchWorkspace?.view(query);
     if(!query)closePreview();
     syncLayers();
     if(local)searchLoaded();
     if(compact.matches&&!$("sidebar").hidden)sidebar(false,$("sidebar").contains(document.activeElement));
-    if(deck.dataset.focus)expand();
+    if(local&&preferLocalList)expand("list");
+    else if(deck.dataset.focus)expand();
     else layout();
     // 检索列表会压缩地图高度，避免原来完整可见的框被表格截掉。
     if(query&&previous==="study-panel"&&regionDraft&&(editor.viewKey===regionDraft.pole||editor.viewKey==="seam")){
@@ -402,6 +459,11 @@
     }
     if(activeTask===task.id){show(workspace.dataset.view);return;}
     activeTask=task.id;runStatus="";
+    messages.length=0;
+    $("status-items").replaceChildren();
+    $("status-recent").disabled=true;
+    $("status").textContent="";
+    $("status").classList.remove("error");
     $("task-filter").value="";
     for(const box of layerSwitches)box.checked=true;
     $("ref-box").open=!!task.reference_dem;$("notes-box").open=false;
@@ -416,10 +478,11 @@
     if(deck.dataset.focus==="list")expand();
   }
   function searchLoaded(){
+    if(workspace.dataset.view==="online-search-panel")syncLayers();
     if(workspace.dataset.view==="input-panel"&&catalogPage&&catalogFootprintSession!==onlineSession)
       loadCatalogFootprints().catch(fail);
   }
-  window.workbenchView={show,open,list,cartChanged,previewFootprint,revealMap,syncLayers,searchLoaded,showResults:()=>show("results-panel")};
+  window.workbenchView={show,open,list,icon,rememberStatus,closePreview,restoreSplit:()=>{if(deck.dataset.focus)expand();},cartChanged,previewFootprint,revealMap,syncLayers,searchLoaded,showResults:()=>show("results-panel")};
 
   // Orthographic rendering of the bundled NASA browse map for the welcome screen.
   const texture=new Image();

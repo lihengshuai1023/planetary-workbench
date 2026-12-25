@@ -302,6 +302,11 @@ def _csv(data):
     return stream.getvalue().encode("utf-8-sig")
 
 
+def _sources(ref):
+    source=ref["metadata"].get("production_source") or ref.get("inferred_source") or {}
+    return source.get("inputs",[])
+
+
 def _input(task, ref):
     metadata = ref["metadata"]
     path = Path(ref["path"])
@@ -310,12 +315,14 @@ def _input(task, ref):
         reason = "任务参考地形"
     elif path.suffix.lower() not in (".cub", ".img", ".tif", ".tiff"):
         reason = "仅支持单波段 CUB、IMG 或 TIFF"
+    elif metadata.get("raster_failure",{}).get("read_error"):
+        reason = "上次读取栅格失败，请在本地输入重新检查栅格空间信息或更换文件"
     elif metadata.get("label_conflicts"):
         reason = "标签与元数据存在冲突"
     elif str(metadata.get("target") or "").upper() not in ("", "MOON", "LUNA", "月球"):
         reason = "元数据声明的目标非月球"
     return dict(id=ref["id"], path=str(path), name=path.name, product=str(metadata.get("product_id") or path.stem),
-                eligible=not reason, reason=reason, size=ref["size"], selected=bool(ref["selected"]))
+                source_ids=_sources(ref), eligible=not reason, reason=reason, size=ref["size"], selected=bool(ref["selected"]))
 
 
 class ControlNetworks:
@@ -330,7 +337,10 @@ class ControlNetworks:
 
     def overview(self, task_id):
         task = self.store.get_task(task_id)
-        return {"inputs": [_input(task, ref) for ref in self.service.catalog.list(task_id)],
+        from .production import identify_products
+        inputs=self.service.catalog.list(task_id)
+        identify_products(self.service.store.data_dir,task_id,inputs)
+        return {"inputs": [_input(task, ref) for ref in inputs],
                 "prefix": self.service.environment().get("selected_prefix"), "runs": self.history(task_id)}
 
     def history(self, task_id, *, refresh=True):
@@ -391,6 +401,12 @@ class ControlNetworks:
             schedule=edges.schedule(len(ids),connections,*edges.evidence(self.service,task,refs,prefix))
         plan = dict(images=images, revision=task["revision"], task_id=task_id, options=opts, filters=limits,
                     prefix=prefix,schedule=schedule)
+        ancestry = [{r["id"], *_sources(r)} for r in refs]
+        related = [(i+1,j+1) for i in range(len(refs)) for j in range(i+1,len(refs)) if ancestry[i] & ancestry[j]]
+        if related:
+            plan["lineage_warning"] = ("所选影像含同源派生成果 · " +
+                "、".join(f"{a} 与 {b}" for a,b in related[:6]) +
+                f" 等共 {len(related)} 对。可用于配准或流程验证，不能作为独立精度检查。")
         if guided:
             from .production import MAX_DOCUMENT
             plan["guided"]=guided
@@ -402,7 +418,7 @@ class ControlNetworks:
 
     def preview(self, task_id, body):
         plan=self._plan(task_id,body)
-        return {"reviewed":fingerprint(plan),"schedule":plan["schedule"]}
+        return {"reviewed":fingerprint(plan),"schedule":plan["schedule"],"lineage_warning":plan.get("lineage_warning")}
 
     def supplement(self,task_id,ident,body):
         """Inspect alternatives, preview a branch, then run only a confirmed plan."""

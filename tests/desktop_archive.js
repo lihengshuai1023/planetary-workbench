@@ -54,7 +54,7 @@
         bar.dispatchEvent(new MouseEvent('dblclick'));
         check(before===bar.getAttribute('aria-valuenow'),'分隔条未恢复 '+id);
       }
-      $('online-text').value='M013049982';$('online-region').checked=true;
+      $('online-text').value='M013049982';$('online-region').value='study';
       $('online-form').requestSubmit($('online-submit'));
       await expect(()=>!onlineBusy&&onlinePage?.total_loaded===1,'等待样例观测');
       const pct=onlinePage.items[0].region_relation?.coverage_percent;

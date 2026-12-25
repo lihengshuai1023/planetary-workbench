@@ -20,6 +20,17 @@ SPEC=dict(cpu=2,ram_mib=2048,scratch_mib=4096,gpu=False)
 
 
 class Resources(unittest.TestCase):
+    def test_gpu_reservation_ignores_reused_calls_only(self):
+        cached=[dict(engine="custom",params={"DEVICE":dev},yolo={},reuse={"run":"old"})
+                for dev in ("cuda:0","auto")]
+        call=dict(engine="custom",params={"DEVICE":"cpu"},yolo={})
+        plan=dict(steps=[*cached,call],sources=[])
+        self.assertEqual(res.gpu_mode("pipeline",plan),"none")
+        self.assertFalse(res.suggest("pipeline",plan,HOST)["gpu"])
+        for device,mode in (("auto","auto"),("cuda:0","required")):
+            call["params"]["DEVICE"]=device
+            self.assertEqual(res.gpu_mode("pipeline",plan),mode)
+
     def test_explicit_cuda_waits_while_auto_can_take_cpu(self):
         settings=res.defaults(HOST)
         available=dict(SPEC,gpu=True,vram_mib=4500)

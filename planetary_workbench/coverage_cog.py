@@ -201,7 +201,9 @@ class SparseTIFF:
                 continue
             if not start or n<=0 or n>BLOCK_LIMIT or start+n>self.remote.size:
                 raise ValidationError("影像分块记录不完整")
-            chunks.append((start,start+n))
+            # 研究区和整景可能使用同一概览，已在稀疏文件中的块不再占用预算。
+            if not any(lo<=start and start+n<=hi for lo,hi in self.spans):
+                chunks.append((start,start+n))
         merged = _groups(chunks, 24576)
         if (self.remote.bytes+sum(b-a for a,b in merged)>self.remote.limit
                 or len(merged)+self.remote.requests>REQUEST_LIMIT):

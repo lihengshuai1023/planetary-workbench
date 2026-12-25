@@ -65,6 +65,7 @@ def reference_status(task,product):
     check=inspect_reference(product,include_metadata=True)
     if check['status']!='attributes_match':result['blockers'].append('参考 DEM 文件或伴随元数据已变化/不可见，请重新导入并检查')
     record=product['metadata'].get('raster_metadata')
+    if product['metadata'].get('raster_failure'):result['blockers'].append('上次栅格检查失败，请重新检查参考 DEM')
     if not record:result['blockers'].append('参考 DEM 尚未读取栅格空间信息')
     elif not record.get('candidate'):result['blockers'].extend(c['detail'] for c in record.get('checks',[]) if c['status']!='passed')
     if config.get('height_reference')!='sphere_1737400' or config.get('height_units')!='m':result['blockers'].append('尚未明确声明高程为相对 1737400 m 月球球体的米制高程')

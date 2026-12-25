@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import zlib
 from datetime import datetime, time, timedelta, timezone
 
 from .domain import ValidationError
@@ -43,12 +44,16 @@ def _boundary(lo, hi, times, repeated):
     return lo + (hi - lo) // 2
 
 
-def collect(db, criteria, initial, url, fetch, unpack, report):
+def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, checkpoint=False):
     """临时库保存每份唯一原记录。父批保留，用于子批失败时显示可用部分。"""
     from .online_search import DATASETS, query_url, scene_key
 
-    db.execute('CREATE TABLE raw (id TEXT PRIMARY KEY, scene TEXT, data TEXT)')
-    db.execute('CREATE INDEX raw_scene ON raw(scene)')
+    db.execute('CREATE TABLE IF NOT EXISTS raw (id TEXT PRIMARY KEY, scene TEXT, data TEXT)')
+    if not checkpoint:
+        db.execute('CREATE INDEX raw_scene ON raw(scene)')
+    if window:
+        # 仅保留区外产品的编号。完整性核对用整个目录，显示和建索引用区内候选。
+        db.execute('CREATE TABLE scanned(id TEXT PRIMARY KEY) WITHOUT ROWID')
     prefix = DATASETS[criteria['source']][0] + ':'
     lower = datetime.fromisoformat(criteria['start_date']) if criteria['start_date'] else datetime.min
     upper = (datetime.combine(datetime.fromisoformat(criteria['end_date']).date(), time.max)
@@ -56,8 +61,23 @@ def collect(db, criteria, initial, url, fetch, unpack, report):
     pending = [(lower, upper, None, 0)]
     requests, issues = [], []
     target = None
-    count = transferred = 0
+    count = transferred = unknown = kept = 0
+    if checkpoint:
+        # 目录同步专用，按已提交批次恢复。未完成的批次不进入正式目录。
+        saved = db.execute("SELECT state FROM sync WHERE url=?", (url,)).fetchone()
+        if saved and saved[0]:
+            state = json.loads(saved[0])
+            requests, target, count, transferred = state[:4]
+            pending = [(datetime.fromisoformat(a), datetime.fromisoformat(b),
+                        (fp[0], bytes.fromhex(fp[1])) if fp else None, n)
+                       for a, b, fp, n in state[4]]
     while pending:
+        if checkpoint and requests:
+            stack = [(a.isoformat(), b.isoformat(), (fp[0],fp[1].hex()) if fp else None,n)
+                     for a,b,fp,n in pending]
+            db.execute("UPDATE sync SET state=?, n=? WHERE url=?",
+                       (json.dumps([requests,target,count,transferred,stack]), count, url))
+            db.commit()
         lo, hi, previous, repeated = pending.pop()
         first = not requests
         address = url if first else query_url(criteria, (_stamp(lo), _stamp(hi)))
@@ -76,11 +96,32 @@ def collect(db, criteria, initial, url, fetch, unpack, report):
                 target = total
             entry.update(sha256=digest, total_reported=total, received=len(rows))
             transferred += len(rows)
+            if window:
+                matched = []
+                for index, row in enumerate(rows):
+                    if index % 500 == 0:
+                        report(stage='filter', received=count, total=target, candidates=kept)
+                    if not db.execute('INSERT OR IGNORE INTO scanned VALUES(?)',(row['identifier'],)).rowcount:
+                        continue
+                    count += 1
+                    hit = window.intersects(row)
+                    if hit is not False:
+                        matched.append(row)
+                        unknown += hit is None
+                        kept += 1
+            else:
+                matched = rows
             before = db.total_changes
-            db.executemany('INSERT OR IGNORE INTO raw VALUES (?,?,?)',
-                           ((prefix+r['identifier'], scene_key(prefix+r['identifier']),
-                             json.dumps(r, ensure_ascii=False, allow_nan=False, separators=(',', ':'))) for r in rows))
-            count += db.total_changes - before
+            def records():
+                for r in matched:
+                    key = prefix+r['identifier']
+                    if checkpoint and db.execute("SELECT 1 FROM raw WHERE id=?",(key,)).fetchone():
+                        continue
+                    data = json.dumps(r, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                    yield key, None if checkpoint else scene_key(key), zlib.compress(data.encode(), 1) if checkpoint else data
+            db.executemany('INSERT OR IGNORE INTO raw VALUES (?,?,?)', records())
+            if not window:
+                count += db.total_changes - before
             if target is not None and count >= target:
                 if count != target:
                     issues.append('来源总数在检索期间发生变化')
@@ -113,7 +154,8 @@ def collect(db, criteria, initial, url, fetch, unpack, report):
         pending.append((pivot + timedelta(microseconds=1), hi, fingerprint, repeated))
         pending.append((lo, pivot, fingerprint, repeated))
 
-    db.commit()
+    if not checkpoint:
+        db.commit()
     if target is None and not issues:
         # 首次响应过大时，用不重叠的完整叶子批次核对总数。
         target = sum(b['total_reported'] for b in requests
@@ -123,9 +165,14 @@ def collect(db, criteria, initial, url, fetch, unpack, report):
     if not count and issues:
         raise ValidationError(issues[0])
     digest = hashlib.sha256(json.dumps(requests, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    return dict(total_reported=target, received=count, deduplicated=transferred-count,
+    result = dict(total_reported=target, received=count, deduplicated=transferred-count,
                 truncated=bool(issues), batch_issue='；'.join(issues), batch_count=len(requests),
                 query_batches=requests, response_sha256=digest)
+    if window:
+        db.execute('DROP TABLE scanned')
+        result.update(catalog_received=count, catalog_total=target, window_unknown=unknown,
+                      received=kept, total_reported=None if issues else kept)
+    return result
 
 
 def collect_wrapped(db, criteria, initial, url, fetch, unpack, report):

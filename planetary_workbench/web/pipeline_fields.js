@@ -27,7 +27,8 @@
     if(inPlace.has(step.name))names.push("input-001.cub");
     for(const p of definition?.parameters||[]){
       if(p.mode!=="output"||p.blocked)continue;
-      const base=v[p.name]||preset(p);
+      const raw=v[p.name]||preset(p);
+      const base=p.type==="cube"?raw.replace(/(\.cub)\+(?:real(?:\+tile)?|tile)$/i,"$1"):raw;
       if(!base)continue;
       if(!p.prefix){
         const ext=(p.suffixes?.[0]||(p.type==="cube"?".cub":""));
@@ -115,6 +116,7 @@
     const pair=inputs.length===2&&inputs.every(p=>!p.multiple&&previous.some(file=>accepts(p,file)));
     for(const [i,p] of inputs.entries()){
       const output=previous.find(file=>accepts(p,file));
+      if(p.persistent)continue;
       if(perImage&&output&&(p.multiple||pair)){
         step.bindings[p.name]={kind:"group",step:index-1,output};
         if(!p.multiple)step.bindings[p.name].index=i;
@@ -135,7 +137,7 @@
       root.append(node("p","找不到这一步的命令定义，请检查基础配置或重新选择命令。","error"));
       return;
     }
-    const fields=definition.parameters.filter(p=>!p.blocked);
+    const fields=definition.parameters.filter(p=>!p.blocked||p.offline_only&&step.params[p.name]!=null);
     const {first,split}=stages(steps);
     const sources=steps.slice(0,index).map((s,i)=>({
       name:s.name,label:"第 "+(i+1)+" 步 · "+s.name,outputs:outputNames(s,definitions[i])
@@ -199,11 +201,11 @@
       if(p.mode==="input"){
         if(p.multiple)select.append(option("all","全部输入 · 一次传入列表"));
         if(!(p.min_items>1)){
-          if(split<0||index<=split)select.append(option("each","逐景处理 · 每次取一景"));
+          if(!p.persistent&&(split<0||index<=split))select.append(option("each","逐景处理 · 每次取一景"));
           select.append(option("input","按顺序指定第几景"));
         }
       }
-      for(let i=index-1;i>=0;i--){
+      for(let i=index-1;i>=0&&!p.persistent;i--){
         const source=sources[i];
         if(!run&&first>=0&&i>=first&&(split<0||i<split))
           select.append(option("group:"+i,source.label+(p.multiple?" · 汇总各景成果":" · 指定第几景的成果")));
@@ -275,12 +277,17 @@
       draw(false);
       return select;
     }
-    function valueControl(p,box){
+    function valueControl(p,box,expression=params[p.name]?.includes("${")){
       const choices=p.options?.length?p.options:p.type==="boolean"?["true","false"]:[];
+      const numeric=["integer","double","float","real"].includes(p.type);
       const fallback=preset(p)?"建议 · "+p.preset:p.default?"默认 · "+p.default:p.internal_default||(p.required?"请填写":"自动 / 未设置");
-      const input=node(choices.length?"select":"input");
+      const input=node(choices.length&&!expression?"select":"input");
       const value=params[p.name]||"";
-      if(choices.length){
+      if(p.offline_only){
+        input.replaceChildren(option(value,value+" · 仅限离线"));input.value=value;input.disabled=true;
+        box.append(input);return input;
+      }
+      if(choices.length&&!expression){
         input.append(option("",fallback));
         const labels=new Map((p.option_details||[]).map(o=>[o.value,o.brief]));
         for(const c of choices){
@@ -290,17 +297,34 @@
         if(value&&!choices.includes(value))input.append(option(value,value+" · 选项已变化，请重新选择"));
         input.onchange=()=>setValue(p,input.value);
       }else{
-        if(["integer","double","float","real"].includes(p.type)){
+        if(numeric&&!expression){
           input.type="number";input.step=p.type==="integer"?"1":"any";
           if(p.minimum!=null)input.min=p.minimum;
           if(p.maximum!=null)input.max=p.maximum;
         }
-        input.placeholder=p.placeholder||(p.count?p.count+" 个数，用空格分隔":fallback);
+        input.placeholder=expression?"例如 ${START} 或 ${END-START+1}":p.placeholder||(p.count?p.count+" 个数，用空格分隔":fallback);
         if(p.mode==="output")input.maxLength=p.prefix?64:128;
         input.oninput=()=>setValue(p,input.value);
       }
       input.value=value;
       box.append(input);
+      if(choices.length||numeric){
+        const row=node("div",undefined,"cmd-line pf-expression");
+        const toggle=button(expression?"固定值":"变量",()=>{
+          if(expression&&params[p.name]?.includes("${")){
+            if(!confirm("切回固定值将清空此参数的变量表达式，继续吗？"))return;
+            setValue(p,"");
+          }
+          box.replaceChildren();
+          const fresh=valueControl(p,box,!expression);
+          fresh.id=input.id;fresh.dataset.pipelineParam=p.name;
+          if(p.required)fresh.setAttribute("aria-required","true");
+          fresh.focus();if(fresh.select)fresh.select();
+        });
+        toggle.title=expression?"改用固定值":"用 ${变量名} 或整数表达式逐景填值";
+        row.append(input,toggle);box.append(row);
+      }
+      if(p.cube_attributes?.length)box.append(node("small","CUB 可追加 "+p.cube_attributes.join("、")+"，后续连接只用 .cub 文件名。","muted"));
       return input;
     }
 

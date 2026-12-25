@@ -3,6 +3,7 @@
 from .domain import ValidationError
 
 NODES = {
+    "mosaic": ("已有正射影像镶嵌 · 核对投影范围、单位、格距及重叠取值", ["input_audit"], None),
     "input_audit": ("输入审计", [], None),
     "camera_init": ("相机初始化与验证", ["input_audit"], "spiceinit"),
     "external_dem": ("指定参考地形与高程约定检查", ["input_audit"], None),
@@ -18,7 +19,7 @@ NODES = {
     "dom": ("DOM 镶嵌与交付质检", ["terrain_ortho"], None),
 }
 TARGETS={"catalog":"input_audit","reference_ortho":"reference_ortho","stereo_dem":"dem","dom":"external_dom"}
-STAGE_MODES={"camera_init":"camera","external_dem":"ortho","reference_ortho":"ortho",
+STAGE_MODES={"mosaic":"mosaic","camera_init":"camera","external_dem":"ortho","reference_ortho":"ortho",
              "external_dom":"dom","stereo":"dem","dem":"dem","terrain_ortho":"stereo_dom","dom":"stereo_dom"}
 
 
@@ -44,7 +45,8 @@ def plan(task, products, environment, target=None, reference_dem=None):
     order=ancestors(target)
     dem_id=(task.get('reference_dem') or {}).get('product_id')
     selected=[p for p in products if p["selected"] and p.get('id')!=dem_id]
-    problem_count=sum(p.get("availability") in ("changed","metadata_changed","missing","not_file","inaccessible") for p in selected)
+    problem_count=sum(bool(p.get("raster_read_error")) or p.get("availability") in
+                      ("changed","metadata_changed","missing","not_file","inaccessible") for p in selected)
     label_count=sum(bool(p.get('label_review',{}).get('read')) for p in selected)
     conflicts=sum(bool(p.get('label_review',{}).get('conflicts')) for p in selected)
     wrong_target=sum(p.get('label_review',{}).get('target','').upper() not in ('','MOON') for p in selected)
@@ -73,7 +75,7 @@ def plan(task, products, environment, target=None, reference_dem=None):
         if key=="input_audit" and problem_count:
             blockers.append(f"有 {problem_count} 个所选输入的最后文件检查存在问题，请定位并更新后重新检查")
         if key=='input_audit':
-            if len(selected)>label_count:blockers.append(f'{len(selected)-label_count} 个所选输入尚未读取 PDS3/ISIS 标签；仪器和产品状态待核验')
+            if target!='mosaic' and len(selected)>label_count:blockers.append(f'{len(selected)-label_count} 个所选输入尚未读取 PDS3/ISIS 标签；仪器和产品状态待核验')
             if conflicts:blockers.append(f'{conflicts} 个所选输入的标签与用户元数据冲突，请核对来源')
             if wrong_target:blockers.append(f'{wrong_target} 个所选输入的标签声明天体不是月球，不能进入当前月球流程')
         if tool and not tools.get(tool,{}).get("path"):

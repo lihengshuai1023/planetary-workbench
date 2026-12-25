@@ -40,7 +40,16 @@
   const fold = title => {const d=node("details");d.append(node("summary",title));return d;};
   const detectionSource = () => definition?.name==="matchcrater"?controls.get("DETECTIONS"):null;
   const pipeline=window.createPipelineEditor({
-    request,button,option,formatArgs,getInputs:()=>inputs,
+    request,button,option,formatArgs,getInputs:()=>inputs,getRuns:()=>runs,notice:message,
+    register(spec,after){
+      custom.prepare(spec,async name=>{
+        const owner=task;
+        await open();
+        if(owner!==current?.id||!live(generation))return;
+        message("已登记 "+name+"。请在流程中核对命令、参数及影像输入，再检查流程。");
+        after?.(name);
+      });
+    },
     activate(){
       clearDetail();selected=null;tab(false);
       el("right").scrollTop=0;
@@ -154,12 +163,18 @@
       const nav=info.panel&&[...document.querySelectorAll("[data-section]")].find(b=>b.dataset.section===info.panel);
       if(nav&&info.runnable)head.append(node("span",undefined,"spacer"),button("前往"+nav.textContent.trim(),()=>nav.click()));
       if(source==="custom")custom.actions(head,info);
-      if(info.runnable)head.append(button("加入流程",()=>{
-        const params=readParams(false,true);
-        resetFilters();setEngine("workflow");
-        pipeline.append(info,params);
-        filterList();
-      }));
+      if(info.runnable){
+        const add=button("加入流程",()=>{
+          if(!pipeline.canAppend())return;
+          const params=readParams(false,true);
+          resetFilters();setEngine("workflow");
+          pipeline.append(info,params);
+          filterList();
+        });
+        add.id="cmd-add-step";
+        add.title=pipeline.appendHint();
+        head.append(add);
+      }
       root.replaceChildren(head);
       if(info.title&&info.title!==info.name)root.append(node("h3",info.title));
       if(info.brief&&info.brief!==info.title)root.append(node("p",info.brief));
@@ -178,8 +193,18 @@
       }
       if(!info.runnable){
         const note=node("div",info.reason||"此命令暂不可直接运行。","cmd-unavailable");
+        if(info.name==="gdal_mosaic")note.append(node("br"),button("使用已有正射镶嵌",()=>window.productionUI.mosaicMode()));
+        else if(nav)note.append(node("br"),button("前往"+nav.textContent.trim(),()=>nav.click()));
+        if(source==="workflow"){
+          const edit=button("打开自定义流程编辑器",()=>{
+            resetFilters();setEngine("workflow");
+            pipeline.resumeCurrent({allowBlank:true});
+            filterList();
+          });
+          edit.id="cmd-edit-pipeline";
+          note.append(node("p","这里展示内置功能的说明。要查看、调整或移除自己添加的步骤，请打开自定义流程。"),edit);
+        }
         if(["yolo_crater","matchcrater"].includes(info.name))note.append(node("br"),button("配置扩展组件",()=>window.setupUI.open("extensions")));
-        if(nav)note.append(node("br"),button("前往"+nav.textContent.trim(),()=>nav.click()));
         root.append(note);
       }
       el("form").hidden=!info.parameters.length&&!info.runnable;
@@ -821,7 +846,8 @@
         names.dataset.key=run.id+"-steps";names.open=expanded.has(names.dataset.key);
         names.append(node("p",run.input_names.join("、")));
         for(const [i,name] of run.step_names.entries()){
-          const text=i<(run.reused_steps||0)?"复用":i<progress.value?"完成":i+1===run.step?states[run.status]:"未执行";
+          const text=i<(run.reused_steps||0)?"断点复用":i<progress.value?
+            (run.step_roles?.[i]==="reuse"?"已复用":"完成"):i+1===run.step?states[run.status]:"未执行";
           names.append(node("p",text+" · "+name));
         }
         if(active(run))card.append(progress);
@@ -841,11 +867,11 @@
         const row=line();row.classList.add("cmd-output");
         const title=node("span",file.name);title.title=file.path;
         if(flow&&file.step_no){
-          const steps=run.recipe.steps,inline=file.batch&&run.step_count>steps.length;
+          const steps=run.recipe.steps,inline=file.batch&&run.input_names.length>1;
           const batch=inline?"第 "+file.batch+" 景 · "+run.input_names[file.batch-1]+" · ":"";
-          const final=file.step_no===steps.length;
+          const final=run.requested_steps?run.requested_steps.includes(file.step_no-1):file.step_no===steps.length;
           title.append(node("small",batch+"第 "+file.step_no+" 步 · "+steps[file.step_no-1].name+
-            (final?" · 末步成果":" · 中间成果"),final?"cmd-final":"muted"));
+            (final?(run.requested_steps?" · 所选步骤成果":" · 末步成果"):" · 中间成果"),final?"cmd-final":"muted"));
         }
         const record=detections.find(o=>o.csv===file.name||o.png===file.name);
         if(record)title.append(node("small",record.name+" · "+record.count+" 个候选坑","muted"));
@@ -875,6 +901,7 @@
       const result=await request("history");
       if(!live(owner)||historyTicket!==ticket)return;
       runs=result;
+      pipeline.history(runs);
       const count=runs.filter(active).length;
       el("active").textContent=count?" · "+count:"";
       if(showHistory)drawHistory();
@@ -895,6 +922,7 @@
   }
   function close(){
     if(pipeline.visible())restorePipeline=true;
+    pipeline.close();
     if(task!==current?.id)draft=null;
     else if(definition?.runnable)draft={name:selected,params:readParams(false,true)};
     generation++;clearTimeout(timer);clearDetail();
@@ -918,6 +946,10 @@
       restorePipeline=false;
       selected=requested;requested=null;showHistory=false;
       resetFilters();
+    }
+    if(goPipeline){
+      goPipeline=false;restorePipeline=true;engine="workflow";showHistory=false;
+      selected=null;
     }
     items=[];runs=[];sets=[];importing=new Set();setInputs([]);
     el("active").textContent=el("prefix").textContent=el("count").textContent="";
@@ -947,19 +979,28 @@
     }catch(error){if(live(owner))report(error);}
   }
   for(const b of el("engine").children)b.onclick=()=>{
-    if(engine===b.dataset.engine)return;
+    if(engine===b.dataset.engine){
+      if(engine==="workflow")pipeline.resumeCurrent({allowBlank:true});
+      return;
+    }
     if(pipeline.visible())clearDetail();
     el("category").value="";
     if(b.dataset.engine==="workflow"){el("search").value="";el("runnable").checked=false;}
-    setEngine(b.dataset.engine);filterList();
+    setEngine(b.dataset.engine);
+    if(engine==="workflow")pipeline.resumeCurrent({allowBlank:true});
+    filterList();
     el("list").querySelector("[aria-current=true]")?.scrollIntoView({block:"nearest"});
   };
   el("search").oninput=el("category").onchange=el("runnable").onchange=filterList;
   el("runs").onclick=()=>tab(true);el("browse").onclick=()=>tab(false);
   el("refresh").onclick=()=>showHistory?refreshHistory():open();
   el("environment").onclick=()=>$("environment").click();
-  let queueRun=null;
-  window.commandsUI={open,close,unsaved:pipeline.unsaved,
+  let queueRun=null,goPipeline=false;
+  window.commandsUI={open,close,unsaved:pipeline.unsaved,pipelineInputs:pipeline.inputIDs,
+    openPipeline(){
+      queueRun=null;requested=null;goPipeline=true;
+      window.workbenchView.show("commands-panel");
+    },
     detectOrthos(ids,origin){
       queueRun=null;requested="yolo_crater";detectRequest=ids;returnToGround=origin;
       window.workbenchView.show("commands-panel");

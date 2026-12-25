@@ -51,6 +51,25 @@ class ReferenceDemTests(unittest.TestCase):
         self.assertEqual(plan['selected_inputs'],1)
         self.assertTrue(plan['reference_dem']['metadata_ready']);self.assertFalse(plan['runnable'])
 
+    def test_remove_task_link_only_and_protect_bound_dem(self):
+        self.inspect()
+        self.bind()
+        tid=self.task["id"]
+        other=self.service.store.create_task({"name":"其他"})["id"]
+        self.catalog.import_path(other,str(self.image))
+        image=self.catalog.list(other)[0]["id"]
+        with self.assertRaisesRegex(ValidationError, "绑定"):
+            self.catalog.unlink(tid,[image,self.product["id"]])
+        with self.assertRaisesRegex(ValidationError, "未移除"):
+            self.catalog.unlink(tid,[image,"missing"])
+        self.assertEqual(len(self.catalog.list(tid)),2)
+        self.assertEqual(self.catalog.unlink(tid,[image]),dict(removed=1))
+        self.assertEqual([p["id"] for p in self.catalog.list(tid)],[self.product["id"]])
+        self.assertEqual(self.catalog.detail(other,image)["path"],str(self.image))
+        self.assertTrue(self.image.is_file())
+        self.catalog.import_path(tid,str(self.image))
+        self.assertEqual(len(self.catalog.list(tid)),2)
+
     def test_height_declaration_is_required_even_for_metre_band_unit(self):
         header=copy.deepcopy(HEADER);header['bands'][0]['unit']='m';self.inspect(header)
         self.bind(False);report=self.service.workflow(self.task['id'])['reference_dem']

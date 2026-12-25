@@ -10,9 +10,9 @@
 #ef-status,.ef-row,.selection-dialog .muted{font-size:.9rem;line-height:1.6}
 #ef-progress{width:100%;height:7px;accent-color:var(--accent)}
 .ef-error{color:var(--danger)!important}
-#online-effective{width:68px}
-#online-effective-status{width:103px;flex:none}
-#online-results td:nth-child(8){white-space:nowrap}
+#online-results :is(td:nth-child(8),td:nth-child(9)){white-space:nowrap}
+.ef-scene-rate{margin:10px 0;line-height:1.55;font-variant-numeric:tabular-nums}
+.ef-scene-rate p{margin:3px 0;font-size:.9rem}
 #online-results .ef-value,#an-list .ef-value{color:var(--accent);font-variant-numeric:tabular-nums;font-weight:530}
 #online-results .ef-value[data-status=estimated],#an-list .ef-value[data-status=estimated]{color:var(--success)}
 .ef-value[data-status=failed]{color:var(--danger)!important}

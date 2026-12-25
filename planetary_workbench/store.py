@@ -62,6 +62,8 @@ class TaskStore:
             db.execute("""CREATE TABLE IF NOT EXISTS task_products (
                 task_id TEXT NOT NULL, product_id TEXT NOT NULL, selected INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY(task_id, product_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS catalog_removals (
+                task_id TEXT NOT NULL, product_id TEXT NOT NULL, removed_at TEXT NOT NULL, selected INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS task_history (
                 task_id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
                 saved_at TEXT NOT NULL, PRIMARY KEY(task_id,revision))""")

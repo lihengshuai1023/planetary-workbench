@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from pathlib import PurePosixPath
 
 from .domain import ValidationError,ConflictError
-from .online_search import image_size_estimates, safe_source_url, scene_key, scene_rows
+from .online_search import image_size_estimates, safe_source_url, scene_key, scene_rows, needs_repair
 from .store import now
 from . import search_index
 
@@ -676,7 +676,10 @@ class DownloadPlanning:
                   'execution_status':'not_started','local_status':'not_checked'}
         if 'query_batches' in search:
             document['query_batches'] = search['query_batches']
-            document['search_incomplete'] = search['truncated']
+        document['search_incomplete'] = bool(search.get('truncated') or needs_repair(search))
+        for key in ('spatial_strategy','catalog_received','catalog_total','window_unknown','completed_from','added_count'):
+            if key in search:
+                document[key]=search[key]
         with self.searches.connection() as db:db.execute('INSERT INTO download_manifests VALUES (?,?,?,?,?)',(document['id'],task_id,search_id,document['created_at'],json.dumps(document)))
         return document
 

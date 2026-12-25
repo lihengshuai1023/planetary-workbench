@@ -47,6 +47,25 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(params['datasets'],['luna_shadowcam_pds'])
         self.assertEqual(params['query']['common-tsvector-text_search'],'M013049982')
 
+    def test_polar_expansion_and_independent_search_box(self):
+        original=dict(west=-180,east=0,south=-90,north=-80)
+        region={'kind':'rectangle','bounds':original}
+        expanded=self.create(payload={'region':region,'use_region':True,'rim_m':100000})
+        bounds=expanded['criteria']['bounds']
+        self.assertEqual((bounds['west'],bounds['east'],bounds['south']),(-180,180,-90))
+        self.assertAlmostEqual(bounds['north'],-76.7022,places=3)
+        box=dict(west=-180,east=120,south=-90,north=-75)
+        custom=self.create(payload={'region':region,'use_region':True,'query_bounds':box})
+        self.assertEqual(custom['criteria']['bounds'],box)
+        self.assertEqual(custom['criteria']['query_bounds'],box)
+        self.assertEqual(custom['spatial_review']['study_area_m2'],expanded['spatial_review']['study_area_m2'])
+        self.assertEqual(search.criteria({'use_region':False,'query_bounds':box},self.task)['bounds'],box)
+        for invalid in (box | {'south':-91},box | {'north':-90},None):
+            with self.assertRaises(ValidationError):
+                search.criteria({'use_region':False,'query_bounds':invalid},self.task)
+        with self.assertRaises(ValidationError):
+            search.criteria({'query_bounds':box,'rim_m':100},self.task | {'region':region})
+
     def test_saved_region_snapshot_dates_resolution_and_lroc_product_type(self):
         from planetary_workbench.domain import rectangle
         region=rectangle({'west':-80,'east':-77,'south':-88,'north':-87})
@@ -209,7 +228,10 @@ class SearchApiTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as error:call(base,auth=False)
                 self.assertEqual(error.exception.code,401)
                 error.exception.close()
+                self.assertEqual([x["count"] for x in json.loads(call(base+"/directory"))],[0,0])
                 with patch.object(search,'fetch',return_value=(copy.deepcopy(FIXTURE),'sha')):
+                    data=json.loads(call(base+"/directory","POST",{"source":"shadowcam","action":"rebuild"}))
+                    self.assertEqual(data[0]["count"],1)
                     result=json.loads(call(base,'POST',{'text':'M013049982','use_region':False}))
                 path=base+'/'+result['id'];item=result['items'][0]
                 self.assertEqual(json.loads(call(path+'/selection','PUT',{'ids':[item['id']],'selected':True}))['selected_count'],1)
@@ -226,6 +248,15 @@ class SearchApiTests(unittest.TestCase):
                 review=json.loads(call(path+'/review-region','POST',{}))
                 self.assertEqual(review['spatial_review']['counts']['not_checked'],1)
                 self.assertEqual(review['selected_count'],1)
+                with patch.object(search, "fetch", side_effect=AssertionError("已有有效轮廓，禁止再次查询")):
+                    verified=json.loads(call(path+'/verify-footprints','POST',{}))
+                self.assertNotEqual(verified["id"],result["id"])
+                self.assertEqual(verified["footprint_audit"]["original_search_id"],result["id"])
+                self.assertEqual(verified["selected_count"],1)
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    call(path+'/verify-footprints','POST',{"url":"https://example.invalid"})
+                self.assertEqual(error.exception.code,400)
+                error.exception.close()
                 self.assertEqual(json.loads(call(path+'?relation=not_checked'))['matched'],1)
                 with self.assertRaises(urllib.error.HTTPError) as error:call(path+'/review-region','POST',{'region':{}})
                 self.assertEqual(error.exception.code,400);error.exception.close()

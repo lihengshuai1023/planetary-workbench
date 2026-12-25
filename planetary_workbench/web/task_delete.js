@@ -39,7 +39,7 @@ window.taskDeletion=(()=>{
     const container=node("div",undefined,"task-row"),remove=node("button","删除","task-remove");
     remove.setAttribute("aria-label","删除任务 "+task.name+" · "+task.id.slice(0,8));
     remove.setAttribute("aria-haspopup","dialog");
-    remove.title=selected?"请先切换到其他任务，或重新打开工作台后在启动页删除":"选择要随任务移除的数据";
+    remove.title=selected?"请关闭切换窗口，点击顶栏「任务库」后删除当前任务":"选择要随任务移除的数据";
     remove.disabled=selected;
     remove.onclick=()=>preview(task);
     button.querySelector("time").title+=" · 任务 "+task.id.slice(0,8);

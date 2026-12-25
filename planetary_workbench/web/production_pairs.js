@@ -14,9 +14,41 @@
   function compatible(a,b){
     return a&&b&&a.sensor===b.sensor&&a.group===b.group&&observation(a)!==observation(b);
   }
+  // 相机初始化会生成新的本地文件 ID。只采用相机标签中的完整观测编号，保留左右片。
+  function resolveCamera(item,cameras){
+    if(!item.local.available)return;
+    const direct=cameras.find(c=>c.image_id===item.local.id);
+    if(direct)return direct;
+    if(!/^M[0-9]{9,10}[LRS]$/.test(item.scene))return;
+    const sensor=item.scene.endsWith("S")?"shadowcam":"nac";
+    const matches=cameras.filter(c=>c.sensor===sensor&&c.product_id?.toUpperCase().replace(/[EC]$/,"")===item.scene);
+    return matches.length===1?matches[0]:undefined;
+  }
+  function networkLinks(plan,images){
+    if(!plan?.groups||plan.stale||plan.pending?.length||plan.options.mode==="single")return [];
+    const indices=new Map(plan.items.map(i=>[i.scene,images.findIndex(v=>v?.id===i.local.id)+1]));
+    const links=new Set();
+    function link(a,b){
+      const i=indices.get(a),j=indices.get(b);
+      if(i&&j&&i!==j)links.add([Math.min(i,j),Math.max(i,j)].join("-"));
+    }
+    for(const g of [...plan.groups,...(plan.backups||[])])link(...g.scenes);
+    for(const b of plan.snapshot?.bridges?.possibilities||[])
+      if(plan.items.some(i=>i.scene===b.scene&&i.roles.some(r=>["桥接","锚定"].includes(r))))
+        for(const k of b.links)link(b.scene,k);
+    return [...links];
+  }
+  function automatic(plan,cameras){
+    if(!plan?.groups?.some(g=>g.scenes.length===2))return {added:[]};
+    if(plan.stale||plan.historical)return {added:[],reason:"方案已过期，请重新组片。"};
+    if(plan.pending?.length)return {added:[],reason:"方案还有 "+plan.pending.length+" 景未关联，请在已应用方案中复核。"};
+    const result=importGroups(plan,cameras,[]);
+    if(result.reasons.length)return {added:[],reason:"未自动载入完整方案。"+result.reasons[0]};
+    return result;
+  }
   function importGroups(plan,cameras,existing){
     const byID=new Map(cameras.map(c=>[c.image_id,c]));
-    const hits=new Map(plan.items.filter(i=>i.local.available).map(i=>[i.scene,i.local.id]));
+    const hits=new Map(plan.items.filter(i=>i.local.available).map(i=>[i.scene,resolveCamera(i,cameras)?.image_id??i.local.id]));
     const rows=existing.slice(),primary=new Map(),reasons=[];
     let duplicate=0,backup=0;
     function add(g,parent){
@@ -255,5 +287,5 @@
     }
     list.scrollTop=top;
   }
-  window.pairBatchUI={edit,read,results,importGroups};
+  window.pairBatchUI={edit,read,results,importGroups,automatic,networkLinks};
 })();

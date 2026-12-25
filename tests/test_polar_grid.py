@@ -17,6 +17,29 @@ def box(pole, extent):
 
 
 class PolarGridTests(unittest.TestCase):
+    @unittest.skipUnless(AVAILABLE, "等面积网格需要 Shapely 与 PyProj")
+    def test_all_longitudes_make_disk_or_annulus_without_seam(self):
+        from shapely.geometry import Point, shape
+        from planetary_workbench.coverage_grid import Grid
+
+        for sign in (1, -1):
+            for inner in (90, 85):
+                with self.subTest(sign=sign, inner=inner):
+                    s, n = sorted([sign * 80, sign * inner])
+                    region = validate_region(dict(kind="rectangle", bounds=dict(west=-180, east=180, south=s, north=n)))
+                    grid = make_grid(region, 1000)
+                    mask = shape(grid["mask"])
+                    self.assertTrue(mask.is_valid)
+                    self.assertEqual(mask.contains(Point(0, 0)), inner == 90)
+                    self.assertTrue(mask.contains(Point(0, sign * 220000)))
+                    self.assertTrue(mask.contains(Point(0, -sign * 220000)))
+                    sampling = Grid(region)
+                    expected = 2*math.pi*1737400**2*(math.sin(math.radians(n))-math.sin(math.radians(s)))
+                    self.assertAlmostEqual(sampling.area.area/expected, 1, delta=2e-6)
+                    self.assertEqual(sampling.area.contains(Point(0, 0)), inner == 90)
+                    with self.assertRaisesRegex(ValidationError, "输出网格"):
+                        make_grid(region, 1)
+
     def test_mask_matches_drawn_box_and_grid_snaps_outward(self):
         x0, y0, x1, y1 = extent = [-23201.5, -43507.25, 36800.1, 22814.7]
         for pole in ("south", "north"):

@@ -236,6 +236,7 @@ class Catalog:
                   'conflicts',coalesce(json_array_length(p.metadata,'$.label_conflicts'),0),
                   'target',coalesce(json_extract(p.metadata,'$.label_metadata.fields.target'),'')) AS label_review,
                 json_extract(p.metadata,'$.camera_diagnostic.status') AS camera_status,
+                json_extract(p.metadata,'$.raster_failure.read_error') AS raster_read_error,
                 json_extract(p.metadata,'$.camera_sampling.status') AS camera_sampling_status
                 FROM products p JOIN task_products tp ON p.id=tp.product_id WHERE tp.task_id=? ORDER BY p.path""",(task_id,)):
                 item=dict(row);item['label_review']=json.loads(item['label_review']);result.append(item)
@@ -315,8 +316,29 @@ class Catalog:
         items=[]
         for row in rows:
             item=dict(row);item["metadata"]=json.loads(item["metadata"]);item["selected"]=bool(item["selected"]);items.append(item)
+        from .production import identify_products
+        identify_products(self.store.data_dir,task_id,items)
         return {"items":items,"total":total,"selected":selected,"matched":matched,"offset":offset,"limit":limit,
                 "has_more":offset+len(items)<matched}
+
+    def unlink(self, task_id, ids):
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 20000
+                or not all(isinstance(k, str) and 0 < len(k) <= 64 for k in ids) or len(set(ids)) != len(ids)):
+            raise ValidationError("请明确选择要从本任务移除的输入，单次最多 20000 项")
+        with self.lock, self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = self.store._active_task(db, task_id)
+            if not task:
+                raise KeyError("任务不存在")
+            if (task.get("reference_dem") or {}).get("product_id") in ids:
+                raise ValidationError("包含已绑定的参考 DEM，请先取消勾选该文件或解除绑定并保存任务")
+            stamp = now()
+            for key in ids:
+                db.execute("""INSERT INTO catalog_removals SELECT task_id,product_id,?,selected
+                              FROM task_products WHERE task_id=? AND product_id=?""", (stamp,task_id,key))
+                if not db.execute("DELETE FROM task_products WHERE task_id=? AND product_id=?", (task_id,key)).rowcount:
+                    raise ValidationError("任务输入已变化，请刷新后重新选择。本次未移除任何输入")
+        return {"removed":len(ids)}
 
     def select_one(self,task_id,product_id,selected):
         if not isinstance(product_id,str) or type(selected) is not bool:
@@ -334,6 +356,8 @@ class Catalog:
                 WHERE tp.task_id=? AND p.id=?""",(task_id,product_id)).fetchone()
         if row is None:raise KeyError("产品不属于此任务")
         item=dict(row);item["metadata"]=json.loads(item["metadata"]);item["selected"]=bool(item["selected"])
+        from .production import identify_products
+        identify_products(self.store.data_dir,task_id,[item])
         item["notice"]="显示索引时保存的元数据及检查记录；当前没有读取影像像元或计算内容校验。"
         return item
 
@@ -390,10 +414,19 @@ class Catalog:
         if Path(product['path']).suffix.lower() not in ('.tif','.tiff'):raise ValidationError('当前空间信息检查只支持 GeoTIFF')
         check=inspect_reference(product,include_metadata=True)
         if check['status']!='attributes_match':raise ValidationError('输入与索引不一致，请重新导入：'+check['detail'])
-        header=probe_raster(product['path'],prefix,lock_fd=_diagnostic_fd)
+        try:
+            header=probe_raster(product['path'],prefix,lock_fd=_diagnostic_fd)
+        except ValidationError as exc:
+            failure=dict(checked_at=now(),detail=str(exc)[:600],read_error=str(exc).startswith("栅格头部检查失败"))
+            with self.store.connection() as db:
+                db.execute('''UPDATE products SET metadata=json_set(metadata,'$.raster_failure',json(?))
+                              WHERE id=? AND size=? AND mtime_ns=? AND metadata_signature=?''',
+                           (json.dumps(failure,ensure_ascii=False),product_id,product['size'],product['mtime_ns'],product['metadata_signature']))
+            raise
         if inspect_reference(product,include_metadata=True)['status']!='attributes_match':raise ValidationError('检查过程中输入发生变化，未保存结果')
         record=header|assess_header(header)|{'checked_at':now(),'source_python':str(Path(prefix)/'bin/python')}
         metadata=product['metadata']|{'raster_metadata':record}
+        metadata.pop('raster_failure',None)
         with self.store.connection() as db:
             cursor=db.execute('''UPDATE products SET metadata=? WHERE id=? AND size=? AND mtime_ns=?
                 AND metadata_signature=? AND json(metadata)=json(?)''',

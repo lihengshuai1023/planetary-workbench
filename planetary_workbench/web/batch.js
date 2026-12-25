@@ -63,7 +63,8 @@ function previewBatch(){
     batchPlan.cells=new Map();
     for(let index=offset;index<last;index++){
       const id=batchPlan.ids[index],row=node('tr'),cell=node('td','待处理');
-      row.append(node('td',String(index+1)),node('td',batchPlan.scene_ids?.[index]||id.split(':').pop()),cell);
+      const name=batchPlan.scene_ids?.[index]||id.split(':').pop();
+      row.append(node('td',String(index+1)),node('td',name+(batchPlan.outside.has(id)?' · 筛选外':'')),cell);
       batchPlan.cells.set(id,cell);fragment.append(row);
     }
     $('batch-results').append(fragment);$('batch-save').disabled=$('batch-start').disabled=false;
@@ -79,6 +80,10 @@ $('batch-open').addEventListener('click',async()=>{
   if(!onlineSession||onlineBusy||batchRunning||downloadBusy||!downloadCart)return;
   const plan={task:current.id,search:onlineSession,base:onlineBase(),epoch:downloadEpoch};
   batchPlan=plan;batchControls(false);
+  const caution=$('batch-integrity');
+  caution.hidden=!onlinePage.needs_repair&&!onlinePage.truncated;
+  caution.textContent=onlinePage.needs_repair?'旧版范围检索可能漏景。可关闭此窗口，在检索条件中选择「按原范围补查」。继续保存只会使用已勾选的影像。':
+    '检索尚未完成。可先补全检索，或继续保存已勾选的影像。';
   $('batch-save').textContent='保存至下载清单';
   $('batch-count').textContent='正在读取跨页勾选…';$('batch-results').replaceChildren();
   $('batch-dialog').showModal();batchState('');
@@ -88,7 +93,10 @@ $('batch-open').addEventListener('click',async()=>{
     Object.assign(plan,snapshot,{revision:cart.revision});renderDownloadCart(cart);
     batchControls(false);
     const n=plan.ids.length;
-    $('batch-count').textContent=`共勾选 ${n} 景，包含其他页及已被筛选隐藏的记录。列表按影像 ID 排序。`;
+    plan.outside=new Set(onlinePage.outside_selection);
+    const hidden=plan.ids.filter(id=>plan.outside.has(id)).length;
+    $('batch-count').textContent=`跨页共勾选 ${n} 景，包含筛选外 ${hidden} 景。列表按影像 ID 排序。`+
+      (hidden?'筛选不会取消勾选，请核对标记后再保存。':'');
     $('batch-kind').querySelector('[value=map_projected]').disabled=onlinePage.criteria.source!=='shadowcam';
     if($('batch-kind').selectedOptions[0]?.disabled)$('batch-kind').value='raw';
     for(const name of ['first','last'])$('batch-'+name).max=n;

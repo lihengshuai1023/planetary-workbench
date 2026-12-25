@@ -9,6 +9,7 @@ from .raster_metadata import reference_status
 from .workflow import plan
 
 ROUTES = {
+    "mosaic": ("已有正射影像镶嵌 DOM", "mosaic", ("mosaic",)),
     "catalog": ("影像筛选与清单", "input_audit", ()),
     "reference": ("参考 DEM 正射", "reference_ortho", ("ortho",)),
     "dom": ("参考 DEM 正射与 DOM", "external_dom", ("dom", "mosaic", "dom_fusion")),
@@ -232,12 +233,27 @@ def board(service, tid, body):
     reference = reference_status(task, product)
     environment = service.environment()
     graph = plan(task, refs, environment, target, reference)
+    if route=="mosaic":
+        graph["selected_tiffs"] = sum(p["id"] in selected and p["path"].lower().endswith((".tif",".tiff"))
+                                      for p in refs)
     tools = {tool["name"]: tool for tool in environment["tools"]}
     for node in graph["nodes"]:
         if node["tool"]:
             tool = tools.get(node["tool"], {})
             node["tool_status"] = ("missing" if not tool.get("path") else
                                    "checked" if tool.get("runtime_status") == "passed" else "unchecked")
+    from .jobs import equivalent_snapshot, snapshot_for
+    import json
+    graph["audit"] = None
+    with service.store.connection() as db:
+        row = db.execute("SELECT status,snapshot,ended_at,checked_count,total_count FROM runs WHERE task_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",(tid,)).fetchone()
+    if row:
+        try:
+            frozen = json.loads(row["snapshot"])
+            graph["audit"] = dict(status=row["status"], ended=row["ended_at"], count=row["checked_count"],
+                                  total=row["total_count"], current=equivalent_snapshot(frozen,snapshot_for(task,refs)))
+        except READ_ERRORS:
+            warnings.append("审计记录无法核对，请重新审计")
     graph["task_id"] = tid
     graph.update(route=route, route_name=label, routes={k: v[0] for k, v in ROUTES.items()},
                  revision=task["revision"], has_region=bool(task.get("region")), targets=targets,

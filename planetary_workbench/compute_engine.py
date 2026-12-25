@@ -19,8 +19,12 @@ def command_plan(svc,tid,kind,payload):
         validate_keys(payload,"name params token")
         plan=svc.commands._plan(tid,dict(name=payload["name"],params=payload["params"]))
     elif kind=="pipeline":
-        validate_keys(payload,"recipe ids token")
-        plan=Flow(svc,tid,payload["recipe"]).compile(payload["ids"])
+        scoped=isinstance(payload,dict) and "steps" in payload
+        validate_keys(payload,"recipe ids token steps" if scoped else "recipe ids token")
+        if scoped and not isinstance(payload["steps"],list):
+            raise ValidationError("请选择要运行的流程步骤并重新检查")
+        options={"steps":payload["steps"]} if scoped else {}
+        plan=Flow(svc,tid,payload["recipe"],**options).compile(payload["ids"])
     else:
         raise ValidationError("请选择影像处理、命令或自定义流程")
     if payload["token"]!=fingerprint(plan):
@@ -47,7 +51,21 @@ def outline(kind,plan):
         if titles:
             cues.append("、".join(titles[:2])+("…" if len(titles)>2 else ""))
     elif kind=="pipeline":
-        cues=[str(len(plan["input_ids"]))+" 份输入"," → ".join(s["name"] for s in plan["recipe"]["steps"])]
+        chosen=plan.get("requested_steps")
+        cues=[str(len(plan["input_ids"]))+" 份输入"]
+        if chosen is not None:
+            cues.append("选中第 "+ "、".join(str(i+1) for i in chosen)+" 步")
+        if plan.get("skipped"):
+            # 同一步可能只对部分景生效。按调用统计，按原模板序号列出实际要执行的命令。
+            active=[s["step_no"] for s in plan["steps"] if "reuse" not in s]
+            cues.extend((f"实际执行 {len(active)} 次",f"条件跳过 {len(plan['skipped'])} 次"))
+            if (cached:=len(plan["steps"])-len(active)):
+                cues.append(f"复用 {cached} 次")
+            cues.append("、".join(f"{i}. {s['name']}" for i,s in enumerate(plan["recipe"]["steps"],1)
+                                  if i in active))
+        else:
+            cues.append(" → ".join(s["name"] for i,s in enumerate(plan["recipe"]["steps"])
+                                   if chosen is None or i in chosen))
     else:
         cues=[str(len(plan["sources"]))+" 份输入"]
         params=plan["params"]

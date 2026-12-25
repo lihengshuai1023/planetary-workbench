@@ -5,6 +5,8 @@
 #control-panel :is(input:not([type=checkbox]),select){min-height:31px}
 #control-panel .check{margin:0;white-space:nowrap}
 #control-panel p{overflow-wrap:anywhere;line-height:1.55}
+#cn-pwf,#jnt-pwf{background:var(--tone);border-radius:9px;padding:10px 12px;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+#cn-pwf span,#jnt-pwf span{flex:1 1 250px}
 .cn-row{display:flex;align-items:center;gap:8px;min-width:0}
 .cn-head,.cn-footer,#cn-summary,.cn-viewbar,.cn-legend{flex-wrap:wrap}
 .cn-head{border-bottom:1px solid var(--line);padding:9px 18px;gap:14px;min-height:56px;flex:none}

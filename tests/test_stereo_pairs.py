@@ -188,7 +188,13 @@ class StereoPairTests(unittest.TestCase):
         from shapely.geometry import Polygon, mapping
         ring = Polygon([(179.98,-.01),(-179.98,-.01),(-179.98,.01),(179.98,.01)])
         tid = self.service.store.create_task({"name":"跨缝"})["id"]
-        page = search(self.service,tid,[dict(raw,pgg_search=ring.wkb_hex) for raw in rows()])
+        candidates = [dict(raw,pgg_search=ring.wkb_hex) for raw in rows()]
+        current = search(self.service,tid,candidates)
+        self.assertEqual(current["items"][0]["footprint_audit"]["status"], "recovered")
+        self.assertEqual(current["items"][0]["footprint"], json.loads(json.dumps(mapping(ring))))
+        # 旧快照没有自动核验。仍须能从 WKB 恢复并用于立体预览。
+        with patch("planetary_workbench.footprint_audit.Audit.apply", side_effect=lambda groups: groups):
+            page = search(self.service,tid,candidates)
         self.assertIsNone(page["items"][0]["footprint"])
         result = self.service.pairs.run(tid,dict(source="online",search_id=page["id"]))
         ids = [row["id"] for row in page["items"]]

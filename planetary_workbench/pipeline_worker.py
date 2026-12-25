@@ -20,25 +20,33 @@ MAX_OUTPUTS = 5000
 
 
 def initial_state(plan):
+    from .pipeline_reuse import summary
     steps = plan["steps"]
     return {
+        **summary(plan),
         "message": "等待流程启动",
         "step": 0, "step_count": len(steps),
         "step_names": [step["label"] for step in steps],
-        "argvs": [argv for step in steps for argv in step.get("crater", {}).get("argvs", [step["argv"]])],
+        "argvs": [argv for step in steps if "reuse" not in step
+                  for argv in step.get("crater", {}).get("argvs", [step["argv"]])],
         "recipe": plan["recipe"], "input_ids": plan["input_ids"], "input_names": plan["input_names"],
     }
 
 
-def _source(source, completed, staging):
+def _source(source, completed, staging, steps):
     if "from_step" not in source:
         return source
     index, name = source["from_step"], source["output"]
+    if "reuse" in steps[index]:
+        # 复用已发布文件只在下游做输入副本时发生，copy 同时核实身份、属性和摘要。
+        linked = dict(source, **steps[index]["reuse"]["files"][name])
+        del linked["from_step"]
+        return linked
     item = completed.get((index, name))
     if not item:
-        raise ValidationError(f"第 {index+1} 步没有生成 {name}，请核对输出名称及参数")
+        raise ValidationError(f"{steps[index]['label']} 没有生成 {name}，请核对输出名称及参数")
     if Path(name).suffix.lower() in EXTENSIONS and not item["importable"]:
-        raise ValidationError(f"第 {index+1} 步的 {name} 不是有效影像，请重新选择上一步的输出")
+        raise ValidationError(f"{steps[index]['label']} 的 {name} 不是有效影像，请重新选择上一步的输出")
     # 只引用本次已核验的准确文件名。Worker.copy 制作新副本时同时复核属性和摘要。
     return dict(source, path=str(staging / item["name"]), attrs=item["attrs"], sha256=item["sha256"])
 
@@ -67,7 +75,7 @@ def _restore(worker, plan, staging, records):
                     or row["step"] != number or row["digest"] != fingerprint(row["files"])):
                 raise ValueError("步骤记录与当前流程不符")
             files = row["files"]
-            if not isinstance(files, list) or len(files) + len(completed) > MAX_OUTPUTS:
+            if not isinstance(files, list) or ("reuse" in step and files) or len(files) + len(completed) > MAX_OUTPUTS:
                 raise ValueError("无效的步骤成果列表")
             verified = {}
             for item in files:
@@ -130,12 +138,16 @@ def run_pipeline(worker, plan, work):
         worker.poll(True)
         worker.state.pop("returncode", None)
         worker.save(step=number, message="正在准备输入副本")
-        sources = [_source(s, completed, staging) for s in step["sources"]]
-        needed = sum(s["attrs"][2] for s in sources) + RESERVE
+        sources = [] if "reuse" in step else [_source(s, completed, staging, plan["steps"]) for s in step["sources"]]
+        needed = sum(s["attrs"][2] for s in sources if "reference" not in s) + RESERVE
         if shutil.disk_usage(work).free < needed:
             raise ValidationError(f"此步骤的输入副本及安全余量需要 {needed/1e9:.2f} GB，请先释放磁盘空间")
         with tempfile.TemporaryDirectory(dir=work, prefix=f"step-{number:03d}-") as temp:
-            folder, outputs = worker.stage(dict(step, sources=sources), Path(temp))
+            if "reuse" in step:
+                print("复用已核对的流程成果 · "+step["reuse"]["run"], flush=True)
+                outputs = []
+            else:
+                folder, outputs = worker.stage(dict(step, sources=sources), Path(temp))
             if len(completed) + len(outputs) > MAX_OUTPUTS:
                 raise ValidationError(f"流程成果超过 {MAX_OUTPUTS} 个文件，请减少本次输入或分批运行")
             for item in outputs:
@@ -151,7 +163,7 @@ def run_pipeline(worker, plan, work):
                             original_name=original, name=target.name, attrs=attrs(target.stat()),
                             path=str(worker.run / "results" / target.name))
                 completed[number-1, original] = item
-        if "yolo" in step or "crater" in step:
+        if "reuse" not in step and ("yolo" in step or "crater" in step):
             print(worker.outcome, flush=True)
             worker.state.pop("detections", None)
             worker.state.pop("pair_returncodes", None)
@@ -171,4 +183,5 @@ def run_pipeline(worker, plan, work):
                    for o in outputs)):
         raise ValidationError("暂存成果已变化，请续跑以复核并重算异常步骤")
     worker.state["checkpoint_bytes"] = 0
-    worker.publish(staging, outputs, f"流程完成 · {count} 步 · 复用 {restored} 步 · {len(outputs)} 个文件")
+    reused = sum("reuse" in call for call in plan["steps"][restored:])
+    worker.publish(staging, outputs, f"流程完成 · {count} 步 · 恢复 {restored} 步 · 复用历史 {reused} 步 · {len(outputs)} 个文件")

@@ -18,6 +18,7 @@ from contextlib import closing, contextmanager
 from .domain import ValidationError,ConflictError,validate_region
 from .store import now
 from . import search_spatial, search_batches, search_index, image_filters, __version__, effective_coverage as ec
+from . import footprint_audit, search_footprints, search_window, image_directory
 
 ENDPOINT='https://data.im-ldi.com/mds/search'
 DATASETS={'shadowcam':('luna_shadowcam_pds','KPLO','ShadowCam'),
@@ -52,8 +53,10 @@ def expand_bounds(bounds, radius_m):
 
 
 def criteria(payload,task):
-    allowed={'source','text','use_region','start_date','end_date','max_resolution','product_type','region','rim_m'}
+    allowed={'source','text','use_region','start_date','end_date','max_resolution','product_type','region','rim_m','query_bounds','directory_mode'}
     if not isinstance(payload,dict) or set(payload)-allowed:raise ValidationError('检索条件字段无效')
+    if payload.get('directory_mode','online') not in ('auto','online','offline'):
+        raise ValidationError('请选择目录优先、仅本地目录或联网检索')
     source=payload.get('source','shadowcam')
     if not isinstance(source,str) or source not in (*DATASETS,'combined'):raise ValidationError('请选择 ShadowCam、LROC NAC 或双源互补')
     text=payload.get('text','')
@@ -70,6 +73,9 @@ def criteria(payload,task):
         bounds=search_bounds(task['region'])
         if rim:
             bounds=expand_bounds(bounds,rim)
+    if 'query_bounds' in payload:
+        if rim:raise ValidationError('自定义经纬度时请直接调整边界，不可同时外扩')
+        bounds=validate_region({'kind':'rectangle','bounds':payload['query_bounds']})['bounds']
     dates={}
     for key in ('start_date','end_date'):
         value=payload.get(key,'')
@@ -84,7 +90,17 @@ def criteria(payload,task):
     if product_type not in ('','EDR','CDR') or (source!='lroc_nac' and product_type):raise ValidationError('产品类型筛选仅支持 LROC NAC 的 EDR/CDR')
     if not any((bounds,text.strip(),*dates.values(),resolution)):raise ValidationError('至少填写区域、关键词、日期或分辨率条件')
     return {'source':source,'text':text.strip(),'use_region':use_region,'bounds':bounds,
+            **({'directory_mode':payload['directory_mode']} if 'directory_mode' in payload else {}),
+            **({'query_bounds':bounds} if 'query_bounds' in payload else {}),
             **dates,'max_resolution':resolution,'product_type':product_type,**({'rim_m':rim} if rim else {})}
+
+
+LOCAL_STRATEGY = 'local_time_v1'
+
+
+def needs_repair(document):
+    return (document.get('spatial_strategy') != LOCAL_STRATEGY
+            and search_window.needs_local(document.get('criteria', {}).get('bounds')))
 
 
 def query_url(c, interval=None):
@@ -100,6 +116,14 @@ def query_url(c, interval=None):
     if c['product_type']:query[dataset+'-selectval-edr_cdr_indicator']=c['product_type']
     params={'datasets':[dataset],'query':query,'map':{}}
     return ENDPOINT+'?'+urllib.parse.urlencode({'MDS_SEARCH':json.dumps(params,separators=(',',':'))})
+
+
+def _first_url(remote, wrapped, window):
+    if wrapped:
+        return query_url(remote | {'bounds': remote['bounds'] | {'east': 180}})
+    if window and not (remote['start_date'] or remote['end_date']):
+        return query_url(remote, ('0001-01-01T00:00:00Z','9999-12-31T23:59:59.999999Z'))
+    return query_url(remote)
 
 
 class MetadataSource(urllib.request.HTTPRedirectHandler):
@@ -256,6 +280,28 @@ def scene_rows(items):
                    'size_estimates': estimates}
 
 
+def preview_row(item, selected):
+    row = {k: v for k, v in item.items() if k != "raw_metadata"}
+    if not row.get("footprint") and (outline := search_spatial.preview_outline(item)):
+        row.update(footprint=outline, footprint_status="polar_preview_unverified")
+    row["selected"] = item["id"] in selected
+    return row
+
+
+def selected_outlines(items, centers=None):
+    result = []
+    for item in items:
+        if outline := search_spatial.preview_outline(item):
+            result.append(search_footprints.feature(item, outline))
+        elif centers is not None:
+            # 缺少可信边界时只传目录中心，不能用中心点推算影像覆盖范围。
+            lon, lat = item.get("center_longitude"), item.get("center_latitude")
+            if (type(lon) in (int, float) and type(lat) in (int, float)
+                    and -180 <= lon <= 360 and -90 <= lat <= 90):
+                centers.append(dict(scene=item.get("product_id"), xy=[(lon+180)%360-180, lat]))
+    return result
+
+
 def _review_scenes(items, region):
     # 一景只计入一次复核预算。数据库仍保存每份原始产品，供来源追溯和旧清单使用。
     scenes = list(scene_rows(items))
@@ -274,6 +320,20 @@ def _review_scenes(items, region):
             product = {k: v for k, v in item.items() if k != 'region_relation'}
         products.append(product)
     return products, spatial
+
+
+def _audit_inline(searches, document, products, report, original=None):
+    groups = {}
+    for item in products:
+        groups.setdefault(scene_key(item["id"]), []).append(item)
+    audit = footprint_audit.Audit(searches, document, report, original)
+    audit.total = len(groups)
+    keep = {scene_key(group[0]["id"]) for group in audit.apply(list(groups.values()))}
+    audit.finish(document)
+    report(stage="review")
+    items, stats = _review_scenes([v for v in products if scene_key(v["id"]) in keep],
+                                  document.get("region_snapshot"))
+    document.update(spatial_review=stats, items=items)
 
 
 def _observed_time(item):
@@ -307,6 +367,7 @@ def _ordered_results(items, order, selected):
         'relation': lambda row: _RELATION_RANK.get(row.get('region_relation', {}).get('status')),
         'coverage': _coverage,
         'effective': lambda row: row.get("effective",{}).get("coverage"),
+        'scene_rate': lambda row: row.get("effective",{}).get("scene_rate"),
     }
     if not isinstance(order, str):
         raise ValidationError('不支持的候选排序方式')
@@ -355,15 +416,82 @@ class OnlineSearch:
 
     def complete(self, task_id, search_id):
         """用原始检索条件新建快照，原选择、下载清单与历史记录不变。"""
-        _, old, selected = self._record(task_id, search_id)
-        if not old.get('truncated'):
-            raise ValidationError('这次检索未被截断')
+        _, old, _ = self._record(task_id, search_id)
+        if not (old.get('truncated') or needs_repair(old)):
+            raise ValidationError('此检索没有待补查的批次或旧版极区范围')
         payload = {k:v for k,v in old['criteria'].items() if k!='bounds'}
         if payload['use_region']:
             if not old.get('region_snapshot'):
                 raise ValidationError('旧检索缺少区域快照，请重新检索')
             payload['region'] = old['region_snapshot']
-        return self.search(task_id, payload, previous=(search_id,selected))
+        return self.search(task_id, payload, previous=old)
+
+    @contextmanager
+    def _operation(self, task_id, **initial):
+        if not self.lock.acquire(blocking=False):
+            raise ValidationError('已有在线检索正在进行，请稍候')
+        self.active = {'task_id':task_id, 'stop':threading.Event(),
+                       'progress':{**initial, 'request_id':str(uuid.uuid4())}}
+        def report(**fields):
+            if self.active['stop'].is_set():
+                raise ValidationError('已停止本次检索')
+            self.active['progress'] = {**self.active['progress'], **fields}
+        try:
+            yield report
+        finally:
+            self.active = None
+            self.lock.release()
+
+    def verify_footprints(self, task_id, search_id):
+        """只补原候选，不重跑全区检索。新快照保留原区域、版本、勾选和截断标记。"""
+        with self._operation(task_id, stage="verify_footprints", processed=0, requests=0) as report:
+            record, document, _ = self._record(task_id, search_id)
+            document.update(id=str(uuid.uuid4()), created_at=now())
+            indexed = document.get("storage") == "scenes"
+            with closing(sqlite3.connect("")) as staging:
+                if indexed:
+                    audit = footprint_audit.Audit(self, document, report, search_id)
+                    with self.connection() as db:
+                        search_index.build(staging, document, search_index.stored_groups(db, search_id),
+                                           report, audit=audit, stored=True)
+                else:
+                    document.setdefault("received", len(document["items"]))
+                    _audit_inline(self, document, document["items"], report, search_id)
+                report(stage="save")
+                with self.connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current = db.execute("SELECT document,selection FROM searches WHERE task_id=? AND id=?",
+                                         (task_id, search_id)).fetchone()
+                    if current is None or current["document"] != record["document"]:
+                        raise ConflictError("原检索已更新或移除，请重新打开后再核验")
+                    keys = {scene_key(key) for key in json.loads(current["selection"])}
+                    after = self._scene_ids(staging, document)
+                    selected = sorted(after[k] for k in keys if k in after)
+                    document["footprint_audit"]["deselected"] = len(keys)-len(selected)
+                    if document.get("completed_from"):
+                        # 补查差集仍以最初记录为基准，避免将足迹核验误报成新增影像。
+                        baseline = db.execute("SELECT document FROM searches WHERE task_id=? AND id=?",
+                                              (task_id, document["completed_from"])).fetchone()
+                        if baseline:
+                            before = self._scene_ids(db, json.loads(baseline[0]))
+                            document.update(added_count=len(after.keys()-before.keys()),
+                                            missing_count=len(before.keys()-after.keys()))
+                    db.execute("INSERT INTO searches VALUES (?,?,?,?,?,?)",
+                               (document["id"],task_id,record["revision"],document["created_at"],
+                                json.dumps(document, allow_nan=False),json.dumps(selected)))
+                    if indexed:
+                        search_index.publish(db, staging, document["id"])
+                    report(stage="save")
+            return self.page(task_id, document["id"])
+
+    def directory(self,task_id,payload=None):
+        self.store.get_task(task_id)
+        if payload is not None:
+            if not isinstance(payload,dict) or set(payload)!={"source","action"}:
+                raise ValidationError("请选择要同步的目录和操作")
+            with self._operation(task_id,stage="fetch",directory_job=True) as report:
+                image_directory.Directory(self.store,payload["source"]).update(payload["action"],report)
+        return [image_directory.Directory(self.store,s).info() for s in image_directory.SOURCES]
 
     def search(self,task_id,payload,*,previous=None):
         task=self.store.get_task(task_id);effective=task
@@ -371,50 +499,63 @@ class OnlineSearch:
             if payload.get('use_region',True) is not True:raise ValidationError('提交本次区域时必须启用按区域检索')
             effective={**task,'region':validate_region(payload['region'])}
         c=criteria(payload,effective)
-        if not self.lock.acquire(blocking=False):raise ValidationError('已有在线检索正在进行，请稍候')
-        self.active = {'task_id':task_id, 'stop':threading.Event(),
-                       'progress':{'stage':'fetch','requests':1,'request_id':str(uuid.uuid4())}}
-        def report(**fields):
-            if self.active['stop'].is_set():
-                raise ValidationError('已停止本次检索')
-            self.active['progress'] = {**self.active['progress'], **fields}
-        try:
-            wrapped = c['bounds'] and c['bounds']['west'] > c['bounds']['east']
+        if previous and previous['criteria'].get('bounds'):
+            c['bounds'] = previous['criteria']['bounds']
+        with self._operation(task_id, stage="fetch", requests=1) as report:
+            region=effective.get('region') if c['use_region'] else None
+            document={'id':str(uuid.uuid4()),'task_id':task_id,'revision':task['revision'],'created_at':now(),
+                      'criteria':c,'region_snapshot':region,
+                      'region_source':'request_snapshot' if 'region' in payload else 'saved_task' if region else 'none',
+                      'source':'SER Data Portal'}
+            plans=image_directory.plan(self.store,c)
+            if plans:
+                with closing(sqlite3.connect('')) as staging:
+                    image_directory.build(self,staging,document,plans,report)
+                    return self._save_search(staging,task_id,task,document,previous,report)
+            # SER 会将 ±180° 视为同一经线。极区和宽窗口只按时间等条件取目录，
+            # 本地按足迹裁选，原研究区仍单独用于计算覆盖率。
+            window = search_window.Window(c['bounds']) if search_window.needs_local(c['bounds']) else None
+            remote = c | {'bounds':None} if window else c
+            wrapped = remote['bounds'] and remote['bounds']['west'] > remote['bounds']['east']
             combined = c['source']=='combined'
-            first = c | {"source":"shadowcam"} if combined else c
-            url=query_url(first | {"bounds": c['bounds'] | {"east": 180}} if wrapped else first)
+            first = remote | {"source":"shadowcam"} if combined else remote
+            url = _first_url(first, wrapped, window)
             try:
                 initial=fetch(url)
-                if wrapped or combined:
+                if window or wrapped or combined:
                     split=True
                 else:
                     products,total,received,split=normalize(initial[0],c,defer_truncated=True)
             except search_batches.ResponseTooLarge:
                 initial=None
                 split=True
-            region=effective.get('region') if c['use_region'] else None
-            document={'id':str(uuid.uuid4()),'task_id':task_id,'revision':task['revision'],'created_at':now(),
-                      'criteria':c,'region_snapshot':region,
-                      'region_source':'request_snapshot' if 'region' in payload else 'saved_task' if region else 'none',
-                      'query_url':url,'source':'SER Data Portal'}
+            document['query_url']=url
             with closing(sqlite3.connect('')) as staging:
                 if split:
                     collect = search_batches.collect_wrapped if wrapped else search_batches.collect
-                    document.update(collect(staging,first,initial,url,fetch,_unpack,report))
+                    options = {'window':window} if window else {}
+                    if window:
+                        document['spatial_strategy'] = LOCAL_STRATEGY
+                    document.update(collect(staging,first,initial,url,fetch,_unpack,report,**options))
                     if combined:
-                        other=c | {"source":"lroc_nac"}
-                        second_url=query_url(other | {"bounds": c["bounds"] | {"east":180}} if wrapped else other)
+                        other=remote | {"source":"lroc_nac"}
+                        second_url=_first_url(other, wrapped, window)
                         with closing(sqlite3.connect('')) as second:
                             def progress_other(**fields):
                                 report(**{**fields,"requests":fields.get("requests",0)+document["batch_count"],
-                                          "received":fields.get("received",0)+document["received"],"total":None})
+                                          "received":fields.get("received",0)+document.get("catalog_received",document["received"]),
+                                          "candidates":fields.get("candidates",0)+document["received"],"total":None})
                             progress_other(stage="fetch",requests=1)
                             try:
                                 data=fetch(second_url)
                             except search_batches.ResponseTooLarge:
                                 data=None
-                            extra=collect(second,other,data,second_url,fetch,_unpack,progress_other)
+                            extra=collect(second,other,data,second_url,fetch,_unpack,progress_other,**options)
                             document["source_counts"]=dict(shadowcam=document["received"],lroc_nac=extra["received"])
+                            if window:
+                                for key in ('catalog_total','catalog_received','window_unknown'):
+                                    document[key] = (document[key]+extra[key] if document[key] is not None
+                                                     and extra[key] is not None else None)
                             for key in ("batch_count","received","deduplicated","query_batches"):
                                 document[key]+=extra[key]
                             document["batch_issue"]="；".join(filter(None,(document["batch_issue"],extra["batch_issue"])))
@@ -425,40 +566,96 @@ class OnlineSearch:
                                 for source,connection in (("shadowcam",staging),("lroc_nac",second)):
                                     for members in search_batches.raw_scenes(connection):
                                         yield source,members
-                            search_index.build(staging,document,both(),report)
+                            report(received=document['received'], total=document['total_reported'])
+                            search_index.build(staging,document,both(),report,
+                                               audit=footprint_audit.Audit(self, document, report))
+                    elif window and document['batch_count']==1 and not document['truncated']:
+                        # 小快照继续使用原有的内联存储。
+                        split=False
+                        total=received=document['received']
+                        products=_normalize_rows((json.loads(row[0]) for row in staging.execute(
+                            'SELECT data FROM raw ORDER BY rowid')), c)
                     else:
                         report(received=document['received'], total=document['total_reported'])
-                        search_index.build(staging,document,search_batches.raw_scenes(staging),report)
-                else:
-                    report(stage='review',received=received,total=total)
-                    items,spatial=_review_scenes(products,region)
-                    document.update(spatial_review=spatial,response_sha256=initial[1],total_reported=total,
-                                    received=received,deduplicated=received-len(items),truncated=False,items=items)
-                report(stage='save')
-                with self.connection() as db:
-                    selected = []
-                    if previous:
-                        document['completed_from'] = previous[0]
-                        chosen = {scene_key(key) for key in previous[1]}
-                        if split:
-                            selected = [v[0] for v in staging.execute(
-                                'SELECT canonical FROM search_scenes WHERE scene IN (SELECT value FROM json_each(?))',
-                                (json.dumps(list(chosen)),))]
-                        else:
-                            selected = [v['id'] for v in scene_rows(items) if scene_key(v['id']) in chosen]
-                    db.execute('INSERT INTO searches VALUES (?,?,?,?,?,?)',(document['id'],task_id,task['revision'],document['created_at'],json.dumps(document,allow_nan=False),json.dumps(sorted(selected))))
-                    if split:
-                        search_index.publish(db, staging, document['id'])
-            return self.page(task_id,document['id'])
-        finally:
-            self.active = None
-            self.lock.release()
+                        search_index.build(staging,document,search_batches.raw_scenes(staging),report,
+                                           audit=footprint_audit.Audit(self, document, report))
+                if not split:
+                    document.update(response_sha256=initial[1],total_reported=total,
+                                    received=received,deduplicated=received-len(products),truncated=False)
+                    _audit_inline(self, document, products, report)
+                return self._save_search(staging,task_id,task,document,previous,report)
+
+    def _save_search(self,staging,task_id,task,document,previous,report):
+        report(stage='save')
+        with self.connection() as db:
+            selected = []
+            if previous:
+                db.execute('BEGIN IMMEDIATE')
+                selected = self._carry_selection(db, staging, previous, document)
+            db.execute('INSERT INTO searches VALUES (?,?,?,?,?,?)',(document['id'],task_id,task['revision'],document['created_at'],json.dumps(document,allow_nan=False),json.dumps(sorted(selected))))
+            if document.get("storage")=="scenes":
+                search_index.publish(db, staging, document['id'])
+            report(stage="save")
+        return self.page(task_id,document['id'])
 
     def _record(self,task_id,search_id):
         self.store.get_task(task_id)
         with self.connection() as db:record=db.execute('SELECT * FROM searches WHERE task_id=? AND id=?',(task_id,search_id)).fetchone()
         if record is None:raise KeyError(search_id)
         return record,json.loads(record['document']),set(json.loads(record['selection']))
+
+    @staticmethod
+    def _scene_ids(db, document):
+        if document.get('storage')=='scenes':
+            return dict(db.execute('SELECT scene,canonical FROM search_scenes WHERE search_id=?',(document['id'],)))
+        return {scene_key(row['id']):row['id'] for row in scene_rows(document['items'])}
+
+    def _carry_selection(self, db, staging, previous, document):
+        # 在保存时读取最新勾选。补查中途掉线后再试，仍与最初记录比较，
+        # 以免把首次已检出的影像误算为新增，或遗失部分批次暂未取回的勾选。
+        def read(search_id):
+            row = db.execute('SELECT document,selection FROM searches WHERE task_id=? AND id=?',
+                             (document['task_id'],search_id)).fetchone()
+            if row is None:
+                raise ConflictError('原检索已移除，无法补查')
+            return json.loads(row[0]), {scene_key(key) for key in json.loads(row[1])}
+
+        baseline = previous['id']
+        if previous.get('truncated') and previous.get('completed_from'):
+            baseline = previous['completed_from']
+        original, chosen = read(baseline)
+        if baseline != previous['id']:
+            partial, changed = read(previous['id'])
+            chosen.difference_update(self._scene_ids(db, partial))
+            chosen.update(changed)
+            document['retried_from'] = previous['id']
+        before = self._scene_ids(db,original)
+        after = self._scene_ids(staging,document)
+        document.update(completed_from=baseline, previous_count=len(before),
+                        added_count=len(after.keys()-before.keys()),
+                        missing_count=len(before.keys()-after.keys()),
+                        missing_selected=len(chosen-after.keys()))
+        return [after[key] for key in chosen if key in after]
+
+    def select_additions(self, task_id, search_id):
+        """只切换新快照中的勾选，旧快照及其清单不变。"""
+        self.store.get_task(task_id)
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            def read(key):
+                row=db.execute('SELECT document FROM searches WHERE task_id=? AND id=?',(task_id,key)).fetchone()
+                if row is None:
+                    raise ValidationError('找不到补查前后的检索记录')
+                return json.loads(row[0])
+            current=read(search_id)
+            prior=read(current.get('completed_from'))
+            old=self._scene_ids(db,prior)
+            selected=sorted(v for k,v in self._scene_ids(db,current).items() if k not in old)
+            if not selected or len(selected)!=current.get('added_count'):
+                raise ConflictError('新增景数已变化，请重新核对')
+            db.execute('UPDATE searches SET selection=? WHERE task_id=? AND id=?',
+                       (json.dumps(selected),task_id,search_id))
+        return dict(selected_count=len(selected))
 
     def require(self,task_id,search_id):
         """清单和本地匹配只需要确认归属，避免反复解析整批足迹。"""
@@ -470,12 +667,26 @@ class OnlineSearch:
     def history(self,task_id):
         self.store.get_task(task_id)
         with self.connection() as db:
-            rows=db.execute('SELECT id,created_at,revision FROM searches WHERE task_id=? ORDER BY created_at DESC, rowid DESC',(task_id,)).fetchall()
-        return [dict(row) for row in rows]
+            rows=db.execute("""SELECT id,created_at,revision,
+                json_extract(document,'$.criteria.source','$.criteria.bounds','$.spatial_strategy',
+                    '$.truncated','$.added_count','$.footprint_audit','$.window_unknown') AS summary
+                FROM searches WHERE task_id=? ORDER BY created_at DESC, rowid DESC""",(task_id,))
+            history=[]
+            for row in rows:
+                item=dict(row)
+                source,bounds,strategy,truncated,added,audit,unknown=json.loads(item.pop('summary'))
+                if audit is not None:
+                    item["footprint_audit"] = audit
+                if unknown is not None:
+                    item["window_unknown"] = unknown
+                item.update(source=source,truncated=bool(truncated),added_count=added,
+                            needs_repair=needs_repair(dict(criteria=dict(bounds=bounds),spatial_strategy=strategy)))
+                history.append(item)
+        return history
 
     def select_matching(self, task_id, search_id, payload):
         operation, filters = image_filters.request(payload, {
-            "q", "relation", "min_coverage", "min_effective", "effective_status", "conditions"})
+            "q", "relation", "min_coverage", "min_effective", "min_scene_rate", "effective_status", "conditions"})
         # 只在写入时冻结同一检索的勾选与有效区记录。全选不逐页传输足迹或原始元数据。
         with self.connection() as db:
             if operation != "count":
@@ -491,7 +702,8 @@ class OnlineSearch:
                     matched_selected=len(previous & matches))
 
     def page(self,task_id,search_id,offset=0,q='',relation='all',min_coverage=None,order='source',
-             product_type='',min_effective=None,effective_status="all",conditions=None,*,_ids_only=False):
+             product_type='',min_effective=None,effective_status="all",conditions=None,min_scene_rate=None,
+             *,_ids_only=False):
         if type(offset) is not int or offset<0 or not isinstance(q,str) or len(q)>200:raise ValidationError('结果分页或筛选参数无效')
         if not isinstance(relation,str) or relation not in search_spatial.FILTERS:raise ValidationError('不支持的足迹关系筛选')
         if min_coverage is not None and (type(min_coverage) not in (int,float) or not 0<=min_coverage<=100):
@@ -499,18 +711,20 @@ class OnlineSearch:
         if product_type not in ('', 'EDR', 'CDR'):
             raise ValidationError('产品类型须为 EDR、CDR 或全部')
         if not isinstance(effective_status,str):raise ValidationError('有效区分析状态无效')
-        ec.validate_filter(min_effective,effective_status)
+        ec.validate_filter(min_effective,effective_status,min_scene_rate)
         conditions = image_filters.validate(conditions)
         _, document, selected = self._record(task_id, search_id)
+        document['needs_repair']=needs_repair(document)
         task = self.store.get_task(task_id)
-        region_key=ec.cg.key(ec.study(document,task))
+        region_key=ec.active_key(self,task_id,ec.study(document,task))
         estimates=ec.read(self,task_id,region_key)
-        document.update(effective_key=region_key, effective_current=region_key==ec.cg.key(task.get("region")))
+        document.update(effective_key=region_key, effective_current=ec.cg.key(ec.study(document,task))==ec.cg.key(task.get("region")))
         if document.get('storage') == 'scenes':
             document['current_revision'] = self.store.get_task(task_id)['revision']
             with self.connection() as db:
                 return search_index.page(db, document, selected, offset, q, relation, min_coverage, order, product_type,
-                                         estimates,min_effective,effective_status,conditions,ids_only=_ids_only)
+                                         estimates,min_effective,effective_status,conditions,min_scene_rate,
+                                         ids_only=_ids_only)
         products = document.pop('items')
         items = list(scene_rows(products))
         selected_scenes = {scene_key(key) for key in selected}
@@ -523,6 +737,7 @@ class OnlineSearch:
                 counts[status] = counts.get(status, 0) + 1
             document['spatial_review']['counts'] = counts
         matches = []
+        excluded = dict(unknown=0, below=0)
         text = q.casefold()
         # 兼容旧客户端指定单一产品类型的请求，界面默认按整景查询。
         allowed = {scene_key(v['id']) for v in products if _result_type(v) == product_type} if product_type else None
@@ -538,25 +753,30 @@ class OnlineSearch:
                     observed=item.get("observed_at"), resolution=numeric(item, "resolution_m"),
                     incidence=numeric(item, "incidence_deg"), emission=numeric(item, "emission_deg")):
                 continue
-            if min_coverage is not None:
-                coverage = _coverage(item)
-                if coverage is None or coverage < min_coverage:
-                    continue
             meta=estimates.get(ec.scene_id(item['id']),{})
-            if not ec.matches(meta,min_effective,effective_status):
+            if not ec.matches(meta,None,effective_status):
+                continue
+            reason = ec.threshold_reason(_coverage(item), meta, min_coverage, min_effective, min_scene_rate)
+            if reason:
+                excluded[reason] += 1
                 continue
             if meta:
                 item["effective"]=meta
             matches.append(item)
         if _ids_only:
             return selected, {item["id"] for item in matches}
+        document.update(excluded_by_threshold=excluded,
+                        outside_selection=sorted(selected.difference(item["id"] for item in matches)))
         matches = _ordered_results(matches, order, selected)
         page=matches[offset:offset+50]
+        if len(selected)>search_footprints.INLINE_LIMIT:
+            document['footprint_summary']=search_footprints.summary(document,selected,rows=items)
+        document["footprint_centers"] = []
         document.update(total_loaded=len(items),matched=len(matches),offset=offset,has_more=offset+50<len(matches),
                         merged_products=len(products)-len(items),
                         selected_count=len(selected),current_revision=self.store.get_task(task_id)['revision'],
-                        items=[{**{k:v for k,v in item.items() if k!='raw_metadata'},'selected':item['id'] in selected} for item in page],
-                        footprints=[{'selected':True,'metadata':{'footprint':v['footprint']}} for v in items if v['id'] in selected and v['footprint']][:200])
+                        items=[preview_row(item, selected) for item in page],
+                        footprints=[] if 'footprint_summary' in document else selected_outlines((v for v in items if v["id"] in selected), document["footprint_centers"]))
         return document
 
     def review_region(self,task_id,search_id):
@@ -565,7 +785,8 @@ class OnlineSearch:
         with closing(sqlite3.connect('')) as staging:
             if indexed:
                 with self.connection() as db:
-                    search_index.build(staging, document, search_index.groups(db, search_id,document['criteria']['source']=='combined'), lambda **kw: None)
+                    search_index.build(staging, document, search_index.stored_groups(db, search_id),
+                                       lambda **kw: None, stored=True)
             else:
                 items,spatial=_review_scenes(document['items'],document.get('region_snapshot'))
                 document.update(items=items,spatial_review=spatial)
@@ -577,12 +798,19 @@ class OnlineSearch:
                     search_index.publish(db, staging, search_id)
         return self.page(task_id,search_id)
 
-    def selection(self,task_id,search_id,offset=0):
+    def selection(self,task_id,search_id,offset=0,*,subset=None):
         from .stereo_pairs import selection_item
         if type(offset) is not int or offset < 0:
             raise ValidationError('勾选列表分页参数无效')
         _, document, selected = self._record(task_id, search_id)
         limit = 50
+        if subset is not None:
+            if (not isinstance(subset,list) or len(subset)>limit or offset
+                    or not all(isinstance(k,str) and len(k)<=240 for k in subset)):
+                raise ValidationError("每页最多查看 50 景已勾选影像")
+            if not set(subset).issubset(selected):
+                raise ConflictError("勾选已变化，请刷新检索结果")
+            selected=set(subset)
         if document.get('storage') == 'scenes':
             with self.connection() as db:
                 ids, rows = search_index.selection_page(db, search_id, selected, offset, limit)
@@ -647,16 +875,30 @@ class OnlineSearch:
     def export(self,task_id,search_id):
         _,document,selected=self._record(task_id,search_id)
         output=io.StringIO();writer=csv.writer(output)
-        writer.writerow(['product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m','incidence_deg','emission_deg','source_url','quality_status','footprint_status','search_id','searched_at','task_revision','query_url','region_relation','relation_method','region_geometry_sha256','estimated_study_coverage_percent','estimated_overlap_m2','study_area_m2','relation_detail','scene_id','source_product_ids','effective_percent','effective_status','effective_source','sample_m','signal_percent','texture_percent'])
-        estimates=ec.read(self,task_id,ec.cg.key(ec.study(document,self.store.get_task(task_id))))
+        products = ('product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m',
+                    'incidence_deg','emission_deg','source_url','quality_status','footprint_status')
+        details = ('source','method','sample_m','valid_cells','total_cells','estimated','reason',
+                   'source_m','valid_area_m2','area_m2')
+        writer.writerow([*products,'search_id','searched_at','task_revision','query_url','region_relation',
+                         'relation_method','region_geometry_sha256','estimated_study_coverage_percent',
+                         'estimated_overlap_m2','study_area_m2','relation_detail','scene_id','source_product_ids',
+                         'effective_percent','effective_status','effective_source','sample_m','signal_percent',
+                         'texture_percent','scene_rate_percent',*('scene_rate_'+key for key in details)])
+        estimates=ec.read(self,task_id,ec.active_key(self,task_id,ec.study(document,self.store.get_task(task_id))))
         def cell(value):
             value='' if value is None else str(value)
             return "'"+value if value.lstrip().startswith(('=','+','-','@')) else value
         for v in self._selected(document,selected):
             meta=estimates.get(ec.scene_id(v['id']),{})
+            info=meta.get('scene_rate_info') or {}
             relation=v.get('region_relation',{})
-            writer.writerow([cell(v.get(k)) for k in ('product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m','incidence_deg','emission_deg','source_url','quality_status','footprint_status')]+[document['id'],document['created_at'],document['revision'],document['query_url'],relation.get('status','not_checked'),relation.get('method',''),relation.get('region_geometry_sha256',''),relation.get('coverage_percent'),relation.get('overlap_m2'),document.get('spatial_review',{}).get('study_area_m2'),cell(relation.get('detail')),
+            writer.writerow([*(cell(v.get(k)) for k in products),
+                document['id'],document['created_at'],document['revision'],document['query_url'],
+                relation.get('status','not_checked'),relation.get('method',''),relation.get('region_geometry_sha256',''),
+                relation.get('coverage_percent'),relation.get('overlap_m2'),
+                document.get('spatial_review',{}).get('study_area_m2'),cell(relation.get('detail')),
                 cell(v.get('scene_id', v['product_id'])), cell('|'.join(v.get('product_ids', [v['product_id']]))),
                 meta.get('coverage'),meta.get('status','pending'),cell(meta.get('source')),meta.get('sample_m'),
-                meta.get('signal'),meta.get('texture')])
+                meta.get('signal'),meta.get('texture'),meta.get('scene_rate'),
+                *(cell(info.get(k)) for k in details)])
         return '\ufeff'+output.getvalue()

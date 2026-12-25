@@ -62,12 +62,101 @@ const MoonMap = (() => {
     return [[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]];
   }
   const geographic=view=>view==="global"||view==="seam";
+  function wideCap(region){
+    if(region?.kind!=="rectangle")return false;
+    const b=region.bounds;
+    return (b.south>=60||b.north<=-60)&&b.east-b.west+(b.east<b.west?360:0)>180;
+  }
   const seamLon=lon=>lon<0?lon+360:lon;
   const crosses=ring=>ring.some((p,i)=>Math.abs(p[0]-ring[(i+1)%ring.length][0])>180);
   function outlines(rings,view){
     if(view==="global")return new ol.geom.MultiLineString(rings.flatMap(splitOutline));
     const lines=rings.flatMap(ring=>splitOutline(ring.map(([lon,lat])=>[seamLon(lon)-180,lat])));
     return new ol.geom.MultiLineString(lines.map(line=>line.map(([x,y])=>[x+180,y])));
+  }
+
+  // 主图与独立预览使用同一套月球等面积网格和变换。两种经纬视图的经度约定不同。
+  function coverageProjection(grid,viewKey,target){
+    const code="MOON:LAEA:"+grid.key+":"+viewKey;
+    let projection=ol.proj.get(code);
+    if(!projection){
+      projection=new ol.proj.Projection({code,units:"m",metersPerUnit:1,extent:grid.extent,
+        getPointResolution:resolution=>resolution});
+      const transformer=proj4(grid.proj+" +datum=none",target);
+      const seam=viewKey==="seam";
+      ol.proj.addProjection(projection);
+      ol.proj.addCoordinateTransforms(projection,target,
+        p=>{const q=transformer.forward(p);return seam?[seamLon(q[0]),q[1]]:q;},
+        p=>transformer.inverse(seam&&p[0]>180?[p[0]-360,p[1]]:p));
+    }
+    return projection;
+  }
+
+  // 限制重投影的目标范围。直接对整个视口三角化可能把小片掩膜拉向对极。
+  function analysisBoundary(grid){
+    const transform=proj4(grid.proj+" +datum=none",GEO);
+    const corners=boxCorners(grid.extent),points=[];
+    for(let i=1;i<corners.length;i++){
+      const [x,y]=corners[i-1],[u,v]=corners[i];
+      for(let j=0;j<64;j++)points.push(transform.forward([x+(u-x)*j/64,y+(v-y)*j/64]));
+    }
+    if(points.some(p=>!p.every(Number.isFinite)))throw Error("分析网格无法定位，请核对检索区域");
+    const pole=[90,-90].find(lat=>ol.extent.containsCoordinate(grid.extent,transform.inverse([0,lat])));
+    return {points,pole,view:pole?(pole>0?"north":"south"):pointView(points)};
+  }
+
+  // 沿分析网格的米制边界加密后投影。只绘制核心分区，外扩读取窗口不参与选取。
+  function partitionGrid(grid,tiles){
+    const {view}=analysisBoundary(grid);
+    const transform=proj4(grid.proj+" +datum=none",geographic(view)?GEO:"MOON:"+view);
+    const features=tiles.map(tile=>{
+      const corners=boxCorners(tile.extent),ring=[];
+      for(let i=1;i<corners.length;i++){
+        const [x,y]=corners[i-1],[u,v]=corners[i];
+        const n=Math.max(2,Math.min(64,Math.ceil(Math.hypot(u-x,v-y)/10000)));
+        for(let j=0;j<n;j++){
+          const p=transform.forward([x+(u-x)*j/n,y+(v-y)*j/n]);
+          if(!p.every(Number.isFinite))throw Error("分区无法定位，请核对研究区");
+          ring.push(view==="seam"?[seamLon(p[0]),p[1]]:p);
+        }
+      }
+      const feature=new ol.Feature(new ol.geom.Polygon([[...ring,ring[0]]]));
+      feature.setId(tile.id);
+      return feature;
+    });
+    return {view,features};
+  }
+
+  function analysisClips({points,pole},editor){
+    const key=editor.viewKey;
+    if(!geographic(key)){
+      const sign=key==="north"?1:-1;
+      if(sign*pole<0||points.every(p=>sign*p[1]<0))return [];
+    }
+    const ring=points.map(p=>editor.fromGeo(p));
+    const rect=ol.extent.boundingExtent(ring);
+    // 仅裁剪渲染请求，留出曲边余量，影像本身始终定位到原始像元边界。
+    const dx=ol.extent.getWidth(rect)*.005,dy=ol.extent.getHeight(rect)*.005;
+    const padded=[rect[0]-dx,rect[1]-dy,rect[2]+dx,rect[3]+dy];
+    if(!geographic(key)){
+      const clip=ol.extent.getIntersection(padded,[-cap,-cap,cap,cap]);
+      return ol.extent.isEmpty(clip)?[]:[clip];
+    }
+    const left=key==="seam"?0:-180,world=[left,-90,left+360,90];
+    if(pole){
+      padded[0]=left;padded[2]=left+360;
+      padded[pole>0?3:1]=pole;
+    }else if(crosses(ring)){
+      // 跨当前视图边界时分别裁剪，不把两侧连成穿越整张地图的一条带。
+      const shifted=ring.map(([x,y])=>[x<left+180?x+360:x,y]);
+      if(!crosses(shifted)){
+        const wrapped=ol.extent.boundingExtent(shifted);
+        const margin=ol.extent.getWidth(wrapped)*.005;
+        return [[left,padded[1],wrapped[2]-360+margin,padded[3]],
+          [wrapped[0]-margin,padded[1],left+360,padded[3]]].map(b=>ol.extent.getIntersection(b,world));
+      }
+    }
+    return [ol.extent.getIntersection(padded,world)];
   }
   function polarGeometry(region,view){
     const parts=region.kind==="polar_rectangle"?[[boxCorners(region.extent)]]:
@@ -121,6 +210,7 @@ const MoonMap = (() => {
       if(!this.region)return this.viewKey;
       if(this.region?.pole)return this.region.pole;
       const b=this.region?.bounds,parts=this.parts();
+      if(wideCap(this.region))return b.north<0?"south":"north";
       if(b?b.west>b.east:parts.some(part=>[part.vertices,...(part.holes||[])].some(crosses)))return "seam";
       if(parts.length>1){
         const xs=parts.flatMap(p=>p.vertices.map(v=>v[0])),shifted=xs.map(seamLon);
@@ -147,6 +237,38 @@ const MoonMap = (() => {
         return;
       }
       const parts=this.parts();if(!parts.length)return;
+      // 全经度高纬区只有纬圈边界。沿 ±180° 回画两条径向线会盖住跨缝足迹。
+      const b=this.region.bounds;
+      if(this.mode!=="edit"&&this.region.kind==="rectangle"&&b.west===-180&&b.east===180&&
+          ((this.viewKey==="south"&&b.north<=-60)||(this.viewKey==="north"&&b.south>=60))){
+        const latitudes=this.viewKey==="south"?[b.north,b.south]:[b.south,b.north];
+        const circles=latitudes.filter(lat=>Math.abs(lat)<90).map(lat=>{
+          const ring=Array.from({length:360},(_,i)=>this.fromGeo([i-180,lat]));
+          return [...ring,ring[0]];
+        });
+        if(circles.length)this.source.addFeature(new ol.Feature(new ol.geom.Polygon(circles)));
+        return;
+      }
+      const span=b&&b.east-b.west+(b.east<b.west?360:0);
+      if(this.mode!=="edit"&&wideCap(this.region)){
+        // 宽扇区两端可能都在同一半球，经度逐点取模会误画成互补的窄扇区。
+        if(geographic(this.viewKey)){
+          const left=this.viewKey==="seam"?0:-180;
+          for(const offset of [-360,0,360]){
+            const x0=Math.max(left,b.west+offset),x1=Math.min(left+360,b.west+span+offset);
+            if(x0<x1)this.source.addFeature(new ol.Feature(new ol.geom.Polygon([boxCorners([x0,b.south,x1,b.north])])));
+          }
+        }else if((this.viewKey==="south")===(b.north<0)){
+          const n=Math.ceil(span);
+          const arc=lat=>Math.abs(lat)===90?[[0,0]]:Array.from({length:n+1},(_,i)=>{
+            const lon=b.west+span*i/n;
+            return this.fromGeo([lon>180?lon-360:lon,lat]);
+          });
+          const ring=[...arc(b.south),...arc(b.north).reverse()];
+          this.source.addFeature(new ol.Feature(new ol.geom.Polygon([[...ring,ring[0]]])));
+        }
+        return;
+      }
       const wrapped=this.editView()==="seam";
       const rings=parts.flatMap(part=>[part.vertices,...(part.holes||[])]);
       if((wrapped&&this.viewKey==="global")||(this.viewKey==="seam"&&!wrapped&&rings.some(r=>crosses(r.map(p=>this.fromGeo(p)))))){
@@ -254,6 +376,171 @@ const MoonMap = (() => {
     }
   }
 
+  // 大批量足迹只保留当前投影的轮廓和包围盒。经纬视图展开连续经度，
+  // 在接缝两侧分开画。包极环的闭合边只参与填充，不能当成影像边界。
+  function projectFootprints(products,view){
+    const geographicView=geographic(view),left=view==="seam"?0:-180;
+    const world=geographicView?[left,-90,left+360,90]:[-cap,-cap,cap,cap];
+    const extent=ol.extent.createEmpty(),shapes=[];
+    for(const item of products){
+      const g=item.metadata?.footprint;
+      if(!g||!geographicView&&g.pole&&g.pole!==view)continue;
+      const polygons=g.type==="Polygon"?[g.coordinates]:g.coordinates;
+      const bounds=ol.extent.createEmpty(),rings=[];
+      for(const polygon of polygons)for(const raw of polygon){
+        const points=g.pole?polarRing(raw,g.pole):raw;
+        const coords=new Float64Array(points.length*2+4);
+        let lo=Infinity,hi=-Infinity,bottom=Infinity,top=-Infinity,n=0;
+        for(const [lon,lat] of points){
+          let x=lon,y=lat;
+          if(geographicView){
+            if(n)x+=360*Math.round((coords[n-2]-x)/360);
+          }else{
+            const sign=view==="north"?1:-1,angle=lon*Math.PI/180;
+            const r=2*R*Math.tan((90-sign*lat)*Math.PI/360);
+            x=r*Math.sin(angle);y=-sign*r*Math.cos(angle);
+          }
+          coords[n++]=x;coords[n++]=y;
+          lo=Math.min(lo,x);hi=Math.max(hi,x);bottom=Math.min(bottom,y);top=Math.max(top,y);
+        }
+        const end=n;
+        if(geographicView&&Math.abs(coords[n-2]-coords[0])>180){
+          const pole=g.pole==="north"||!g.pole&&coords[1]>0?90:-90;
+          coords[n]=coords[n-2];coords[n+1]=pole;
+          coords[n+2]=coords[0];coords[n+3]=pole;n+=4;
+          bottom=Math.min(bottom,pole);top=Math.max(top,pole);
+        }
+        const first=geographicView?Math.ceil((left-hi)/360):0;
+        const last=geographicView?Math.floor((left+360-lo)/360):0;
+        for(let k=first;k<=last;k++){
+          const offset=360*k;
+          const clip=ol.extent.getIntersection([lo+offset,bottom,hi+offset,top],world);
+          if(clip[0]>=clip[2]||clip[1]>=clip[3])continue;
+          ol.extent.extend(bounds,clip);
+          rings.push({coords,end,n,offset,clip});
+        }
+      }
+      if(rings.length){
+        ol.extent.extend(extent,bounds);
+        shapes.push({bounds,rings,estimated:!!item.metadata.footprint_estimated});
+      }
+    }
+    return {extent,shapes,world};
+  }
+
+  // 扫描线内部用奇偶规则保留孔洞，另合入实际穿过像素的窄边，避免远景漏掉细长条带。
+  // 先按景合并每行区间，再差分累计，避免同景多部分、接缝或多条边重复计数。
+  function footprintCounts(shapes,extent,width,height){
+    const sx=width/ol.extent.getWidth(extent),sy=height/ol.extent.getHeight(extent);
+    const stride=width+1,delta=new Int32Array(stride*height);
+    const rows=Array.from({length:height},()=>({hits:[],spans:[]}));
+    const dirty=[],ascending=(a,b)=>a-b;
+    function span(row,a,b){
+      const x=Math.max(0,Math.floor(Math.min(a,b))),right=Math.min(width,Math.ceil(Math.max(a,b)));
+      if(x<right)row.spans.push(x*stride+right);
+    }
+    for(const shape of shapes){
+      for(const {clip,coords,end,n,offset} of shape.rings){
+        if(!ol.extent.intersects(clip,extent))continue;
+        const origin=extent[0]-offset;
+        for(let i=0,j=n-2;i<n;j=i,i+=2){
+          let ax=(coords[j]-origin)*sx,ay=(extent[3]-coords[j+1])*sy;
+          let bx=(coords[i]-origin)*sx,by=(extent[3]-coords[i+1])*sy;
+          if(ay>by){[ay,by]=[by,ay];[ax,bx]=[bx,ax];}
+          if(ay===by){
+            if(i<end&&j<end&&ay>=0&&ay<height&&!Number.isInteger(ay)){
+              const y=Math.floor(ay),row=rows[y];
+              if(!row.used){row.used=true;dirty.push(y);}
+              span(row,ax,bx);
+            }
+            continue;
+          }
+          const slope=(bx-ax)/(by-ay),stop=Math.min(height,Math.ceil(by));
+          for(let y=Math.max(0,Math.floor(ay));y<stop;y++){
+            const row=rows[y];
+            if(!row.used){row.used=true;dirty.push(y);}
+            if(y+.5>=ay&&y+.5<by)row.hits.push(ax+(y+.5-ay)*slope);
+            if(i<end&&j<end)span(row,ax+Math.max(0,y-ay)*slope,ax+Math.min(by-ay,y+1-ay)*slope);
+          }
+        }
+      }
+      for(const y of dirty){
+        const row=rows[y],{hits,spans}=row;
+        hits.sort(ascending);
+        for(let i=1;i<hits.length;i+=2)span(row,hits[i-1],hits[i]);
+        spans.sort(ascending);
+        let last=0;
+        for(const pair of spans){
+          const x=Math.max(last,Math.floor(pair/stride)),right=pair%stride;
+          if(right<=x)continue;
+          delta[y*stride+x]++;delta[y*stride+right]--;last=right;
+        }
+        spans.length=hits.length=0;row.used=false;
+      }
+      dirty.length=0;
+    }
+    for(let y=0;y<height;y++)for(let i=y*stride+1;i<y*stride+width;i++)delta[i]+=delta[i-1];
+    return delta;
+  }
+
+  const densityStops=[[1,"#1ce0e5"],[2,"#468cff"],[5,"#aa82ff"],[10,"#ffda50"],[50,"#ff8046"],[200,"#f34274"]];
+  const estimateColor="#ffe070",estimateDash=[6,4];
+  const estimateStyle=new ol.style.Style({stroke:new ol.style.Stroke({color:estimateColor,width:2,lineDash:estimateDash})});
+  const densityColors=densityStops.map(([,hex])=>hex.slice(1).match(/../g).map(channel=>parseInt(channel,16)));
+  function footprintCanvas(data,extent,size,detail){
+    const canvas=document.createElement("canvas");
+    const scale=detail?1:Math.min(1,Math.sqrt(1600000/(size[0]*size[1])));
+    canvas.width=Math.max(1,Math.round(size[0]*scale));canvas.height=Math.max(1,Math.round(size[1]*scale));
+    const context=canvas.getContext("2d"),{width,height}=canvas;
+    const sx=width/ol.extent.getWidth(extent),sy=height/ol.extent.getHeight(extent);
+    const visible=data.shapes.filter(s=>ol.extent.intersects(s.bounds,extent));
+    const [x0,y0,x1,y1]=data.world;
+    context.beginPath();
+    context.rect((x0-extent[0])*sx,(extent[3]-y1)*sy,(x1-x0)*sx,(y1-y0)*sy);
+    context.clip();
+    if(detail){
+      context.lineWidth=1.25;
+      for(const estimated of [false,true]){
+        if(estimated&&!visible.some(shape=>shape.estimated))break;
+        context.strokeStyle=estimated?estimateColor:"#20d6e9";
+        if(estimated)context.setLineDash(estimateDash);
+        context.beginPath();
+        for(const shape of visible){
+          if(shape.estimated!==estimated)continue;
+          for(const {coords,end,offset,clip} of shape.rings){
+            if(!ol.extent.intersects(clip,extent))continue;
+            const origin=extent[0]-offset;
+            context.moveTo((coords[0]-origin)*sx,(extent[3]-coords[1])*sy);
+            for(let i=2;i<end;i+=2)context.lineTo((coords[i]-origin)*sx,(extent[3]-coords[i+1])*sy);
+          }
+        }
+        context.stroke();
+      }
+    }else if(visible.length){
+      const counts=footprintCounts(visible,extent,width,height);
+      const image=context.createImageData(width,height);
+      // putImageData 不受 clip 限制，显式限制经纬视图的两端。
+      const start=Math.max(0,Math.round((x0-extent[0])*sx)),stop=Math.min(width,Math.round((x1-extent[0])*sx));
+      for(let y=0;y<height;y++)for(let x=start;x<stop;x++){
+        const count=counts[y*(width+1)+x];
+        if(!count)continue;
+        let level=0;
+        while(level+1<densityStops.length&&count>=densityStops[level+1][0])level++;
+        const pixel=(y*width+x)*4;
+        image.data.set(densityColors[level],pixel);
+        image.data[pixel+3]=154+level*12;
+      }
+      context.putImageData(image,0,0);
+    }
+    if(scale===1)return canvas;
+    // ImageCanvas 按视口像素尺寸定位，抽稀计数后恢复原尺寸。
+    const full=document.createElement("canvas");
+    full.width=size[0];full.height=size[1];
+    const ctx=full.getContext("2d");
+    ctx.imageSmoothingEnabled=false;ctx.drawImage(canvas,0,0,full.width,full.height);
+    return full;
+  }
+
   class Editor extends MoonView {
     constructor(onChange, onPosition, onError) {
       super();
@@ -268,11 +555,14 @@ const MoonMap = (() => {
         image:new ol.style.Circle({radius:4,fill:new ol.style.Fill({color:"#fff"}),stroke:new ol.style.Stroke({color:"#397af0",width:2})})})});
       const outline=(source,color,fill,width=2)=>new ol.layer.Vector({source,style:new ol.style.Style({
         stroke:new ol.style.Stroke({color,width}),fill:new ol.style.Fill({color:fill})})});
-      this.searchLayer=outline(this.searchSource,'#20c7d8','rgba(32,199,216,.08)');
+      this.searchImage=new ol.layer.Image();
+      this.searchLayer=new ol.layer.Group({layers:[this.searchImage,
+        outline(this.searchSource,'#20c7d8','rgba(32,199,216,.08)')]});
       this.catalogLayer=outline(this.catalogSource,'#e1a93d','rgba(225,169,61,.06)',1.5);
       this.previewSource=new ol.source.Vector({wrapX:false});
       this.previewLayer=outline(this.previewSource,'#ff8445','rgba(255,132,69,.13)',3);
-      this.map=new ol.Map({target:"map",layers:[this.imageLayer,this.tileGroup,this.gridLayer,
+      this.analysisGroup=new ol.layer.Group({layers:[]});
+      this.map=new ol.Map({target:"map",layers:[this.imageLayer,this.tileGroup,this.analysisGroup,this.gridLayer,
         this.searchLayer,this.catalogLayer,this.layer,this.previewLayer],
         view:new ol.View({projection:GEO,center:[0,0],resolution:.5,extent:[-180,-90,180,90],minResolution:.00001}),
         controls:ol.control.defaults.defaults({attribution:false,rotate:false})});
@@ -310,7 +600,9 @@ const MoonMap = (() => {
         resolution:(extent[2]-extent[0])/Math.max(500,this.map.getSize()?.[0]||500),minResolution:geographic(key)?.00001:.1}));
       const actualSize=this.map.getSize();
       this.map.getView().fit(extent,{size:actualSize?.[0]>0&&actualSize[1]>0?actualSize:[800,400],padding:[25,25,25,25]});
-      this.renderRegion();this.renderGrid();this.setCatalog(this.products||[]);this.setSearch(this.searchProducts||[]);
+      this.renderRegion();this.renderGrid();this.setCatalog(this.products||[]);this.setSearch(this.searchProducts||[],this.searchCenters);
+      if(this.analysis)this.renderAnalysis();
+      if(this.previewFootprint)this.setPreview(this.previewFootprint);
       if(this.trekConfig)this.setTrek(this.trekConfig,true);
       if(this.basemapMetadata)this.setBasemap(this.basemapMetadata,true);
     }
@@ -377,7 +669,7 @@ const MoonMap = (() => {
             }
             if(mode==="rectangle" && this.projection===GEO) {
               const xs=vertices.map(p=>p[0]),ys=vertices.map(p=>p[1]);
-              if(this.viewKey==="seam"&&Math.max(...xs)-Math.min(...xs)>180)throw new Error("跨缝矩形的经度跨度不能超过 180°");
+              if(this.viewKey==="seam"&&Math.max(...xs)-Math.min(...xs)>180&&!(Math.min(...ys)>=60||Math.max(...ys)<=-60))throw new Error("非极区跨缝矩形的经度跨度不能超过 180°");
               this.onChange({kind:"rectangle",bounds:{west:this.toGeo([Math.min(...xs),0])[0],east:this.toGeo([Math.max(...xs),0])[0],south:Math.min(...ys),north:Math.max(...ys)}});
             } else this.onChange({kind:"polygon",vertices:vertices.map(p=>this.toGeo(p)),source:"map_edit"});
           }catch(error){this.onError(error);}
@@ -412,30 +704,163 @@ const MoonMap = (() => {
       }
     }
     fitCatalog(){
-      const footprints=this.products.filter(item=>item.selected&&item.metadata?.footprint).map(item=>item.metadata.footprint);
-      if(!footprints.length)throw new Error("勾选的本地输入暂无可定位的足迹");
-      const view=footprintView(footprints);
+      this.fitFootprints(this.products.filter(item=>item.selected),this.catalogSource,"本地输入");
+    }
+    fitChecked(){
+      this.fitFootprints(this.searchProducts,this.searchSource,"在线影像");
+    }
+    fitFootprints(items,source,label){
+      const footprints=(items||[]).map(item=>item.metadata?.footprint).filter(Boolean);
+      const centers=source===this.searchSource?this.searchCenters||[]:[];
+      if(!footprints.length&&!centers.length)throw new Error("勾选的"+label+"暂无可定位的足迹");
+      const view=centers.length?pointView([...centers.map(c=>c.xy),...footprints.flatMap(g=>g.coordinates.flat(g.type==="Polygon"?1:2))]):footprintView(footprints);
       if(view!==this.viewKey){
         document.getElementById("map-view").value=view;
         this.setView(view);
       }
-      const extent=this.catalogSource.getExtent();
-      if(ol.extent.isEmpty(extent))throw new Error("当前投影无法定位本地勾选足迹");
+      const extent=source===this.searchSource&&this.searchDistribution?this.searchDistribution.extent:source.getExtent();
+      if(ol.extent.isEmpty(extent))throw new Error("当前投影无法定位勾选足迹");
       this.map.updateSize();
       this.map.getView().fit(extent,{padding:[45,45,45,45],maxZoom:14});
     }
-    setSearch(products){
+    setSearch(products,centers=[]){
       this.searchProducts=products;this.searchSource.clear();
+      this.searchCenters=centers;
+      for(const {scene,xy} of centers){
+        const point=this.fromGeo(xy);
+        if(!point.every(Number.isFinite))continue;
+        const marker=new ol.Feature(new ol.geom.Point(point));
+        marker.setStyle(new ol.style.Style({zIndex:3,
+          image:new ol.style.Circle({radius:6,fill:new ol.style.Fill({color:"#ffbe48"}),
+            stroke:new ol.style.Stroke({color:"#231703",width:2})}),
+          text:centers.length<=4?new ol.style.Text({text:scene,offsetY:-16,
+            fill:new ol.style.Fill({color:"#fff"}),stroke:new ol.style.Stroke({color:"#161310",width:3})}):undefined}));
+        this.searchSource.addFeature(marker);
+      }
+      this.estimatedCount=products.reduce((n,item)=>n+(item.metadata?.footprint_estimated?1:0),0);
+      const old=this.searchImage.getSource();
+      this.searchImage.setSource(null);
+      old?.dispose();
+      this.searchDistribution=null;
+      if(products.length>200){
+        const data=this.searchDistribution=projectFootprints(products,this.viewKey);
+        if(!data.shapes.length)return;
+        const source=new ol.source.ImageCanvas({projection:this.projection,ratio:1,interpolate:false,
+          canvasFunction:(extent,resolution,pixelRatio,size)=>{
+            // 全域显示分布，放大至覆盖范围的局部时改为当前视口内的逐景轮廓。
+            const detail=ol.extent.getWidth(extent)<ol.extent.getWidth(data.extent)*.36||
+              ol.extent.getHeight(extent)<ol.extent.getHeight(data.extent)*.36;
+            if(data.detail!==detail){
+              data.detail=detail;
+              this.onSearchDisplay?.();
+            }
+            return footprintCanvas(data,extent,size,detail);
+          }});
+        this.searchImage.setSource(source);
+        return;
+      }
       for(const product of products){
         const g=product.metadata?.footprint;if(!g)continue;
         const geometry=this.searchGeometry(g);
-        if(geometry)this.searchSource.addFeature(new ol.Feature(geometry));
+        if(!geometry)continue;
+        const feature=new ol.Feature(geometry);
+        if(product.metadata.footprint_estimated)feature.setStyle(estimateStyle);
+        this.searchSource.addFeature(feature);
       }
     }
     setPreview(footprint){
+      this.previewFootprint=footprint;
       this.previewSource.clear();
       const geometry=footprint&&this.searchGeometry(footprint);
       if(geometry)this.previewSource.addFeature(new ol.Feature(geometry));
+    }
+    clearAnalysisLayers(){
+      const stack=this.analysisGroup.getLayers();
+      while(stack.getLength()){
+        const layer=stack.pop();
+        layer.getSource().dispose();
+        layer.dispose();
+      }
+    }
+    setAnalysis(grid,layers={}){
+      this.clearAnalysisLayers();
+      this.analysisGroup.setVisible(false);
+      for(const url of this.analysis?.urls.values()||[])URL.revokeObjectURL(url);
+      this.analysis=null;
+      if(!grid)return;
+      const urls=new Map();
+      try{
+        for(const [key,png] of Object.entries(layers)){
+          if(!png)continue;
+          const bytes=Uint8Array.from(atob(png),c=>c.charCodeAt(0));
+          urls.set(key,URL.createObjectURL(new Blob([bytes],{type:"image/png"})));
+        }
+        this.analysis={grid,urls,boundary:analysisBoundary(grid),visible:new Set(urls.keys())};
+        this.analysisGroup.setOpacity(1);
+        this.renderAnalysis();
+      }catch(error){
+        this.clearAnalysisLayers();
+        for(const url of urls.values())URL.revokeObjectURL(url);
+        this.analysis=null;
+        throw error;
+      }
+    }
+    renderAnalysis(){
+      this.clearAnalysisLayers();
+      const {grid,urls,boundary,visible}=this.analysis;
+      const clips=analysisClips(boundary,this);
+      this.analysisGroup.setVisible(!!clips.length);
+      if(!clips.length)return;
+      const projection=coverageProjection(grid,this.viewKey,this.projection);
+      const stack=this.analysisGroup.getLayers();
+      for(const [key,url] of urls){
+        for(const extent of clips){
+          const source=new ol.source.ImageStatic({url,projection,imageExtent:grid.extent,interpolate:false});
+          const layer=new ol.layer.Image({source,extent,visible:visible.has(key),properties:{analysisKey:key}});
+          stack.insertAt(key==="preview"?0:stack.getLength(),layer);
+        }
+      }
+    }
+    setAnalysisStyle(visibleKeys,opacity){
+      if(!this.analysis)return;
+      const visible=this.analysis.visible=new Set(visibleKeys);
+      this.analysisGroup.getLayers().forEach(layer=>layer.setVisible(visible.has(layer.get("analysisKey"))));
+      if(Number.isFinite(opacity))this.analysisGroup.setOpacity(Math.max(0,Math.min(1,opacity)));
+    }
+    fitAnalysis(){
+      if(!this.analysis)return;
+      const {boundary}=this.analysis;
+      if(this.viewKey!==boundary.view){
+        document.getElementById("map-view").value=boundary.view;
+        this.setView(boundary.view);
+      }
+      const bounds=ol.extent.createEmpty();
+      for(const rect of analysisClips(boundary,this))ol.extent.extend(bounds,rect);
+      if(!bounds.every(Number.isFinite)||ol.extent.isEmpty(bounds))throw Error("无法定位分析区域");
+      this.map.updateSize();
+      this.map.getView().cancelAnimations();
+      this.map.getView().fit(bounds,{padding:[28,28,28,28]});
+    }
+    // 外接范围只决定视口，不能将矩形用作影像轮廓。极区纬圈的极值还可能出现在四条轴线上。
+    fitSearchBounds({west,east,south,north}){
+      if(![west,east,south,north].every(Number.isFinite)||Math.abs(west)>180||Math.abs(east)>180||
+          south< -90||north>90||north<south)throw Error('无法定位该经纬度范围');
+      const view=north<=-60?'south':south>=60?'north':west>east?'seam':'global';
+      if(view!==this.viewKey){
+        document.getElementById('map-view').value=view;
+        this.setView(view);
+      }
+      let extent;
+      if(geographic(view)){
+        const start=view==='seam'?seamLon(west):west,end=view==='seam'?seamLon(east):east;
+        extent=start>end?[0,south,360,north]:[start,south,end,north];
+      }else{
+        const inside=x=>west>east?x>=west||x<=east:x>=west&&x<=east;
+        const longitudes=[west,east,...[-180,-90,0,90,180].filter(inside)];
+        extent=ol.extent.boundingExtent(longitudes.flatMap(x=>[this.fromGeo([x,south]),this.fromGeo([x,north])]));
+      }
+      this.map.updateSize();
+      this.map.getView().fit(extent,{padding:[45,45,45,45],maxZoom:14});
     }
     fitSearch(footprint){
       const rings=footprint.type==='Polygon'?footprint.coordinates:footprint.coordinates.flat();
@@ -592,19 +1017,7 @@ const MoonMap = (() => {
       view.fit(projected,{padding:[28,28,28,28]});
     }
     overlay(grid,url,opacity=1,underMasks=false){
-      // 保留等面积网格原始边界。与服务器使用完全相同的月球半径，按当前地图投影重投影。
-      const code="MOON:LAEA:"+grid.key+":"+this.viewKey;
-      let projection=ol.proj.get(code);
-      if(!projection){
-        projection=new ol.proj.Projection({code,units:"m",metersPerUnit:1,extent:grid.extent,
-          getPointResolution:resolution=>resolution});
-        ol.proj.addProjection(projection);
-        const transformer=proj4(grid.proj+" +datum=none",this.projection);
-        const seam=this.viewKey==="seam";
-        ol.proj.addCoordinateTransforms(projection,this.projection,
-          p=>{const q=transformer.forward(p);return seam?[seamLon(q[0]),q[1]]:q;},
-          p=>transformer.inverse(seam&&p[0]>180?[p[0]-360,p[1]]:p));
-      }
+      const projection=coverageProjection(grid,this.viewKey,this.projection);
       const source=new ol.source.ImageStatic({url,projection,imageExtent:grid.extent,interpolate:false});
       const entry=new ol.layer.Image({source,opacity});
       const stack=this.map.getLayers();
@@ -618,5 +1031,5 @@ const MoonMap = (() => {
       this.map.dispose();
     }
   }
-  return {Editor,PairMap,GEO,R};
+  return {Editor,PairMap,GEO,R,densityStops,estimateColor,partitionGrid,wideCap};
 })();

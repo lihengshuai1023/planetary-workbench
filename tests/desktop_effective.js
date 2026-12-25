@@ -47,6 +47,59 @@
     await until(()=>visible($("sm-current"))&&!$("sm-run").disabled,"保存选片方案");
     check($("smart-dialog").open&&!$("manifest-panel").getClientRects().length,"保存后应停留在此页");
   }
+  async function checkSceneRate(){
+    const head=q("#online-table [data-sort=scene_rate]"),cell=n=>q("#online-results td:nth-child("+n+") .ef-value");
+    const first=()=>onlinePage.items[0]?.effective;
+    check(!onlinePage.items.some(v=>v.scene_id===fixture.other),"整景最高样本应在第二页");
+    head.click();
+    await until(()=>first()?.scene_rate===98&&head.dataset.direction==="desc","整景降序应先取第二页的 98%");
+    check(cell(8).textContent==="0%"&&cell(9).textContent==="98%","研究区覆盖与整景成像率不能混用");
+    click("sq-columns");
+    const column=q('#sq-column-options input[data-column="9"]');
+    column.click();
+    check(!visible(head)&&!visible(cell(9))&&visible(cell(8)),"两种面积指标应独立显示");
+    column.click();click("sq-columns");
+    head.click();
+    await until(()=>first()?.scene_rate===0&&head.dataset.direction==="asc","整景升序应将确认为零的排在未知之前");
+    q('[data-sq-tab="filter"]').click();
+    event("online-effective-status","scene_unknown");
+    await until(()=>onlinePage.matched===47,"区分整景未知、零覆盖和未分析");
+    const unknown=all("#online-results td:nth-child(9) button").find(b=>b.title.includes("只有局部裁片"));
+    check(unknown?.textContent==="待核验","裁片不应推出整景比例");
+    q('[data-sq-tab="analysis"]').click();
+    event("ef-scope","all");
+    await until(()=>visible($("sq-scene-known"))&&$("sq-results").textContent.includes("整景有效成像率已知 4 / 51 景"),
+      "分析汇总应显示全范围的整景成像率可用数量");
+    click("sq-scene-known");
+    await until(()=>onlinePage.matched===4,"已知整景应包含 0%");
+    event("online-effective-status","all");
+    await until(()=>onlinePage.matched===51,"取消分析状态");
+    event("online-scene-rate",0);
+    await until(()=>onlinePage.matched===4,"零门槛也应排除未知");
+    click("online-conditions");
+    check($("ip-min_scene_rate").value==="0","按条件选择应保留零门槛");
+    event("ip-min_scene_rate","90.5");
+    await until(()=>!$("ip-apply").disabled&&$("ip-count").textContent.includes("匹配 1 景"),"跨页预览整景匹配");
+    click("ip-apply");
+    await until(()=>!$("image-picker")&&onlinePage.matched===1&&onlinePage.selected_count===1&&first()?.scene_rate===98,"跨页勾选整景成像率最高的一景");
+    check($("online-scene-rate").value==="90.5","勾选后应同步筛选门槛");
+    event("online-effective","1");
+    await until(()=>onlinePage.matched===0&&onlinePage.selected_count===1,"研究区和整景门槛同时生效");
+    click("online-filter-reset");
+    await until(()=>onlinePage.matched===51&&onlinePage.selected_count===1,"清除筛选保留勾选");
+    check($("online-order").value==="scene_rate_asc"&&!$("online-scene-rate").value,"清除门槛保留排序");
+    click("online-clear-all");
+    await until(()=>!onlineBusy&&!onlinePage.selected_count,"清空测试勾选");
+    event("online-order","source");
+    await until(()=>first()?.scene_rate===80,"恢复来源排序");
+    q("#online-results [data-action=locate]").click();
+    await until(()=>$("sq-scene").textContent.includes("80 / 100"),"详情应显示整景有效与总采样格数");
+    check(["概览抽样","有效面积 0.04608 km²","整景足迹 0.0576 km²","读取层格距 12 m","等面积采样间距 24 m"].every(
+      v=>$("sq-scene").textContent.includes(v)),"详情应区分整景面积、有效面积、读取层与等面积采样网格");
+    click("sq-back");
+    q('[data-sq-tab="query"]').click();
+    state.sceneRate=true;
+  }
   try{
     window.addEventListener('error',evt=>{state.jsError=evt.message;});
     state.size=[innerWidth,innerHeight];state.dark=matchMedia("(prefers-color-scheme: dark)").matches;
@@ -63,8 +116,10 @@
     };
     await open(fixture.task,51);
     const region=JSON.stringify(regionDraft);
+    await checkSceneRate();
     await capture("effective-online");
     await show(q("#online-results .ef-value"));
+    check($("ef-review").textContent.includes("整景有效成像率 · 80%")&&$("ef-review").textContent.includes("测试整景栅格"),"单景预览缺少整景成像率或来源");
     event("online-effective",1);
     await until(()=>!onlineBusy&&onlinePage.matched===2,"有效区门槛应在分页前筛选");
     click("online-pairs");
@@ -114,7 +169,9 @@
     event("online-history",original);
     await until(()=>!onlineBusy&&onlinePage?.total_loaded===51&&onlinePage.selected_count===2,"返回原检索应恢复原来的两景勾选");
     await open(fixture.reuse,2);
+    event("online-scene-rate",85);
     click("smart-list");
+    check($("sm-scene-rate").value==="85","推荐方案未继承整景门槛");
     click("sm-targets");
     await until(()=>$("targets-dialog").open,"打开生产目标");
     event("tg-budget",0,"input");
@@ -171,6 +228,7 @@
     await until(()=>!$("targets-dialog").open&&$("prod-targets").textContent.includes("v2"),"新目标版本");
     click("prod-smart");
     await until(()=>visible($("sm-current"))&&!$("sm-run").disabled,"重开已应用方案");
+    check($("sm-scene-rate").value==="85","已保存方案未恢复整景成像率门槛");
     check($("sm-target").value==="100"&&$("sm-current").textContent.includes("v1"),"旧方案版本未保留");
     await calculate();
     check(/新增 1 景/.test($("sm-summary").textContent),"混合方案只应补一景");
@@ -221,6 +279,7 @@
     await apply();
     check($("sm-saved-backups").textContent.includes("76.5%"),"没有保留主备关系及门槛");
     check(q("#sm-saved-backups .sm-outage")?.textContent.includes("影响 1 个主对"),"已保存备用缺少曝光影响");
+    check(visible($("sm-download-pairs")),"备用缺项应能直接打开组片清单");
     state.standbys=downloadManifest?.files?.length;
     check(state.standbys>=1&&state.standbys<=4,"备用清单应按本地和共享景去重");
     await calculate();
@@ -229,7 +288,13 @@
     check(!!swap,"不能替换备用对");swap.click();
     await until(()=>!$("sm-run").disabled&&visible($("sm-review"))&&$("sm-exclude").value&&$("sm-lock").value,"替换并重算");
     check($("sm-picks").textContent.includes($("sm-lock").value.replace("+"," ＋ ")),"锁定替代对未入选");
-    click("smart-close");
+    click("smart-saved");
+    await until(()=>visible($("sm-download-pairs"))&&!$("sm-run").disabled,"重新打开组片");
+    const manifest=downloadManifest.id;
+    click("sm-download-pairs");
+    await until(()=>$("transfer-dialog").open&&!$("smart-dialog").open,"直接确认组片清单");
+    check(downloadManifest.id===manifest&&all("#transfer-choices input").length===state.standbys,"组片清单与下载批次不符");
+    $("transfer-dialog").close();
     check(!state.jsError,state.jsError);
     state.ok=true;
   }catch(error){state.error=error.message;state.stack=error.stack;}

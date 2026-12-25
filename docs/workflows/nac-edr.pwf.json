@@ -1,0 +1,20 @@
+{
+  "title": "NAC EDR 逐景辐亮度定标与回波校正",
+  "steps": [
+    {
+      "name": "lronac2isis",
+      "params": {"TO": "imported.cub"},
+      "bindings": {"FROM": {"kind": "each"}}
+    },
+    {
+      "name": "lronaccal",
+      "params": {"TO": "radiance.cub", "RADIOMETRICTYPE": "RADIANCE"},
+      "bindings": {"FROM": {"kind": "step", "step": 0, "output": "imported.cub"}}
+    },
+    {
+      "name": "lronacecho",
+      "params": {"TO": "calibrated.cub"},
+      "bindings": {"FROM": {"kind": "step", "step": 1, "output": "radiance.cub"}}
+    }
+  ]
+}

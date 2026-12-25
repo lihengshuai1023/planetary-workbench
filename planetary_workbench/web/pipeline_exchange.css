@@ -1,0 +1,60 @@
+.pwf-tools{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.pwf-tools button,#pwf-dialog button,#pwf-repair button,.ps-toolbar button{font-size:13px}
+#pwf-guide,#pwf-open-package{color:var(--accent)}
+#pwf-guide:has(+[hidden]){grid-column:1/-1}
+#pwf-origin,#pwf-repair{background:var(--tone);font-size:13px;padding:9px 12px;border-radius:9px;margin:7px 0}
+#pwf-origin button{margin-left:8px}
+#pwf-dialog{padding:0;width:820px;overflow:hidden}
+#pwf-dialog[open]{display:flex;flex-direction:column}
+#pwf-dialog>.pwf-line{padding:14px 20px;flex:none;border-bottom:1px solid var(--line)}
+#pwf-heading{font-size:17px;overflow-wrap:anywhere}
+#pwf-dialog #pwf-footer{border-top:1px solid var(--line);border-bottom:none}
+#pwf-footer:empty{display:none}
+#pwf-panel{min-height:0;padding:15px 20px;overflow:auto;overflow-wrap:anywhere;overscroll-behavior:contain}
+#pwf-dialog p,#pwf-repair p{margin:7px 0;white-space:pre-line;font-size:13px;line-height:1.5}
+#pwf-dialog code,.pwf-card pre,#pwf-dialog pre,#pwf-repair pre{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;max-height:40vh;overflow:auto;overflow-wrap:anywhere}
+#pwf-dialog #pwf-feedback{padding:12px 20px;margin:0;overflow:auto;min-height:0;max-height:19vh;overflow-wrap:anywhere;background:var(--tone)}
+.pwf-line,.ps-toolbar{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+#pwf-panel .pwf-line+.pwf-line,.pwf-card .pwf-line,.pwf-line+#pwf-params{margin-top:8px}
+.pwf-line>input:not([type=checkbox]),.pwf-line>select{flex:1 1 175px;min-width:0}
+.pwf-line>button[aria-pressed=true]{background:var(--selected);color:var(--accent);border-color:var(--accent)}
+#pwf-params{width:100%;resize:vertical;min-height:105px;margin:8px 0;font:13px/1.5 ui-monospace,monospace;background:var(--canvas);color:var(--ink);padding:9px;border:1px solid var(--line);border-radius:8px}
+.pwf-card{margin:12px 0;background:var(--canvas);border-radius:10px;padding:12px 14px;border:1px solid var(--line)}
+.pwf-card .pwf-line:first-child{margin-top:0}
+.pwf-card p:last-child{margin-bottom:0}
+.pwf-warning{color:var(--warning,var(--danger))}
+#pwf-dialog details{margin:8px 0}
+#pwf-field-hint{max-height:90px;overflow:auto}
+#pwf-content{margin-top:12px}
+#pwf-filters>.pwf-line+.pwf-line{margin-top:7px}
+@media(min-height:620px) and (min-width:760px){
+ #pwf-tabs,#pwf-filters{position:sticky;z-index:1;background:var(--surface);padding:6px 0}
+ #pwf-tabs{top:-15px;z-index:2}
+ #pwf-filters{top:27px}
+}
+#pwf-dialog #pwf-notes{width:100%}
+#pwf-dialog .check{display:flex;align-items:center;gap:6px}
+#pwf-dialog .error{color:var(--danger)}
+#pipeline-steps{display:grid;grid-template-columns:minmax(0,1fr);max-height:clamp(146px,28vh,322px);overflow:auto;gap:4px;margin-top:8px}
+#pipeline-steps .pipeline-step{align-items:center;gap:7px;min-height:37px;padding-left:10px}
+#pipeline-steps [aria-pressed]{flex:1;text-align:left;justify-content:flex-start}
+#pipeline-steps [aria-pressed] strong{white-space:nowrap;flex-shrink:0;max-width:65%}
+#pipeline-steps [aria-pressed] small,.ps-from{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#pipeline-steps button.ps-one,.ps-toolbar button{color:var(--accent);font-size:12px;padding:5px}
+#pipeline-steps button.ps-one,#pipeline-steps .pipeline-unlink,.ps-status{flex:none}
+#pipeline-steps .ps-picked{box-shadow:inset 3px 0 var(--accent)}
+.ps-from{max-width:20%}
+.ps-toolbar{margin-top:13px;font-size:13px}
+.ps-toolbar label{display:flex;align-items:center;gap:6px}
+#ps-mode{width:auto;font-size:13px;margin:0}
+.ps-status{font-size:12px;color:var(--dim);border-radius:6px;padding:2px 5px;background:var(--tone)}
+.ps-status.ok{color:var(--success);background:var(--success-bg)}
+.ps-status.warn,.ps-status.error{color:var(--danger);background:var(--danger-bg)}
+.ps-status.live{color:var(--accent);background:var(--selected)}
+#pipeline-insert{font-size:12px}
+@container(max-width:620px){
+ .ps-from,#pipeline-steps [aria-pressed] small{display:none}
+ #pipeline-steps [aria-pressed] strong{max-width:84%}
+ #pipeline-steps .pipeline-step{gap:3px}
+ #pipeline-editor .pipeline-add-row #pipeline-command{flex-basis:100%}
+}

@@ -154,10 +154,12 @@ def application(folder):
         tree(source/sub, folder/"planetary_workbench"/sub)
     for doc in DOCS:
         copy(ROOT/"docs"/(doc+".md"),folder/"docs"/(doc+".md"))
+    for doc in ("AI_GUIDE.md", "nac-edr.pwf.json", "window.pwf.json"):
+        copy(ROOT/"docs/workflows"/doc, folder/"docs/workflows"/doc)
     intro = (ROOT/"docs/BASIC_SETUP.md").read_text().replace("](", "](docs/")
     release = "https://github.com/lihengshuai1023/planetary-workbench"
     guide = (f"[图文操作手册]({release}/tree/v{__version__}/guide) · "
-             f"[下载 PDF]({release}/releases/download/v{__version__}/planetary-workbench-{__version__}-guide-zh.pdf)")
+             f"[下载 PDF]({release}/blob/v{__version__}/guide/workbench-production-zh.pdf)")
     write(folder/"开始使用.md", intro.replace("## 启动", f"v{__version__} · {guide}\n\n## 启动", 1))
     copy(ROOT/"scripts/package_crater_extension.py",folder/"scripts/package_crater_extension.py")
     write(folder/"components/distribution",__version__+"\n")

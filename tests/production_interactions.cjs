@@ -41,10 +41,21 @@ const swap=()=>el("chosen").children[1].children[1].click();
 const a="/night/image.cub",b="/day/image.cub",c="/third/raw.img",dem="/ref/terrain.tif";
 const files=[a,b,c,dem].map((path,i)=>({id:String(i),path,size:1234,mtime_ns:"1000000000000000001",selected:i<2}));
 const statuses=[],starts=[];
-let lastOptions,delayPlan,run,view,gridIssue;
+let lastOptions,delayPlan,run,view,gridIssue,delayTiles;
 let otherRuns=[];
 async function api(url,method,body) {
   if(url.endsWith("/inputs"))return structuredClone(files);
+  if(url.endsWith("/tiling")){
+    assert.equal(method,"POST");
+    assert.equal(body.mode,"stereo_dom");
+    assert.equal(body.resolution_m,8);
+    assert.ok(body.dem_resolution_m>0&&!body.tile_size);
+    if(delayTiles)await delayTiles;
+    return {revision:ctx.current.revision,source:"有效区分区",tile_size:512,edits:1,grids:[
+      {kind:"image",resolution_m:body.resolution_m,rows:2,cols:3,max_length_m:4096},
+      {kind:"dem",resolution_m:body.dem_resolution_m,rows:3,cols:4,max_length_m:3584}
+    ]};
+  }
   if(url.endsWith("/plan")){
     lastOptions=structuredClone(body);
     if(gridIssue)throw Object.assign(new Error("网格超限"),{grid_issue:gridIssue});
@@ -251,6 +262,26 @@ async function open(id,revision=1){
   assert.equal(view,"study-panel");
   await input("dem-res","7");
   assert.ok(gridHelp.hidden&&!el("dem-res")["aria-invalid"]);
+  // 改格距后过期建议作废，预览不改变原方案，明确确认才传入生产参数。
+  const [bar,tilePreview]=gridHelp.sibling.children;
+  const suggest=bar.children[0];
+  delayTiles=new Promise(done=>resolve=done);
+  const staleTiles=suggest.click();
+  await input("dem-res","9");
+  resolve();await staleTiles;delayTiles=null;
+  assert.equal(tilePreview.children.length,0);
+  await input("dem-res","7");
+  await suggest.click();
+  assert.match(tilePreview.textContent,/不含手动合并和细分.*影像.*DEM.*应用 512/);
+  assert.ok(!el("tiling").checked);
+  await tilePreview.children.at(-1).children[0].click();
+  assert.ok(el("tiling").checked&&el("start").disabled);
+  await el("plan").click();
+  assert.equal(lastOptions.tile_size,512);
+  assert.equal(lastOptions.dem_resolution_m,7);
+  await input("dem-res","6");
+  assert.ok(!el("tiling").checked&&el("start").disabled);
+  assert.equal(starts.length,1);
   // 普通刷新保留处理页草稿。「去处理」和「载入目录勾选」才显式同步。
   await open("handoff");
   await swap();

@@ -323,6 +323,20 @@ class DataInventory:
                         cleanup_counts=counts,
                         limit=limit, summary=summary, facets=_meta(db, "facets", dict(
                             tasks=[], kinds=[], stages=[], instruments=[], categories=[])))
+            # 旧扫描中的文件记录保持冻结，任务名称和回收站状态按当前任务库呈现。
+            if result["facets"]["tasks"]:
+                with self.store.connection() as library:
+                    names, archived = {}, set()
+                    for tid,name,deleted in library.execute(
+                            "SELECT t.id,t.name,d.task_id FROM tasks t LEFT JOIN deleted_tasks d ON t.id=d.task_id"):
+                        if deleted:
+                            archived.add(tid)
+                        names[tid] = ("[回收站] " if deleted else "") + name
+                for entry in result["facets"]["tasks"]:
+                    key=entry["id"]
+                    entry.update(name=names.get(key,entry["name"]),deleted=key in archived)
+                for item in result["items"]:
+                    item["task_names"]=[names.get(t,t) for t in item["task_ids"]]
             if include_ids:
                 result["matches"] = list(db.execute("SELECT f.id,"+disposition+source+" ORDER BY f.path",args))
             return result
@@ -481,8 +495,9 @@ class _Scan:
         with self.store.connection() as db:
             db.execute("BEGIN")
             terrain = set()
+            self.deleted = {r[0] for r in db.execute("SELECT task_id FROM deleted_tasks")}
             for task, name, dem in db.execute("SELECT id,name,reference_dem FROM tasks"):
-                self.tasks[task] = name
+                self.tasks[task] = ("[回收站] " if task in self.deleted else "") + name
                 if dem:
                     terrain.add(json.loads(dem)["product_id"])
             rows = db.execute("""SELECT p.id,p.path,p.size,p.mtime_ns,
@@ -1014,7 +1029,7 @@ class _Scan:
                        total=len(self.files), missing=missing, total_bytes=total, allocated_bytes=allocated,
                        cache_bytes=cache, by_task=sorted(by_task.values(), key=lambda r: -r["bytes"]),
                        by_kind=sorted(by_kind.values(), key=lambda r: -r["bytes"]))
-        return summary, dict(tasks=[dict(id=k, name=v) for k, v in self.tasks.items()],
+        return summary, dict(tasks=[dict(id=k, name=v,deleted=k in self.deleted) for k, v in self.tasks.items()],
                              kinds=sorted(facets["kind"]), instruments=sorted(facets["instrument"]),
                              stages=sorted(facets["stage"]), categories=sorted(facets["category"]))
 

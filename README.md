@@ -1,21 +1,21 @@
 # 行星摄影测量工作台
 
-**开发版源码 · 2026-12-23**　[多源生产图文指南](guide/09-production.md) · [增补 PDF](guide/workbench-production-zh.pdf) · [验证记录](docs/INTEGRATION.md)
+**v0.25.0**　[多源生产图文指南](guide/09-production.md) · [增补 PDF](guide/workbench-production-zh.pdf) · [验证记录](docs/INTEGRATION.md)
 
-从源码启动可使用有效区补选、LOLA 分轨约束、多景联合平差、多像对 DEM 融合、DOM 接缝返工与质量报告。首次使用建议建立小区任务，保留原任务与成果。下方安装包和前八章手册适用于 v0.24.0 正式版。
+从源码启动可使用有效区补选、LOLA 分轨约束、多景联合平差、多像对 DEM 融合、DOM 接缝返工与质量报告。首次使用建议建立小区任务，保留原任务与成果。前八章手册对应 v0.24.0，新增功能参阅多源生产指南。
 
 **图文操作手册（v0.24.0）**　[正式版第 1–8 章](guide/README.md)　·　[在仓库查看 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf)　·　[下载 PDF（49 页）](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-guide-zh.pdf)
 
 在同一张月球地图中筛选 LROC NAC 和 ShadowCam 影像，按观测覆盖率选择数据，完成定标、控制网构建、双景立体 DEM 和 DOM 生产。也可以单独使用影像检索、下载和数据管理功能。
 
-**适用系统**　Ubuntu 26.04 x86_64，glibc 2.43。当前版本 [**v0.24.0**](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.24.0)。
+**适用系统**　Ubuntu 26.04 x86_64，glibc 2.43。当前版本 [**v0.25.0**](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.25.0)。
 
 ## 下载安装包
 
 | 版本 | 下载大小 | 如何选择 | 完整性校验 |
 | --- | ---: | --- | --- |
-| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-lite.tar.gz) | 65.4 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
-| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-full.tar.gz) | 1.97 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.24.0/planetary-workbench-0.24.0-ubuntu26.04-x86_64-full.tar.gz.sha256) |
+| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-lite.tar.gz) | 66.7 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
+| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-full.tar.gz) | 1.97 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-full.tar.gz.sha256) |
 
 两种版本功能相同，选择其一即可。使用 [Releases](https://github.com/lihengshuai1023/planetary-workbench/releases) 中的安装包，希望修改程序，请从下方的「参与开发」开始。GitHub 的 Code → Download ZIP 提供源码和文档，运行桌面发行版请下载上表中的安装包。
 
@@ -25,6 +25,10 @@
 2. 打开右上角的 **基础配置**，检查本机已有的 ISIS、ASP、GDAL、NumPy 和 OpenCV。轻量版会列出缺项和所需空间，点击「一键补齐」并确认。完整版在全新环境中会自动离线安装。
 3. 新建任务，选择月球南极、北极或全球视图。绘制研究区后，进入「在线检索」查看覆盖率、分辨率和观测时间。勾选影像后点「保存至下载清单」，选取 EDR 或 CDR 及配套标签。保存后打开清单，核对并确认下载。
 4. 在「数据管理」按景补齐轨道、姿态和暗场文件。在「影像处理」选择生产目标并检查方案。成果精度需要结合任务数据独立检核。
+
+## v0.25.0 更新
+
+支持自动组片、主备像对关联、分区有效覆盖分析和批量 DEM 生产。改进了镶嵌范围检查、暂停续算和任务切换。[查看测试与修复记录](docs/USER_TESTING_FIXES.md)
 
 ## v0.24.0 更新
 

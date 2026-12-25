@@ -43,6 +43,10 @@ class ResultOrderTests(unittest.TestCase):
             first = self.page(product_type="EDR", order="resolution_desc")
             second = self.page(product_type="EDR", order="resolution_desc", offset=50)
             self.assertEqual((first["total_loaded"], first["matched"], first["selected_count"]), (120, 60, 3))
+            self.assertEqual(first["outside_selection"], [self.ids["M000"]])
+            self.assertEqual(second["outside_selection"], first["outside_selection"])
+            hidden=self.search.selection(self.task,self.sid,subset=first["outside_selection"])
+            self.assertEqual(hidden["selected_ids"],[self.ids["M000"]])
             self.assertTrue(first["has_more"])
             self.assertFalse(second["has_more"])
             items = first["items"] + second["items"]
@@ -59,6 +63,21 @@ class ResultOrderTests(unittest.TestCase):
             self.assertEqual(reopened["selected_count"], 3)
             exported = csv.DictReader(io.StringIO(self.search.export(self.task, self.sid).lstrip("\ufeff")))
             self.assertEqual([r["product_id"] for r in exported], ["M000", "M001", "M119"])
+
+    def test_unknown_exclusions_are_separate_from_zero_and_do_not_unselect(self):
+        from planetary_workbench import effective_coverage as ec
+        self.load([dict(identifier=k) for k in ("A","B","C")])
+        self.choose("A","C")
+        estimates = {ec.scene_id(self.ids["A"]):dict(coverage=0), ec.scene_id(self.ids["B"]):dict(coverage=50)}
+        with patch.object(ec, "read", return_value=estimates):
+            zero = self.page(min_effective=0)
+            self.assertEqual(zero["matched"], 2)
+            self.assertEqual(zero["outside_selection"], [self.ids["C"]])
+            strict = self.page(min_effective=10)
+            self.assertEqual(strict["excluded_by_threshold"], dict(unknown=1, below=1))
+            self.assertEqual(strict["matched"], 1)
+            self.assertEqual(len(strict["outside_selection"]), 2)
+            self.assertEqual(self.page()["selected_count"], 2)
 
     def test_each_column_uses_original_values_and_unknowns_always_sort_last(self):
         relations = {

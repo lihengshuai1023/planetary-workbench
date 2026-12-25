@@ -12,14 +12,16 @@ def _mean(a, r):
     return (s[n:,n:] - s[n:,:-n] - s[:-n,n:] + s[:-n,:-n]) / n**2
 
 
-def diagnose(a, valid, *, minimum_contrast=.015, minimum_isotropy=.1, minimum_snr=.65, risks=None):
+def diagnose(a, valid, *, minimum_contrast=.015, minimum_isotropy=.1, minimum_snr=.65, risks=None,
+             limits=None, return_scores=False):
     """比较局部信号和噪声。暗区的微弱细节也能通过，不对低灰度作欠曝归因。"""
     none = np.zeros_like(valid)
-    if valid.sum() < 16 or min(a.shape)<3:
-        return none, none, 0.
-    low, high = np.percentile(a[valid], [1,99])
+    empty=(none,none,0.,none) if return_scores else (none,none,0.)
+    if (limits is None and valid.sum() < 16) or min(a.shape)<3:
+        return empty
+    low, high = np.percentile(a[valid], [1,99]) if limits is None else limits
     if not high > low:
-        return none, none, 0.
+        return empty
     # 无量纲的稳健拉伸。零值、负值只由来源 NoData 判定。
     value = np.where(valid, np.arcsinh((a.astype(float)-low)*4/(high-low)), 0.)
     def smooth(radius):
@@ -40,4 +42,5 @@ def diagnose(a, valid, *, minimum_contrast=.015, minimum_isotropy=.1, minimum_sn
         # 高频残差也可能来自真实地表细节。仅作判读，不计为缺测或仪器饱和。
         risks.update(noisy=signal & stable & (snr < minimum_snr),
                      directional=signal & stable & (isotropy < minimum_isotropy))
-    return signal, texture, round(float(score[texture].mean()) if texture.any() else 0.,6)
+    result=signal, texture, round(float(score[texture].mean()) if texture.any() else 0.,6)
+    return (*result,score) if return_scores else result

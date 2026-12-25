@@ -104,6 +104,53 @@ class MaskTests(unittest.TestCase):
     def apply(self,result):
         return self.svc.smart.apply(self.tid,self.sid,{"token":result["token"],"strategy":"local"})
 
+    def test_pair_map_requires_evidence_and_current_result(self):
+        query=dict(source="online",search_id=self.sid)
+        result=self.svc.pairs.run(self.tid,query)
+        body=dict(token=result["selection_token"],indices=[0],mask="texture")
+        def preview():
+            return self.svc.pairs.coverage(self.tid,body)
+        self.assertEqual(preview()["areas"]["unknown"],100)
+        self.mask(self.a,self.half)
+        self.assertEqual(preview()["areas"]["unknown"],self.grid.percent(self.half))
+        self.mask(self.b,self.whole)
+        ready=preview()
+        self.assertEqual(ready["areas"]["dem"],self.grid.percent(self.half))
+        self.assertEqual(ready["areas"]["unknown"],0)
+        self.assertFalse(ready["pending"])
+        self.assertIn("gap",ready["layers"])
+        self.assertFalse(self._page()["selected_count"])
+        self.svc.pairs.run(self.tid,query)
+        with self.assertRaises(ConflictError):
+            preview()
+
+    def test_union_of_explicit_pairs_and_smart_map(self):
+        page=search(self.svc,self.tid,list(examples(4)))
+        scenes=[ec.scene_id(i["id"]) for i in page["items"]]
+        # 两对都覆盖上半区，另两景虽覆盖全区，未选择它们之间的像对。
+        for scene,bits in zip(scenes,[self.whole,self.half,self.half,self.whole]):
+            self.mask(scene,bits)
+        result=self.svc.pairs.run(self.tid,dict(source="online",search_id=page["id"]))
+        keys=[{scenes[0],scenes[1]},{scenes[2],scenes[3]}]
+        indices=[i for i,p in enumerate(result["items"]) if {p["left"]["scene"],p["right"]["scene"]} in keys]
+        self.assertEqual(len(indices),2)
+        body=dict(token=result["selection_token"],indices=indices,mask="mask")
+        out=self.svc.pairs.coverage(self.tid,body)
+        self.assertEqual(out["areas"]["dem"],self.grid.percent(self.half))
+        self.assertEqual(out["areas"]["redundant"],out["areas"]["dem"])
+        self.assertEqual(out["contributions"][1]["gain"],0)
+        with self.assertRaises(ValidationError):
+            self.svc.pairs.coverage(self.tid,dict(body,indices=[0,0]))
+        key="+".join(scenes[:2])
+        smart=self.svc.smart.run(self.tid,page["id"],dict(mode="stereo",locked=[key],mask="texture"))
+        self.assertEqual(smart["plans"][0]["coverage"],100)
+        layers=self.svc.smart.pair_map(self.tid,page["id"],dict(token=smart["token"],key=key))
+        import base64,io
+        from PIL import Image
+        for name,bits in [("dem",self.half),("gap",self.whole ^ self.half)]:
+            alpha=Image.open(io.BytesIO(base64.b64decode(layers[name]))).getchannel("A")
+            self.assertEqual(alpha.width*alpha.height-alpha.histogram()[0],bits.bit_count())
+
     def test_disjoint_masks_geometrically_overlapping(self):
         query=dict(source="online",search_id=self.sid)
         self.mask(self.a,self.half)
@@ -156,6 +203,79 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(self._page(min_effective=0)["matched"],2)
         self.assertEqual(self._page(effective_status="pending")["matched"],page["total_loaded"]-2)
 
+    def test_auto_pairs_deduplicate_full_scope_and_reuse_zero(self):
+        # 50 景产生 1225 对。末景也要核验，门槛不能提前排除没有掩膜的像对。
+        page=search(self.svc,self.tid,list(examples(51)))
+        sid=page["id"]
+        ids=[r["id"] for r in page["items"]]
+        self.svc.searches.select(self.tid,sid,dict(ids=ids,selected=True))
+        self.mask(self.a,0)
+        self.mask(self.b,self.whole)
+        query=dict(source="online",search_id=sid,selected=True)
+        first=self.svc.pairs.run(self.tid,query)
+        self.assertEqual((first["matched"],len(first["items"])),(1225,100))
+        self.assertEqual(first["pending_counts"]["texture"],48)
+        query["filters"]={"min_effective":1}
+        gated=self.svc.pairs.run(self.tid,query)
+        self.assertEqual((gated["matched"],gated["verification_count"]),(0,50))
+        def request(result):
+            return self.svc.effective.request(self.tid,sid,dict(scope="pairs",token=result["selection_token"],mask="texture"))
+        with self.assertRaises(ConflictError):
+            request(first)
+        seen=[]
+        def analyze(grid,row,*args):
+            seen.append(row["id"])
+            return dict(status="estimated",coverage=100),grid.inside,None,dict(texture=grid.inside)
+        with patch.object(self.svc,"environment",return_value={}),patch.object(ec,"analyze",side_effect=analyze):
+            job=request(gated)
+            until=time.monotonic()+10
+            while job["running"] and time.monotonic()<until:
+                time.sleep(.02)
+                job=self.svc.effective.status(self.tid,sid)
+            self.assertNotIn("error",job)
+            self.assertEqual((job["known"],job["cached"],len(seen)),(50,2,48))
+            self.assertEqual(set(seen),set(ids[2:]))
+        updated=self.svc.pairs.run(self.tid,query)
+        self.assertEqual(updated["pending_counts"],dict(texture=0,signal=48,mask=0))
+        self.assertEqual(updated["matched"],1176)
+        self.assertEqual(self.svc.searches.page(self.tid,sid)["selected_count"],50)
+        self.svc.searches.select(self.tid,sid,dict(ids=ids[:1],selected=False))
+        with self.assertRaises(ConflictError):
+            request(updated)
+
+    def test_auto_pair_stop_keeps_completed_scene(self):
+        import threading
+        query=dict(source="online",search_id=self.sid)
+        body=dict(scope="pairs",token=self.svc.pairs.run(self.tid,query)["selection_token"],mask="texture")
+        started=threading.Event()
+        calls=[]
+        def analyze(grid,row,local,prefix,poll,local_only):
+            calls.append(row["id"])
+            if len(calls)==2:
+                started.set()
+                for _ in range(500):
+                    poll()
+                    time.sleep(.005)
+            return dict(status="estimated",coverage=100),grid.inside,None,dict(texture=grid.inside)
+        def finish():
+            until=time.monotonic()+5
+            while time.monotonic()<until:
+                job=self.svc.effective.status(self.tid,self.sid)
+                if not job["running"]:
+                    self.assertNotIn("error",job)
+                    return job
+                time.sleep(.01)
+            self.fail("核验未结束")
+        with patch.object(self.svc,"environment",return_value={}),patch.object(ec,"analyze",side_effect=analyze):
+            job=self.svc.effective.request(self.tid,self.sid,body)
+            self.assertTrue(started.wait(5))
+            self.svc.effective.request(self.tid,self.sid,{"stop":job["id"]})
+            self.assertTrue(finish()["stopped"])
+            self.svc.effective.request(self.tid,self.sid,body)
+            self.assertEqual(finish()["cached"],1)
+            self.assertEqual(calls,[calls[0],calls[1],calls[1]])
+            self.assertNotEqual(calls[0],calls[1])
+
     def test_effective_queue_retries_only_failed(self):
         def run(scope):
             job=self.svc.effective.request(self.tid,self.sid,dict(scope=scope))
@@ -169,6 +289,8 @@ class MaskTests(unittest.TestCase):
         ok=(dict(status="estimated",coverage=100),self.whole,None,{})
         with patch.object(self.svc,"environment",return_value={}),patch.object(ec,"analyze",side_effect=[ok,ValidationError("断开"),ok]) as fake:
             self.assertEqual(run("all")["failed"],1)
+            self.svc.searches.select(self.tid,self.sid,dict(ids=[self.page["items"][0]["id"]],selected=True))
+            self.assertEqual(run("retry_selected")["total"],0)
             self.assertEqual(run("retry")["known"],1)
             self.assertEqual(run("all")["cached"],2)
             self.assertEqual(fake.call_count,3)
@@ -234,6 +356,29 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(self._page()["selected_count"],0)
         with patch.object(archive,"discover",side_effect=catalog):
             self.assertEqual(self.apply(result)["manifest_files"],1)
+
+    def test_saving_plan_stop_before_commit_preserves_selection_and_retry(self):
+        for scene in (self.a,self.b):
+            self.mask(scene,self.whole)
+        result=self.recommend(mode="stereo")
+        status=self.svc.smart.saving_status
+        def stop_at_first(*args,**kwargs):
+            running=status(self.tid,self.sid)
+            self.assertEqual((running["total"],running["completed"]),(2,0))
+            self.assertFalse(status(self.tid,"other")["running"])
+            self.assertFalse(running["committing"])
+            with self.assertRaises(ConflictError):
+                status(self.tid,self.sid,dict(stop="old"))
+            self.assertTrue(status(self.tid,self.sid,dict(stop=result["token"]))["stopping"])
+            return catalog(*args,**kwargs)
+        with patch.object(archive,"discover",side_effect=stop_at_first) as discover:
+            with self.assertRaisesRegex(ConflictError,"已停止保存"):
+                self.apply(result)
+            self.assertEqual(discover.call_count,1)
+        self.assertFalse(status(self.tid,self.sid)["running"])
+        self.assertEqual(self._page()["selected_count"],0)
+        with patch.object(archive,"discover",side_effect=catalog):
+            self.assertEqual(self.apply(result)["manifest_files"],2)
 
     def test_only_one_missing_image_and_preserved_pair(self):
         self.local()
@@ -431,6 +576,26 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(sum("备用" in i["roles"] for i in doc["items"]),2)
         self.assertTrue(all("备用" not in v["roles"] for v in choice["items"]))
         self.assertEqual(saved(self.svc,self.tid,refresh=True)["backups"],doc["backups"])
+
+        # 在独立临时目录里走真实的下载登记流程，仅替换归档响应。
+        from planetary_workbench import transfer_worker
+        from test_transfers import Body
+        scene=doc["pending"][0]
+        index=int(scene[1:-1])-117027072
+        data=nac(self.root/"source.IMG",product=scene+"E").read_bytes()
+        data=data.replace(b"2010-01-01",f"2010-01-{index+1:02d}".encode())
+        manager=self.svc.transfers
+        with patch.object(manager,"_spawn",side_effect=lambda jid,lock:transfer_worker.execute(manager.store,jid)), \
+             patch.object(archive,"request",side_effect=lambda url,**kw:Body(url,data)):
+            job=manager.start(self.tid,dict(search_id=self.sid,manifest_id=doc["manifest_id"],
+                                            target_directory=str(self.root/"delivery")))
+        self.assertEqual(job["status"],"completed",job["error"])
+        self.assertEqual(job["stereo_plan"]["pending"],[])
+        linked=saved(self.svc,self.tid)
+        self.assertEqual(len(linked["input_ids"]),3)
+        self.assertEqual(linked["backups"],doc["backups"])
+        self.assertEqual(linked["groups"],doc["groups"])
+        self.assertEqual(saved(self.svc,self.tid,version=doc["version"])["pending"],[scene])
 
     def test_backup_local_must_be_rechecked_before_apply(self):
         self.sid=search(self.svc,self.tid,list(examples(4)))["id"]

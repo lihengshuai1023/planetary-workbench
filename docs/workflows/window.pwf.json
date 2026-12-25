@@ -1,0 +1,18 @@
+{
+  "title": "逐景裁窗与可选 GeoTIFF 转换",
+  "variables": {"START": "1", "END": "32", "EXPORT": "yes"},
+  "cases": {"second.cub": {"START": "3", "END": "18", "EXPORT": "no"}},
+  "steps": [
+    {
+      "name": "crop",
+      "params": {"LINE": "${START}", "NLINES": "${END-START+1}", "TO": "clip-${INDEX}.cub"},
+      "bindings": {"FROM": {"kind": "each"}}
+    },
+    {
+      "name": "gdal_translate",
+      "when": "EXPORT == \"yes\"",
+      "params": {"OUTPUT": "view-${INDEX}.tif", "COMPRESS": "DEFLATE"},
+      "bindings": {"INPUT": {"kind": "step", "step": 0, "output": "clip-${INDEX}.cub"}}
+    }
+  ]
+}

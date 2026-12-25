@@ -11,6 +11,42 @@ from .polar_rectangle import RADIUS, lonlat, ring
 POLAR_KINDS = ("polar_rectangle", "polar_polygon")
 
 
+def high_latitude(bounds):
+    return bounds["south"] >= 60 or bounds["north"] <= -60
+
+
+def polar_lonlat_bounds(region):
+    """高纬矩形超过半周时保留真实弧长。只有整周才省略两条经线边。
+
+    返回仅供极区投影的边界采样路径。整周纬线的两端在投影后重合，
+    不能在经纬平面上闭合或求交。原矩形仍用于存储、摘要及检索。
+    """
+    if not region or region.get("kind") != "rectangle":
+        return None
+    bounds = region["bounds"]
+    west, east = bounds["west"], bounds["east"]
+    if east < west:
+        east += 360
+    if east-west <= 180 or not high_latitude(bounds):
+        return None
+    south, north = bounds["south"], bounds["north"]
+    if south >= 60:
+        pole, outer, inner = "north", south, north
+    else:
+        pole, outer, inner = "south", north, south
+    # 每 30° 起步，二分加密后 60° 附近的双纬圈仍在顶点预算内。
+    # 让轴向极值恰好落在顶点上，以免外接网格漏掉圆弧顶端。
+    meridians = [west, *(30*i for i in range(math.floor(west/30)+1, math.ceil(east/30))), east]
+    if west != -180 or east != 180:
+        path = [[lon, south] for lon in meridians]
+        path.extend([lon, north] for lon in reversed(meridians))
+        return pole, {"type": "Polygon", "coordinates": [path + path[:1]]}
+    rings = [[[lon, outer] for lon in meridians]]
+    if abs(inner) < 90:
+        rings.append([[lon, inner] for lon in reversed(meridians)])
+    return pole, {"type": "Polygon", "coordinates": rings}
+
+
 def projected_geometry(region):
     if region["kind"] == "polar_rectangle":
         return {"type": "Polygon", "coordinates": [ring(region["extent"])]}
@@ -137,8 +173,8 @@ def wrapped_rectangle(bounds):
     rectangle(bounds | {"west": bounds["east"], "east": bounds["west"]})
     bounds = {key:float(v) for key,v in bounds.items()}
     w, e = bounds["west"], bounds["east"]
-    if e + 360 <= w or e + 360 - w > 180:
-        raise ValidationError("跨缝矩形的经度跨度须大于 0° 且不超过 180°")
+    if e + 360 <= w or (e + 360 - w > 180 and not high_latitude(bounds)):
+        raise ValidationError("跨缝矩形须有正经度跨度。超出 180° 时，请将范围限定在北纬 60° 以北或南纬 60° 以南")
     if w == 180 or e == -180:
         return rectangle(bounds | ({"west": -180} if w == 180 else {"east": 180})) | {"kind": "rectangle"}
     left = rectangle(bounds | {"east": 180})

@@ -14,6 +14,7 @@
     </div>
     <div id="jnt-scroll">
       <form id="jnt-form">
+        <div id="jnt-pwf" class="cn-row" hidden><span></span><button type="button">应用这组参数</button></div>
         <div class="jnt-grid">
           <label>相机模型<select id="jnt-solver"><option value="jigsaw">Jigsaw · 姿态</option>
             <option value="height">月固平移 · 高程或外部地控</option></select></label>
@@ -436,6 +437,17 @@
         items:data.cameras.map((c,i)=>({box:checks[i],name:name(s,c.index)+" "+c.product_id,
           kind:c.sensor==="nac"?"NAC":"ShadowCam",state:"解算组 "+(c.group+1)}))})),
       btn("清空",()=>{checks.forEach(i=>i.checked=false);update();}),go);
+    tools.append(btn("按已保存组片批量生产 DEM",()=>action(s,async()=>{
+      const plan=await api("tasks/"+current.id+"/analysis/smart-plan");
+      if(!live(s))return;
+      const result=window.pairBatchUI.automatic(plan,data.cameras);
+      if(!result.added.length)return hint(result.reason||"请先保存立体组片方案。",true);
+      const ids=new Set(result.added.flatMap(r=>[r.left,r.right]));
+      const selected=data.cameras.filter(c=>ids.has(c.image_id));
+      if(new Set(selected.map(c=>c.group)).size!==1)return hint("像对分属不同解算组，请分别处理。",true);
+      await window.productionUI.useSolution(selected.map(c=>c.image_id),"multi",data.binding,selected,null,plan.version);
+      if(live(s))dialog.close();
+    })));
     box.append(tools,notice,s.table(["选择","影像","分组","传感器"],data.cameras.map(c=>{
       const check=node("input");check.type="checkbox";check.setAttribute("aria-label",name(s,c.index));
       checks.push(check);check.onchange=update;
@@ -619,7 +631,58 @@
     bindOptions(s,null);
     el("review").replaceChildren();el("detail").replaceChildren();
     for(const d of el("form").querySelectorAll("details"))d.open=false;
+    showOffer(current.id);
     dialog.showModal();tab(s,false);refresh(s,true);
   }
-  window.jointUI={open,close(){if(dialog.open)dialog.close();}};
+  let pending=null;
+  function showOffer(task){
+    if(pending?.task!==task)pending=null;
+    const bar=$("cn-pwf"),box=el("pwf");
+    bar.hidden=box.hidden=!pending;
+    if(!pending)return;
+    bar.querySelector("span").textContent="流程 "+pending.step+" · 请选择并打开本任务已保存的控制网版本，再点「联合平差」核对参数。";
+    bar.querySelector("button").onclick=()=>{pending=null;showOffer(task);};
+    box.querySelector("span").textContent="来自 "+pending.step+" · "+pending.list+"。请另核对锚景、量测及形状面。";
+    box.querySelector("button").onclick=()=>{
+      if(!pending||pending.task!==current?.id||!live(session)||session.running)return;
+      if(!confirm("应用到此量测版本的新建 Jigsaw 方案？将重置表单，未提供的值使用工作台默认设置。请重新选择锚景和形状面。"))return;
+      bindOptions(session,pending.values);
+      el("advanced").open=true;
+      invalidate();pending=null;showOffer(task);
+    };
+  }
+  function offer({step,params}){
+    // 只映射专页可表达的姿态解算参数。新方案重新建立工作相机、关联地形及量测。
+    const keys={MAXITS:"max_iterations",SIGMA0:"tolerance",CAMERA_ANGLES_SIGMA:"angles_sigma",
+      REJECTION_MULTIPLIER:"rejection_multiplier",TWIST:"twist",OUTLIER_REJECTION:"reject"};
+    const values={},list=[],skipped=[];
+    const expected={CAMSOLVE:["angles"],SPSOLVE:["none"],OVEREXISTING:["yes","true"],RADIUS:["no","false"]};
+    for(const [key,raw] of Object.entries(params)){
+      const name=key.toUpperCase(),value=String(raw).trim(),field=Object.hasOwn(keys,name)&&keys[name];
+      if(Object.hasOwn(expected,name)&&!expected[name].includes(value.toLowerCase())){
+        alert(name+" 与当前姿态模型不符，未带入。请核对原始平差方法。");return false;
+      }
+      if(!field){skipped.push(key);continue;}
+      const input=el(field);
+      if(Object.hasOwn(values,field)||!["string","boolean","number"].includes(typeof raw)){
+        alert(name+" 重复或类型不适用，未带入。");return false;
+      }
+      if(input.type==="checkbox"&&/^(yes|true|no|false)$/i.test(value))
+        values[field]=/^(yes|true)$/i.test(value);
+      else if(input.type==="number"&&/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)&&
+          Number(value)>=Number(input.min)&&Number(value)<=Number(input.max)&&
+          (input.step==="any"||Number.isInteger(Number(value))))values[field]=Number(value);
+      else{alert(name+" 超出联合平差页面允许的范围，未带入。");return false;}
+      list.push(name+"="+value);
+    }
+    const go="请使用已保存的控制网版本并另核对锚景。原包的文件、量测、相机和写入指令均不会传入。";
+    if(!list.length){
+      if(!confirm("没有能直接映射的姿态参数。"+go+"仍前往控制网吗？"))return false;
+      pending=null;return true;
+    }
+    if(!confirm("准备带入 "+list.join("、")+(skipped.length?"\n未带入 "+skipped.join("、"):"")+"\n"+go+"继续吗？"))return false;
+    pending={task:current.id,step,values,list:list.join("、")};
+    return true;
+  }
+  window.jointUI={open,offer,showOffer,close(){if(dialog.open)dialog.close();}};
 })();

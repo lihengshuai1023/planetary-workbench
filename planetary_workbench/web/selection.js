@@ -18,7 +18,7 @@
     label.append(input);el("pair-fields").append(label);
   }
   el("relation").replaceChildren(...Array.from($("online-relation").options).map(o=>o.cloneNode(true)));
-  const scalar={geo:"min_coverage",effective:"min_effective",resolution:"max_resolution",
+  const scalar={geo:"min_coverage",effective:"min_effective","scene-rate":"min_scene_rate",resolution:"max_resolution",
     light0:"min_light",light1:"max_light",emission:"max_emission"};
   const bindingKey=v=>v==="none"?"none":v?v.run_id+"/"+v.version:"";
   function restore(opts,repairTitle){
@@ -40,7 +40,7 @@
     for(const key of Object.keys(names))el(key).value=opts.filters?.[key]??"";
     for(const key of ["spacing","rmse","disparity","pose","sampling"])
       if(opts.precision?.[key]!=null)el(key).value=opts.precision[key];
-    el("lola").checked=!!opts.precision?.allow_lola;mode();
+    el("lola").checked=!!opts.precision?.allow_lola;mode();sourceLabel();
   }
   async function networks(){
     const owner=task,scene=session;
@@ -98,6 +98,10 @@
     if(saved&&el("current").hidden===false){
       if(saved.stale)return guide("研究区已改变，原方案只供核对。请按当前范围选片。","核对研究区",inspectRegion);
       if(saved.historical)return guide("这是历史版本。要沿用这些条件，请重新计算。","重新计算",()=>form.requestSubmit());
+      if(saved.options.mode!=="single"&&saved.manifest_id&&saved.pending.length)
+        return guide("打开方案下载清单，确认目录并下载。完成后自动关联，点击「复核组片与缺项」或「继续批量 DEM 生产」。");
+      if(saved.options.mode!=="single"&&!saved.pending.length)
+        return guide("按方案批量准备相机，在运行与成果中登记到控制网。联合平差后选择「多像对 DEM」，自动载入主对和备用对。");
       if(saved.pending.length&&saved.manifest_id)return guide("方案已保存。打开下载清单，核对目录后确认下载，完成后登记到本地输入。");
       if(saved.pending.length)return guide("仍有缺项。登记影像后，点击「复核本地与新下载影像」。");
       return guide(!el("process").hidden?"影像已就绪。载入处理输入后，检查方案再运行。":"请在上方选择一组可用影像，载入处理或带入控制网。");
@@ -121,9 +125,9 @@
     }
     const full=reserveSummary(choice);
     if(full.error)return guide(full.error,"调整备用",()=>{const d=el("reserves");d.open=true;d.scrollIntoView({block:"start"});});
-    apply.textContent=full.downloads?"应用并保存缺项清单":"应用本地方案";
+    apply.textContent=full.downloads?"保存方案并加入下载清单":"应用本地方案";
     guide((choice.satisfied?"":"仍有覆盖或质量缺口，可调整条件或保留部分方案。")+
-      (full.downloads?"核对推荐影像后，点击右侧按钮保存缺项清单。下载需另行确认。":"核对推荐影像后，应用本地方案即可选择处理输入。"));
+      (full.downloads?"保存时将逐景核对缺项的官方产品页，可在写入前停止。下载需另行确认。":"核对推荐影像后，应用本地方案即可选择处理输入。"));
     apply.hidden=false;apply.disabled=false;
   }
   function leave(section){
@@ -153,7 +157,7 @@
   async function searchAgain(){
     if(busy||dirty||onlineBusy||!currentScope())return;
     const kind=el("mode").value,owner=task,previous=session,opts=option();
-    fillOnlineCriteria({...onlinePage.criteria,use_region:true});
+    fillOnlineCriteria({...onlinePage.criteria,query_bounds:undefined,use_region:true});
     leave("online-search-panel");
     await submitOnlineSearch();
     if(current?.id!==owner||!onlinePage||onlineSession===previous||!onlinePage.effective_current||
@@ -182,7 +186,9 @@
   function mode(){
     const kind=el("mode").value;
     el("stereo").hidden=kind==="single";el("precision").hidden=kind!=="precision";
-    if(kind==="precision")el("mask").value="texture";
+    if(kind==="precision"&&el("mask").value!=="texture"){
+      el("mask").value="texture";sourceLabel();
+    }
     el("mask").disabled=busy||kind==="precision";
     el("run").disabled=busy||!session;
     el("analyze").disabled=el("local").disabled=busy||!session;
@@ -241,7 +247,7 @@
       return;
     }
     open(p.kind,false,p.ref,p.title);
-    el("geo").value=el("effective").value=el("text").value=el("min_coverage").value=el("min_effective").value="";
+    el("geo").value=el("effective").value=el("scene-rate").value=el("text").value=el("min_coverage").value=el("min_effective").value="";
     el("only").checked=false;
     el("relation").value="all";
     el("lock").value=el("anchors").value=el("exclude").value="";
@@ -254,6 +260,11 @@
     pending.set(current.id,item);queueStatus();begin(item);
   }
   el("remove").onclick=()=>{setFocus();pending.delete(current.id);queueStatus();dirtyOptions();};
+  function sourceLabel(){
+    $("smart-source").textContent=onlinePage?((el("only").checked?"仅从已勾选 "+onlinePage.selected_count+" 景中选择":"跨页选片")+
+      " · 检索共 "+onlinePage.total_loaded+" 景 · "+el("mask").selectedOptions[0].textContent):"请打开检索记录";
+  }
+  for(const id of ["only","mask"])el(id).addEventListener("change",sourceLabel);
   function open(kind="single",previous=false,focus=null,title=""){
     if(!current||busy)return;
     task=current.id;session=onlineSession;base=onlineBase();
@@ -272,11 +283,52 @@
     el("history").hidden=true;versions();networks();
     el("text").value=$("online-filter").value;el("relation").value=$("online-relation").value;
     el("geo").value=$("online-coverage").value;el("effective").value=$("online-effective").value;
-    inheritedFilters=Object.fromEntries(["text","relation","geo","effective"].map(key=>[key,el(key).value]));
+    el("scene-rate").value=$("online-scene-rate").value;
+    inheritedFilters=Object.fromEntries(["text","relation","geo","effective","scene-rate"].map(key=>[key,el(key).value]));
     el("mode").value=kind;el("only").checked=kind==="stereo"&&$("an-selected").checked;
-    $("smart-source").textContent=onlinePage?("本次检索 "+onlinePage.total_loaded+" 景 · 跨页选片"):"请打开检索记录";
+    if(kind==="stereo")el("mask").value=$("an-quality").value;
+    sourceLabel();
     lock(false);
     if(previous)loadSaved();
+  }
+  function autoPairs(mask,target){
+    if(!current||busy)return;
+    open("stereo");
+    // 自动方案只使用本次像对条件与生产目标，不继承隐藏的单景筛选或旧锁定组合。
+    const overrides={mask,target,repeat:1,budget:"",compare:"fewest",visibility:"available",
+      text:"",relation:"all",geo:"",effective:"","scene-rate":"",resolution:"",emission:"",
+      light0:"",light1:"",lock:"",exclude:"",anchors:"",network:"",rim:onlinePage?.criteria?.rim_m||0};
+    const before=Object.fromEntries(Object.keys(overrides).map(k=>[k,el(k).value]));
+    const bridge=el("auto").checked;
+    for(const [key,value] of Object.entries(overrides))el(key).value=value;
+    inheritedFilters={};
+    el("auto").checked=false;
+    window.targetsUI?.syncSelection();
+    dlg.addEventListener("close",()=>{
+      for(const [key,value] of Object.entries(before))el(key).value=value;
+      el("auto").checked=bridge;
+    },{once:true});
+    $("smart-source").textContent="自动组片 · "+(el("only").checked?"仅勾选 "+onlinePage.selected_count+" 景":"整次检索")+" · "+el("mask").selectedOptions[0].textContent+" · 目标 "+el("target").value+"%";
+    form.requestSubmit();
+  }
+  function completePairs(keys,mask){
+    if(busy||!keys.length)return;
+    open("stereo");
+    const priorLock=el("lock").value,priorMask=el("mask").value;
+    el("mask").value=mask;sourceLabel();
+    el("lock").value=keys.join(",");
+    dlg.addEventListener("close",()=>{
+      el("lock").value=priorLock;el("mask").value=priorMask;
+    },{once:true});
+    // 按像对窗口的候选范围查缺，避免主表临时筛选隐藏已锁定的影像。
+    for(const key of ["text","geo","effective","scene-rate"])el(key).value="";
+    el("relation").value="all";
+    inheritedFilters={};
+    for(const [key,value] of Object.entries({min_angle:0,max_angle:90,min_overlap:0,max_ratio:1000})){
+      if(!$("an-filter").querySelector('[name="'+key+'"]').value)el(key).value=value;
+    }
+    feedback("已锁定 "+keys.length+" 对。调整目标覆盖率后点「计算推荐方案」，从"+(el("only").checked?"勾选影像":"整次检索")+"补缺。未分析的影像需先补分析有效区。");
+    nextStep();
   }
   function items(field){
     return el(field).value.trim().toUpperCase().split(/[\s,，、]+/).filter(Boolean);
@@ -323,7 +375,7 @@
   }
   function useCandidates(report){
     if(!report||!currentScope())return;
-    el("only").checked=true;
+    el("only").checked=true;sourceLabel();
     // Do not reapply inherited search filters to a new selection. Keep edits made in this form.
     for(const [key,value] of Object.entries(inheritedFilters)){
       if(el(key).value===value)el(key).value=key==="relation"?"all":"";
@@ -611,13 +663,41 @@
       b.append(node("strong",strategies[item.strategy]+" · "+pct(item.coverage)),node("span",statsText(item)));
       cards.append(b);
     });
-    const layers=el("layers");
-    map=makeMap(el("map"),layers,{...gapLayers(p),region:result.region,grid:result.grid,items:[]},[],["existing","added","unknown","gap","fillable","exhausted"]);
-    layers.append(button("定位研究区",()=>map.map.fit("region")));
-    const slider=node("input");slider.type="range";slider.max=100;slider.value=85;slider.setAttribute("aria-label","图层不透明度");
-    slider.oninput=()=>map.setOpacity(Number(slider.value)/100);layers.append(slider);
+    const layers=el("layers"),picker=el("dem-pair"),caption=el("dem-label");
+    const combined=gapLayers(p).layers,back=el("dem-all"),versionMap=Symbol();
+    picker.previewVersion=versionMap;
+    const stereo=result.options.mode!=="single"&&p.groups.length>0;
+    el("dem-switch").hidden=!stereo;
+    picker.replaceChildren(new Option("联合覆盖 · "+p.groups.length+" 对",""));
+    if(stereo)for(const group of p.groups)picker.add(new Option(group.scenes.join(" ＋ "),group.key));
+    function draw(overlay,group){
+      map?.dispose();
+      map=makeMap(el("map"),layers,{layers:overlay,region:result.region,grid:result.grid,items:[]},[],
+        group?["dem","gap"]:["existing","added","unknown","gap","fillable","exhausted"]);
+      layers.append(button("定位研究区",()=>map.map.fit("region")));
+      const slider=node("input");slider.type="range";slider.max=100;slider.value=85;slider.setAttribute("aria-label","图层不透明度");
+      slider.oninput=()=>map.setOpacity(Number(slider.value)/100);layers.append(slider);
+      back.hidden=!group;
+      el("stats").hidden=el("reasons").hidden=!!group;
+      caption.textContent=group?"单对预计 "+pct(group.coverage)+" · 剩余 "+pct(100-group.coverage)+" · 应用时保留整个方案":
+        "联合预计 "+pct(p.coverage)+" · 已知缺口 "+pct(p.areas.gap)+" · 待核验 "+pct(p.areas.unknown);
+    }
+    draw(combined);
+    let ticket=0;
+    picker.onchange=async()=>{
+      const version=++ticket,group=p.groups.find(g=>g.key===picker.value);
+      if(!group){draw(combined);return;}
+      caption.textContent="正在读取单对覆盖…";back.hidden=false;
+      try{
+        const overlay=await api(base+"/smart-pair-map","POST",{token:result.token,key:group.key});
+        if(version===ticket&&picker.previewVersion===versionMap&&choice===p&&currentScope())draw(overlay,group);
+      }catch(e){
+        if(version===ticket&&picker.previewVersion===versionMap&&choice===p&&currentScope()){picker.value="";draw(combined);feedback(e.message,true);}
+      }
+    };
+    back.onclick=()=>{picker.value="";picker.onchange();};
     const stats=el("stats");stats.replaceChildren();
-    const label=(result.grid.repair?"补测区":"")+(result.precision?"预计达标":"预计覆盖");
+    const label=(result.grid.repair?"补测区":"")+(result.precision?"预计达标":({texture:"纹理候选覆盖",signal:"对比度覆盖",mask:"有效像元覆盖"}[result.options.mask]||"预计覆盖"));
     for(const [name,value] of [["选中本地覆盖",p.areas.existing],[label,p.coverage],["可达上限¹",p.reachable],
       ["缺口",p.areas.gap],["未知",p.areas.unknown],["仅 NAC",p.areas.nac],["仅 ShadowCam",p.areas.shadowcam],["共有",p.areas.both]]){
       const box=node("div");box.append(node("span",name),node("strong",pct(value)));stats.append(box);
@@ -658,6 +738,9 @@
         const lines=["覆盖 "+pct(group.coverage),"新增达标 "+pct(group.gain),"独立贡献 "+pct(group.exclusive),group.angle!=null?"交会 "+fmt(group.angle,"°"):"",
           group.sigma_m!=null?"预计高程误差中位数 "+fmt(group.sigma_m," m"):"",group.visibility||"",group.shared?.length?"共用 "+group.shared.join("、")+"，误差可能相关":""];
         r.append(where,node("span",lines.filter(Boolean).join(" · ")),button(group.locked?"解除":"锁定",()=>pin("lock",group.key)),button("排除",()=>pin("exclude",group.key)));
+        if(stereo)r.append(button("预览 DEM",()=>{
+          picker.value=group.key;picker.onchange();el("dem-switch").scrollIntoView({block:"start"});
+        }));
         d.append(r);
       }
       table.append(d);
@@ -710,29 +793,54 @@
     if(!choice.satisfied&&!confirm("这套方案未达到目标，仍要保留当前组合和缺口记录吗？"))return;
     const {backups,error}=reserveSummary(choice);
     if(error)return feedback(error,true);
-    lock(true);feedback("复核本地引用，读取缺项的官方产品页…");
+    lock(true);feedback("正在复核本地文件，保存期间请保持窗口打开。");
+    const stop=el("save-stop"),token=result.token,started=Date.now(),endpoint=base+"/smart-saving";
+    let savingPlan=true,timer;
+    function showProgress(job){
+      if(!savingPlan||!currentScope()||job.token!==token)return;
+      stop.hidden=false;
+      stop.disabled=job.committing||job.stopping;
+      const label=job.committing?"正在写入方案和清单，暂不能停止":job.stopping?"正在停止，等待当前请求结束":
+        job.scene?(job.cached?"复用清单记录":"读取产品页")+" · 第 "+(job.completed+1)+" / "+job.total+" 景 · "+job.scene:"复核本地文件";
+      const progress=label+" · 已用 "+Math.floor((Date.now()-started)/1000)+" 秒";
+      feedback(progress);
+      el("next").textContent=progress;
+    }
+    async function pollSave(){
+      try{showProgress(await api(endpoint));}catch{/* 主请求返回最终保存状态 */}
+      if(savingPlan)timer=setTimeout(pollSave,750);
+    }
+    stop.onclick=async()=>{
+      stop.disabled=true;
+      try{showProgress(await api(endpoint,"POST",{stop:token}));}
+      catch(err){if(savingPlan){feedback(err.message,true);stop.disabled=false;}}
+    };
+    const finish=()=>{savingPlan=false;clearTimeout(timer);stop.hidden=true;stop.onclick=null;};
+    timer=setTimeout(pollSave,350);
     try{
-      const plan=await api(base+"/smart-apply","POST",{token:result.token,strategy:choice.strategy,backups});
+      const plan=await api(base+"/smart-apply","POST",{token,strategy:choice.strategy,backups});
+      finish();
       if(!currentScope())return;
       await Promise.all([loadCatalog(),loadOnlinePage(),loadDownloadPreparation(plan.manifest_id)]);
       showSaved(plan);versions();
       window.dispatchEvent(new CustomEvent("effective-updated"));
     }catch(e){feedback(e.message,true);}
-    finally{lock(false);}
+    finally{finish();lock(false);}
   }
-  async function loadSaved(refresh=false,version=""){
+  async function loadSaved(refresh=false,version="",manifest=null){
     if(busy||!currentScope())return;
     clear();lock(true);feedback("正在读取任务选片记录…");
     try{
       const data=await api("tasks/"+task+"/analysis/"+(version?"smart-history/"+version:"smart-plan"),refresh?"POST":"GET",refresh?{}:undefined);
       if(!currentScope())return;
       if(!data.items){feedback("本任务还没有应用过选片方案。");return;}
+      if(manifest&&data.manifest_id!==manifest)throw Error("当前方案已更换，请刷新下载批次并核对最新组片。");
       if(data.search_id!==session){
         await loadOnlineHistory(data.search_id);
         if(!dlg.open||task!==current?.id)return;
         session=onlineSession;base=context=onlineBase();
         if(session!==data.search_id)throw Error("原检索已不可用，请重新检索。");
-        $("smart-source").textContent="本次检索 "+onlinePage.total_loaded+" 景 · 跨页选片";
+        sourceLabel();
       }
       if(refresh)await loadCatalog();
       showSaved(data);
@@ -764,6 +872,8 @@
     lock(true);
     try{
       const plan=await api(base+"/smart-plan","POST",{});
+      if(!currentScope())return;
+      if(!plan.items||plan.version!==saved?.version)throw Error("组片方案已变化，请重新打开已应用方案。");
       const inputs=group.keys.map(k=>plan.items.find(v=>v.scene===k)?.local);
       if(!inputs.every(v=>v?.available))throw Error("该组仍有未核实的影像，请在下载完成后复核。");
       await window.productionUI.useSelection(inputs.map(v=>v.id),group.kind);
@@ -803,13 +913,43 @@
     el("initial").hidden=el("review").hidden=true;
     el("current").hidden=false;el("apply").hidden=true;el("cart").hidden=!plan.manifest_id;
     const d=el("current");
-    d.replaceChildren(node("h3",(plan.historical?"历史方案 ":"已保存方案 ")+(plan.version||"")+" · "+strategies[plan.strategy]+" · "+pct(plan.coverage)));
+    const metric=plan.options.mode==="precision"?"预计达标":
+      ({texture:"纹理候选覆盖",signal:"对比度覆盖",mask:"有效像元覆盖"}[plan.options.mask]||"预计覆盖");
+    d.replaceChildren(node("h3",(plan.historical?"历史方案 ":"已保存方案 ")+(plan.version||"")+" · "+strategies[plan.strategy]+" · "+metric+" "+pct(plan.coverage)));
     repairDetails(d,plan.snapshot?.grid?.repair,plan.options);
-    d.append(note("保留 "+plan.items.length+" 景的引用和 "+plan.groups.length+" 组关系，不会自动下载或运行。下载并登记后，点击下方复核。"));
+    if(plan.options.mode!=="single"){
+      d.append(note("主像对 "+plan.groups.length+" 对 · 备用 "+(plan.backups?.length||0)+" 对 · 去重后 "+plan.items.length+" 景 · 已关联 "+plan.input_ids.length+" 景"));
+      if(plan.pending.length){
+        d.append(note("待关联 "+plan.pending.join("、")));
+        if(!plan.historical&&!plan.stale&&plan.manifest_id){
+          const download=button("确认下载组片清单…",async()=>{
+            if(busy||!currentScope()||saved!==plan)return;
+            lock(true);
+            try{
+              await loadDownloadPreparation(plan.manifest_id);
+              if(!currentScope())return;
+              if(downloadManifest?.id!==plan.manifest_id||$("transfer-open").disabled)
+                throw Error("原组片清单未就绪，请刷新后核对清单。");
+              $("transfer-open").click();
+              if($("transfer-dialog").open){dlg.close();$("analysis-dialog").close();}
+            }catch(e){feedback(e.message,true);}
+            finally{lock(false);}
+          });
+          download.classList.add("primary");download.id="sm-download-pairs";d.append(download);
+        }
+      }
+      if(!plan.historical&&!plan.stale&&!plan.pending.length){
+        if(plan.items.length<=64&&plan.groups.length+(plan.backups?.length||0)<=128){
+          const prepare=button("批量准备相机（"+plan.items.length+" 景）",()=>process({keys:plan.items.map(i=>i.scene),kind:"camera"}));
+          prepare.classList.add("primary");prepare.id="sm-prepare-network";
+          d.append(prepare,note("定标与相机初始化完成后，在「运行与成果」登记并带入控制网。联合平差后选择「多像对 DEM」。"));
+        }else d.append(note("单次控制网最多 64 景，批量 DEM 最多 128 对。请按区域拆分方案。"));
+      }
+    }else d.append(note("保留 "+plan.items.length+" 景的引用和 "+plan.groups.length+" 组关系，不会自动下载或运行。下载并登记后，点击下方复核。"));
     if(plan.backups?.length){
       const backups=section("已保留备用像对 · "+plan.backups.length+" 对",true);
       backups.id="sm-saved-backups";
-      backups.append(note("本地复核后带入控制网。选用同版相机后，到多像对 DEM 点击「导入已选像对」。备用不计入主方案的覆盖估算。"));
+      backups.append(note("选用同版相机后，多像对 DEM 自动载入匹配的完整方案。备用不计入主方案的覆盖估算。"));
       for(const b of plan.backups){
         const list=b.scenes.map(k=>plan.items.find(i=>i.scene===k));
         const row=node("div",undefined,"sm-row");
@@ -864,12 +1004,14 @@
       }
     }else for(const group of grid)d.append(use(group));
     for(const item of plan.items)d.append(sceneLine(item,false));
-    el("process").hidden=plan.stale||!grid.length||grid.length>1;
+    el("process").hidden=plan.stale||!grid.length||grid.length>1||!!plan.backups?.length;
     el("cart").classList.toggle("primary",!!plan.pending.length&&!plan.stale&&!plan.historical);
     el("process").classList.toggle("primary",!plan.pending.length&&!plan.stale&&!plan.historical);
     el("results").scrollTop=0;
     feedback(plan.stale?"研究区已改变，请重新计算方案。":plan.historical?"历史版本只读，沿用此方案请重新计算并应用。":"已应用选片方案 · 已关联 "+plan.input_ids.length+" 景 · 待补 "+plan.pending.length+" 景",plan.stale);
-    el("summary").textContent=plan.manifest_files?"已保存 "+plan.manifest_files+" 份缺项文件至清单，尚未自动下载":"未增加下载项";
+    el("summary").textContent="方案 "+plan.items.length+" 景 · 已关联 "+plan.input_ids.length+" 景 · "+
+      (!plan.pending.length?"已全部关联，请检查处理输入":(plan.manifest_files?"清单 "+plan.manifest_files+" 个文件 · ":"")+"待补 "+plan.pending.length+" 景，补齐后再处理")+
+      "。当前检索勾选 "+(onlinePage?.selected_count||0)+" 景，与方案分开统计。";
   }
   async function analyze(local){
     try{
@@ -897,14 +1039,22 @@
   $("smart-saved").onclick=()=>loadSaved(false);
   el("cart").onclick=async()=>{
     if(!saved)return;
-    await loadDownloadPreparation(saved.manifest_id);dlg.close();$("analysis-dialog").close();window.workbenchView.show("manifest-panel");
+    const id=saved.manifest_id;
+    await loadDownloadPreparation(id);
+    if(!currentScope()||downloadManifest?.id!==id)return feedback("原组片清单未就绪，请刷新后核对清单。",true);
+    dlg.close();$("analysis-dialog").close();window.workbenchView.show("manifest-panel");
   };
   el("expand").onclick=()=>{
     if(!session||busy)return;
     const rim=el("rim").valueAsNumber;
     if(!Number.isFinite(rim)||rim<0||rim>100000){feedback("外扩范围应为 0 至 100000 米",true);return;}
-    fillOnlineCriteria({...onlinePage.criteria,use_region:true,rim_m:rim});
+    fillOnlineCriteria({...onlinePage.criteria,query_bounds:undefined,use_region:true,rim_m:rim});
     dlg.close();$("analysis-dialog").close();window.workbenchView.show("online-search-panel");submitOnlineSearch().catch(fail);
   };
-  window.selectionUI={open,goalsChanged:dirtyOptions,repair,queueStatus,outageDetails};
+  function resumeStereo(manifest){
+    if(!current||busy)return;
+    open("stereo");
+    return loadSaved(true,"",manifest);
+  }
+  window.selectionUI={open,resumeStereo,autoPairs,completePairs,goalsChanged:dirtyOptions,repair,queueStatus,outageDetails};
 })();

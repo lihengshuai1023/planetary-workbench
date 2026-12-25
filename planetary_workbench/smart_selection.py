@@ -4,6 +4,7 @@ import math
 import re
 import secrets
 import threading
+import zlib
 
 from . import coverage_grid as cg, effective_coverage as ec, stereo_pairs as sp
 from . import selection_bridges as bridges, selection_local as local
@@ -29,7 +30,7 @@ def _ids(data,key):
 
 def options(body):
     if not isinstance(body,dict) or set(body)-{"mode","target","repeat","variant","mask","selected","filters",
-            "locked","excluded","anchors","rim_m","budget","precision","min_effective","min_coverage","max_resolution",
+            "locked","excluded","anchors","rim_m","budget","precision","min_effective","min_scene_rate","min_coverage","max_resolution",
             "min_light","max_light","visibility","max_emission","q","relation","auto_bridge","target_version","compare","control","repair"}:
         raise ValidationError("智能选片参数无效")
     data={"mode":"single","target":100,"repeat":1,"mask":"mask","variant":"raw","selected":False,
@@ -48,7 +49,7 @@ def options(body):
             or type(data["auto_bridge"]) is not bool or data["visibility"] not in ("ignore","available","required")
             or not isinstance(data.get("q",""),str) or len(data.get("q",""))>200):
         raise ValidationError("请核对选片方式、质量要求与所需产品")
-    for key,n in (("min_effective",100),("min_coverage",100),("max_resolution",100000),("max_emission",180),
+    for key,n in (("min_effective",100),("min_scene_rate",100),("min_coverage",100),("max_resolution",100000),("max_emission",180),
                   ("min_light",180),("max_light",180),("rim_m",100000),("budget",10**16)):
         if data.get(key) is not None:
             sp.number(data[key],0,n,key)
@@ -210,7 +211,7 @@ def _brief(scene,row,hit,meta,size,roles):
                 resolution=row.get("resolution_m"),observed_at=row.get("observed_at"))
 
 
-def plan(service,tid,sid,body,progress=lambda **info:None):
+def plan(service,tid,sid,body,progress=lambda **info:None, *, pair_maps=None):
     opts=options(body)
     task=service.store.get_task(tid)
     targets = None
@@ -226,7 +227,7 @@ def plan(service,tid,sid,body,progress=lambda **info:None):
                 return not missing or (limit > 0 and _gap(grid,missing)["largest_gap_m2"] <= limit)
     _,doc,selected=service.searches._record(tid,sid)
     region=ec.study(doc,task)
-    grid=cg.Grid(region)
+    grid=ec.active_grid(service.searches,tid,region)
     precision=Precision(grid,opts.get("precision")) if opts["mode"]=="precision" else None
     locked,excluded,anchors=(_ids(opts,k) for k in ("locked","excluded","anchors"))
     repair=None
@@ -256,7 +257,8 @@ def plan(service,tid,sid,body,progress=lambda **info:None):
         raise ValidationError("当前条件下没有可识别的候选影像，请放宽筛选条件")
     if not anchors<=set(rows):
         raise ValidationError("桥接或锚定影像不属于候选范围")
-    records=ec.read(service.searches,tid,grid.key,masks=True,ids=rows)
+    fields=(opts["mask"],) if opts["mode"]=="single" or opts["mask"]=="mask" else ("mask",opts["mask"])
+    records=ec.read(service.searches,tid,grid.key,masks=True,ids=rows,mask_fields=fields)
     progress(stage="核对本机已登记的同景影像、级别和文件完整性",total=len(rows))
     mode=opts["mode"]
     local_mode="joint" if anchors or opts["auto_bridge"] else mode
@@ -280,6 +282,14 @@ def plan(service,tid,sid,body,progress=lambda **info:None):
             unknown_scenes.add(s)
             reasons["未分析或有效区待核验"]+=1
             continue
+        if opts.get("min_scene_rate") is not None:
+            if info.get("scene_rate") is None:
+                unknown_scenes.add(s)
+                reasons["整景有效成像率待核验"]+=1
+                continue
+            if info["scene_rate"]<opts["min_scene_rate"]:
+                reasons["低于最低整景有效成像率"]+=1
+                continue
         if not _availability(row,info,opts):
             reasons["未达到单景覆盖要求"]+=1
             continue
@@ -377,6 +387,12 @@ def plan(service,tid,sid,body,progress=lambda **info:None):
         distinct=list(roles)
         missing=set(distinct)-existing
         layers,areas,gap=_selected_maps(grid,result,masks,unknown,precision)
+        if mode != "single" and pair_maps is not None:
+            # 按推荐时的实际合格像元生成单对预览，保留精度、遮挡和局部补测限制。
+            pair_maps.setdefault("inside", grid.inside)
+            for entry in result["chosen"]:
+                if entry.key not in pair_maps:
+                    pair_maps[entry.key] = zlib.compress(entry.bits(masks).to_bytes(grid.bytes, "little"), 1)
         descriptions=[dict(_brief(s,rows[s],hits[s],metadata[s],sizes[s],roles[s]),
                            exclusive=result["exclusive"].get(s,0)) for s in distinct]
         analysis["with_controls"]=bridges.topology(distinct,edges)
@@ -413,7 +429,7 @@ def plan(service,tid,sid,body,progress=lambda **info:None):
         label=(f"局部补选{where}。{repair['original_pixels']:,} 个目标格映射到 {grid.n:,} 个等面积采样格，"
                "统计按补测采样格计算，细小缺口可能放大。全区筛选门槛仍按原研究区。实际补测能力需复算。"+label)
     return dict(options=opts,targets=targets,task_id=tid,search_id=sid,task_revision=task["revision"],grid=grid_info,region=region,
-                same_region=grid.key==cg.key(task.get("region")),records=len(rows),eligible=len(candidates),
+                same_region=cg.key(region)==cg.key(task.get("region")),records=len(rows),eligible=len(candidates),
                 eligible_images=len(masks),unknown=len(unknown_scenes),existing=len(existing),
                 rejected={s:hit["rejected"] for s,hit in hits.items() if hit["rejected"]},
                 reasons=dict(reasons),plans=plans,precision=precision.summary() if precision else None,
@@ -427,6 +443,7 @@ class SmartSelection:
         self.lock=threading.Lock()
         self.active=None
         self.tickets={}
+        self.saving=None
         from .pair_survey import CameraSurvey
         self.cameras=CameraSurvey(self)
 
@@ -451,7 +468,8 @@ class SmartSelection:
                     raise ValidationError("已停止推荐，原有勾选和下载清单不变")
                 self.active.update(info)
         try:
-            result=plan(self.service,tid,sid,body,progress)
+            pair_maps = {}
+            result=plan(self.service,tid,sid,body,progress,pair_maps=pair_maps)
             progress()
             if self.service.store.get_task(tid)["revision"]!=result["task_revision"]:
                 raise ConflictError("任务已变化，请重新计算推荐")
@@ -459,11 +477,49 @@ class SmartSelection:
             with self.lock:
                 while len(self.tickets)>=4:
                     del self.tickets[next(iter(self.tickets))]
-                self.tickets[token]=result
+                self.tickets[token]=dict(result, _pair_maps=pair_maps)
             return {**result,"token":token}
         finally:
             with self.lock:
                 self.active=None
+
+    def pair_map(self,tid,sid,body):
+        from .pair_coverage import COLORS
+        if (not isinstance(body,dict) or set(body)!={"token","key"}
+                or not all(isinstance(v,str) for v in body.values()) or "+" not in body["key"]):
+            raise ValidationError("请选择推荐方案中的像对")
+        with self.lock:
+            result=self.tickets.get(body["token"])
+            if not result or (result["task_id"],result["search_id"])!=(tid,sid):
+                raise ConflictError("推荐已过期，请重新计算")
+            maps=result["_pair_maps"]
+            if body["key"] not in maps:
+                raise ValidationError("该像对不在推荐方案中")
+        import base64
+        import numpy as np
+        h,w=result["grid"]["height"],result["grid"]["width"]
+        data=zlib.decompress(maps[body["key"]])
+        gap=maps["inside"] & ~int.from_bytes(data,"little")
+        def image(raw, key):
+            mask=np.unpackbits(np.frombuffer(raw,"u1"),count=h*w,bitorder="little").reshape(h,w).astype(bool)
+            pixels=np.zeros((h,w,4),"u1")
+            pixels[mask]=COLORS[key]
+            return base64.b64encode(cg.png(pixels)).decode()
+        return {"dem":image(data,"dem"),"gap":image(gap.to_bytes(len(data),"little"),"gap")}
+
+    def saving_status(self,tid,sid,body=None):
+        if body is not None and (not isinstance(body,dict) or set(body)!={"stop"} or not isinstance(body["stop"],str)):
+            raise ValidationError("请指定要停止保存的方案")
+        with self.lock:
+            job=self.saving
+            if not job or (job["task_id"],job["search_id"])!=(tid,sid):
+                return {"running":False}
+            if body is not None:
+                if job["token"]!=body["stop"]:
+                    raise ConflictError("当前保存的方案已变化")
+                if not job["committing"]:
+                    job["stopping"]=True
+            return job.copy()
 
     def apply(self,tid,sid,body):
         from .selection_apply import apply
@@ -479,7 +535,25 @@ class SmartSelection:
         if not strategy or not strategy["items"]:
             raise ValidationError("该方案没有可应用的推荐影像")
         chosen=with_backups(strategy,body.get("backups",[]),result["options"].get("budget"))
-        out=apply(self.service,tid,sid,result,chosen)
         with self.lock:
-            self.tickets.pop(body["token"],None)
-        return out
+            if self.saving:
+                raise ConflictError("已有方案正在保存，请稍后重试")
+            if self.tickets.get(body["token"]) is not result:
+                raise ConflictError("推荐已过期，请重新计算")
+            self.saving=dict(task_id=tid,search_id=sid,token=body["token"],running=True,
+                             completed=0,total=None,scene=None,committing=False,stopping=False)
+
+        def progress(**values):
+            # 停止和提交在同一把锁下决定，提交开始后不再接受取消。
+            with self.lock:
+                if self.saving["stopping"]:
+                    raise ConflictError("已停止保存。原清单和勾选未变，可再次点击保存。")
+                self.saving.update(values)
+        try:
+            out=apply(self.service,tid,sid,result,chosen,progress=progress)
+            with self.lock:
+                self.tickets.pop(body["token"],None)
+            return out
+        finally:
+            with self.lock:
+                self.saving=None

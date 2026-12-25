@@ -116,7 +116,9 @@ class PolarTests(unittest.TestCase):
                 "bounds": {"west": 126, "south": -89.01, "east": 132, "north": -88.92},
             }
             with patch.object(online_search, "fetch", return_value=(response, "fixture")):
-                page = client.search(tid, {"region": draft})
+                # 查询框需同时包含区外样本，覆盖率仍以原研究区为分母。
+                page = client.search(tid, {"region": draft, "query_bounds":
+                                           dict(west=-180, east=180, south=-90, north=-80)})
             sid = page["id"]
             client.select(tid, sid, {"ids": [v["id"] for v in page["items"]], "selected": True})
             client.review_region(tid, sid)

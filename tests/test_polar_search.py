@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,60 @@ def rectangle(pole, extent):
 
 @unittest.skipUnless(importlib.util.find_spec("shapely"), "轮廓复核需 Shapely")
 class PolarRectangleSearchTests(unittest.TestCase):
+    def test_longitude_caps_bands_and_sectors(self):
+        for sign in (1, -1):
+            for outer, inner, west, east in [(80, 90, -180, 180), (60, 63, -180, 180),
+                                             (80, 90, -120, 120), (80, 90, -20, 20)]:
+                with self.subTest(sign=sign, lat=outer, west=west):
+                    s, n = sorted([sign * outer, sign * inner])
+                    region = validate_region(dict(kind="rectangle", bounds=dict(west=west, east=east, south=s, north=n)))
+                    lat = sign * (outer + inner) / 2
+                    items = [{"footprint": box(w, lat, e, lat + .1)} for w, e in [(179, -179), (-1, 1)]]
+                    items.append({"footprint": box(-1, 88 * sign, 1, 89 * sign)})
+                    rows, stats = search_spatial.review(items, region)
+                    expected = polar_coverage.RADIUS**2 * math.radians(east-west) * (
+                        math.sin(math.radians(n)) - math.sin(math.radians(s)))
+                    self.assertAlmostEqual(stats["study_area_m2"]/expected, 1, delta=2e-6)
+                    self.assertEqual(stats["counts"]["not_checked"], 0)
+                    self.assertEqual([v["region_relation"]["coverage_percent"] > 0 for v in rows],
+                                     [east == 180, True, inner == 90])
+
+    def test_restore_legacy_footprints_before_explicit_offline_review(self):
+        from shapely.geometry import Polygon
+        from test_search_batches import Portal
+
+        template = json.loads((Path(__file__).parent / "fixtures/ser_shadowcam.json").read_text())[0]["data"][0]
+        strip = Polygon([(-176.93, -84.95), (-175.72, -84.96), (174.94, -87.96), (172.11, -87.93)])
+        self.assertFalse(strip.is_valid)  # 经纬平面看似自交
+        rows = [dict(template, identifier=f"M{i:09d}SE", pgg_search=strip.wkb_hex if i else "bad",
+                     start_time=f"2023-01-01T00:00:{i:02d}Z") for i in range(52)]
+        cap = dict(kind="rectangle", bounds=dict(west=-180, east=180, south=-90, north=-80))
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed), tempfile.TemporaryDirectory() as folder:
+                store = TaskStore(folder)
+                tid = store.create_task({"name": "旧极区检索"})["id"]
+                client = online_search.OnlineSearch(store)
+                # 模拟旧版未能复核极区快照的两种存储方式。
+                old_review = search_spatial.review
+                with patch.object(online_search, "fetch", side_effect=Portal(rows, limit=30 if indexed else 100)), \
+                        patch.object(search_spatial, "review", side_effect=lambda items, _: old_review(items, None)):
+                    page = client.search(tid, {"region": cap})
+                sid = page["id"]
+                self.assertEqual(page.get("storage") == "scenes", indexed)
+                self.assertIsNone(page["items"][0]["footprint"])
+                with patch.object(online_search, "fetch", side_effect=AssertionError("不得联网")):
+                    tail = client.page(tid, sid, offset=50)["items"][-1]
+                    self.assertEqual(tail["footprint"]["pole"], "south")
+                    self.assertEqual(tail["region_relation"]["status"], "not_checked")
+                    self.assertIsNone(client.detail(tid, sid, tail["id"])["footprint"])
+                    client.select(tid, sid, {"ids": [tail["id"]], "selected": True})
+                    self.assertEqual(client.page(tid, sid)["footprints"][0]["metadata"]["footprint"], tail["footprint"])
+                    self.assertEqual(client.selection(tid, sid)["items"][0]["footprint"], tail["footprint"])
+                    refreshed = client.review_region(tid, sid)
+                    self.assertEqual(refreshed["spatial_review"]["counts"]["intersects"], 51)
+                    self.assertEqual(refreshed["selected_count"], 1)
+                    self.assertEqual(client.page(tid, sid, min_coverage=0)["matched"], 51)
+
     def test_centered_rectangle_both_poles_and_meridian_bisector(self):
         for pole, sign in (("north", 1), ("south", -1)):
             with self.subTest(pole=pole):
@@ -67,8 +122,9 @@ class PolarRectangleSearchTests(unittest.TestCase):
             with patch.object(online_search, "fetch", return_value=(response, "fixture")) as fetch:
                 page = client.search(tid, {"region": draft})
             params = json.loads(parse_qs(urlsplit(fetch.call_args.args[0]).query)["MDS_SEARCH"][0])
-            query = params["query"]["common-geography-pgg_search"]
-            self.assertEqual([float(value) for value in query.split(",")][:3], [-180, 180, -90])
+            self.assertNotIn("common-geography-pgg_search", params["query"])
+            self.assertIn("luna_shadowcam_pds-timestamptz-start_time", params["query"])
+            self.assertEqual([page["criteria"]["bounds"][k] for k in ("west","east","south")], [-180, 180, -90])
             self.assertIsNone(store.get_task(tid)["region"])
             self.assertEqual(page["region_snapshot"]["extent"], draft["extent"])
             details = page["items"][0]["region_relation"]

@@ -73,8 +73,8 @@
       panel+" 地图足迹图层串页或开关状态丢失");
     check(layerBox("searchLayer").closest("label").hidden===!online&&
       layerBox("catalogLayer").closest("label").hidden===!local,"图层开关与当前页面不符 "+panel);
-    check($("fit-selected").hidden===!(local&&enabled&&catalogPage?.selected),
-      "本地定位入口与当前页面或图层不符 "+panel);
+    const canLocate=enabled&&((local&&catalogPage?.selected)||(online&&editor.searchProducts?.length));
+    check($("fit-selected").hidden===!canLocate,"定位入口与当前页面或图层不符 "+panel);
   }
   function toggleLayer(name,enabled){
     click("basemap-button");
@@ -152,6 +152,46 @@
     await count(1);
     await review();
     verifyRows([]);
+    rows()[0].querySelector(".an-single").click();
+    await until(()=>visible(q("#an-dem-map .ol-viewport"))&&$("an-dem-summary").textContent.includes("已知缺口"),"单对预览");
+    rows()[0].querySelector(".an-combine").click();
+    rows()[1].querySelector(".an-combine").click();
+    await until(()=>visible($("an-dem-visual"))&&$("an-dem-members").children.length===2&&
+      $("an-dem-layers").textContent.includes("重复覆盖"),"多对联合预览");
+    await capture("pairs-dem");
+    const quality=$("an-quality");
+    quality.value="signal";quality.dispatchEvent(new Event("change"));
+    await until(()=>visible($("an-dem-analyze"))&&$("an-dem-layers").textContent.includes("尚未核验"),"缺失分析应单列待核验");
+    click("an-complete");
+    check(!$("smart-dialog").open&&$("an-dem-status").textContent.includes("先补分析"),"未分析的像对不可直接锁定");
+    quality.value="texture";quality.dispatchEvent(new Event("change"));
+    await until(()=>visible($("an-dem-visual"))&&!visible($("an-dem-analyze")),"恢复纹理预估");
+    click("an-smart");
+    check($("smart-dialog").open&&$("sm-mask").value==="texture"&&$("smart-source").textContent.includes("纹理"),"普通选片未继承像对成像要求");
+    click("smart-close");
+    await new Promise(resolve=>setTimeout(resolve,60));
+    click("an-complete");
+    check($("smart-dialog").open&&$("sm-lock").value.split(",").length===2&&$("sm-mask").value==="texture","带入锁定组合");
+    click("sm-run");
+    await until(()=>visible($("sm-dem-switch"))&&$("sm-dem-pair").options.length>=3,"联合补缺");
+    $("sm-dem-pair").selectedIndex=1;$("sm-dem-pair").dispatchEvent(new Event("change"));
+    await until(()=>$("sm-dem-label").textContent.includes("单对预计"),"智能方案单对地图");
+    click("sm-dem-all");
+    check(visible($("sm-stats"))&&$("sm-dem-label").textContent.includes("联合预计"),"恢复联合预估");
+    click("smart-close");click("an-reset-pairs");
+    check(!visible($("an-dem-pane"))&&!q("#an-list .an-combine[aria-pressed=true]"),"清空组合");
+    await count(1);
+    quality.value="signal";quality.dispatchEvent(new Event("change"));
+    check($("an-verify").textContent.includes("3 景"),"自动核验须按景去重");
+    $("an-goal").value="78";
+    click("an-plan");
+    await until(()=>$("smart-dialog").open&&visible($("sm-dem-switch"))&&!$("sm-run").disabled,"自动核验并计算方案");
+    check($("sm-mask").value==="signal"&&$("sm-target").valueAsNumber===78&&$("sm-min_overlap").valueAsNumber===30&&
+      !$("sm-only").checked&&!$("sm-lock").value,"自动组片条件不符");
+    check($("sm-dem-pair").options.length>1&&$("sm-dem-label").textContent.includes("缺口"),"缺少组合或缺口");
+    click("smart-close");
+    await count(1);
+    check($("an-verify").disabled&&$("an-verify").textContent==="已核验","已分析影像应复用");
     const pair=scenes(rows()[0]).map(idOf);
     rows()[0].querySelector("button.an-locate").click();
     await preview(pair);

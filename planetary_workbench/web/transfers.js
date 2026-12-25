@@ -179,7 +179,17 @@ function renderTransfer(job){
     }
   }
   if(job.request)message='正在保存进度，网络请求返回后停止。';
-  transferMessage(job.error||message,!!job.error);
+  const plan=job.stereo_plan, resume=$("transfer-stereo");
+  resume.hidden=!plan;
+  if(plan){
+    resume.textContent=plan.pending.length?"复核组片与缺项":"继续批量 DEM 生产";
+    resume.onclick=()=>{
+      if(transferJob===job&&current?.id===job.task_id)window.selectionUI.resumeStereo(job.manifest_id);
+    };
+    message+=" · 方案 v"+plan.version+" · 主对 "+plan.primary+" · 备用 "+plan.backups+" · 已关联 "+plan.linked+" 景"+
+      (plan.pending.length?" · 待核对 "+plan.pending.length+" 景。请复核缺项，必要时重新登记已下载影像。":" · 可继续批量处理");
+  }
+  transferMessage(job.error&&plan?job.error+" "+message:job.error||message,!!job.error);
   const canContinue=['paused','interrupted','cancelled'].includes(job.status);
   const byId=new Map(job.files.map(file=>[file.id,file]));
   const ready=job.files.filter(file=>canIndex(file)&&file.status==='completed'&&

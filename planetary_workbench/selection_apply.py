@@ -5,21 +5,22 @@ import re
 import uuid
 
 from . import effective_coverage as ec, stereo_pairs as sp, selection_local as local
-from .coverage_grid import key
 from .selection_bridges import verify_binding
 from .domain import ConflictError,ValidationError
 from .download_manifest import VARIANTS
 from .store import now
 
 
-def _context(service,tid,sid,items,mode):
+def _context(service,tid,sid,items,mode,*,pin=False):
     ids={v["id"]:v["scene"] for v in items}
     rows={ids[v["id"]]:v for v in sp.search_rows(service,tid,sid,False) if v["id"] in ids}
     if set(rows)!=set(ids.values()):
         raise ConflictError("检索候选已变化，请重新选片")
     region=service.store.get_task(tid).get("region")
-    records=ec.read(service.searches,tid,key(region),masks=True,ids=rows)
-    return rows,records,local.reconcile(service,tid,rows,records,mode)
+    records=ec.read(service.searches,tid,ec.active_key(service.searches,tid,region),
+                    masks=True,ids=rows,mask_fields=())
+    preferred={i["scene"]:i["local"]["id"] for i in items if i["local"]["available"]} if pin else {}
+    return rows,records,local.reconcile(service,tid,rows,records,mode,preferred=preferred)
 
 
 def _manifest(service,tid,sid,doc,db,cart,revision,groups):
@@ -40,19 +41,25 @@ def _manifest(service,tid,sid,doc,db,cart,revision,groups):
     return data["id"]
 
 
-def _products(service,tid,sid,rows,hits,variant):
+def _products(service,tid,sid,rows,hits,variant,progress=None):
     """仅获取已缺项的来源页，复用清单中的快照，保持已有文件选择。"""
     downloads=service.downloads
     pending={}
     with service.searches.connection() as db:
         revision,cart=downloads._cart(db,tid,sid)
         existing={ec.scene_id(k):downloads._catalog(db,tid,sid,v["catalog_id"]) for k,v in cart["groups"].items()}
+    total = sum(not hits[s]["available"] for s in rows)
     for s,row in rows.items():
         if hits[s]["available"]:
             continue
         label_only=hits[s]["state"]=="label"
         role="calibrated" if label_only else variant
-        catalog=existing.get(s) or downloads._discover(row)
+        if progress:
+            progress(completed=len(pending), total=total, scene=s, cached=s in existing)
+        try:
+            catalog=existing.get(s) or downloads._discover(row)
+        except ValidationError as exc:
+            raise ValidationError(f"{s} 产品页读取失败，未写入方案。可重新点击保存重试。{exc}") from exc
         found=[f for f in catalog["files"] if f["role"]==role and re.fullmatch(VARIANTS[role],f["filename"],re.I)]
         if len(found)!=1:
             raise ValidationError("未能唯一确定 "+s+" 的"+("定标" if role=="calibrated" else "原始")+"产品，请换用其他产品级别或逐景核对")
@@ -110,9 +117,9 @@ def _save(service,tid,sid,doc,revision,pending,plan,files):
     return plan
 
 
-def apply(service,tid,sid,result,strategy):
+def apply(service,tid,sid,result,strategy,*,progress=None):
     task=service.store.get_task(tid)
-    if key(task.get("region"))!=result["grid"]["key"] or task["revision"]!=result["task_revision"]:
+    if ec.active_key(service.searches,tid,task.get("region"))!=result["grid"]["key"] or task["revision"]!=result["task_revision"]:
         raise ConflictError("请先保存与检索一致的研究区，并按当前任务重新选片")
     verify_binding(service,tid,strategy.get("bridges",{}).get("source"))
     opts=result["options"]
@@ -133,7 +140,7 @@ def apply(service,tid,sid,result,strategy):
         raise ConflictError("其他文件清单正在更新，请稍后操作")
     try:
         _,doc,_=service.searches._record(tid,sid)
-        revision,pending=_products(service,tid,sid,rows,hits,opts["variant"])
+        revision,pending=_products(service,tid,sid,rows,hits,opts["variant"],progress)
         if service.store.get_task(tid)["revision"]!=task["revision"]:
             raise ConflictError("应用过程中任务已变化，请重新计算")
         plan=dict(task_id=tid,search_id=sid,revision=task["revision"],region_key=result["grid"]["key"],
@@ -144,6 +151,8 @@ def apply(service,tid,sid,result,strategy):
                             **{k:strategy[k] for k in ("areas","layers","reachable","local_potential","bridges","bytes",
                                                      "unknown_sizes","downloads","locally_checked")}},
                   input_ids=[hits[s]["id"] for s in rows if hits[s]["available"]],pending=list(pending))
+        if progress:
+            progress(committing=True, completed=len(pending), total=len(pending), scene=None)
         return _save(service,tid,sid,doc,revision,pending,plan,[v for v in hits.values() if v["available"]])
     finally:
         service.downloads.batch_lock.release()
@@ -158,7 +167,7 @@ def history(service,tid):
             FROM selection_history WHERE task_id=? ORDER BY version DESC""",(tid,))]
 
 
-def saved(service,tid,sid=None,*,refresh=False,version=None):
+def saved(service,tid,sid=None,*,refresh=False,version=None,manifest_id=None):
     task=service.store.get_task(tid)
     with service.searches.connection() as db:
         if version is not None:
@@ -170,7 +179,9 @@ def saved(service,tid,sid=None,*,refresh=False,version=None):
     if not row or (sid and row["search_id"]!=sid):
         return {}
     data=json.loads(row["document"])
-    data["stale"]=data["region_key"]!=key(task.get("region"))
+    if manifest_id and data.get("manifest_id")!=manifest_id:
+        return {}
+    data["stale"]=data["region_key"]!=ec.active_key(service.searches,tid,task.get("region"))
     data["historical"]=version is not None
     if not refresh:
         return data
@@ -179,7 +190,7 @@ def saved(service,tid,sid=None,*,refresh=False,version=None):
     verify_binding(service,tid,data.get("snapshot",{}).get("bridges",{}).get("source"))
     opts=data["options"]
     mode="joint" if opts.get("anchors") or opts.get("auto_bridge") else opts["mode"]
-    rows,records,hits=_context(service,tid,data["search_id"],data["items"],mode)
+    rows,records,hits=_context(service,tid,data["search_id"],data["items"],mode,pin=True)
     missing=[]
     files=[]
     changes=[]
@@ -207,5 +218,5 @@ def saved(service,tid,sid=None,*,refresh=False,version=None):
                           (json.dumps(data,allow_nan=False),tid,row["document"]))
         if update.rowcount!=1:
             raise ConflictError("已有新选片方案，请刷新后再试")
-        local.link_db(db,tid,files)
+        local.link_db(db,tid,files,select=manifest_id is None)
     return data

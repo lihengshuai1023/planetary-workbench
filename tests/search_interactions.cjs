@@ -77,7 +77,28 @@ async function openTask(id){
   run('clearOnline()');
   el('online-filter-apply').click();
   assert.match(el('online-status').textContent,/尚无检索结果/);
+  el('has-region').checked=true;
+  el('online-rim').value='100000';
+  el('online-rim').listeners.input();
+  assert.match(el('online-scope-hint').textContent,/100 公里/);
+  el('online-region').value='custom';el('online-region').listeners.change();
+  assert.equal(el('online-west').value,-80);
+  el('online-west').value='-120';
+  const custom=run('readOnlineCriteria()');
+  assert(custom.use_region&&custom.query_bounds.west===-120&&!('rim_m' in custom));
+  el('online-region').value='free';el('online-region').listeners.change();
+  assert(el('online-rim').disabled&&el('online-west').disabled);
+  await run('submitOnlineSearch()');
+  assert.equal(postPayload,undefined);
+  assert.match(el('online-status').textContent,/研究区及外围/);
+  context.customDraft=custom;
+  run('fillOnlineCriteria(customDraft)');
+  assert.equal(el('online-region').value,'custom');
+  assert.equal(el('online-west').value,-120);
+  run('fillOnlineCriteria({use_region:true,rim_m:100000})');
+  el('has-region').checked=false;
   const work=run('submitOnlineSearch()');
+  assert.equal(postPayload.rim_m,100000);
   assert.equal(postPayload.region.bounds.west,-80); // dirty draft must reach backend
   el('online-text').value='next request';
   const ticket=run('onlineTicket');
@@ -116,32 +137,49 @@ async function openTask(id){
   // Simulate app.js opening another task, then reopening and saving the original task.
   el('online-history').value='previous';await el('online-history').listeners.change();
   el('online-source').value='lroc_nac';
-  el('online-text').value='NAC draft';el('online-start').value='2025-01-01';el('online-region').checked=false;
+  el('online-text').value='NAC draft';el('online-start').value='2025-01-01';el('online-region').value='free';
   el('online-filter').value='M01';el('online-coverage').value='25';el('online-order').value='coverage';
+  el('online-scene-rate').value='0';el('online-effective').value='12.5';el('online-effective-status').value='scene_known';
   el('online-relation').value='intersects';el('download-target').value='/task-1';
   await run('loadOnlinePage(false,50)');
   await openTask('other');
   assert.equal(run('onlineSession'),null);assert.equal(preview,null);
-  for(const id of ['online-text','online-start','online-filter','online-coverage','download-target'])assert.equal(el(id).value,'');
-  assert.equal(el('online-order').value,'source');assert.equal(el('online-region').checked,true);
+  for(const id of ['online-text','online-start','online-filter','online-coverage','online-effective','online-scene-rate','download-target'])assert.equal(el(id).value,'');
+  assert.equal(el('online-effective-status').value,'all');
+  assert.equal(el('online-order').value,'source');assert.equal(el('online-region').value,'study');
   assert.equal(el('online-source').value,'shadowcam');
   el('online-text').value='Second draft';
   for(let pass=0;pass<2;pass++){
     await openTask('task');
     assert.equal(run('onlineSession'),'previous');
     assert.equal(el('online-text').value,'NAC draft');assert.equal(el('online-source').value,'lroc_nac');
-    assert.equal(el('online-region').checked,false);
+    assert.equal(el('online-region').value,'free');
     assert.equal(el('download-target').value,'/task-1');
-    assert.deepEqual(Object.fromEntries(lastRequest),{offset:'50',q:'M01',relation:'intersects',order:'coverage',min_coverage:'25'});
+    assert.deepEqual(Object.fromEntries(lastRequest),{offset:'50',q:'M01',relation:'intersects',order:'coverage',min_coverage:'25',
+      min_effective:'12.5',min_scene_rate:'0',effective_status:'scene_known'});
   }
+  assert(el('online-order').children.some(o=>o.value==='scene_rate_asc'));
+  assert.equal(run("nextDirection('scene_rate')"),'desc');
+  const bulk=run('onlineMatchFilters(onlineMatchValues())');
+  assert.equal(bulk.min_scene_rate,0);
+  assert.equal(bulk.min_effective,12.5);
+  assert.equal(bulk.effective_status,'scene_known');
+  assert.deepEqual(Object.keys(bulk.conditions),[]);
+  el('online-scene-rate').value='101';
+  const beforeFilter=lastRequest;
+  await run('loadOnlinePage()');
+  assert.equal(lastRequest,beforeFilter);
+  assert.match(el('online-status').textContent,/整景有效成像率.*100/);
+  assert.throws(()=>run('onlineMatchValues()'),/整景有效成像率/);
+  el('online-scene-rate').value='0';
   const pending=run('submitOnlineSearch()');
   assert.equal(postPayload.source,'lroc_nac');assert(!('product_type' in postPayload));
   await openTask('other');assert.equal(el('online-text').value,'Second draft');
   const previousResponse=resolvePost;
   el('search-current-region').click();assert.equal(section,'online-search-panel');
-  assert(!el('online-region').checked&&el('online-text').focused&&!run('onlineBusy'));
+  assert(el('online-region').value==='free'&&el('online-text').focused&&!run('onlineBusy'));
   el('has-region').checked=true;el('search-current-region').click();
-  assert(el('online-region').checked);
+  assert.equal(el('online-region').value,'study');
   previousResponse({id:'new'});await pending;
   assert.equal(run('onlineSession'),null);assert.equal(run('onlineBusy'),true);
   await openTask('task');resolvePost({id:'new'});
@@ -228,5 +266,78 @@ async function openTask(id){
   assert.match(el('file-status').textContent,/合计 133\.24 MB/);
   options[1].checked=false;el('file-labels').checked=false;el('file-labels').listeners.change();
   assert.match(el('file-status').textContent,/合计 132\.24 MB/);
+  el('file-dialog').close();
+
+  // Rechecking a historical snapshot does not submit the draft or mutate old selections.
+  const audit={checked:5,excluded:1,calibration:0,earth:1,star:0,recovered:1,estimated:1,
+    remaining:1,bounds_only:1,outside:1,errors:1,deselected:1,original_search_id:'previous'};
+  const bounds={west:172.5,east:-175,south:-88.4,north:-87};
+  const audited=[
+    {...item,footprint_audit:{status:'recovered',source:'官方记录'}},
+    {...item,id:'estimate',footprint_audit:{status:'estimated',source:'姿态估算'},region_relation:{coverage_percent:19}},
+    {...item,id:'pending',footprint:null,footprint_audit:{status:'pending',reason:'与中心矛盾',bounds}}
+  ];
+  let outcome='stop',rejectVerify,stopped;
+  context.api=async(path,method,body)=>{
+    if(path.endsWith('/verify-footprints')){
+      assert.equal(path,'tasks/task/searches/previous/verify-footprints');
+      assert.equal(method,'POST');assert.equal(JSON.stringify(body),'{}');
+      if(outcome==='stop')return new Promise((resolve,reject)=>rejectVerify=reject);
+      if(outcome==='error')throw Error('模拟归档错误');
+      return {id:'verified',footprint_audit:audit};
+    }
+    if(path.endsWith('/progress')){
+      if(method==='POST'){
+        stopped=body.stop;
+        rejectVerify(Error('已停止本次检索'));
+        return {};
+      }
+      return {running:true,stage:'verify_footprints',request_id:'job',processed:3,total:5};
+    }
+    const response=await request(path,method,body);
+    if(path==='tasks/task/searches')return [{id:'verified',source:'shadowcam',footprint_audit:audit,revision:1,created_at},...response];
+    if(path.includes('/verified?')){
+      const relation=lastRequest.get('relation');
+      const items=audited.filter(row=>relation==='all'||'footprint_'+row.footprint_audit.status===relation);
+      return {...response,id:'verified',footprint_audit:audit,items,matched:items.length,total_loaded:3};
+    }
+    return response;
+  };
+  const checking=el('online-history-verify').click();
+  assert(el('online-verify').disabled&&el('online-history').disabled);
+  await run("watchSearch('task',onlineTicket)");
+  assert.match(el('online-status').textContent,/足迹.*3 \/ 5 景/);
+  assert(!el('online-stop').hidden&&el('online-stop').textContent==='停止核验');
+  await el('online-stop').click();await checking;
+  assert.equal(stopped,'job');
+  assert.match(el('online-status').textContent,/已停止足迹核验/);
+  assert.equal(run('onlineSession'),'previous');
+  outcome='error';await el('online-verify').click();
+  assert.match(el('online-status').textContent,/可重试.*模拟归档错误/);
+  assert.equal(run('onlineSession'),'previous');
+  outcome='ok';await el('online-verify').click();
+  assert.equal(run('onlineSession'),'verified');
+  assert.equal(el('online-text').value,'NAC draft');
+  assert.match(el('online-audit-info').textContent,/地球 1.*补齐 1.*核验出错 1.*未沿用/);
+  assert.match(el('online-history').children[0].textContent,/足迹核验版.*足迹待核验 1.*估算 1/);
+  assert.match(el('online-results').children[1].children[5].children[0].textContent,/估算 19.00%/);
+  el('online-coverage').value='25';
+  el('online-pending').click();await new Promise(setImmediate);
+  assert.equal(lastRequest.get('relation'),'footprint_pending');
+  assert.equal(lastRequest.get('min_coverage'),'');
+  const bounded=el('online-results').children[0];
+  assert(bounded.children[1].children.some(node=>node.textContent==='与中心矛盾'));
+  context.editor.fitSearchBounds=value=>fit=value;
+  bounded.children[1].children[0].click();
+  assert.equal(fit,bounds);
+  assert.equal(preview.footprint,null);
+  await bounded.children.at(-1).children[0].click();
+  assert(el('product-summary').children.some(node=>node.textContent.includes('不计入覆盖')));
+  assert(el('product-summary').children.some(node=>node.textContent.includes('172.5° 至 -175°')));
+  el('online-estimated').click();await new Promise(setImmediate);
+  assert.equal(lastRequest.get('relation'),'footprint_estimated');
+  el('online-results').children[0].children[1].children[0].click();assert.equal(fit,item.footprint);
+  assert.equal(history.length,1);assert.equal(selectionWrites,1);
+  console.log('Footprint verification, stop, retry, audit labels, filters and bounds passed');
   console.log('Search, preview, task isolation, and download preparation checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

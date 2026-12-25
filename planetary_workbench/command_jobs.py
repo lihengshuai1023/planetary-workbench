@@ -22,6 +22,7 @@ from .archive_files import attrs
 from .auditstate import atomic_json, fingerprint
 from .camera_diagnostic import isolated_environment
 from .catalog import EXTENSIONS
+from .command_library import split_output
 from .domain import ConflictError, ValidationError
 from .filechecks import inspect_reference
 from .production import ACTIVE, digest, directory, document, locked
@@ -98,6 +99,7 @@ def _input(ref, number, field):
 
 
 def _output(name, field):
+    name, _ = split_output(name, field)
     if not isinstance(name, str) or not BASENAME.fullmatch(name) or ".." in name or name.endswith("."):
         raise ValidationError("输出仅允许简单英文文件名，无需输入目录")
     if field.get("prefix") and (len(name)>64 or Path(name).suffix):
@@ -115,6 +117,33 @@ def _output(name, field):
     if not BASENAME.fullmatch(name) or name.lower().startswith(("input-", "filelist-", "print.prt")):
         raise ValidationError("输出名称太长或使用了预留文件名")
     return name
+
+
+def _native_input(field, source):
+    """spiceinit 把路径写入标签，内核及半径模型必须是持久的只读引用。"""
+    if not field.get("persistent"):
+        return source["local"]
+    key = field["name"]
+    if "from_step" in source:
+        raise ValidationError(f"{key} 需要长期可用的文件。请先保存上游成果，半径模型请登记到本地输入")
+    path = source["path"]
+    if not re.fullmatch(r"[\w/ .-]+", path) or not source["attrs"][2]:
+        raise ValidationError(f"{key} 请使用非空的本机文件，路径中勿含变量、通配符或 ISIS 属性")
+    source["reference"] = key
+    return path
+
+
+def _verify_references(plan):
+    for source in plan["sources"]:
+        if "reference" not in source:
+            continue
+        path = Path(source["path"])
+        try:
+            if path.resolve() == path and path.is_file() and attrs(path.stat()) == source["attrs"]:
+                continue
+        except (OSError, RuntimeError):
+            pass
+        raise ValidationError(f"{source['reference']} 引用文件已变化，请重新检查后再运行")
 
 
 def _importable(path):
@@ -298,6 +327,8 @@ class CommandJobs:
         binary, signature = (None, None) if custom else _binary(prefix, name)
         validator = command_custom.validate if custom else command_library.validate
         params = validator(definition, body["params"])
+        if name == "spiceinit" and params.get("MODEL") and params.get("FROM") == params["MODEL"]:
+            raise ValidationError("MODEL 半径模型不能与 FROM 相机影像相同，请核对输入顺序")
         refs = flow.refs if flow else {r["id"]: r for r in self.catalog.references(task_id)}
         engine = definition.get("engine","ISIS")
         sources, outputs, lists, argv = [], [], {}, [binary]
@@ -320,7 +351,7 @@ class CommandJobs:
                     else:
                         source = _input(refs.get(product_id), len(sources) + 1, field)
                     sources.append(source)
-                    locals_.append(source["local"])
+                    locals_.append(_native_input(field, source) if engine == "ISIS" else source["local"])
                 if multi and engine in ("ASP", "custom") and not field.get("filelist"):
                     value = locals_
                 elif multi:
@@ -328,16 +359,22 @@ class CommandJobs:
                     lists[value] = locals_
                 else:
                     value = locals_[0]
-            elif custom and field["mode"] == "file":
+            elif (custom or engine == "ISIS") and field["mode"] == "file":
+                if len(sources) >= MAX_FILES:
+                    raise ValidationError(f"单次运行最多使用 {MAX_FILES} 个文件")
                 source = (flow.linked_file(field, len(sources) + 1) if flow and key in flow.links
                           else command_custom.attachment(value, len(sources) + 1))
+                if engine == "ISIS" and "from_step" not in source and source["path"] != value:
+                    raise ValidationError(key + " 请直接选择本机普通文件，不能经由符号链接")
                 sources.append(source)
-                value = source["local"]
+                value = _native_input(field, source) if engine == "ISIS" else source["local"]
             elif field["mode"] == "output":
+                _, options = split_output(value, field)
                 value = _output(value, field)
                 if value.lower() in (other.lower() for other in outputs):
                     raise ValidationError("输出文件名不能重复")
                 outputs.append(value)
+                value += options
             elif custom and field["mode"] == "directory" and name == "matchcrater":
                 continue  # 目录只用于定位配套文件，不传给程序。
             elif name=="matchcrater" and key=="DETECTIONS":
@@ -358,6 +395,9 @@ class CommandJobs:
                 outputs = extension["yolo"]["outputs"]
             if len(sources) > MAX_FILES:
                 raise ValidationError(f"单次运行最多使用 {MAX_FILES} 个文件")
+        elif engine == "GDAL":
+            from . import gdal_library
+            argv.extend(gdal_library.compile_args(definition, values))
         elif engine == "ASP":
             args, outputs = asp_library.compile_args(name,values)
             if "ADJUSTMENTS" in values or "FEATURES" in values:
@@ -379,12 +419,15 @@ class CommandJobs:
     def preview(self, task_id, body):
         plan = self._plan(task_id, body)
         sources = plan["sources"]
-        size = sum(s["attrs"][2] for s in sources)
+        copies = [s for s in sources if "reference" not in s]
+        size = sum(s["attrs"][2] for s in copies)
         amount = str(size)+" B"
         for unit, scale in (("kB",1000),("MB",10**6),("GB",10**9)):
             if size>=scale:
                 amount = f"{size/scale:.2f} {unit}"
-        summary = f"使用 {len(sources)} 个输入副本（{amount}），在独立目录运行，保留原文件。"
+        summary = f"使用 {len(copies)} 个输入副本（{amount}），在独立目录运行，保留原文件。"
+        if len(copies) < len(sources):
+            summary += f"另有 {len(sources)-len(copies)} 个只读核文件或半径模型，请保留其原始路径。"
         if "crater" in plan:
             job = plan["crater"]
             summary += " " + "、".join(
@@ -392,12 +435,12 @@ class CommandJobs:
                 for (stem, name), table in zip(job["labels"].items(), job["csv"], strict=True)
             )
         elif sources:
-            summary += " " + "、".join(s["local"] + " ← " + Path(s["path"]).name for s in sources[:8])
+            summary += " " + "、".join(s.get("reference", s["local"]) + " ← " + Path(s["path"]).name for s in sources[:8])
             if len(sources) > 8:
                 summary += f" 等 {len(sources)} 项"
         if "yolo" in plan:
             summary += f"。检测表 {len(sources)} 份，可直接用于 MatchCrater。汇总 {plan['outputs'][0]}"
-        elif plan["engine"] in ("ASP","custom"):
+        elif plan["engine"] in ("ASP","GDAL","custom"):
             summary += "。主要成果 " + ("、".join(plan["outputs"]) or "见命令日志")
         if plan["engine"]=="custom":
             summary += "。仅运行信任的本机程序，写入限本次作业目录。"
@@ -429,10 +472,14 @@ class CommandJobs:
             raise ValidationError("此记录没有流程断点，请复用参数重新预览")
         if state["status"] not in ("failed", "interrupted", "cancelled", "paused"):
             raise ConflictError("只能续跑已停止、失败或中断的流程")
-        plan = Flow(self.service, task_id, state["recipe"]).compile(state["input_ids"])
+        previous = document(run / "plan.json")
+        if fingerprint(previous) != state["plan_hash"]:
+            raise ConflictError("已保存的流程方案发生变化，请点「复用流程」重新检查")
+        flow = Flow(self.service, task_id, state["recipe"], steps=previous.get("requested_steps"))
+        plan = flow.compile(state["input_ids"], resume_plan=previous)
         token = fingerprint(plan)
-        if token != state["plan_hash"] or fingerprint(document(run / "plan.json")) != token:
-            raise ConflictError("任务、输入、命令或科研环境已变化，不能续跑。请点「复用流程」重新检查")
+        if token != state["plan_hash"]:
+            raise ConflictError("任务、输入、命令、科研环境或复用成果已变化，不能续跑。请点「复用流程」重新检查")
         return self._launch(task_id, plan, token, resume=run,allocation=allocation)
 
     def _launch(self, task_id, plan, token, *, resume=None, allocation=None):
@@ -455,7 +502,7 @@ class CommandJobs:
                         if allocation:
                             state["compute"]=allocation
                         return self._spawn(resume, state, token, slot, append=True)
-                if shutil.disk_usage(folder).free < sum(s["attrs"][2] for s in plan["sources"]) + RESERVE:
+                if shutil.disk_usage(folder).free < sum(s["attrs"][2] for s in plan["sources"] if "reference" not in s) + RESERVE:
                     raise ValidationError("没有足够空间保存独立输入副本及 512 MiB 安全余量")
                 run = folder / (allocation["run"] if allocation else uuid.uuid4().hex)
                 run.mkdir(mode=0o700)
@@ -647,6 +694,9 @@ class Worker:
                 self.invoke(plan["argv"], env)
             return
         env = isolated_environment(plan["prefix"], plan["isisdata"], str(self.work), {})
+        if plan.get("engine") == "GDAL":
+            env.update(PROJ_NETWORK="OFF", GDAL_PAM_ENABLED="NO", GDAL_VRT_ENABLE_PYTHON="NO",
+                       GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_SKIP="VRT WMS WCS WMTS")
         env.update(XDG_CACHE_HOME=str(self.work), XDG_CONFIG_HOME=str(self.work), LC_ALL="C.UTF-8")
         if not plan["isisdata"]:
             env.pop("ISISDATA", None)
@@ -760,12 +810,12 @@ class Worker:
                 "size": info.st_size, "sha256": checksum, "importable": _importable(target),
             })
         for name in plan["outputs"]:
-            if asp or custom:
+            if asp or custom or plan.get("engine") == "GDAL":
                 output = next((o for o in outputs if o["name"]==name),None)
                 if not output and plan["name"]=="ipmatch":
                     raise ValidationError("未生成匹配文件 " + name + "，请检查影像重叠、特征点数量及匹配阈值")
                 if not output or (Path(name).suffix.lower() in EXTENSIONS and not output["importable"]):
-                    label = "ASP" if asp else "自定义程序"
+                    label = "自定义程序" if custom else plan["engine"]
                     raise ValidationError(f"未生成有效的 {label} 成果 " + name)
                 continue
             # ISIS 中部分转换命令会追加扩展名，explode 等会按波段或分片生成多个文件。
@@ -784,12 +834,14 @@ class Worker:
 
         self.work = work
         self.files = directory(self.work, "files", True)
-        originals = {s["local"]: self.copy(s) for s in plan["sources"]}
+        originals = {s["local"]: self.copy(s) for s in plan["sources"] if "reference" not in s}
         for name, names in plan["lists"].items():
             (self.files / name).write_text("\n".join(names) + "\n")
         paths = [s["path"] for s in plan["sources"] if "from_step" not in s]
         record_use(self.run.parents[2], paths, plan["task_id"])
+        _verify_references(plan)
         self.execute(plan)
+        _verify_references(plan)
         self.save(message="正在核验并保存结果")
         return self.collect(plan, originals)
 

@@ -153,6 +153,19 @@ class TransferStore:
         return dict(job), files, states
 
 
+def stereo_plan(db, job):
+    """仅将当前方案专用的缺项清单交给自动登记，普通清单和旧方案不参与。"""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_plans'").fetchone():
+        return None
+    row = db.execute("SELECT document FROM smart_plans WHERE task_id=? AND search_id=?",
+                     (job["task_id"], job["search_id"])).fetchone()
+    if row:
+        plan = json.loads(row[0])
+        if plan.get("manifest_id")==job["manifest_id"] and plan["options"]["mode"] in ("stereo","precision"):
+            return plan
+    return None
+
+
 class TransferManager:
     def __init__(self, planner):
         self.planner = planner
@@ -359,10 +372,19 @@ class TransferManager:
             db.execute("BEGIN")
             job = self.store.row(db, task_id, job_id)
             states = self.store.entries(db, job_id)
+            if job["status"] in ("completed","failed"):
+                plan = stereo_plan(db, job)
+                if plan:
+                    job["stereo_plan"] = dict(version=plan["version"], primary=len(plan["groups"]),
+                                              backups=len(plan.get("backups", [])), pending=plan["pending"],
+                                              linked=len(plan["input_ids"]))
         return self._progress(job, states) | {"files": states}
 
     def import_images(self, task_id, job_id, catalog):
-        job = self.get(task_id, job_id)
+        return self._import_job(self.get(task_id, job_id), catalog)
+
+    def _import_job(self, job, catalog):
+        task_id = job["task_id"]
         # 正在传输或单项失败均允许登记其余已完成的组。标签只在本批明确选择时为必要项。
         document = self.planner.get(task_id, job["search_id"], job["manifest_id"])
         ids = [f["id"] for f in job["files"]]

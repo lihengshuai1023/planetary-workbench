@@ -103,6 +103,17 @@ header #toggle-tasks{padding:6px}
 #save{min-width:88px;border-radius:18px}
 footer{font-size:.857rem;padding:5px 16px;background:var(--surface);color:var(--dim);border-top:1px solid var(--line)}
 #status{overflow-wrap:anywhere;max-height:3.1em;overflow:auto}
+#workbench-status{padding-block:3px}
+#status-recent{min-height:23px;flex:none;margin-left:auto;padding:1px 6px;border-color:transparent;background:transparent;color:var(--dim);font-size:inherit}
+#status-recent:hover{background:var(--hover);color:var(--accent)}
+#status-recent svg{height:14px;width:14px}
+#workbench-status .footer-right{margin-left:5px}
+#status-history{width:min(650px,92vw)}
+#status-history p{margin:0 0 12px;font-size:.93rem}
+#status-items{margin:0;padding:0;max-height:56vh;overflow:auto;list-style:none}
+#status-items li{border-top:1px solid var(--line);padding:10px 6px;overflow-wrap:anywhere}
+#status-items small{font-variant-numeric:tabular-nums}
+#status-items li div{white-space:pre-wrap;user-select:text;margin-top:3px}
 .footer-right{margin-left:auto;white-space:nowrap;color:var(--dim);font-variant-numeric:tabular-nums;letter-spacing:.05em}
 .status-dot{width:7px;height:7px;background:var(--success);flex:none;border-radius:50%}
 .layout{min-height:0;display:flex;position:relative}
@@ -279,10 +290,14 @@ main{min-width:0;flex:1;position:relative;overflow:auto}
 .online-form input,.online-form select{min-height:34px;padding:5px 7px}
 .online-form input[type=checkbox]{min-height:16px;height:16px}
 .online-form input[type=date]{font-size:0.857rem;padding:4px}
-.online-form .resolution-limit,.online-form .check,#online-submit{grid-column:1/-1}
+.online-form .resolution-limit,#online-directory-hint,#online-scope-hint,#online-box,#online-rim-field,#online-submit{grid-column:1/-1}
 #online-submit{font-size:1.0rem}
 #online-status{background:var(--tone);color:var(--ink);font-size:0.929rem;margin:12px 0;padding:9px 10px;border-radius:6px}
 #online-status.incomplete{background:var(--caution-bg);color:var(--caution)}
+#online-integrity,#batch-integrity,#manifest-integrity{margin:10px 0 14px;padding:10px 12px;font-size:.93rem;line-height:1.5;border-radius:var(--radius);background:var(--tone);color:var(--ink)}
+#online-integrity.incomplete,#batch-integrity,#manifest-integrity{background:var(--caution-bg);color:var(--caution)}
+#online-integrity p{margin:4px 0;color:inherit}
+#online-integrity button{margin:6px 6px 0 0}
 #online-complete,#online-stop{margin-bottom:12px;width:100%}
 #online-complete{color:var(--accent);border-color:var(--line)}
 [data-view="online-search-panel"] .inspector-body{padding:12px 14px}
@@ -314,6 +329,10 @@ main{min-width:0;flex:1;position:relative;overflow:auto}
 #file-options td:nth-child(3),#transfer-files td:nth-child(2),#transfer-choices td:nth-child(3){white-space:nowrap;font-variant-numeric:tabular-nums}
 #online-results td a{text-decoration:none;font-weight:600}
 #online-results td a:hover{text-decoration:underline}
+#online-results button[data-action=locate]{padding:0;border:0;background:none;font-size:inherit;font-weight:600}
+#online-results button[data-action=locate]:hover{text-decoration:underline}
+#online-results .source-link{display:inline-block;padding:0 5px;color:var(--dim)}
+#online-results .source-link::before{content:"↗"}
 #online-results .coverage-value{color:var(--success);display:block}
 #products td:last-child{width:220px}
 #products td:last-child>span{margin-right:4px}
@@ -433,7 +452,21 @@ dialog table td,dialog table th{padding:10px;border-bottom:1px solid var(--line)
 #product-summary .sampling-result td:last-child{white-space:normal}
 .sampling-result .error{white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto}
 .sampling-result button{font-size:0.929rem}
+#branch-dialog{width:min(430px,90vw)}
+#branch-form{display:grid;gap:14px}
+#branch-form .button-row{justify-content:flex-end}
+#branch-feedback{margin:0;overflow-wrap:anywhere}
+#history-list .history-row span{min-width:0;overflow-wrap:anywhere}
+#history-list .history-row button{flex-shrink:0}
+#usage-guide{width:min(550px,90vw);line-height:1.65;max-height:85vh;overflow:auto}
+#usage-guide h3{margin-top:1em}
+#prod-source-info{line-height:1.6}
+#prod-source-info button{margin:4px 6px 4px 0}
+#prod-timeline [data-state=failed] span:first-child{color:var(--danger,#c54b35)}
 @media(max-width:1120px){
+ #toggle-tasks::before{content:"模块"}
+ #toggle-tasks::after{content:"▾"}
+ #toggle-tasks[aria-expanded=true]::after{content:"▴"}
  #sidebar{position:absolute;z-index:12;inset:0 auto 0 0;width:224px;box-shadow:var(--lift)}
  #task-heading{gap:4px}
  header{gap:4px;padding-right:12px}

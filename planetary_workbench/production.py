@@ -1,6 +1,7 @@
 """本地实算作业的进程锁、运行快照、成果及控制接口。"""
 
 import fcntl
+import json
 import hashlib
 import os
 import re
@@ -136,6 +137,57 @@ def snapshot_for(run, state):
     ):
         raise ValidationError("运行快照、所属任务或摘要不一致")
     return snapshot
+
+
+def product_source(run_id, snapshot, step, spec):
+    """登记原始依据。来源和栅格尺寸不代表独立精度或完整覆盖。"""
+    inputs = snapshot.get("images", [])
+    index = spec.get("index")
+    if index is not None and step["kind"] not in ("mosaic","dem"):
+        inputs = [inputs[index]]
+    raster = step.get("result", {}).get("raster") or {}
+    source = dict(run_id=run_id, revision=snapshot["revision"], step=step["id"],
+                  role=step["kind"], title=spec.get("label") or step["kind"],
+                  inputs=[i["id"] for i in inputs if "id" in i])
+    if raster.get("width") and raster.get("height"):
+        source.update(width=raster["width"], height=raster["height"])
+    return source
+
+
+def identify_products(data_dir, task_id, items):
+    """只读兼容未记录来源的旧登记项。匹配原运行及原文件，不修改登记元数据。"""
+    root = data_dir / "production" / task_id
+    groups = {}
+    for item in items:
+        if item["metadata"].get("production_source"):
+            continue
+        path = Path(item["path"])
+        if not path.is_relative_to(root):
+            continue
+        parts = path.relative_to(root).parts
+        if len(parts)==4 and parts[1]=="results" and re.fullmatch("[0-9a-f]{32}",parts[0]):
+            groups.setdefault(parts[0],[]).append((item,parts[2],parts[3]))
+    for run_id, group in groups.items():
+        try:
+            run=directory(directory(directory(data_dir,"production"),task_id),run_id)
+            state=document(run/"state.json")
+            snapshot=snapshot_for(run,state)
+            specs={s["id"]:s for s in snapshot["steps"]}
+            steps={s["id"]:s for s in state["completed"]}
+            results=directory(run,"results")
+            for item,key,name in group:
+                step=steps.get(key)
+                if not step or key not in specs or specs[key]["kind"]!=step["kind"]:
+                    continue
+                file=next((f for f in step["files"] if f["role"]=="product" and f["name"]==name),None)
+                if not file or (item["size"],item["mtime_ns"])!=tuple(file["attrs"][2:4]):
+                    continue
+                output=directory(results,key)/name
+                if not output.is_symlink() and tuple(attrs(output.stat()))==tuple(file["attrs"]):
+                    item["inferred_source"]=product_source(run_id,snapshot,step,specs[key])
+        except (KeyError, IndexError, TypeError, AttributeError, OSError, ValueError, ValidationError):
+            # 旧运行缺失或损坏时不推断，不影响正常目录浏览。
+            continue
 
 
 def parent_hashes(step, completed):
@@ -328,6 +380,16 @@ class Production:
         elif snapshot.get("targets"):
             from .production_targets import check
             state["target_report"] = check(snapshot, state["completed"], state["invalid_steps"])
+        with self.store.connection() as db:
+            registered = {r[0]:(r[1],r[2]) for r in db.execute(
+                "SELECT path,size,mtime_ns FROM products JOIN task_products ON products.id=product_id WHERE task_id=?", (task_id,))}
+        state["registered_steps"] = []
+        for step in state["completed"]:
+            for file in step["files"]:
+                if file["role"] == "product" and step["id"] not in state["invalid_steps"]:
+                    path = run / "results" / step["id"] / file["name"]
+                    if registered.get(str(path)) == tuple((file.get("attrs") or [])[2:4]):
+                        state["registered_steps"].append(step["id"])
         state["directory"] = str(run / "results")
         state["current_revision"] = self.store.get_task(task_id)["revision"]
         state["request"] = request_for(run) if state["status"] in ACTIVE else None
@@ -534,4 +596,10 @@ class Production:
             result["product_id"] = next(
                 p["id"] for p in self.catalog.references(task_id) if p["path"] == str(path)
             )
+            spec = next(s for s in snapshot["steps"] if s["id"] == step_id)
+            source = product_source(run_id,snapshot,step,spec)
+            with self.store.connection() as db:
+                db.execute("""UPDATE products SET metadata=json_set(metadata,'$.production_source',json(?))
+                              WHERE id=? AND size=? AND mtime_ns=?""",
+                           (json.dumps(source,ensure_ascii=False),result["product_id"],*primary["attrs"][2:4]))
         return result

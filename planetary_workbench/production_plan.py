@@ -9,7 +9,7 @@ from .archive_files import attrs
 from .auditstate import fingerprint
 from .domain import ValidationError
 from .network_adjustment import check_pair, network_reference
-from .production_grid import TILE_SIZES, make_grid, pixel_size
+from .production_grid import TILE_SIZES, interpolation_grid, make_grid, pixel_size
 from .production_inputs import check_source, describe_camera, reference, shadow_kernels
 from .raster_metadata import assess_header, probe_raster, reference_status
 
@@ -48,6 +48,28 @@ def calibration_settings(values):
     return {key:values[key] for key in sorted(values)}
 
 
+def grid_options(raw):
+    """分块预览和实际方案共用相同的格距与参考地形邻域校验。"""
+    mode = raw["mode"]
+    result = {"resolution_m": pixel_size(raw.get("resolution_m"))}
+    if "tile_size" in raw:
+        if type(raw["tile_size"]) is not int or raw["tile_size"] not in TILE_SIZES:
+            raise ValidationError("分块边长须选用 128–8192 之间的二次幂")
+        result["tile_size"] = raw["tile_size"]
+    if mode in ("ortho","dom"):
+        step=result["resolution_m"]
+        for key,title in (("trace_m","相机通视"),("sun_m","太阳方向")):
+            if key not in raw:
+                continue
+            distance=raw[key]
+            if type(distance) not in (int,float) or (distance!=0 and not step<=distance<=min(20000.,512*step)):
+                raise ValidationError(f"{title}检查距离请填 {step:g}–{min(20000.,512*step):g} 米，或填 0 关闭")
+            result[key]=distance
+    if mode == "stereo_dom":
+        result["dem_resolution_m"] = pixel_size(raw.get("dem_resolution_m"))
+    return result
+
+
 def options(raw):
     from . import production_derived
     if isinstance(raw,dict) and raw.get("mode") in production_derived.MODES:
@@ -74,22 +96,7 @@ def options(raw):
     if mode != "mosaic" and "isis" in raw:
         result["isis"] = calibration_settings(raw["isis"])
     if mode not in ("calibrate", "camera"):
-        result["resolution_m"] = pixel_size(raw.get("resolution_m"))
-        if "tile_size" in raw:
-            if type(raw["tile_size"]) is not int or raw["tile_size"] not in TILE_SIZES:
-                raise ValidationError("分块边长须选用 128–8192 之间的二次幂")
-            result["tile_size"] = raw["tile_size"]
-    if mode in ("ortho","dom"):
-        step=result["resolution_m"]
-        for key,title in (("trace_m","相机通视"),("sun_m","太阳方向")):
-            if key not in raw:
-                continue
-            distance=raw[key]
-            if type(distance) not in (int,float) or (distance!=0 and not step<=distance<=min(20000.,512*step)):
-                raise ValidationError(f"{title}检查距离请填 {step:g}–{min(20000.,512*step):g} 米，或填 0 关闭")
-            result[key]=distance
-    if mode == "stereo_dom":
-        result["dem_resolution_m"] = pixel_size(raw.get("dem_resolution_m"))
+        result.update(grid_options(raw))
     if mode == "mosaic":
         if raw.get("confirm_ortho") is not True:
             raise ValidationError("请确认影像均为同一物理量、可共同镶嵌的月球正射 GeoTIFF")
@@ -272,7 +279,28 @@ def _get_product(catalog, task_id, key):
         raise ValidationError("找不到当前任务的输入，请刷新本地目录") from exc
 
 
-def _images(task, catalog, opts, prefix, camera_solution=None):
+def mosaic_overlap(header, grid):
+    """Only rule out separated envelopes. Crossing a wrap or unknown CRS is inconclusive."""
+    import math
+    try:
+        from pyproj import Transformer
+        x, dx, rx, y, ry, dy = header["geotransform"]
+        if rx or ry or dx <= 0 or dy >= 0:
+            return None
+        transform = Transformer.from_crs(header["wkt"], grid["wkt"], always_xy=True)
+        bounds = transform.transform_bounds(x, y + dy * header["height"], x + dx * header["width"], y,
+                                            densify_pts=256, errcheck=True)
+        a,b,c,d = bounds
+        if not all(map(math.isfinite,bounds)) or a >= c or b >= d:
+            return None
+        left,bottom,right,top = grid["extent"]
+        pad = max(grid["resolution_m"], (c-a)/256, (d-b)/256)
+        return not (right < a-pad or left > c+pad or top < b-pad or bottom > d+pad)
+    except (ImportError, KeyError, RuntimeError, ValueError, TypeError, OverflowError):
+        return None
+
+
+def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None):
     images = []
     dem_id = (task.get("reference_dem") or {}).get("product_id")
     for key in opts["image_ids"]:
@@ -295,6 +323,8 @@ def _images(task, catalog, opts, prefix, camera_solution=None):
                 review = assess_header({**header, "workbench_product": ""})
                 if not review["candidate"]:
                     raise ValidationError("请提供单波段米制投影或经纬度的月球正射 GeoTIFF")
+                if grid:
+                    record["extent_overlap"] = mosaic_overlap(header, grid)
                 record.update(
                     level="ortho",
                     unit=header.get("workbench_unit") or "declared_ortho",
@@ -425,7 +455,6 @@ def estimate(images, opts, grids):
     total = sum(i["size"] for i in images) + pixels * 16
     total += sum(g["width"] * g["height"] for g in grids.values()) * (len(images) + 4) * 8
     if opts["mode"] in ("dom","ortho") and (opts.get("sun_m") or opts.get("trace_m")):
-        from .production_grid import interpolation_grid
         grid=grids["output"]
         terrain=interpolation_grid(grid)
         total+=terrain["width"]*terrain["height"]*28
@@ -467,6 +496,9 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
                                     tile_size=opts.get("tile_size"))
     if "dem_resolution_m" in opts:
         grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"))
+    if "tile_size" in opts and mode in ("ortho","dom","stereo_dom"):
+        # 地形外扩可能把最后一行、列分到新块。检查方案时就排除超限布局。
+        interpolation_grid(grids.get("dem", grids["output"]))
     terrain = None
     from .stereo_trial import needs_reference
     if mode in ("ortho", "dom") or needs_reference(opts):
@@ -481,7 +513,20 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
     if opts.get("camera_solution"):
         from .joint_adjustment import frozen
         solution=frozen(catalog.store.data_dir,task_id,opts["camera_solution"],opts["image_ids"])
-    images = _images(task, catalog, opts, prefix,solution)
+    images = _images(task, catalog, opts, prefix, solution, grid=grids.get("output"))
+    # 范围提示不影响生产参数，不把它写进已冻结的算法输入和断点摘要。
+    extent_warnings = []
+    if mode == "mosaic":
+        overlap = [(i["name"],i.pop("extent_overlap",None)) for i in images]
+        outside = [name for name,status in overlap if status is False]
+        if len(outside) == len(images):
+            raise ValidationError(f"{outside[0]} 等共 {len(outside)} 景均与研究区输出范围不相交。请在「本地输入」核对栅格位置，调整研究区并保存，或改选覆盖此处的影像")
+        if outside:
+            extent_warnings.append(f"{len(outside)} 景与输出范围不相交 · " + "、".join(outside[:4]))
+        unknown = sum(status is None for _,status in overlap)
+        if unknown:
+            extent_warnings.append(f"{unknown} 景空间范围待核验，请检查影像定位")
+        extent_warnings.append("范围初查仅比较投影外框，研究区内仍可能存在空洞或全部为无效像元")
     pair = None
     if "control_network" in opts:
         if frozen_network is None:
@@ -642,6 +687,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         "snapshot": snapshot,
         "hash": fingerprint(snapshot),
         "free_bytes": free,
+        "extent_warnings": extent_warnings,
         "blockers": list(dict.fromkeys(blockers)),
         "runnable": not blockers,
     }

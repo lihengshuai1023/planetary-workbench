@@ -6,12 +6,12 @@ import math
 import time
 
 from . import polar_coverage
-from .meridian_regions import projected_geometry, polygons
+from .meridian_regions import polar_lonlat_bounds, projected_geometry, polygons
 from .store import now
 
 METHOD = 'stored_moon_lonlat_linear_rings_v1'
 NOTICE = '仅比较已保存经纬平面的直线环，不代表球面、真实地形覆盖、有效像元或立体适用性。'
-FILTERS = ('all', 'intersects', 'touches', 'disjoint', 'not_checked')
+FILTERS = ('all', 'intersects', 'touches', 'disjoint', 'not_checked', 'footprint_pending', 'footprint_estimated')
 
 
 def validate_outline(geometry, *, polar=False):
@@ -66,6 +66,35 @@ def raw_outline(raw):
         raise ValueError('源轮廓类型、顶点数量不支持')
     # SRID 是 SER 传输标记，数据集坐标语义为月球经纬度。
     return mapping(geometry)
+
+
+def preview_outline(item, *, estimates=True):
+    """在显示时恢复旧记录或未复核的极区足迹，不推断相交关系或修改检索快照。"""
+    status = item.get("footprint_audit", {}).get("status")
+    if status == "pending" or (status == "estimated" and not estimates):
+        return None
+    if item.get("footprint"):
+        return item["footprint"]
+    raw = item.get("raw_metadata") or {}
+    if not raw.get("pgg_search"):
+        return None
+    try:
+        from shapely.errors import GEOSException
+    except ImportError:
+        return None
+    try:
+        outline = raw_outline(raw)
+        validate_outline(outline, polar=True)
+        parts = outline["coordinates"]
+        if outline["type"] == "Polygon":
+            parts = [parts]
+        sign = 1 if parts[0][0][0][1] > 0 else -1
+        if any(sign * lat < 60 for part in parts for ring in part for _, lat in ring):
+            return None
+        polar_coverage.source_polygon(outline, sign)
+        return {**outline, "pole": "north" if sign == 1 else "south"}
+    except (ImportError, ValueError, TypeError, RuntimeError, GEOSException):
+        return None
 
 
 def _continuous_source(geometry):
@@ -134,8 +163,17 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
         elif polar_poly:
             polar = polar_coverage.PolarReview(projected_geometry(region),1 if region["pole"]=="north" else -1,stereographic=True)
             target = polar.region
+        elif band := polar_lonlat_bounds(region):
+            pole, paths = band
+            method, notice = polar_coverage.METHOD, polar_coverage.NOTICE
+            polar = polar_coverage.PolarReview(paths, 1 if pole == "north" else -1)
+            target = polar.region
         elif geometry:
-            target = shape(geometry) if wrapped else bounded_shape(geometry, shape)[0]
+            # 经纬矩形可能止于极点，或明确指定大于半周的经度跨度。
+            # 不能先用不允许触极、跨缝的平面源轮廓规则否决它。
+            polar_sector = (region.get("kind") == "rectangle"
+                            and (region["bounds"]["south"] >= 60 or region["bounds"]["north"] <= -60))
+            target = shape(geometry) if wrapped or polar_sector else bounded_shape(geometry, shape)[0]
             if target.bounds[1] >= 60 or target.bounds[3] <= -60:
                 method, notice = polar_coverage.METHOD, polar_coverage.NOTICE
                 polar = polar_coverage.PolarReview(geometry, 1 if target.bounds[1] >= 60 else -1)
@@ -162,7 +200,10 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
         output = dict(item)
         relation = {'status': 'not_checked', 'method': method, 'region_geometry_sha256': digest,
                     'detail': reason}
-        if target is not None and reason is None:
+        audit = item.get("footprint_audit", {})
+        if audit.get("status") == "pending":
+            relation["detail"] = audit["reason"]
+        elif target is not None and reason is None:
             try:
                 if clock() - started > max_seconds:
                     raise ValueError('本次检查超过时间预算')
@@ -198,6 +239,11 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
                 relation['detail'] = str(exc)[:250]
             except Exception:
                 relation['detail'] = '几何运算失败，未认定相交或不相交'
+        if audit.get("status") == "estimated":
+            output["footprint_status"] = "estimated"
+            relation.update(estimated=True, detail=relation.get("detail") or audit["reason"])
+        elif audit.get("status") == "recovered":
+            output["footprint_status"] = "recovered"
         counts[relation['status']] += 1
         output['region_relation'] = relation
         result.append(output)
@@ -209,5 +255,10 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
 
 
 def matches(item, kind):
+    if kind.startswith("footprint_"):
+        audit = item.get("footprint_audit")
+        if not audit:
+            return kind == "footprint_pending" and not preview_outline(item)
+        return audit["status"] == kind.removeprefix("footprint_")
     status = item.get('region_relation', {}).get('status', 'not_checked')
     return kind == 'all' or (kind == 'intersects' and status in ('intersects', 'touches')) or kind == status

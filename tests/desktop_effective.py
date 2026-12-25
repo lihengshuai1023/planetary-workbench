@@ -10,19 +10,37 @@ from desktop_archive import WorkbenchService, run_window
 from desktop_pair_selection import prepare
 from test_effective_selection import examples, nac, search, catalog, REGION
 from planetary_workbench import coverage_grid as cg, effective_coverage as ec
+from planetary_workbench.search_spatial import preview_outline
+from planetary_workbench.stereo_pairs import search_rows
 
 
-def masks(svc, tid, scenes):
+def footprint_keys(svc, tid):
+    sid = svc.searches.history(tid)[0]["id"]
+    return {ec.scene_id(row["product_id"]): cg.fingerprint(preview_outline(row, estimates=False))
+            for row in search_rows(svc, tid, sid, False)}
+
+
+def masks(svc, tid, scenes, *, scene_rates=None):
     import numpy as np
     grid = cg.Grid(svc.store.get_task(tid)["region"])
+    keys = footprint_keys(svc, tid)
     y, x = np.mgrid[:grid.h,:grid.w]
     for i, s in enumerate(scenes):
         valid = (x >= grid.w//4) if i else (x < (grid.w+1)*3//4)
         b = cg.pack(valid) & grid.inside
         png = cg.png(np.uint8(np.where(valid, (np.hypot(x, y)*3)%255, 0)))
-        ec.save(svc.searches, tid, grid, s,
-                dict(status="estimated", registered=True, source="测试影像", source_m=2, texture=grid.percent(b)),
-                b, png, dict(signal=b, texture=b))
+        meta = dict(status="estimated", registered=True, source="测试影像", source_m=2,
+                    texture=grid.percent(b), scene_footprint_key=keys[s])
+        if scene_rates is not None:
+            meta.update(rate(scene_rates[i]))
+        ec.save(svc.searches, tid, grid, s, meta, b, png, dict(signal=b, texture=b))
+
+
+def rate(n):
+    return dict(scene_rate=n, scene_rate_info=dict(
+        source="测试整景栅格", method="overview", source_m=12, sample_m=24, estimated=True,
+        area_m2=57600, valid_area_m2=n*576 if n is not None else None,
+        valid_cells=n, total_cells=100, reason="只有局部裁片" if n is None else ""))
 
 
 def run(root, args):
@@ -36,13 +54,20 @@ def run(root, args):
     svc = WorkbenchService(root / "state")
     svc.basemaps.save_preferences({"source": "2k", "opacity": 1.0, "show_grid": True})
     fixture = prepare(svc, root / "本地影像")
-    masks(svc, fixture["task"], ["M016000000S","M016000001S"])
+    masks(svc, fixture["task"], ["M016000000S","M016000001S"], scene_rates=[80, 90])
+    # 第 51 景整景成像率最高，研究区有效覆盖为零。另设局部裁片和整景为零的对照。
+    grid = cg.Grid(svc.store.get_task(fixture["task"])["region"])
+    keys = footprint_keys(svc, fixture["task"])
+    for i, n in enumerate([None, 0, 98], 48):
+        scene = f"M{16000000 + i:09d}S"
+        ec.save(svc.searches, fixture["task"], grid, scene,
+                dict(status="estimated", scene_footprint_key=keys[scene], **rate(n)), 0)
     tid = svc.store.create_task({"name":"本地复用验收"})["id"]
     fixture["reuse"] = tid
     svc.store.update_task(tid, {"revision":1, "task":{"name":"本地复用验收"}, "region":REGION})
     rows = list(examples())
     search(svc, tid, rows)
-    masks(svc, tid, [r["identifier"][:-1] for r in rows])
+    masks(svc, tid, [r["identifier"][:-1] for r in rows], scene_rates=[88, 90])
     local = nac(root / (rows[0]["identifier"]+".IMG"), product=rows[0]["identifier"])
     svc.catalog.import_path(tid, str(local))
 
@@ -59,11 +84,13 @@ def run(root, args):
     with (
         patch.object(Gtk.Window,"set_default_size", lambda win,w,h: size(win,args.width,args.height)),
         patch("planetary_workbench.download_manifest.discover", side_effect=catalog) as products,
+        patch("planetary_workbench.effective_coverage.analyze", side_effect=forbidden) as analyze,
         patch.object(svc.tiles, "tile", side_effect=forbidden) as tiles,
         patch.object(svc.transfers,"start",side_effect=forbidden) as jobs,
         patch.object(svc.production,"start",side_effect=forbidden) as production,
     ):
         result = run_window(svc, fixture, capture, script_name="desktop_effective.js")
+        analyze.assert_not_called()
         tiles.assert_not_called()
         jobs.assert_not_called()
         production.assert_not_called()

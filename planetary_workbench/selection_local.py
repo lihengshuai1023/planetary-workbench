@@ -124,7 +124,7 @@ def verify(service, item, row, mask, mode, poll):
                 product_id=data["product_id"],label_sha256=data["label_sha256"],checksum_verified=checked)
 
 
-def reconcile(service,task_id,rows,records,mode,poll=lambda:None):
+def reconcile(service,task_id,rows,records,mode,poll=lambda:None,*,preferred=None):
     candidates=defaultdict(list)
     rejects=defaultdict(list)
     local_masks={v["meta"]["local_id"]:s for s,v in records.items() if v.get("meta",{}).get("local_id")}
@@ -156,7 +156,9 @@ def reconcile(service,task_id,rows,records,mode,poll=lambda:None):
                 rejects[scene].append(dict(path=str(path),reason=str(exc)[:300]))
     output={}
     for s in rows:
-        hit=max(candidates[s],key=lambda it:(it["rank"],it["current"]),default=None)
+        # 已保存的原片仍有效时，登记相机 CUB 不应替换这份输入。
+        pinned=(preferred or {}).get(s)
+        hit=max(candidates[s],key=lambda it:(it["id"]==pinned,it["rank"],it["current"]),default=None)
         if not hit:
             hit=dict(scene=s,state="invalid" if rejects[s] else "download",
                      reason=rejects[s][0]["reason"] if rejects[s] else "已登记的本地目录没有可核实的同景影像")

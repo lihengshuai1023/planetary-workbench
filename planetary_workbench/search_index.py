@@ -20,7 +20,7 @@ def ensure_schema(db):
         db.execute("ALTER TABLE search_scenes ADD COLUMN min_bytes INTEGER DEFAULT -1")
 
 
-def build(staging, document, groups, report):
+def build(staging, document, groups, report, *, audit=None, stored=False):
     """在独立临时库中复核和建索引，不持有工作台写锁。"""
     from .online_search import (_normalize_rows, _review_scenes, _observed_time,
                                 _result_type, _coverage, scene_rows, scene_key)
@@ -33,11 +33,14 @@ def build(staging, document, groups, report):
         if not chunk and summary is not None:
             break
         report(stage='review', reviewed=position)
-        if document["criteria"]["source"]=="combined":
-            items=[v for source, group in chunk for v in _normalize_rows(group,{"source":source})]
-            chunk=[group for _,group in chunk]
-        else:
-            items = _normalize_rows([v for group in chunk for v in group], document['criteria'])
+        if not stored:
+            if document["criteria"]["source"]=="combined":
+                chunk = [_normalize_rows(group, {"source":source}) for source, group in chunk]
+            else:
+                chunk = [_normalize_rows(group, document['criteria']) for group in chunk]
+        if audit:
+            chunk = audit.apply(chunk)
+        items = [v for group in chunk for v in group]
         reviewed, stats = _review_scenes(items, document.get('region_snapshot'))
         blocks += 1
         if summary is None:
@@ -62,6 +65,8 @@ def build(staging, document, groups, report):
                 min(row['size_estimates'].values(), default=None)))
             position += 1
     staging.commit()
+    if audit:
+        audit.finish(document)
     summary['blocks'] = blocks
     document.update(storage='scenes', total_loaded=position, spatial_review=summary,
                     merged_products=document['received'] - position)
@@ -73,14 +78,17 @@ def publish(db, staging, search_id):
     db.executemany(INSERT, staging.execute('SELECT * FROM search_scenes ORDER BY rowid'))
 
 
-def groups(db, search_id, combined=False):
-    for row in db.execute('SELECT data FROM search_scenes WHERE search_id=? ORDER BY position', (search_id,)):
-        items=json.loads(row[0])
-        members=[v['raw_metadata'] for v in items]
-        if combined:
-            yield ("shadowcam" if items[0]["instrument"]=="ShadowCam" else "lroc_nac"),members
-        else:
-            yield members
+def stored_groups(db, search_id):
+    """重算覆盖时保留已补齐的几何和来源，不用原始 WKB 覆盖核验结果。"""
+    # 分段取完后释放 SQLite 读锁，避免等待官方标签时阻塞勾选的保存。
+    position = -1
+    while True:
+        rows = db.execute("""SELECT position,data FROM search_scenes WHERE search_id=? AND position>?
+                             ORDER BY position LIMIT 500""", (search_id,position)).fetchall()
+        if not rows:
+            return
+        for position, data in rows:
+            yield json.loads(data)
 
 
 def members(db, search_id, product_id):
@@ -122,36 +130,68 @@ def select(db, search_id, ids):
 
 
 def page(db, document, selected, offset, text, relation, minimum, order, product_type, estimates=None,
-         min_effective=None, effective_status="all", conditions=None, *, ids_only=False):
-    from . import effective_coverage as ec, image_filters
+         min_effective=None, effective_status="all", conditions=None, min_scene_rate=None, *, ids_only=False):
+    from . import effective_coverage as ec, image_filters, search_footprints
     estimates=estimates or {}
     def meta(value):
         return estimates.get(ec.scene_id(value),{})
-    from .online_search import _ORDER_ALIASES, scene_rows
+    from .online_search import _ORDER_ALIASES, scene_key, scene_rows, preview_row, selected_outlines
     where, params = ['search_id=?'], [document['id']]
     if text:
         where.append('instr(identifiers,?)>0')
         params.append(text.casefold())
     if relation == 'intersects':
         where.append("relation IN ('intersects','touches')")
+    elif relation in ('footprint_pending', 'footprint_estimated'):
+        if not document.get('footprint_audit') and relation == 'footprint_pending':
+            from .search_spatial import matches
+            db.create_function("pending_outline", 1, lambda data: matches(
+                next(scene_rows(json.loads(data))), "footprint_pending"), deterministic=True)
+            where.append("outline IS NOT 1 AND pending_outline(data)")
+        else:
+            where.append("json_extract(data,'$[0].footprint_audit.status')=?")
+            params.append(relation.removeprefix('footprint_'))
     elif relation != 'all':
         where.append('relation=?')
         params.append(relation)
-    if minimum is not None:
-        where.append('coverage>=?')
-        params.append(minimum)
     if product_type:
         where.append('instr(kinds,?)>0')
         params.append(product_type)
-    if min_effective is not None or effective_status!="all":
-        db.create_function("mask_pass",1,lambda k:ec.matches(meta(k),min_effective,effective_status),deterministic=True)
+    if effective_status != "all":
+        db.create_function("mask_pass", 1, lambda k:ec.matches(meta(k), None, effective_status), deterministic=True)
         where.append('mask_pass(canonical)')
     image_filters.online_sql(conditions or {}, where, params)
+    base, base_params = ' AND '.join(where), params.copy()
+    threshold = any(v is not None for v in (minimum, min_effective, min_scene_rate))
+    if minimum is not None:
+        where.append('coverage>=?')
+        params.append(minimum)
+    if min_effective is not None or min_scene_rate is not None:
+        db.create_function("rate_pass", 1, lambda k:ec.matches(meta(k), min_effective, "all", min_scene_rate),
+                           deterministic=True)
+        where.append('rate_pass(canonical)')
     where = ' AND '.join(where)
     if ids_only:
         return selected, {r[0] for r in db.execute("SELECT canonical FROM search_scenes WHERE "+where, params)}
-    count = db.execute('SELECT count(*) FROM search_scenes WHERE '+where, params).fetchone()[0]
-    chosen = json.dumps(list(selected))
+    excluded = dict(unknown=0, below=0)
+    outside = set(selected)
+    if threshold:
+        count = 0
+        for key, geo in db.execute("SELECT canonical,coverage FROM search_scenes WHERE "+base,
+                                   base_params):
+            reason = ec.threshold_reason(geo, meta(key), minimum, min_effective, min_scene_rate)
+            if reason:
+                excluded[reason] += 1
+            else:
+                count += 1
+                outside.discard(key)
+    else:
+        count = db.execute('SELECT count(*) FROM search_scenes WHERE '+where, params).fetchone()[0]
+        if selected:
+            outside.difference_update(row[0] for row in db.execute(
+                "SELECT canonical FROM search_scenes WHERE "+where+
+                " AND canonical IN (SELECT value FROM json_each(?))", [*params, json.dumps(list(selected))]))
+    document.update(excluded_by_threshold=excluded, outside_selection=sorted(outside))
     ordering = 'position'
     if order != 'source':
         key, _, direction = _ORDER_ALIASES.get(order, order).rpartition('_') if isinstance(order, str) else ('', '', '')
@@ -161,9 +201,10 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
             'incidence': 'incidence', 'emission': 'emission', 'coverage': 'coverage',
             'relation': "CASE relation WHEN 'disjoint' THEN 0 WHEN 'touches' THEN 1 WHEN 'intersects' THEN 2 END",
         }
-        if key == 'effective':
-            db.create_function("mask_rate",1,lambda k:meta(k).get("coverage"),deterministic=True)
-            expressions["effective"]="mask_rate(canonical)"
+        if key in ('effective', 'scene_rate'):
+            field = 'coverage' if key == 'effective' else 'scene_rate'
+            db.create_function("mask_rate",1,lambda k:meta(k).get(field),deterministic=True)
+            expressions[key]="mask_rate(canonical)"
         if key == 'size':
             # 新记录直接按窄列排序。只有旧记录按大小排序时才解析原始数据。
             from .online_search import image_size_estimates
@@ -174,7 +215,7 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
         if key not in expressions or direction not in ('asc','desc'):
             raise ValidationError('不支持的候选排序方式')
         if key == 'selected':
-            params.append(chosen)
+            params.append(json.dumps(list(selected)))
         ordering = expressions[key] + ' ' + direction + ' NULLS LAST, position'
     def read(sql, args):
         for record in db.execute(sql, args):
@@ -184,15 +225,17 @@ def page(db, document, selected, offset, text, relation, minimum, order, product
     visible = []
     for (rowid,) in db.execute(sql, [*params, min(offset,count)]):
         item = next(read('SELECT data FROM search_scenes WHERE rowid=?', (rowid,)))
-        item.pop('raw_metadata', None)
         if value:=meta(item["id"]):
             item["effective"]=value
-        visible.append({**item, 'selected':item['id'] in selected})
+        visible.append(preview_row(item, selected))
     footprints = []
-    if selected:
-        picked = read('SELECT data FROM search_scenes WHERE search_id=? AND outline=1 AND canonical IN '
-                      '(SELECT value FROM json_each(?)) ORDER BY position LIMIT 200', (document['id'],chosen))
-        footprints = [dict(selected=True, metadata={'footprint':v['footprint']}) for v in picked]
+    if len(selected) > search_footprints.INLINE_LIMIT:
+        document["footprint_summary"] = search_footprints.summary(document, selected, db=db)
+    elif selected:
+        picked = read('SELECT data FROM search_scenes WHERE search_id=? AND scene IN '
+                      '(SELECT value FROM json_each(?)) ORDER BY position',
+                      (document['id'], json.dumps([scene_key(k) for k in selected])))
+        footprints = selected_outlines(picked, document.setdefault("footprint_centers", []))
     document.pop('query_batches', None)
     document.update(matched=count, offset=offset, has_more=offset+50<count, selected_count=len(selected),
                     items=visible, footprints=footprints)

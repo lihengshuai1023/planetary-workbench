@@ -225,13 +225,15 @@ def run_desktop(server, smoke_test=False):
             'lx-path':'选择光斑表 CSV 或 PGDA 点云 XYZI', 'lx-nrb':'选择 NAIF 升交点轨号表 NRB',
             'lx-index':'选择 PDS 产品索引 rdrindex.tab',
             'dem-path':'选择月球参考 DEM（GeoTIFF）', 'pipeline-file':'选择流程影像或 PDS4 标签',
+            'pwf-source':'导入标准流程、完整草稿或 ZIP 包', 'pwf-attachment':'选择要附带的源码或配置',
             'cmd-custom-program':'选择本机可执行文件或 Python 脚本',
             'cmd-custom-python':'选择 Python 解释器', 'cmd-custom-aux':'选择配套文件',
             'ext-yolo-python':'选择检测环境中的 Python 解释器', 'ext-matchcrater':'选择 MatchCrater 可执行文件',
         }
         if (closing or target not in ('rv-output', 'location-path', 'transfer-target', 'catalog-path', 'download-target', 'dem-directory',
                                       'environment-prefix', 'environment-data', 'ext-directory', 'ext-yolo-dir',
-                                      'aux-root', 'pipeline-path', 'cmd-custom-prefix', 'cmd-custom-directory', *file_titles)
+                                      'aux-root', 'pipeline-path', 'pwf-directory', 'pwf-extract-dir',
+                                      'cmd-custom-prefix', 'cmd-custom-directory', *file_titles)
                 or not (view.get_uri() or '').startswith(server.origin+'/')):
             return
         single_file = target in file_titles
@@ -553,7 +555,7 @@ def run_desktop(server, smoke_test=False):
             if(__SEARCH_MODE__){
               const searchTask=await api(`tasks/${current.id}`,'PUT',{revision:current.revision,task:{name:current.name,goal:current.goal,notes:current.notes},region:{kind:'rectangle',bounds:{west:-80,east:-77,south:-88,north:-87}}});
               await openTask(searchTask.id);
-              document.getElementById('online-text').value='M013049982';document.getElementById('online-region').checked=true;
+              document.getElementById('online-text').value='M013049982';document.getElementById('online-region').value='study';
               document.getElementById('online-start').value='2023-01-03';document.getElementById('online-end').value='2023-01-03';
               document.getElementById('online-resolution').value='2';
               document.getElementById('online-form').requestSubmit(document.getElementById('online-submit'));

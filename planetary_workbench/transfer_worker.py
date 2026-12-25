@@ -380,6 +380,37 @@ class Transfer:
             self.save(state)
 
 
+def link_stereo(store, job):
+    """下载进程独立收尾，不依赖窗口轮询，也不改变用户当前的本地勾选。"""
+    from .transfers import stereo_plan, TransferManager
+    with store.connection() as db:
+        if not stereo_plan(db, job):
+            return
+        states = store.entries(db, job["id"])
+    from types import SimpleNamespace
+    from .catalog import Catalog
+    from .online_search import OnlineSearch
+    from .store import TaskStore
+    from .selection_apply import saved
+
+    tasks = TaskStore(store.root)
+    searches = OnlineSearch(tasks)
+    service = SimpleNamespace(store=tasks, searches=searches)
+    tid, sid, mid = job["task_id"], job["search_id"], job["manifest_id"]
+    plan = saved(service, tid, sid, manifest_id=mid)
+    if not plan or plan["stale"]:
+        return
+    planner = source.DownloadPlanning(searches)
+    try:
+        if not planner.get(tid, sid, mid).get("smart_selection"):
+            return
+        if any(f["status"]=="completed" and f["role"] in ("raw","calibrated") for f in states):
+            TransferManager(planner)._import_job(dict(job, files=states), Catalog(tasks, searches))
+        saved(service, tid, sid, refresh=True, manifest_id=mid)
+    finally:
+        planner.close()
+
+
 def execute(store, job_id):
     try:
         job, files, states = store.frozen(job_id)
@@ -403,6 +434,11 @@ def execute(store, job_id):
                 print(now(), file["filename"], message, flush=True)
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
                     break
+        try:
+            link_stereo(store, job)
+        except Exception:
+            # 文件下载及校验状态与方案复核独立，用户仍可手动登记并重试。
+            traceback.print_exc()
         store.finish(job_id, "failed" if failed else "completed", failed[0] if failed else None)
         return 1 if failed else 0
     except Stopped as exc:

@@ -86,7 +86,8 @@ class BatchedSearchTests(unittest.TestCase):
         self.assertEqual((result["total_reported"], result["total_loaded"], result["matched"]), (5053,) * 3)
         for query in portal.queries:
             self.assertEqual(query["common-tsvector-text_search"], "M")
-            self.assertEqual(query["common-geography-pgg_search"], "-80.0,-77.0,-88.0,-87.0")
+            self.assertNotIn("common-geography-pgg_search",query)
+            self.assertEqual(result["criteria"]["bounds"], region["bounds"])
             self.assertEqual(query["luna_shadowcam_pds-float8-resolution"], "rng,0,2")
         with patch.object(online_search, "fetch", side_effect=AssertionError("离线操作不应重新检索")):
             last = self.search.page(self.tid, self.sid, offset=5050, order="resolution_asc")

@@ -74,9 +74,12 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('data-center.css','text/css; charset=utf-8'),
     ('effective.js','text/javascript; charset=utf-8'),
     ('selection.js','text/javascript; charset=utf-8'),
+    ('search_workspace.js','text/javascript; charset=utf-8'),
+    ('partitions.js','text/javascript; charset=utf-8'),
     ('targets.js','text/javascript; charset=utf-8'),
     ('targets.css','text/css; charset=utf-8'),
     ('effective.css','text/css; charset=utf-8'),
+    ('search_workspace.css','text/css; charset=utf-8'),
     ('analysis.js','text/javascript; charset=utf-8'),
     ('analysis.css','text/css; charset=utf-8'),
     ('custom.js','text/javascript; charset=utf-8'),
@@ -84,6 +87,9 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('pipeline_graph.js','text/javascript; charset=utf-8'),
     ('pipelines.js','text/javascript; charset=utf-8'),
     ('pipelines.css','text/css; charset=utf-8'),
+    ('pipeline_exchange.js','text/javascript; charset=utf-8'),
+    ('pipeline_scope.js','text/javascript; charset=utf-8'),
+    ('pipeline_exchange.css','text/css; charset=utf-8'),
     ('pipeline_fields.js','text/javascript; charset=utf-8'),
     ('pipeline_fields.css','text/css; charset=utf-8'),
     ('pipeline_inputs.js','text/javascript; charset=utf-8'),
@@ -450,7 +456,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.command=="GET" and len(parts)==8 and parts[6]=="image":
                 self.send_payload(200, service.commands.image(parts[3], parts[5], parts[7]), "image/png")
                 return
-            result = dispatch(service, parts[3], parts[5:], self.command, self.read_json)
+            read = self.read_json
+            if parts[5:] == ["pipelines", "write-file"]:
+                read = lambda: self.read_json(8 * 1024 * 1024)
+            result = dispatch(service, parts[3], parts[5:], self.command, read)
         elif path.startswith("/api/tasks/") and path.split("/")[4:5] == ["analysis"]:
             from . import terrain_analysis
             parts = path.split("/")
@@ -494,6 +503,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.pairs.run(task_id, self.read_json())
             elif action == ["pairs","stop"] and self.command == "POST":
                 result = service.pairs.stop(task_id, self.read_json())
+            elif action == ["pairs","coverage"] and self.command == "POST":
+                result = service.pairs.coverage(task_id, self.read_json())
             elif action == ["pairs","selection"] and self.command == "POST":
                 result = service.pairs.mark(task_id, self.read_json())
             elif action == ["terrain"] and self.command == "GET":
@@ -534,6 +545,9 @@ class Handler(BaseHTTPRequestHandler):
                 result=jobs.start(task_id,self.read_json())
             elif len(parts)==6 and parts[5]=='plan' and self.command=='POST':
                 result=jobs.plan(task_id,self.read_json())
+            elif len(parts)==6 and parts[5]=='tiling' and self.command=='POST':
+                from .production_grid import recommend_tiles
+                result=recommend_tiles(service,task_id,self.read_json(4096))
             elif len(parts)==6 and parts[5]=='inputs' and self.command=='GET':
                 service.store.get_task(task_id)
                 # 仅使用已检查的栅格类型，不为展示列表逐个打开用户文件。
@@ -594,6 +608,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command=='POST':result=service.searches.search(task_id,self.read_json(256*1024))
                 elif self.command=='GET':result=service.searches.history(task_id)
                 else:raise ValidationError('不支持此检索操作')
+            elif len(parts)==6 and parts[5]=='directory':
+                if self.command=='GET':result=service.searches.directory(task_id)
+                elif self.command=='POST':result=service.searches.directory(task_id,self.read_json())
+                else:raise ValidationError('不支持此目录操作')
             elif len(parts)==6 and parts[5]=='progress':
                 if self.command=='GET':
                     result=service.searches.progress(task_id)
@@ -605,11 +623,19 @@ class Handler(BaseHTTPRequestHandler):
                 else:raise ValidationError('不支持此检索操作')
             elif len(parts) in (6,7) and parts[4]=='searches':
                 search_id=parts[5];query=parse_qs(urlsplit(self.path).query)
-                if self.command=='GET' and (len(parts)==6 or parts[6]=='selection'):
+                if self.command=='GET' and (len(parts)==6 or parts[6] in ('selection','footprints')):
                     try:offset=int(query.get('offset',['0'])[0])
                     except ValueError:raise ValidationError('无效的检索分页')
-                if len(parts)==7 and parts[6]=='selection' and self.command=='GET':
+                if len(parts)==7 and parts[6]=='footprints' and self.command=='GET':
+                    from . import search_footprints
+                    result=search_footprints.page(service.searches,task_id,search_id,offset,query.get('key',[''])[0])
+                elif len(parts)==7 and parts[6]=='selection' and self.command=='GET':
                     result=service.searches.selection(task_id,search_id,offset)
+                elif len(parts)==7 and parts[6]=='selection-review' and self.command=='POST':
+                    ids=self.read_json(65536)
+                    if not isinstance(ids,list):
+                        raise ValidationError("请指定本页已勾选影像")
+                    result=service.searches.selection(task_id,search_id,subset=ids)
                 elif len(parts)==7 and parts[6]=='selection' and self.command=='POST':
                     result=service.searches.select_matching(task_id,search_id,self.read_json())
                 elif len(parts)==6 and self.command=='GET':
@@ -617,10 +643,13 @@ class Handler(BaseHTTPRequestHandler):
                         minimum=float(query['min_coverage'][0]) if 'min_coverage' in query else None
                         min_effective=float(query['min_effective'][0]) if 'min_effective' in query else None
                     except ValueError:raise ValidationError('无效的最低研究区覆盖率')
+                    try:
+                        min_scene_rate=float(query['min_scene_rate'][0]) if 'min_scene_rate' in query else None
+                    except ValueError:raise ValidationError('无效的最低整景有效成像率')
                     result=service.searches.page(task_id,search_id,offset,query.get('q',[''])[0],
                                                  query.get('relation',['all'])[0],minimum,query.get('order',['source'])[0],
                                                  query.get('product_type',[''])[0],min_effective,query.get('effective_status',['all'])[0],
-                                                 self.image_conditions(query))
+                                                 self.image_conditions(query),min_scene_rate=min_scene_rate)
                     sizes = service.downloads.cached_sizes(task_id, search_id, [v["id"] for v in result["items"]])
                     for item in result["items"]:
                         if item["id"] in sizes:
@@ -629,6 +658,10 @@ class Handler(BaseHTTPRequestHandler):
                     result=service.smart.status(task_id,search_id)
                 elif len(parts)==7 and parts[6]=='smart' and self.command=='POST':
                     result=service.smart.run(task_id,search_id,self.read_json(256*1024))
+                elif len(parts)==7 and parts[6]=='smart-pair-map' and self.command=='POST':
+                    result=service.smart.pair_map(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='smart-saving' and self.command in ('GET','POST'):
+                    result=service.smart.saving_status(task_id,search_id,self.read_json() if self.command=='POST' else None)
                 elif len(parts)==7 and parts[6]=='smart-apply' and self.command=='POST':
                     result=service.smart.apply(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='smart-plan' and self.command in ('GET','POST'):
@@ -636,19 +669,31 @@ class Handler(BaseHTTPRequestHandler):
                     if self.command=='POST' and self.read_json()!={}:
                         raise ValidationError("选片复核不接受替换文件")
                     result=saved(service,task_id,search_id,refresh=self.command=='POST')
+                elif len(parts)==7 and parts[6]=='partitions' and self.command=='POST':
+                    from .effective_partitions import preview
+                    result=preview(service,task_id,search_id,self.read_json(256*1024))
+                elif len(parts)==7 and parts[6]=='partition-selection' and self.command=='POST':
+                    from .effective_partitions import select_contributors
+                    result=select_contributors(service,task_id,search_id,self.read_json(256*1024))
                 elif len(parts)==7 and parts[6]=='effective' and self.command=='GET':
                     result=service.effective.status(task_id,search_id)
                 elif len(parts)==7 and parts[6]=='effective' and self.command=='POST':
-                    result=service.effective.request(task_id,search_id,self.read_json())
+                    result=service.effective.request(task_id,search_id,self.read_json(256*1024))
                 elif len(parts)==7 and parts[6]=='effective-projection' and self.command=='POST':
                     result=service.effective.prepare_projection(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='effective-view' and self.command=='POST':
                     result=service.effective.view(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='file-sizes' and self.command=='POST':
                     result=service.downloads.sizes(task_id,search_id,self.read_json())
+                elif len(parts)==7 and parts[6]=='verify-footprints' and self.command=='POST':
+                    if self.read_json()!={}:raise ValidationError('核验足迹仅使用原检索记录')
+                    result=service.searches.verify_footprints(task_id,search_id)
                 elif len(parts)==7 and parts[6]=='review-region' and self.command=='POST':
                     if self.read_json()!={}:raise ValidationError('轮廓检查只使用检索记录保存的研究区，不接受替换区域')
                     result=service.searches.review_region(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='additions' and self.command=='POST':
+                    if self.read_json()!={}:raise ValidationError('新增影像只从原检索记录核对')
+                    result=service.searches.select_additions(task_id,search_id)
                 elif len(parts)==7 and parts[6]=='complete' and self.command=='POST':
                     if self.read_json()!={}:raise ValidationError('补全检索只使用原检索快照')
                     result=service.searches.complete(task_id,search_id)
@@ -770,6 +815,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:offset=int(query.get("offset",["0"])[0]);limit=int(query.get("limit",["100"])[0])
                 except ValueError:raise ValidationError("无效的分页参数")
                 result=service.catalog.page(task_id,query.get("q",[""])[0],offset,limit,self.image_conditions(query))
+            elif operation=="catalog-selected" and self.command=="GET":
+                result=[r["id"] for r in service.catalog.references(task_id) if r["selected"]]
+            elif operation=="catalog-unlink" and self.command=="POST":
+                payload=self.read_json(1048576)
+                if not isinstance(payload,dict) or set(payload)!={"ids"}:
+                    raise ValidationError("请明确指定要移除的任务引用")
+                result=service.catalog.unlink(task_id,payload["ids"])
             elif operation=="catalog-match" and self.command=="POST":
                 result=service.catalog.select_matching(task_id,self.read_json())
             elif operation=="footprints" and self.command=="GET":

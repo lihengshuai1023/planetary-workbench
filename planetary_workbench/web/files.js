@@ -97,6 +97,7 @@ function cartControls(busy){
   $('download-refresh').disabled=busy||!onlineSession;
   $('download-history').disabled=busy||!$('download-history').children.length;
   $('batch-open').disabled=busy||onlineBusy||!downloadCart||!onlinePage?.selected_count;
+  window.searchWorkspace?.cart(downloadCart?.file_count||0);
   $('download-target').disabled=busy;
   renderManifestStatus();
 }

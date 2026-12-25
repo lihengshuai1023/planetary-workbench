@@ -47,7 +47,8 @@ def prepare(service, local):
                 Path(str(image) + ".meta.json").write_text(json.dumps(meta))
     response[0].update(data=rows, total_count=len(rows))
     with patch("planetary_workbench.online_search.fetch", return_value=(response, "fixture")):
-        service.searches.search(task["id"], {"source": "shadowcam", "use_region": True})
+        # 区外备选景仍在外扩检索范围内，核心区的相交和覆盖率保持不变。
+        service.searches.search(task["id"], {"source": "shadowcam", "use_region": True, "rim_m": 50000})
     return {"task": task["id"], "other": rows[-1]["identifier"][:-1],
             "local": str(local), "first": rows[0]["identifier"]}
 
@@ -63,6 +64,14 @@ def run(root, args):
     service = WorkbenchService(root / "state")
     service.basemaps.save_preferences({"source": "2k", "opacity": 1.0, "show_grid": True})
     fixture = prepare(service, root / "本地影像")
+    from planetary_workbench import effective_coverage as ec
+    grid = ec.active_grid(service.searches,fixture["task"],service.store.get_task(fixture["task"])["region"])
+    with service.searches.connection() as db:
+        sid = db.execute("SELECT id FROM searches").fetchone()[0]
+    for item in service.searches.page(fixture["task"],sid)["items"][:3]:
+        bits = grid.footprint(item["footprint"])
+        ec.save(service.searches,fixture["task"],grid,ec.scene_id(item["id"]),
+                dict(status="estimated",source="离线样例"),bits,planes=dict(texture=bits))
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", args.dark)
     size = Gtk.Window.set_default_size
     capture, failed = snapshots(args.capture) if args.capture else (None, [])
@@ -74,13 +83,19 @@ def run(root, args):
         scene = canonical.rsplit("/", 1)[-1]
         return canonical, links.replace(b"M013049982S", scene.encode())
 
+    def analyze(grid,row,*args):
+        bits=grid.footprint(row["footprint"])
+        return dict(status="estimated",source="离线核验",coverage=grid.percent(bits)),bits,None,dict(texture=bits,signal=bits)
+
     with (
+        patch.object(ec,"analyze",side_effect=analyze) as verify,
         patch.object(Gtk.Window, "set_default_size", lambda win, w, h: size(win, args.width, args.height)),
         patch("planetary_workbench.download_manifest.read_product_page", side_effect=product_page),
         patch.object(service.tiles, "tile", side_effect=forbidden) as tiles,
         patch.object(service.production, "start", side_effect=forbidden) as production,
     ):
         result = run_window(service, fixture, capture, script_name="desktop_pair_selection.js")
+        assert verify.call_count==3,verify.call_count
         tiles.assert_not_called()
         production.assert_not_called()
     if failed:

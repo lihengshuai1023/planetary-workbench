@@ -24,12 +24,22 @@ async function api(path,method="GET",body){
   }
   return response.headers.get("Content-Type").startsWith("text/csv")?response.text():response.json();
 }
-function status(message){$("status").textContent=message;$("status").classList.remove("error");}
-function fail(error){status(error.message||String(error));$("status").classList.add("error");}
+function status(message,isError=false){
+  const bar=$("status");
+  bar.textContent=message;
+  bar.classList.toggle("error",isError===true);
+  window.workbenchView?.rememberStatus?.(bar.textContent,isError===true);
+}
+function fail(error){status(error.message||String(error),true);}
 let editCount=0;
 function edited(){
   editCount++;dirty=true;window.productionUI?.invalidate();
-  $("dirty-indicator").hidden=false;$("save").textContent="保存更改";
+  if(current)try{
+    dirty=["name","goal","notes"].some(k=>$(k).value!==current[k])||
+      JSON.stringify(referenceDemDraft)!==JSON.stringify(current.reference_dem||null)||
+      JSON.stringify(readRegion())!==JSON.stringify(fromStored(current.region));
+  }catch{dirty=true;}
+  $("dirty-indicator").hidden=!dirty;$("save").textContent=dirty?"保存更改":"保存任务";
 }
 function hasDraft(){return dirty||!!window.controlUI?.unsaved()||!!window.commandsUI?.unsaved();}
 function canLeave(){if(selectionPending){status("正在保存输入选择，请稍候");return false;}return !saving&&(!hasDraft()||confirm("有尚未保存的更改，确定放弃并切换任务吗？"));}
@@ -47,10 +57,11 @@ function renderReferenceDem(candidate){
 $('reference-height').addEventListener('change',()=>{if(!referenceDemDraft)return;const declared=$('reference-height').value==='sphere_1737400';referenceDemDraft.height_reference=declared?'sphere_1737400':'unknown';referenceDemDraft.height_units=declared?'m':'unknown';edited();});
 $('clear-reference-dem').addEventListener('click',()=>{referenceDemDraft=null;renderReferenceDem();edited();});
 function setRegion(region,record=true){
-  if(record){undo.push(clone(regionDraft));if(undo.length>100)undo.shift();redo=[];edited();}
+  if(record){undo.push(clone(regionDraft));if(undo.length>100)undo.shift();redo=[];}
   regionDraft=region?clone(region):null;$("has-region").checked=!!regionDraft;
   const isPolygon=['polygon','multipolygon','polar_polygon'].includes(regionDraft?.kind);
   const polar=regionDraft?.kind==="polar_rectangle";
+  if(MoonMap.wideCap(regionDraft)&&editor?.mode==="edit")document.querySelector('[data-mode="pan"]').click();
   $("bounds").hidden=isPolygon||polar;$("bounds").disabled=!regionDraft;$("vertex-editor").hidden=!isPolygon;
   $("polar-bounds").hidden=!polar;
   if(polar){
@@ -61,11 +72,15 @@ function setRegion(region,record=true){
     const length=m=>m>=1000?(m/1000).toFixed(2)+" km":m.toFixed(2)+" m";
     $("polar-size").textContent=length(x1-x0)+" × "+length(y1-y0)+(contains?" · 包含极点":"");
   }else if(regionDraft&&!isPolygon)for(const key of coordKeys)$(key).value=regionDraft.bounds[key];
+  if(record)edited();
   renderVertices();editor?.setRegion(regionDraft);$("validation").textContent="";updateHistoryButtons();
   $("vertex-units").textContent=regionDraft?.kind==="polar_polygon"?
     (regionDraft.pole==="north"?"北极":"南极")+"立体投影 · X / Y（米）":"顶点坐标 · 经度 / 纬度（°）";
   $("fit-region").disabled=!regionDraft;
-  if($("online-region").dataset.automatic==="true")$("online-region").checked=!!regionDraft;
+  if($("online-region").dataset.automatic==="true"){
+    $("online-region").value=regionDraft?"study":"free";
+    updateSearchScope();
+  }
   $("search-area-label").textContent=regionDraft?"按当前区域检索":"前往在线检索";
   $("region-source").disabled=!regionDraft;$("export-region").disabled=!regionDraft;
 }
@@ -127,7 +142,7 @@ function getBounds(){
   if(!Object.values(b).every(Number.isFinite))throw new Error("请填写四项有效坐标");
   if(b.west< -180||b.east>180||b.west>180||b.east< -180||b.south< -90||b.north>90||b.south>90||b.north< -90)throw new Error("坐标超出月球经纬度范围");
   if(b.west===b.east||b.east+360===b.west)throw new Error("矩形经度跨度须大于 0°");
-  if(b.west>b.east&&b.east+360-b.west>180)throw new Error("跨缝矩形的经度跨度不能超过 180°");
+  if(b.west>b.east&&b.east+360-b.west>180&&!(b.south>=60||b.north<=-60))throw new Error("非极区跨缝矩形的经度跨度不能超过 180°");
   if(b.south>=b.north)throw new Error("南界应小于北界");return b;
 }
 function readRegion(){
@@ -296,10 +311,16 @@ function showProduct(record){
     if(!camera.moon_target_declared)root.append(node('p','标签未声明 Moon；不能据此进入当前月球流程','error'));
     root.append(node('p',camera.notice,'muted'));
   }
-  if(meta.raster_metadata){const raster=meta.raster_metadata;root.append(node('h3','栅格空间信息 · 仅头部检查'));
+  if(meta.raster_failure)root.append(node("p","栅格检查失败 · "+new Date(meta.raster_failure.checked_at).toLocaleString("zh-CN")+" · "+meta.raster_failure.detail,"error"));
+  const source=meta.production_source||record.inferred_source;
+  if(source)root.append(node("p","工作台成果 · "+source.title+" · 版本 "+source.revision+" · 运行 "+source.run_id+
+    (source.width?" · "+source.width+" × "+source.height:"")+(record.inferred_source?" · 根据原运行记录识别":"")+" · 科学质量待核验"));
+  if(meta.raster_metadata&&!meta.raster_failure){const raster=meta.raster_metadata;root.append(node('h3','栅格空间信息 · 仅头部检查'));
     root.append(node('p',`${raster.width} × ${raster.height} · ${raster.band_count} 波段 · ${raster.crs_name||'坐标定义未通过检查'}`));
+    if(record.id===referenceDemDraft?.product_id){
     for(const check of raster.checks)root.append(node('p',`${check.status==='passed'?'✓':'待处理'} ${check.detail}`,check.status==='passed'?'muted':'error'));
     root.append(node('p',raster.notice,'muted'));
+    }else root.append(node("p","已读取头部 · "+new Date(raster.checked_at).toLocaleString("zh-CN")+" · 仿射参数 "+(raster.geotransform?.join(", ")||"未知")+"。未检查有效像元和科学精度。","muted"));
   }
   root.append(node('h3',label?'标签声明 · 科学状态未验证':'尚未读取影像标签'));
   if(label){
@@ -363,7 +384,7 @@ $("create-form").addEventListener("submit",async event=>{
 });
 function catalogSelectionControls(){
   const {selected=0,total=0,matched=0}=catalogPage||{};
-  $("catalog-process").disabled=selectionPending||!catalogPage;
+  $("catalog-unlink").disabled=$("catalog-process").disabled=selectionPending||!selected;
   $("local-camera").disabled=selectionPending||!catalogPage||!!$("local-camera").dataset.busy;
   $("local-camera-hint").hidden=true;
   $("catalog-select-all").textContent=matched<total?`全选 ${total} 项`:"全选";
@@ -372,7 +393,8 @@ function catalogSelectionControls(){
   const count=Object.keys(catalogConditions).length;
   $("catalog-conditions").textContent=count?"按条件选择 · "+count:"按条件选择";
   $("catalog-conditions").toggleAttribute("data-active",!!count);
-  $("catalog-conditions").disabled=$("catalog-select-matches").disabled=selectionPending||!total;
+  $("catalog-conditions").disabled=selectionPending||!total;
+  $("catalog-select-matches").disabled=selectionPending||!matched;
   $("catalog-reset").disabled=selectionPending||!catalogPage;
   for(const box of $("products").querySelectorAll("input[type=checkbox]"))box.disabled=selectionPending;
 }
@@ -395,6 +417,23 @@ async function changeCatalogSelection(payload,check){
   }
 }
 $("catalog-select-all").onclick=()=>changeCatalogSelection({all:true});
+async function unlinkCatalog(single){
+  if(selectionPending)return;
+  const owner=current.id;
+  selectionPending=true;catalogSelectionControls();
+  try{
+    const ids=single?[single.id]:await api("tasks/"+owner+"/catalog-selected");
+    if(current?.id!==owner||!ids.length)return;
+    if(ids.includes(referenceDemDraft?.product_id))throw Error("包含参考地形，请先取消该文件的勾选或解除绑定并保存。");
+    const target=single?single.path:"跨页勾选的 "+ids.length+" 项（含筛选外输入）";
+    if(!confirm("从本任务移除 "+target+"？磁盘原文件、其他任务和历史运行记录均保留。需要时可重新导入。"))return;
+    const result=await api("tasks/"+owner+"/catalog-unlink","POST",{ids});
+    if(current?.id!==owner)return;
+    await loadCatalog();await loadRuns();
+    status("已移除 "+result.removed+" 项任务引用，磁盘文件保留");
+  }catch(e){fail(e);}finally{selectionPending=false;catalogSelectionControls();}
+}
+$("catalog-unlink").onclick=()=>unlinkCatalog();
 $("catalog-clear-all").onclick=()=>changeCatalogSelection({all:false});
 async function markCatalogMatches(values,operation){
   if(selectionPending||!catalogPage)throw Error("本地输入正在更新，请稍后再选。");
@@ -473,12 +512,24 @@ async function loadCatalog({notifyProduction=true}={}){
     }
     if(/\.tiff?$/i.test(product.path)){
       const inspect=node('button','检查栅格空间信息');inspect.dataset.inspectRaster=product.id;
-      inspect.addEventListener('click',async()=>{inspect.disabled=true;try{const record=await api(`tasks/${taskId}/products/${product.id}/raster`,'POST',{});if(current?.id!==taskId)return;await loadCatalog();showProduct(record);status('栅格头部检查已完成；高程内容和覆盖仍待核验');}catch(error){fail(error);}finally{inspect.disabled=false;}});
+      inspect.addEventListener('click',async()=>{inspect.disabled=true;try{const record=await api(`tasks/${taskId}/products/${product.id}/raster`,'POST',{});if(current?.id!==taskId)return;await loadCatalog();showProduct(record);status('栅格头部已读取，像元内容和覆盖仍待核验');}catch(error){if(current?.id===taskId){fail(error);await loadCatalog().catch(fail);}}finally{inspect.disabled=false;}});
       const choose=node('button','设为参考地形');choose.dataset.referenceDem=product.id;
       choose.disabled=['changed','metadata_changed','missing','inaccessible','not_file'].includes(product.availability);
       choose.title=choose.disabled?'请先重新导入有效文件':'检查 DEM 和研究区覆盖，确认高程约定后绑定并保存';
       choose.addEventListener('click',()=>window.referenceDemUI.openLocal(product));
       actions.append(inspect,choose);
+    }
+    const unlink=node("button","从本任务移除");
+    unlink.onclick=()=>unlinkCatalog(product);actions.append(unlink);
+    const src=metadata.production_source||product.inferred_source;
+    if(src)tr.children[4].textContent=src.title+" · 版本 "+src.revision+" · 运行 "+src.run_id.slice(0,8)+" · 科学质量待核验";
+    const issue=metadata.raster_failure,r=metadata.raster_metadata;
+    if(issue||r){
+      const stale=["changed","metadata_changed","missing","not_file","inaccessible"].includes(product.availability);
+      const note=node("div",stale?"栅格检查已过期":issue?"栅格检查失败 · "+issue.detail:
+        "头部已读 · "+r.width+" × "+r.height+" · "+r.band_count+" 波段",issue||stale?"error":"muted");
+      note.title=new Date((issue||r).checked_at).toLocaleString("zh-CN");
+      label.after(note);
     }
     tr.append(state);$("products").append(tr);}
   wrapper.scrollTop=scrollTop;
@@ -524,6 +575,13 @@ async function loadCatalogFootprints(){
   });
   summary.textContent=base+` · 足迹 ${count}`+(fromSearch?` · 检索补充 ${fromSearch}`:"")+
     (limited?"（已达显示上限）":page.selected>count?` · 缺足迹 ${page.selected-count}`:"");
+  if(!count){
+    const expand=node("button",$("catalog-focus").getAttribute("aria-pressed")==="true"?"还原分栏":"展开列表");
+    expand.type="button";
+    expand.onclick=()=>{$("catalog-focus").click();expand.textContent=$("catalog-focus").title;};
+    expand.id="catalog-no-map";
+    summary.append(" ",expand);
+  }
   if(fromSearch)summary.title+=`其中 ${fromSearch} 个按同一任务内相同景号的检索记录定位。`;
   if(!limited&&page.selected>count)summary.title+="缺少足迹的输入未绘制，可尝试读取影像标签或导入伴随元数据。";
 }
@@ -594,8 +652,52 @@ const regionForm=$('region-form');
 regionForm.addEventListener('invalid',event=>{
   $('region-result').textContent=event.target.id==='confirm-moon'?'请勾选坐标来源确认后再载入区域':event.target.id==='region-file'?'请选择区域文件；桌面选一份 SHP 会自动查找配套文件':'请选择一个可导入的区域要素';
 },true);
-$("history").addEventListener("click",async()=>{try{const history=await api(`tasks/${current.id}/history`);$("history-list").replaceChildren();
-  for(const snapshot of history){const row=node("div",undefined,"history-row");row.append(node("span",`版本 ${snapshot.revision} · ${new Date(snapshot.updated_at).toLocaleString("zh-CN")} · ${snapshot.name}`));const branch=node("button","从此版本新建分支");branch.addEventListener("click",async()=>{if(!canLeave())return;const name=prompt("新任务分支名称",`${snapshot.name} · 分支`);if(!name)return;try{const task=await api(`tasks/${current.id}/branch`,"POST",{revision:snapshot.revision,name});$("history-dialog").close();await openTask(task.id);}catch(error){fail(error);}});row.append(branch);$("history-list").append(row);}$("history-dialog").showModal();}catch(error){fail(error);}});
+function branchDialog(owner,snapshot){
+  const dialog=$("branch-dialog"),field=$("branch-name"),note=$("branch-feedback");
+  const submit=$("branch-submit"),cancel=$("branch-cancel");
+  $("branch-title").textContent="从版本 "+snapshot.revision+" 新建分支";
+  const suffix=" · 分支";
+  field.value=snapshot.name.slice(0,100-suffix.length).replace(/[\uD800-\uDBFF]$/,"")+suffix;
+  const validate=()=>{
+    const n=Array.from(field.value.trim()).length;
+    note.textContent=n?n+" / 100 字 · 只复制任务配置和区域":"请填写新任务名称";
+    note.classList.toggle("error",!n);
+    submit.disabled=!n;
+  };
+  field.oninput=validate;
+  validate();
+  dialog.oncancel=event=>{if(cancel.disabled)event.preventDefault();};
+  $("branch-form").onsubmit=async event=>{
+    event.preventDefault();
+    if(submit.disabled||current?.id!==owner||!canLeave())return;
+    submit.disabled=cancel.disabled=field.disabled=true;
+    try{
+      const task=await api("tasks/"+owner+"/branch","POST",{revision:snapshot.revision,name:field.value.trim()});
+      dialog.close();$("history-dialog").close();
+      await openTask(task.id);
+    }catch(error){
+      if(dialog.open){note.textContent=error.message;note.classList.add("error");}
+      else fail(error);
+    }finally{submit.disabled=cancel.disabled=field.disabled=false;}
+  };
+  dialog.showModal();field.select();
+}
+$("history").addEventListener("click",async()=>{
+  const owner=current.id;
+  try{
+    const history=await api("tasks/"+owner+"/history");
+    if(current?.id!==owner)return;
+    $("history-list").replaceChildren();
+    for(const snapshot of history){
+      const row=node("div",undefined,"history-row"),branch=node("button","从此版本新建分支");
+      const version=snapshot.revision+(snapshot.revision===current.revision?"（当前）":"");
+      row.append(node("span","版本 "+version+" · "+new Date(snapshot.updated_at).toLocaleString("zh-CN")+" · "+snapshot.name),branch);
+      branch.onclick=()=>branchDialog(owner,snapshot);
+      $("history-list").append(row);
+    }
+    $("history-dialog").showModal();
+  }catch(error){fail(error);}
+});
 for(const button of document.querySelectorAll("[data-close]"))button.addEventListener("click",()=>$(button.dataset.close).close());
 async function loadRuns(){
   if(runTimer)clearTimeout(runTimer);if(!current)return;

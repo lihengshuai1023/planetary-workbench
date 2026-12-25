@@ -71,6 +71,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.inventory.page(task_id=self.b,stage="相机复核")["matched"],0)
         self.assertEqual(self.inventory.page(stage="相机复核",kind="result")["matched"],5)
 
+    def test_task_status_after_recycle_without_rescan(self):
+        source = write(self.home / "M123456789LE.IMG", b"science")
+        self.catalog.import_path(self.a, str(source))
+        self.inventory.refresh()
+        with self.store.connection() as db:
+            db.execute("INSERT INTO deleted_tasks VALUES(?,?,'{}')",(self.a,"2026-12-25"))
+        page = self.inventory.page()
+        self.assertTrue(next(t for t in page["facets"]["tasks"] if t["id"]==self.a)["deleted"])
+        self.assertIn("[回收站] 南极", page["items"][0]["task_names"])
+        self.assertTrue(page["items"][0]["protected"])
+        with self.store.connection() as db:
+            db.execute("DELETE FROM deleted_tasks WHERE task_id=?",(self.a,))
+        self.assertEqual(self.inventory.page()["items"][0]["task_names"],["南极"])
+
     def test_imports_filter_and_count_hard_links_and_tasks_once(self):
         source = write(self.home / "M123456789LE.IMG", b"science")
         alias = self.home / "M123456789LC.IMG"

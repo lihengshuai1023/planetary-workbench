@@ -157,11 +157,20 @@
     show("online-search-panel");
     check(onlinePage?.selected_count===1,"切换模块丢失勾选");
     check(!dirty,"切换模块修改了任务");
+    fail(new Error("检索测试提示"));
+    status("确认可回看上一条消息");
+    $("status-recent").click();
+    check($("status-history").open&&$("status-items").textContent.includes("检索测试提示")&&
+      q("#status-items .error")?.textContent.includes("在线检索"),"错误被后续提示覆盖");
+    q('[data-close="status-history"]').click();
     $("switch-task").click();
     type("task-filter","静海");
     key($("task-filter"),"Enter");
     await until(()=>current.name==="静海着陆区"&&$("status").textContent.includes("静海着陆区"),"切换任务失败");
     check(!$("task-picker").open&&$("workspace").dataset.view==="study-panel","切换任务后视图错误");
+    $("status-recent").click();
+    check(!$("status-items").textContent.includes("检索测试提示"),"旧任务提示未清除");
+    $("status-history").close();
     check(!problems.length,problems.join(" / "));
     state.ok=true;
   }catch(error){state.error=error.message+" / "+error.stack;}

@@ -2,7 +2,7 @@
 import math
 
 from .complex_regions import geometry_parts
-from .meridian_regions import POLAR_KINDS, projected_geometry
+from .meridian_regions import POLAR_KINDS, high_latitude, projected_geometry
 from .domain import MOON_CRS
 
 
@@ -39,6 +39,8 @@ def boundary_coverage(region,header,max_samples=20000):
         transform=Transformer.from_crs(crs.geodetic_crs,crs,always_xy=True,allow_ballpark=False)
         center=gt[0]+width*gt[1]/2
         polar=region.get('kind') in POLAR_KINDS
+        # 明确标识的经纬矩形按西界至东界的连续经度采样，保留扇区的长弧。
+        polar_box=region.get('kind')=='rectangle' and high_latitude(region['bounds'])
         max_step=result['maximum_segment_degrees']
         if polar:
             from .polar_rectangle import lonlat
@@ -48,7 +50,7 @@ def boundary_coverage(region,header,max_samples=20000):
             result['maximum_segment_m']=max_step
             del result['maximum_segment_degrees']
         # 整周栅格仅用行坐标控制加密，逐点照常检查列范围。
-        all_longitudes=(polar or region.get("wraps")) and _full_longitude_grid(crs,gt,width)
+        all_longitudes=(polar or polar_box or region.get("wraps")) and _full_longitude_grid(crs,gt,width)
 
         def project(point):
             nonlocal minimum
@@ -56,7 +58,7 @@ def boundary_coverage(region,header,max_samples=20000):
             if key in cache:return cache[key]
             if len(cache)>=max_samples:raise _Budget('边界采样达到预算，未宣称覆盖通过；请缩小研究区')
             lon,lat=lonlat(*point,region['pole']) if polar else point
-            if not polar and abs(lat)>=90:raise ValueError('研究区触及极点，当前区域边界模型不支持')
+            if not polar and not polar_box and abs(lat)>=90:raise ValueError('研究区触及极点，当前区域边界模型不支持')
             if crs.is_geographic:x,y=lon+360*round((center-lon)/360),lat
             else:x,y=transform.transform(lon,lat,errcheck=True)
             col,row=(x-gt[0])/gt[1],(y-gt[3])/gt[5]
@@ -70,7 +72,7 @@ def boundary_coverage(region,header,max_samples=20000):
 
         def segment(a,b,pa,pb,depth=0):
             nonlocal max_deviation
-            if not polar and abs(a[0]-b[0])>180:raise ValueError('研究区跨经度接缝，当前边界模型不能验证覆盖')
+            if not polar and not polar_box and abs(a[0]-b[0])>180:raise ValueError('研究区跨经度接缝，当前边界模型不能验证覆盖')
             worst=0.0;mid=None;pm=None
             for t in (.25,.5,.75):
                 point=[a[i]+(b[i]-a[i])*t for i in (0,1)];actual=project(point)

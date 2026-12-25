@@ -79,6 +79,11 @@ def _projected(geometry, ring_transform):
     return result
 
 
+def source_polygon(geometry, sign):
+    """仅在同极心射平面检查源轮廓拓扑，跨经线的经纬环可能看似自交。"""
+    return _projected(geometry, lambda ring: [project(p, sign) for p in ring])
+
+
 class PolarReview:
     @classmethod
     def from_rectangle(cls, region):
@@ -140,12 +145,15 @@ class PolarReview:
         }
 
     def compare(self, geometry):
-        outline = _projected(geometry, lambda ring: [project(p, self.sign) for p in ring])
+        outline = source_polygon(geometry, self.sign)
         if not self.prepared.intersects(outline):
             return "disjoint", 0.0, 0.0
-        if outline.covers(self.region):
+        if self.prepared.covers(outline):
+            common = outline
+        elif outline.covers(self.region):
             return "intersects", self.area, 100.0
-        common = self.region.intersection(outline)
+        else:
+            common = self.region.intersection(outline)
         if common.is_empty:
             raise ValueError("轮廓相交与裁剪结果不一致")
         if common.area == 0:

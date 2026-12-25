@@ -10,6 +10,25 @@
   const ready=()=>!$("workflow-plan").disabled&&next();
   try{
     await openTask(f.task);
+    $("usage-help").click();
+    check($("usage-guide").open,"无法打开使用指南");
+    q("#usage-guide [data-close]").click();
+    check(!$("usage-guide").open,"无法关闭使用指南");
+    $("history").click();
+    await wait(()=>$("history-dialog").open,"打开配置历史");
+    q("#history-list button").click();
+    check($("branch-dialog").open&&$("branch-name").value.length<=100,"分支默认名称过长");
+    $("branch-name").value="   ";
+    $("branch-name").dispatchEvent(new Event("input"));
+    check($("branch-submit").disabled,"空白分支名可提交");
+    $("branch-cancel").click();$("history-dialog").close();
+    const oldName=$("name").value;
+    $("name").value=oldName+"-测试";
+    $("name").dispatchEvent(new Event("input"));
+    check(dirty,"没有提示草稿更改");
+    $("name").value=oldName;
+    $("name").dispatchEvent(new Event("input"));
+    check(!dirty&&$("dirty-indicator").hidden,"恢复名称后仍显示未保存");
     $("name").value="调整后的任务";
     $("name").dispatchEvent(new Event("input"));
     view.show("workflow-panel");

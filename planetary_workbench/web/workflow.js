@@ -74,11 +74,19 @@
     const l=d.label_review;
     const count=d.selected_inputs,bad=d.known_problem_inputs||l.conflicts||l.non_moon;
     const local=card("本地输入",`勾选 ${count} / ${d.catalog_count} 项`,count?
-       `上次检查文件异常 ${d.known_problem_inputs} 项 · 标签未读 ${l.not_read} 项 · 标签冲突 ${l.conflicts} 项 · 非月球 ${l.non_moon} 项`:
+       (route==="mosaic"?
+         `已选 TIFF ${d.selected_tiffs} 项 · 文件或栅格异常 ${d.known_problem_inputs} 项。检查方案时核对投影和范围，正射级别及单位需自行确认。`:
+         `上次检查文件异常 ${d.known_problem_inputs} 项 · 标签未读 ${l.not_read} 项 · 标签冲突 ${l.conflicts} 项 · 非月球 ${l.non_moon} 项`):
        "导入后请手动勾选影像。已绑定的参考地形单独统计。",bad?"warn":count?"read":"","local");
     add(local,button("本地输入",()=>go("input-panel")));
     if(count)local.tools.append(button("文件审计",()=>$("audit-open").click()));
-    if(route==="catalog")return out;
+    if(d.audit){
+      const a=d.audit;
+      local.copy.append(node("p","最近文件审计 · "+(a.current?"当前配置":"配置或勾选已变")+
+        " · "+(a.status==="completed"?"属性通过":({running:"检查中",failed:"检查失败",cancelled:"已取消"}[a.status]||a.status))+
+        " · "+a.count+"/"+a.total+(a.ended?" · "+new Date(a.ended).toLocaleString("zh-CN"):"")));
+    }
+    if(route==="catalog"||route==="mosaic")return out;
     const ref=d.reference_dem,needs=["reference","dom"].includes(route);
     add(card("参考 DEM",ref?.preparation_ready?"前置检查通过":ref?.configured?"待复核":needs?"待指定":"可选",
       ref?.preparation_ready?"头部、高程声明和边界采样已核对，实际空洞仍需检查。":ref?.configured?
@@ -149,7 +157,7 @@
   function results(d){
     const out=group("运行与成果",d.lineage.length?"仅追溯本条运行":"按所选路线准备");
     if(!d.lineage.length){
-      const kind={catalog:"输入检查",reference:"参考 DEM 正射",dom:"参考 DEM 与 DOM",dem:"双景立体 DEM",stereo_dom:"双景立体 DEM 与 DOM"}[route];
+      const kind={catalog:"输入检查",mosaic:"已有正射镶嵌",reference:"参考 DEM 正射",dom:"参考 DEM 与 DOM",dem:"双景立体 DEM",stereo_dom:"双景立体 DEM 与 DOM"}[route];
       const p=card(kind,"尚未选定运行",d.runs.length?"可在上方选择一条历史运行，单独检查输入、实际覆盖和可用的下游操作。":"首次处理请核对输入和参数。检查通过后，才可开始运行或加入计算队列。");
       p.tools.append(button("查看运行记录",()=>go("results-panel")));
       out.append(p.block);
@@ -226,9 +234,14 @@
       return result("核对已生成的文件","可从运行记录查看报告、登记成果，或回到处理页准备下一步。","查看记录",()=>inspect(top));
     }
     if(!d.has_region&&route!=="catalog")return result("先保存研究区","选片和覆盖检验共用任务中的研究区。","去划定范围",()=>go("study-panel"));
+    if(route==="mosaic"&&!d.catalog_count)return result("导入已有正射影像","选择单波段月球正射 GeoTIFF，无需重新准备相机和地形。","本地输入",()=>go("input-panel"));
     if(!d.catalog_count)return result("准备影像","可以在线选片并保存下载清单，也可直接导入已有的本地影像。","在线检索",()=>go("online-search-panel"));
     if(!d.selected_inputs||d.known_problem_inputs||d.label_review.non_moon||d.label_review.conflicts)
       return result("核对本地输入",d.selected_inputs?"上次检查发现文件或标签问题，请逐项复核。":"在本地输入中勾选本次要处理的影像。","选择影像",()=>go("input-panel"));
+    if(route==="mosaic"&&d.selected_tiffs!==d.selected_inputs)
+      return result("核对镶嵌输入","已勾选 "+d.selected_inputs+" 项，其中 "+d.selected_tiffs+" 项是 TIFF。请只勾选已有正射影像，地形文件单独绑定。","核对本地输入",()=>go("input-panel"));
+    if(route==="catalog"&&d.audit?.current&&d.audit.status==="completed")
+      return result("已选文件属性审计完成","已核对 "+d.audit.count+" 项。可在本地输入导出勾选清单。内容和科学质量仍待核验。","查看清单",()=>go("input-panel"));
     if(route==="catalog")return result("核对已选文件","可批量审计文件属性。影像有效性和精度需要另外核验。","打开文件审计",()=>$("audit-open").click());
     if(["reference","dom"].includes(route)&&!d.reference_dem?.preparation_ready)
       return result("绑定参考地形","选择与研究区对应的地形，并核对其高程基准。","导入或检索 DEM",()=>$("prod-local-dem").click());
@@ -237,6 +250,8 @@
       result("选择多像对相机解","多景立体需复核控制点、相机版本与像对顺序。只做双景时请回本地输入保留两景。","查看控制网",()=>go("control-panel")):
       result("还需要另一景影像","请选择同一传感器、不同观测的两景，复核有效重叠和交会角。","查看立体像对",()=>go("input-panel"));
     if(!d.selected_ids.length)return result("请分批处理","本次勾选影像较多，先在本地输入中调整批次。","本地输入",()=>go("input-panel"));
+    if(route==="mosaic")return result("准备已有正射镶嵌","核对 "+d.selected_inputs+" 景正射 TIFF 的单位、覆盖和输出格距。","带入影像处理",
+        ()=>window.productionUI.prepareWorkflow("mosaic",d.selected_ids,()=>live()&&currentData===d));
     return result("准备"+d.route_name,"带入本地勾选的 "+d.selected_inputs+" 景。请复核"+(pair?"左右片顺序、":"")+"参数和辅助数据。","带入影像处理",
       ()=>window.productionUI.prepareWorkflow(route==="reference"?"ortho":route,d.selected_ids,()=>live()&&currentData===d));
   }

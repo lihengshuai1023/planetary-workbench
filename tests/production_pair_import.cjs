@@ -30,4 +30,20 @@ for(const other of ["E","F","G"]){
 }
 const manual=importGroups(plan,cameras,[{left:2,right:3}]);
 assert.equal(manual.backup,1);assert.equal(manual.reasons.length,1);
-console.log("主备映射、共景去重、缺输入及不同相机版本等校验通过");
+const {automatic,networkLinks}=win.window.pairBatchUI;
+const scenes=["M117027072R","M117027073R","M117027074L"];
+const saved={options:{mode:"stereo"},pending:[],groups:[{key:"main",scenes:scenes.slice(0,2)}],
+  backups:[{primary:"main",scenes:scenes.slice(1),below:71.25}],
+  items:scenes.map((scene,id)=>({scene,local:{id:id+1,available:true}}))};
+const derived=scenes.map((scene,i)=>({sensor:"nac",group:0,product_id:scene+"E",image_id:30+i})).reverse();
+const auto=automatic(saved,derived);
+assert.deepEqual(JSON.parse(JSON.stringify(auto.added)),[
+  {left:30,right:31},{left:31,right:32,backup_for:0,backup_below:71.25}]);
+assert.deepEqual([...networkLinks(saved,[{id:2},{id:3},{id:1}])],["1-3","1-2"]);
+assert.equal(automatic({...saved,stale:true},derived).added.length,0);
+assert.equal(automatic({...saved,pending:[scenes[2]]},derived).added.length,0);
+assert.equal(automatic(saved,derived.slice(1)).added.length,0);
+assert.equal(automatic(saved,[...derived,{...derived[0],image_id:85}]).added.length,0);
+assert.equal(automatic(saved,[{...derived[0],product_id:"M117027074RE"},...derived.slice(1)]).added.length,0);
+assert.equal(automatic(saved,[{...derived[0],group:1},...derived.slice(1)]).added.length,0);
+console.log("主备映射、初始化后重关联、共景去重、缺输入及不同相机版本等校验通过");

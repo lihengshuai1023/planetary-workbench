@@ -4,7 +4,7 @@ window.createCustomEditor = function({request, refresh, report, button, option})
   const el=id=>$("cmd-custom-"+id);
   const dialog=el("dialog"), fields=el("fields"), form=el("form");
   const types={input:"任务影像",file:"配套文件",output:"结果文件",integer:"整数",double:"数值",string:"文本 / 枚举",boolean:"开关"};
-  let editing=null, owner=0, saving=false;
+  let editing=null, owner=0, saving=false,afterSave=null;
   const showError=message=>{
     el("error").textContent=message;
     el("error").hidden=!message;
@@ -119,12 +119,13 @@ window.createCustomEditor = function({request, refresh, report, button, option})
     el("interpreter").hidden=!python;
     el("python").required=python;
   }
-  function launch(spec={},edit=false){
+  function launch(spec={},edit=false,callback=null){
+    afterSave=callback;
     owner++;editing=edit?"custom_"+spec.id:null;
     el("heading").textContent=edit?"编辑自定义程序":spec.id?"核对导入的程序定义":"添加自定义程序";
     el("name").readOnly=edit;el("name").value=spec.id||"";
     for(const key of ["program","python","prefix","title","brief"])el(key).value=spec[key]||"";
-    el("kind").value=spec.python?"python":"executable";
+    el("kind").value=spec.python||(!edit&&/\.py$/i.test(spec.program||""))?"python":"executable";
     el("stereo").checked=!!spec.stereo;el("sgbm").hidden=edit;
     el("contract").hidden=!spec.stereo;
     syncKind();showError("");fields.replaceChildren();
@@ -213,7 +214,7 @@ window.createCustomEditor = function({request, refresh, report, button, option})
         throw Error("程序定义超过 64 KiB，请精简参数和说明。");
       const result=await request("custom",body);
       if(ticket!==owner)return;
-      dialog.close();refresh(result.name);
+      dialog.close();(afterSave||refresh)(result.name);
     }catch(error){if(owner===ticket)showError(error.message||String(error));}
     finally{if(owner===ticket)working(false);}
   };
@@ -240,5 +241,6 @@ window.createCustomEditor = function({request, refresh, report, button, option})
     });
     head.append(node("span",undefined,"spacer"),edit,download,remove);
   }
-  return {actions,close(){owner++;dialog.close();working(false);}};
+  return {actions,prepare:(spec,callback)=>launch(spec,false,callback),
+    close(){owner++;dialog.close();working(false);}};
 };
