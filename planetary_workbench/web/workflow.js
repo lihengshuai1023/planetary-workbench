@@ -238,7 +238,7 @@
     const netCard=card("控制网与平差",!net?"待核对":net.linked?"所选运行绑定":net.matches&&!net.current?"同组历史版本":net.matches?net.via_camera?"相机成果有同组记录":"勾选影像有同组记录":net.total+" 份记录",
       net?.version?`${net.count} 景 · ${fmt(net.points)} 点 · ${fmt(net.measures)} 条量测 · ${net.components} 个分量`+
       (net.solution?" · 相机解 "+net.solution.slice(0,8)+" "+(state[net.solution_state]||"待核对"):" · 暂无相机解"):
-      "多像对使用同一版相机。双景可选相对平差，跨传感器同名点用于控制。",
+      "本地批量可逐对做相对平差。需要融合时，请先统一平差。跨传感器同名点用于控制。",
       net?.components>1||net?.current===false?"warn":net?.solution_state==="succeeded"?"read":"","network");
     add(netCard,button(net?.version?"查看控制网版本":"控制网",()=>net?.version?
       window.controlUI.showVersion({run_id:net.id,version:net.version}):go("control-panel")));
@@ -313,12 +313,16 @@
       out.append(row.block);
     }
     if(!d.lineage.length){
-      const kind={catalog:"输入检查",mosaic:"已有正射镶嵌",reference:"参考 DEM 正射",dom:"参考 DEM 与 DOM",dem:"双景立体 DEM",stereo_dom:"双景立体 DEM 与 DOM"}[route];
+      const kind={catalog:"输入检查",mosaic:"已有正射镶嵌",reference:"参考 DEM 正射",dom:"参考 DEM 与 DOM",dem:"立体 DEM",stereo_dom:"双景立体 DEM 与 DOM"}[route];
       const p=card(kind,"尚未选定运行",d.runs.length?"可在上方选择一条历史运行，单独检查输入、实际覆盖和可用的下游操作。":"首次处理请核对输入和参数。检查通过后，才可开始运行或加入计算队列。");
       if(d.runs.length)p.tools.append(button("查看运行记录",()=>go("results-panel")));
       out.append(p.block);
       if(["dem","stereo_dom"].includes(route)){
-        const p=card("多像对与融合","可选路线","从控制网绑定已复核的同版相机，同源像对分别重建，再融合地形、正射和 DOM。");
+        const p=card("多像对与融合","可选路线","本地选对可独立输出各对 DEM。需要融合时，先准备相机，从控制网带入同一版联合平差相机重建。");
+        if(route==="dem"&&d.has_region&&d.catalog_count>=2)
+          p.tools.append(button("本地批量选对",()=>window.analysisUI.openLocalBatch()));
+        if(d.selected_inputs>2&&d.selected_inputs<=64&&d.selected_ids.length===d.selected_inputs)
+          p.tools.append(button("准备相机",()=>window.productionUI.prepareWorkflow("camera",d.selected_ids,()=>live()&&currentData===d)));
         p.tools.append(button("选择相机解",()=>go("control-panel")));out.append(p.block);
       }
     }
@@ -435,6 +439,8 @@
         return result("从相机成果准备控制网","与当前勾选对应的 "+c.total+" 景已准备，已登记 "+c.registered+
           " 景。将逐景复核并带入构网，匹配和平差需另行确认。",c.guided?"用正射辅助构网":"登记并带入控制网",()=>useCameras(top,c.guided));
       }
+      if(top.mode==="pairs"&&top.pairs?.succeeded&&top.pair_mode==="local")
+        return result("逐对复核 DEM","本地像对独立重建。若要融合，请先在控制网联合平差，再按同一版相机组对。","查看成果",()=>inspect(top));
       if(top.mode==="pairs"&&top.pairs?.succeeded)return label("按像对复核并融合","准备 DEM 融合","tf-open");
       if(top.mode==="terrain_fusion"){
         const map=top.layers.find(x=>x.id==="merged"),t=map?.target;
@@ -530,6 +536,9 @@
       "配置或勾选已改变，请对本次输入重新审计。":"可批量审计文件属性。影像有效性和精度需要另外核验。","打开文件审计",()=>$("audit-open").click());
     if(["reference","dom"].includes(route)&&!d.reference_dem?.preparation_ready)
       return result("绑定参考地形","选择与研究区对应的地形，并核对其高程基准。","导入或检索 DEM",()=>$("prod-local-dem").click());
+    if(route==="dem"&&d.selected_inputs>2&&d.selected_ids.length===d.selected_inputs)
+      return networkStep()||result("用本地影像批量选对","从勾选的 "+d.selected_inputs+" 景中筛选互补像对，逐对生成 DEM。要融合地形，可先准备相机并联合平差。",
+        "推荐与选择像对",()=>window.productionUI.prepareWorkflow("dem",d.selected_ids,()=>live()&&currentData===d));
     if(pair&&d.selected_inputs>64)return result("请分组准备相机","单个控制网最多带入 64 景。请结合重叠和桥接影像调整分组。","本地输入",()=>go("input-panel"));
     if(pair&&d.selected_inputs!==2)return d.selected_inputs>2?
       networkStep()||result("准备多像对相机","带入当前勾选的 "+d.selected_inputs+" 景，先核对相机和辅助数据。完成后可将同组相机带入控制网。","准备相机",

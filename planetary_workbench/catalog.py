@@ -313,12 +313,16 @@ class Catalog:
                         # Python 可读取比 SQLite 更深的 JSON。写入前先确认目录页能读，避免整页被一景阻塞。
                         if sidecar_info and not db.execute("SELECT json_valid(?)", (encoded,)).fetchone()[0]:
                             raise ValidationError("元数据伴随文件嵌套过深，请简化后重试")
-                        db.execute("""INSERT INTO products(id,path,size,mtime_ns,metadata_signature,metadata,indexed_at)
+                        saved = db.execute("""INSERT INTO products(id,path,size,mtime_ns,metadata_signature,metadata,indexed_at)
                             VALUES (?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET size=excluded.size,
                             mtime_ns=excluded.mtime_ns,metadata_signature=excluded.metadata_signature,
                             metadata=excluded.metadata,indexed_at=excluded.indexed_at,
-                            availability='not_checked',availability_checked_at=NULL,availability_detail=NULL""",
+                            availability='not_checked',availability_checked_at=NULL,availability_detail=NULL
+                            WHERE products.id=excluded.id""",
                             (product_id,str(path),info.st_size,info.st_mtime_ns,signature,encoded,now()))
+                        if not saved.rowcount:
+                            # 另一进程抢先登记同一路径。不能把临时生成的 ID 当作真实引用。
+                            raise ValidationError("另一窗口已更新该文件，请刷新后核对")
                         if xml:
                             stats["pds4"]+=1
                         stats["updated" if existing else "added"] += 1
@@ -339,7 +343,7 @@ class Catalog:
                 except (OSError, ValueError) as exc:
                     report(path, exc)
             if before_commit:
-                before_commit(db, staged)
+                before_commit(db, staged, stats)
         if root is not None:
             stats["error_count"] = error_count
         stats["examined"]=count

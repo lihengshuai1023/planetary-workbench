@@ -395,6 +395,8 @@ def _runs(service, task, route, focus, targets, warnings, refs,versions=None):
                     warnings.append(f"运行 {focus[:8]} 的队列关联已变化或已移除，请以运行记录为准")
             if "pairs" in snap["options"]:
                 rec["pairs"] = dict(Counter(i["status"] for i in production_pairs.status(snap, state, invalid)))
+                if snap["options"].get("pair_mode") == "local":
+                    rec["pair_mode"] = "local"
             binding = (snap.get("camera_solution") or {}).get("binding")
             if binding and bound and bound != binding:
                 warnings.append("检测到相机解版本不同，不能按同一组相机接续")

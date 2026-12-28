@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from planetary_workbench import command_library, pipelines
+from planetary_workbench import command_api, command_library, compute_engine, pipelines
 from planetary_workbench.command_jobs import CommandJobs
 from planetary_workbench.domain import ConflictError, ValidationError
 from planetary_workbench.service import WorkbenchService
@@ -191,6 +191,59 @@ Path(a["TO"]).write_bytes(Path(a["FROM"]).read_bytes() + b".cal")
             Path(params["CK"]).write_bytes(b"changed")
             with self.assertRaises(ConflictError):
                 self.jobs.start(self.tid, dict(name="spiceinit", params=params, token=token))
+
+    def web_schema(self, url="https://astrogeology.usgs.gov/apis/ale/v0.9.1/spiceserver/"):
+        self.tool("spiceinit", field("FROM", "cube") + """
+            <parameter name="WEB"><type>boolean</type><default><item>false</item></default>
+              <inclusions><item>URL</item><item>PORT</item></inclusions>
+              <exclusions><item>ATTACH</item><item>CK</item></exclusions>
+            </parameter>
+            <parameter name="CK"><type>filename</type><internalDefault>none</internalDefault></parameter>
+            <parameter name="SPK"><type>filename</type><internalDefault>none</internalDefault></parameter>
+            """ + field("ATTACH", "boolean", "", "true") + field("URL", "string", "", url) +
+            field("PORT", "integer", "", "443"), "raise AssertionError('preview only')")
+
+    def test_spice_web_single_command_preview_start_and_queue(self):
+        self.web_schema()
+        with patch.object(self.jobs, "disabled_reason", return_value=""), patch.object(self.jobs, "_launch") as launch:
+            info = command_api.dispatch(self.service, self.tid, ["detail", "spiceinit"], "GET", None)
+            fields = {p["name"]: p for p in info["parameters"]}
+            self.assertTrue(fields["WEB"]["single_command_only"])
+            self.assertFalse(fields["WEB"]["blocked"] or fields["WEB"]["disabled"])
+            self.assertTrue(fields["URL"]["blocked"] and fields["PORT"]["blocked"])
+            body = dict(name="spiceinit", params=dict(FROM=self.image))
+            offline = self.jobs.preview(self.tid, body)
+            self.assertNotIn("WEB=true", offline["argv"])
+            body["params"].update(WEB="YES", ATTACH="true")
+            preview = self.jobs.preview(self.tid, body)
+            self.assertEqual(preview["argv"][1:], ["FROM=input-001.cub", "WEB=true"])
+            self.assertIn("运行时将联网", preview["summary"])
+            with self.assertRaises(ConflictError):
+                self.jobs.start(self.tid, dict(body, token=offline["token"]))
+            launch.assert_not_called()
+            payload = dict(body, token=preview["token"])
+            self.jobs.start(self.tid, payload)
+            self.assertEqual(launch.call_args.args[1], compute_engine.command_plan(self.service, self.tid, "command", payload))
+            self.assertIn("发送影像标签", compute_engine.outline("command", launch.call_args.args[1]))
+            self.assertEqual(launch.call_args.args[1]["params"], {"FROM": self.image, "WEB": "true"})
+
+    def test_spice_web_guards_and_flow_isolation(self):
+        self.web_schema()
+        params = dict(FROM=self.image, WEB="true")
+        for change in (dict(URL="other"), dict(PORT="8080"), dict(ATTACH="no"),
+                       dict(CK="/tmp/test.bc"), dict(SPK="/tmp/test.bsp")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValidationError, "WEB|URL|PORT"):
+                self.plan("spiceinit", **(params | change))
+        step = dict(name="spiceinit", params=dict(WEB="yes"), bindings={"FROM": {"kind": "each"}})
+        with self.assertRaisesRegex(ValidationError, "WEB"):
+            pipelines.Flow(self.service, self.tid, dict(title="离线", steps=[step]))
+        with self.assertRaises(ValidationError):
+            command_api.presets(self.service.store, self.prefix, "save",
+                                dict(name="spiceinit", title="不能自动联网", params=step["params"]))
+        for url in ("https://example.invalid/", "https://astrogeology.usgs.gov.example.invalid/"):
+            self.web_schema(url)
+            with self.assertRaisesRegex(ValidationError, "WEB"):
+                self.plan("spiceinit", **params)
 
     @unittest.skipIf(CommandJobs.disabled_reason(), "需要写入隔离")
     def test_camera_update_uses_persistent_read_only_references(self):

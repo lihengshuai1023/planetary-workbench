@@ -112,6 +112,7 @@ async function open(id,revision=1){
   await open("missing");el("prepare").onclick();assert.equal(view,"input-panel");
   files[0]={...existing[0],path:"/ortho.tif"};
   await open("mosaic");el("prepare").onclick();assert.equal(view,"production-panel");
+  await testInputStages();
   files.splice(0,files.length,...existing);
   await open("moon");
   assert.deepEqual(selected(),[a,b]);
@@ -284,7 +285,10 @@ async function open(id,revision=1){
   run.invalid_steps={"camera-02":"影像已变化"};
   await ui.load();
   assert.ok(el("register-network").hidden);
+  await testRegisterProducts();
+  await testAutoRegistration();
   await testBatchProgress();
+  await testSpiceRecovery();
   run=null;
   await open("network"); await mode("dem");
   const network={run_id:"a".repeat(32),version:"b".repeat(32)};
@@ -507,6 +511,125 @@ async function open(id,revision=1){
   console.log("Production drafts, input changes, plan checks and result navigation passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});
 
+async function testInputStages(){
+  const data=(id,input_stage,source_run="",selected=false)=>({
+    id,path:"/"+id+".cub",size:1234,mtime_ns:"1000000000000000001",input_stage,source_run,selected
+  });
+  const original=data("original","raw","",true),prior=data("prev","calibrated","old",true);
+  const batch=Array.from({length:41},(_,i)=>data("done-"+i,"calibrated","new",i===40));
+  const bad={...data("changed","calibrated","new"),availability:"changed"};
+  const saved=ctx.confirm,originalApi=ctx.api;
+  files.splice(0,files.length,original,prior,...batch,bad,data("unknown","unknown"));
+  await open("stages");await mode("camera");
+  const choose=(key)=>input("input-stage",key,"change"),source=(id)=>input("input-run",id,"change");
+  const initial=selected();
+  await choose("calibrated");
+  assert.equal(el("input-run").hidden,false);
+  assert.match(el("match-note").textContent,/2 次运行/);
+  await source("new");
+  assert.match(el("only").textContent,/41 景/);
+  assert.match(el("all").textContent,/40 景/);
+  assert.deepEqual(selected(),initial);
+  ctx.confirm=()=>false;el("only").onclick();assert.deepEqual(selected(),initial);
+  ctx.confirm=()=>true;el("only").onclick();
+  assert.deepEqual(selected(),[batch[40].path,...batch.slice(0,40).map(i=>i.path)]);
+  assert.equal(files.filter(i=>i.selected).length,3);
+  await input("filter","done-12");
+  el("only").onclick();assert.deepEqual(selected(),[batch[12].path]);
+  let dialog;
+  ctx.window.imagePicker={inputs(o){dialog=o;}};
+  el("conditions").onclick();
+  assert.equal(dialog.items.length,41);
+  assert.ok(dialog.items.every(i=>i.source_run==="new"));
+  await choose("raw");assert.equal(dialog.valid(),false);
+  delete ctx.window.imagePicker;
+  await input("filter","");el("all").onclick();
+  assert.deepEqual(selected(),[batch[12].path,original.path]);
+  el("only").onclick();assert.deepEqual(selected(),[original.path]);
+  await choose("calibrated");await source("old");files.splice(1,1);
+  await ui.catalogChanged();
+  assert.equal(el("input-run").value,"old");
+  assert.ok(el("only").disabled&&el("all").disabled);
+  await mode("dem");await choose("calibrated");el("only").onclick();
+  assert.deepEqual(selected(),[original.path]);assert.match(el("hint").textContent,/最多 2 景/);
+
+  // 顺序按快照而非文件名或完成次序。先登记过的项、停止、失败、重试和版本变更。
+  const directory="/results",steps=["calibrate-01","cdr-02"].map((id,index)=>({
+    id,index,label:id,kind:index?"cdr":"calibrate",result:{raster:{width:2,height:2,valid_pixels:4}},tools:[],
+    files:[{role:"product",name:id+".cub",size:1234,attrs:[0,1,1234,original.mtime_ns]}]
+  }));
+  const outputs=steps.map(s=>({...data(s.id,"calibrated","run"),source_step:s.id,
+    path:directory+"/"+s.id+"/"+s.files[0].name}));
+  files.splice(0,files.length,original,outputs[1]);
+  run={id:"run",task_id:"stages-next",revision:1,current_revision:1,status:"succeeded",
+    attempt:1,count:2,directory,hash:"hash",completed:[...steps].reverse(),registered_steps:[steps[1].id],
+    snapshot:{steps,images:[{},{}],warnings:[],options:{mode:"calibrate",batch_size:2}}};
+  const actions=[],launches=starts.length;
+  let fail=true;
+  ctx.api=async(path,...args)=>{
+    if(!path.endsWith("/register"))return originalApi(path,...args);
+    actions.push(path.split("/").at(-2));
+    if(fail)return {errors:["试验文件已变化"]};
+    files.push(outputs[0]);run.registered_steps.push(steps[0].id);
+    await el("register-stop").click();
+    return {product_id:steps[0].id,errors:[]};
+  };
+  $("workspace").dataset.view="results-panel";await open("stages-next");
+  const proceed=el("register-next");
+  assert.ok(!proceed.hidden);assert.match(proceed.textContent,/登记并转相机初始化/);
+  ctx.confirm=()=>false;await proceed.click();assert.deepEqual(actions,[]);
+  ctx.confirm=()=>true;await proceed.click();
+  assert.match(el("register-reasons").textContent,/试验文件已变化/);
+  assert.deepEqual(selected(),[original.path]);
+  fail=false;await proceed.click();
+  assert.match(el("register-note").textContent,/已停止/);
+  assert.deepEqual(selected(),[original.path]);
+  outputs[0].mtime_ns="1000000000000000002";await proceed.click();
+  assert.match(el("register-note").textContent,/未带入/);
+  assert.deepEqual(selected(),[original.path]);
+  outputs[0].mtime_ns=original.mtime_ns;await proceed.click();
+  assert.deepEqual(actions,[steps[0].id,steps[0].id]);
+  assert.deepEqual(selected(),outputs.map(i=>i.path));
+  assert.equal(el("mode").value,"camera");
+  assert.equal(el("input-stage").value,"calibrated");
+  assert.equal(el("input-run").value,"run");
+  assert.equal(el("batch-size").value,"2");
+  assert.ok(!el("web").checked&&!el("cal").checked);
+  assert.equal(view,"production-panel");assert.equal(starts.length,launches);
+  assert.deepEqual(files.filter(i=>i.selected),[original]);
+  run.invalid_steps={[steps[0].id]:"已变化"};await ui.load();
+  assert.ok(el("registration").hidden||proceed.hidden);
+  // A late registration receipt must not replace a draft in another task.
+  run.invalid_steps={};run.registered_steps=[steps[1].id];
+  files.splice(files.indexOf(outputs[0]),1);
+  run.task_id="fresh-batch";await open(run.task_id);
+  let release;
+  ctx.api=async(path,...args)=>{
+    if(!path.endsWith("/register"))return originalApi(path,...args);
+    await new Promise(resolve=>{release=resolve;});
+    return {product_id:steps[0].id,errors:[]};
+  };
+  const pending=proceed.click(),priorRun=run;
+  run=null;await open("unrelated");
+  release();await pending;
+  assert.deepEqual(selected(),[original.path]);
+  assert.equal(el("mode").value,"calibrate");
+  assert.equal(el("input-stage").value,"");
+  // A normal mixed registration should transition directly without a second click.
+  run=priorRun;
+  ctx.api=async(path,...args)=>{
+    if(!path.endsWith("/register"))return originalApi(path,...args);
+    assert.ok(path.endsWith("/"+steps[0].id+"/register"));
+    files.push(outputs[0]);run.registered_steps.push(steps[0].id);
+    return {product_id:steps[0].id,errors:[]};
+  };
+  await open(run.task_id);await proceed.click();
+  assert.deepEqual(selected(),outputs.map(i=>i.path));
+  assert.equal(el("mode").value,"camera");
+  assert.equal(starts.length,launches);
+  ctx.confirm=saved;ctx.api=originalApi;run=null;statuses.length=0;
+}
+
 async function testVersionTransfer(network){
   const trial=ctx.window.trialsUI,previous={...trial};
   let accept,restored;
@@ -599,6 +722,241 @@ async function testVersionTransfer(network){
   await ui.showRun("run");
   await assert.rejects(accept("asp_bm","adjust"),/不支持/);
   Object.assign(trial,previous);run=null;
+}
+
+async function testSpiceRecovery(){
+  const previous=ctx.confirm,path=files[0].path;
+  ctx.confirm=()=>true;
+  files[0].path="/cal/M103570195SE-calibrated.cub";
+  const camera={kind:"camera",tools:["spiceinit","campt"],id:"camera-01",index:0,label:"相机初始化"};
+  const image={...files[0],product_id:"M103570195SE",attached_camera:false};
+  run={id:"run",task_id:"spice",status:"failed",count:1,completed:[],active_step:camera.id,
+    revision:1,current_revision:1,attempt:1,error:"spiceinit **ERROR** No Camera Kernels found for the image",
+    snapshot:{images:[image],steps:[camera],warnings:[],options:{mode:"camera",image_ids:[image.id],confirm_calibrated:true}}};
+  const calls=[];
+  ctx.window.dataCenter={openRunKernels:(run,online)=>calls.push([run.id,online])};
+  await open("spice");
+  const panel=el("spice-assist");
+  assert.ok(!panel.hidden);assert.match(panel.textContent,/M103570195SE.*本地未匹配/);
+  const [local,lookup,web]=panel.children.at(-1).children;
+  await local.click();await lookup.click();
+  assert.deepEqual(calls,[["run",false],["run",true]]);
+  await web.click();
+  assert.equal(view,"production-panel");
+  assert.equal(el("mode").value,"camera");
+  assert.deepEqual(selected(),[image.path]);
+  assert.ok(el("spice-field").hidden&&!el("web-field").hidden&&el("web").checked&&el("cal").checked);
+  assert.equal(starts.length,1,"changing WEB must not launch a job");
+  await el("plan").click();
+  assert.equal(lastOptions.spice_web,true);assert(!lastOptions.nac_spice);
+  await input("web",false);assert(el("start").disabled);
+  await el("plan").click();assert.equal(lastOptions.spice_web,undefined);
+  await add(c);await input("spice",true);await input("web",true);
+  assert(el("spice").disabled&&!el("spice").checked);
+  await remove(1);assert(!el("web").checked);
+  await ui.restoreCamera(run);
+  assert(!el("web").checked);
+  const original=files[0].mtime_ns;
+  files[0].mtime_ns="1000000000000000002";
+  await assert.rejects(ui.restoreCamera(run,true),/影像.*变化/);
+  assert(!el("web").checked);
+  files[0].mtime_ns=original;files[0].path=path;
+  run.error="campt returned an invalid sample";await ui.showRun(run.id);
+  assert.ok(panel.hidden);
+  ctx.confirm=previous;delete ctx.window.dataCenter;
+}
+
+async function testRegisterProducts(){
+  const saved=run,request=ctx.api,load=ctx.loadCatalog;
+  const item=(id,kind="calibrate",result={})=>({id,kind,label:id,
+    result:{raster:{width:1,height:1,valid_pixels:1,area_pixels:1},...result},
+    files:[{name:id+".cub",role:"product",size:12}]});
+  const completed=[item("before"),item("first"),item("second"),item("third"),item("last","ortho"),
+    item("zero","ortho",{raster:{valid_pixels:0}}),item("bad"),item("reference","reference"),
+    item("base","camera",{camera_method:"asp_translation",translation_m:[0,0,0]}),
+    item("candidate","dem",{candidate:true})];
+  run={...saved,completed,count:completed.length,registered_steps:["before"],invalid_steps:{bad:"文件已变化"},
+    snapshot:{...saved.snapshot,steps:completed,images:[],options:{mode:"ortho"}}};
+  const calls=[],submit=el("register-batch"),stop=el("register-stop");
+  const action=id=>el("results").children.find(c=>c.id==="prod-result-"+id).children[0].children.at(-1);
+  let loads=0,release,fail=true,hold=true;
+  ctx.loadCatalog=async()=>{loads++;};
+  ctx.api=async(path,...args)=>{
+    if(!path.endsWith("/register"))return request(path,...args);
+    const id=path.split("/").at(-2);
+    calls.push(id);
+    const owner=run;
+    if(hold)await new Promise(resolve=>{release=resolve;});
+    if(fail&&id==="second")return {errors:["校验失败"]};
+    owner.registered_steps.push(id);
+    if(id==="last")throw Error("登记完成后回执丢失");
+    return {product_id:id,errors:[]};
+  };
+  await ui.showRun(run.id);
+  assert.equal(el("registration").hidden,false);
+  assert.match(el("register-count").textContent,/1 \/ 5/);
+  assert.match(action("base").textContent,/未改正/);
+  assert.equal(action("zero").dataset.register,undefined);
+  await input("register-kind","calibrate","change");
+  assert.match(submit.textContent,/3 项/);
+  const first=submit.click();
+  assert.deepEqual(calls,["first"]);
+  assert.ok(action("second").disabled&&submit.disabled&&el("register-network").disabled&&!stop.hidden);
+  await submit.fire("click");
+  await ui.showRun(run.id); // A poll returns a fresh object while the POST is in flight.
+  assert.ok(action("second").disabled&&!stop.hidden);
+  await stop.click();release();await first;
+  assert.deepEqual(calls,["first"]);
+  assert.equal(loads,1);
+  assert.match(el("register-note").textContent,/已停止/);
+  assert.match(submit.textContent,/2 项/);
+  hold=false;
+  await submit.click();
+  assert.deepEqual(calls,["first","second","third"]);
+  assert.equal(action("third").dataset.locateInput,"third");
+  assert.equal(action("second").dataset.register,"second");
+  assert.match(el("register-reasons").textContent,/second.cub.*校验失败/);
+  assert.match(submit.textContent,/重试未登记.*1 项/);
+  assert.equal(loads,2);
+  fail=false;
+  await submit.click();
+  assert.ok(submit.hidden&&el("register-errors").hidden);
+  await input("register-kind","","change");
+  await submit.click();
+  assert.deepEqual(calls,["first","second","third","second","last"]);
+  assert.equal(loads,4);
+  assert.ok(submit.hidden&&el("register-errors").hidden);
+  assert.equal(action("last").dataset.locateInput,"last");
+  assert.ok(!el("register-view").hidden);
+  await el("register-view").click();
+  assert.equal(view,"input-panel");
+  assert.equal($("catalog-search").value,run.directory+"/");
+  $("workspace").dataset.view="results-panel";
+  // A new task may even have the same run/step IDs. Ignore the old response.
+  run.registered_steps=[];
+  await ui.showRun(run.id);
+  hold=true;
+  const pending=submit.click();
+  run={...run,task_id:"other",registered_steps:[]};
+  await open("other");
+  release();await pending;
+  assert.equal(loads,4);
+  assert.equal(calls.length,6);
+  assert.equal(action("before").dataset.register,"before");
+  assert.ok(!submit.disabled&&!submit.hidden);
+  assert.match(el("register-count").textContent,/0 \/ 5/);
+  ctx.api=request;ctx.loadCatalog=load;run=saved;
+}
+
+async function testAutoRegistration(){
+  const saved=run,previous={api:ctx.api,loadCatalog:ctx.loadCatalog,setTimeout:ctx.setTimeout,clearTimeout:ctx.clearTimeout};
+  const timers=new Set(),sync=new Set(),posts=[],catalog=[],tick=()=>new Promise(setImmediate);
+  ctx.setTimeout=(fn,ms)=>{if(ms===1800||ms===4000)timers.add(fn);if(ms===600)sync.add(fn);return fn;};
+  ctx.clearTimeout=fn=>{timers.delete(fn);sync.delete(fn);};
+  const poll=async(pending=timers)=>{
+    assert.equal(pending.size,1);
+    const [fn]=pending;pending.delete(fn);await fn();await tick();
+  };
+  const steps=["camera-01","camera-02","camera-03"].map((id,index)=>({id,index,kind:"camera",label:id}));
+  const record=step=>({...step,files:[{role:"product",name:step.id+".cub",size:1234}],
+    result:{raster:{width:1,height:1,valid_pixels:1,area_pixels:1}}});
+  const active={active:true,status:"waiting",receipt:"one",processed:0,added:0,failed:0,message:"等待保存",errors:[]};
+  run={id:"run",task_id:"auto",revision:1,current_revision:1,hash:"a".repeat(64),attempt:2,
+    status:"running",count:3,completed:[],registered_steps:[],invalid_steps:{},directory:"/results",
+    snapshot:{steps,images:[{},{},{}],options:{mode:"camera"},warnings:[]}};
+  const single={...run,id:"older",status:"succeeded",count:1,registered_steps:[],completed:[record(steps[0])],
+    snapshot:{...run.snapshot,images:[{}],steps:[steps[0]]}};
+  otherRuns=[single];
+  let release,hold=false;
+  ctx.loadCatalog=async()=>{catalog.push(ctx.current.id);};
+  ctx.api=async(path,method,body)=>{
+    if(method==="POST"){
+      posts.push([path,structuredClone(body)]);
+      if(!path.endsWith("/auto-register"))throw Error("自动登记不得发送实算、逐项登记或更改勾选请求");
+      const target=path.endsWith("/older/auto-register")?single:run;
+      if(hold)await new Promise(done=>{release=done;});
+      target.auto_register=body.enabled?{...active,receipt:body.prior?"two":"one"}:
+        {...target.auto_register,active:false,status:"cancelled",message:"已停止自动登记"};
+      return structuredClone(target.auto_register);
+    }
+    if(path.endsWith("/older"))return structuredClone(run.id==="older"?run:single);
+    return previous.api(path,method,body);
+  };
+  const toggle=el("auto-register"),change=async enabled=>{await input("auto-register",enabled,"change");await tick();};
+  const action=()=>el("results").children[0].children[0].children.at(-1);
+  await open("auto");await swap();
+  const manual=selected(),marked=ui.pairSources().selected;
+  assert.deepEqual(manual.slice(0,2),[b,a]);
+  assert.equal(el("auto-registration").hidden,false,"第一景尚未保存也能开启");
+  assert.ok(!toggle.disabled&&!toggle.checked);
+  run.completed.push(record(steps[0]));await poll();
+  await change(true);
+  assert.deepEqual(posts[0],["tasks/auto/production/run/auto-register",{enabled:true,hash:run.hash,attempt:2,prior:null}]);
+  assert.ok(toggle.checked&&action().disabled);
+  assert.ok(!el("pause").disabled&&!el("cancel").disabled,"登记中仍可暂停或取消实算");
+  await change(false);
+  assert.ok(!toggle.checked&&!action().disabled);
+  await change(true);
+  assert.deepEqual(posts.slice(1).map(([,p])=>[p.enabled,p.prior]),[[false,"one"],[true,"one"]]);
+  const first=action(),output={id:"camera-ready",path:"/results/camera-01/camera-01.cub",size:1234,selected:false,
+    mtime_ns:"1",input_stage:"camera",source_run:run.id,source_step:steps[0].id};
+  files.push(output);
+  run.registered_steps.push(steps[0].id);
+  Object.assign(run.auto_register,{added:1,processed:1});
+  ctx.selectionPending=true;
+  await poll();await poll();
+  assert.equal(catalog.length,0,"勾选请求未完成时不借自动登记刷新目录");
+  ctx.selectionPending=false;
+  await poll(sync);await poll();
+  assert.deepEqual(catalog,["auto"],"首次补登后只刷新一次目录");
+  assert.equal(ui.inputPath(output.id),output.path);
+  assert.deepEqual(selected(),manual);
+  assert.equal(ui.pairSources().selected,marked);
+  assert.equal(first.dataset.locateInput,steps[0].id);
+  assert.ok(!first.disabled);
+  // Compute has finished. The separate registration job still needs to report its last item.
+  run.completed.push(...steps.slice(1).map(record));
+  run.status="succeeded";run.auto_register.status="registering";
+  await poll();
+  assert.ok(toggle.checked&&el("register-next").disabled&&el("register-batch").disabled);
+  await ui.showRun(single.id);
+  assert.ok(!el("auto-registration").hidden&&!toggle.checked&&!toggle.disabled);
+  await poll();
+  assert.equal(el("runs").value,single.id);
+  const second={...output,id:"camera-ready-2",source_step:steps[1].id,path:"/results/camera-02/camera-02.cub"};
+  files.push(second);
+  run.registered_steps.push(steps[1].id);
+  Object.assign(run.auto_register,{active:false,status:"done",added:2,processed:3,failed:1,message:"一项登记失败",
+    errors:[{step:steps[2].id,error:"摘要未通过"}]});
+  await poll();
+  assert.equal(timers.size+sync.size,0);
+  assert.equal(el("runs").value,single.id);
+  assert.equal(ui.inputPath(second.id),second.path,"查看另一条历史时仍需同步后台登记的最后一项");
+  assert.deepEqual(selected(),manual);
+  await ui.showRun(run.id);
+  assert.match(el("state").textContent,/运行完成/);
+  assert.equal(el("error").textContent,"");
+  assert.ok(!toggle.checked&&!action().disabled&&!el("auto-errors").hidden);
+  assert.match(el("auto-reasons").textContent,/摘要未通过/);
+  assert.ok(!el("register-batch").disabled);
+  assert.deepEqual(catalog,["auto","auto"]);
+  assert.equal(posts.length,3);
+  // A delayed acknowledgement for another task with the same IDs cannot enable this run.
+  hold=true;
+  await ui.showRun(single.id);
+  const pending=change(true);await tick();
+  assert.equal(posts.at(-1)[0],"tasks/auto/production/older/auto-register");
+  run={...single,task_id:"new-auto"};
+  otherRuns=[];
+  await open("new-auto");
+  release();await pending;
+  assert.ok(!el("detail").hidden&&!toggle.checked&&!toggle.disabled);
+  run.snapshot={...run.snapshot,options:{mode:"dem",trial:{}}};
+  await ui.showRun(run.id);
+  assert.equal(el("auto-registration").hidden,true,"试匹配产生的中间步骤不提供自动登记");
+  assert.equal(timers.size,0);
+  assert.deepEqual(catalog,["auto","auto"]);
+  files.splice(-2);run=saved;Object.assign(ctx,previous);
 }
 
 async function testBatchProgress(){

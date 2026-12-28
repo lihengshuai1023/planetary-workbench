@@ -301,7 +301,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
       }
       if(!valid(t))return;
       definitions=recipe.steps.map(s=>{
-        const def=loaded.get(s.name);
+        const def=pipelineDefinition(loaded.get(s.name));
         if(def?.runnable||!exchange.controlOnly(s.name))return def;
         return {...def,name:s.name,runnable:false,parameters:[],controlOnly:true,
           reason:s.name==="jigsaw"?"联合平差需要已保存的量测版本。只能带入适用参数，不能在流程中直接运行。":
@@ -327,7 +327,14 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     scope.history(getRuns());
     return true;
   }
+  // 命令库的单次联网选择不能成为流程默认值。旧流程显式 WEB=no 仍可回看。
+  function pipelineDefinition(def){
+    if(!def?.parameters?.some(p=>p.single_command_only))return def;
+    return {...def,parameters:def.parameters.map(p=>p.single_command_only?
+      {...p,blocked:"流程仅使用本地 SPICE",disabled:true,offline_only:true}:p)};
+  }
   function insert(def,params={},pos=recipe.steps.length){
+    def=pipelineDefinition(def);
     if(recipe.steps.length>=32){note("一个流程最多 32 步。",true);return false;}
     const s=window.newPipelineStep(def,pos,recipe.steps.slice(0,pos),definitions.slice(0,pos));
     for(const p of def.parameters){

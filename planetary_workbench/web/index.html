@@ -663,6 +663,7 @@
        <button data-go="control-panel" data-icon="control">控制网</button>
        <button id="prod-terrain">地形遮挡</button>
        <button id="prod-aux" data-icon="database">检查辅助数据</button>
+       <button type="button" id="prod-input-space">空间与清理预览</button>
       </div>
      </div>
     </div>
@@ -679,12 +680,16 @@
        </optgroup>
        <optgroup label="正射与地形">
         <option value="ortho">参考 DEM 正射投影</option>
-        <option value="dem">双景立体 DEM</option>
+        <option value="dem">立体 DEM</option>
         <option value="dom">参考 DEM 正射与 DOM</option>
         <option value="stereo_dom">立体 DEM、正射与 DOM</option>
         <option value="mosaic">已有正射影像镶嵌 DOM</option>
        </optgroup>
       </select></label>
+      <div id="prod-local-choice" hidden>
+       <button type="button" class="primary" id="prod-local-pairs">多景选对 · 批量 DEM</button>
+       <p class="prod-note">从本地勾选或全部 IMG / CUB 中推荐像对，可复用已定标和已初始化的影像。单对处理仍可直接选左右片。</p>
+      </div>
       <div id="prod-pair-options">
        <label class="check" id="prod-trial-line" hidden><input type="checkbox" id="prod-trial" aria-controls="prod-pilot" aria-describedby="prod-help">仅试匹配</label>
        <label class="check" id="prod-adjust" hidden><input type="checkbox" id="prod-bundle" aria-describedby="prod-adjust-note">先做双景相对平差</label>
@@ -712,7 +717,7 @@
       <details id="prod-multi-help" hidden>
        <summary>何时使用控制网或联合平差</summary>
        <p class="prod-note">普通双景可直接匹配。若交会误差较大，可勾选上方相对平差后再试。</p>
-       <p class="prod-note">要用已复核的同名点，请在控制网中带入双景平差。要复用改正相机或处理多对影像，请从联合平差结果中选择相机版本。</p>
+       <p class="prod-note">本地多对可直接分对重建。要复用已复核的同名点，请从控制网带入。需要进一步融合多对 DEM 时，先在联合平差结果中选择相机版本再组对。</p>
        <button type="button" data-go="control-panel">前往控制网</button>
       </details>
       <details id="prod-dependencies">
@@ -797,6 +802,13 @@
        <div class="button-row"><button id="prod-defaults" type="button">恢复默认</button><button type="button" data-go="commands-panel">查看命令库</button></div>
       </details>
       <label class="check" id="prod-cal-field"><input type="checkbox" id="prod-cal">确认所选 ShadowCam 浮点 CUB 已完成辐射定标</label>
+      <div id="prod-web-field" hidden>
+       <div class="prod-line">
+        <label class="check"><input type="checkbox" id="prod-web" aria-describedby="prod-web-note">ISIS 在线初始化（WEB=yes）</label>
+        <button type="button" id="prod-check-kernels">检查并补齐 SPICE</button>
+       </div>
+       <p class="prod-note" id="prod-web-note"></p>
+      </div>
       <div id="prod-spice-field" hidden>
        <label class="check"><input type="checkbox" id="prod-spice" aria-describedby="prod-spice-note">允许查询 NASA LRO 核文件（姿态与轨道）</label>
        <p class="prod-note" id="prod-spice-note">只用于缺少相机信息的 NAC。先检查方案，离线核对当前工作目录的缓存和已接入的 ISIS 数据。勾选后可联网读取公开索引和文件头，启动后下载缺项，单景可能需数百 MiB。不会上传影像。重开任务需重新确认。</p>
@@ -814,7 +826,17 @@
       </div>
       <section id="prod-pair-batch" hidden aria-label="多像对 DEM 分组"></section>
       <ol id="prod-chosen" aria-label="已选输入顺序"></ol>
-      <div class="prod-add"><input type="search" id="prod-filter" placeholder="搜索本地文件名或路径" aria-label="筛选本地输入"><button id="prod-all">全选匹配</button><button id="prod-conditions">按条件选择</button><button id="prod-reload">刷新</button></div>
+      <div class="prod-add">
+       <select id="prod-input-stage" aria-label="按处理状态筛选" title="按处理状态筛选本地影像"><option value="">全部状态</option></select>
+       <select id="prod-input-run" aria-label="按来源批次筛选" hidden></select>
+       <input type="search" id="prod-filter" placeholder="搜索本地文件名或路径" aria-label="筛选本地输入">
+       <button id="prod-reload">刷新</button>
+       <div class="prod-add-actions">
+        <button id="prod-only" class="primary" hidden>仅用匹配</button>
+        <button id="prod-all">全选匹配</button><button id="prod-conditions">按条件选择</button>
+        <span id="prod-match-note" class="prod-note" role="status"></span>
+       </div>
+      </div>
       <div class="prod-line" id="prod-pages" hidden>
        <span id="prod-page-count" class="prod-note" role="status"></span>
        <div class="button-row"><button id="prod-prev" aria-label="上一页可用影像">上一页</button><button id="prod-next" aria-label="下一页可用影像">下一页</button></div>
@@ -822,6 +844,7 @@
       <div id="prod-available" aria-label="可用影像"></div>
       <details id="prod-order-note" class="prod-note">
        <summary>输入顺序与草稿说明</summary>
+       <p>按处理状态和来源批次查找同一批成果。筛选本身不改变上方输入。「仅用匹配」只替换本次输入，保留原文件和本地目录勾选。状态来自登记记录或标签，实际处理前仍会核对文件。</p>
        <p>立体对按左、右片排序。调整本次输入不会改变本地目录勾选。</p>
        <p>草稿自动保存输入顺序和参数。「保存任务」另存任务配置和研究区。重开后请重新核对定标、联网、单位和相机绑定。</p>
        <p>每次运行使用独立目录并保留原片。成果精度需另行检核。</p>
@@ -1082,9 +1105,21 @@
       <div id="prod-stage-totals" hidden></div>
       <div id="prod-boundary" role="status" hidden></div>
       <p id="prod-activity" class="prod-note"></p>
+      <section id="prod-auto-registration" aria-label="本次运行的自动登记" hidden>
+       <div>
+        <label class="check"><input id="prod-auto-register" type="checkbox" aria-describedby="prod-auto-note prod-auto-status">自动登记到本地输入</label>
+        <span id="prod-auto-status" role="status"></span>
+        <span id="prod-auto-note" class="prod-note"></span>
+       </div>
+       <details id="prod-auto-errors" hidden>
+        <summary>查看自动登记失败原因</summary>
+        <ul id="prod-auto-reasons"></ul>
+       </details>
+      </section>
       <section id="prod-assessment" aria-label="成图质量诊断" hidden></section>
       <script defer src="/result_assessment.js"></script>
       <div id="tg-report" hidden></div><p id="prod-error" class="error" role="alert"></p>
+      <div id="prod-spice-assist" hidden></div>
       <div id="prod-compare" hidden></div>
       <button id="prod-ground-network" hidden>用正射图与原相机构网</button>
       <button id="prod-register-network" hidden>登记相机影像并转到控制网</button>
@@ -1105,6 +1140,24 @@
        <div id="prod-timeline"></div>
        <p id="prod-step-none" class="prod-note" hidden>没有符合条件的步骤。可更换状态或清除筛选。</p>
       </details>
+      <section id="prod-registration" aria-label="批量登记到本地输入" hidden>
+       <div class="prod-line">
+        <div class="button-row">
+         <strong id="prod-register-count"></strong>
+         <select id="prod-register-kind" aria-label="要登记的成果类型" hidden></select>
+         <button id="prod-register-batch" class="primary">登记到本地输入</button>
+         <button id="prod-register-next" hidden></button>
+         <button id="prod-register-stop" hidden>停止后续登记</button>
+         <button id="prod-register-view" hidden>在本地查看本次成果</button>
+         <button id="prod-register-space">空间与清理预览</button>
+        </div>
+        <span id="prod-register-note" class="prod-note" role="status"></span>
+       </div>
+       <details id="prod-register-errors" hidden>
+        <summary>查看未登记原因</summary>
+        <ul id="prod-register-reasons"></ul>
+       </details>
+      </section>
       <div id="prod-results"></div>
       <details><summary>输入快照与成果目录</summary><pre id="prod-path"></pre></details>
       <details><summary>工具运行日志</summary><pre id="prod-log"></pre></details>
@@ -1473,6 +1526,10 @@
      <span id="dc-scanned" class="muted"></span><button id="dc-refresh" hidden>更新索引</button>
     </div>
     <button id="dc-return-order" hidden>返回原作业并刷新资源</button>
+    <div class="dc-line dc-tools" id="dc-production-space" hidden>
+     <button type="button" id="dc-return-production">返回影像处理</button>
+     <span class="dc-grow muted">统计与清理建议涵盖工作台全部任务。原片和已登记成果受保护。请勾选建议项后点「预览清理」，确认后才会删除。</span>
+    </div>
     <output id="dc-progress" role="status" hidden></output>
     <div id="dc-directory" hidden>
      <div class="dc-block">
@@ -1487,7 +1544,7 @@
      <div class="dc-block">
       <div class="panel-heading"><h3>按景检查</h3><button data-go="production-panel">返回影像处理</button></div>
       <div class="dc-line">
-       <label>影像来源<select id="aux-input"><option value="local">本地输入已勾选</option><option value="production">影像处理本次输入</option><option value="pipeline">命令库流程输入</option><option value="online">当前检索已勾选</option></select></label>
+       <label>影像来源<select id="aux-input"><option value="local">本地输入已勾选</option><option value="production">影像处理本次输入</option><option value="failed" id="aux-failed" hidden>失败运行的原始输入</option><option value="pipeline">命令库流程输入</option><option value="online">当前检索已勾选</option></select></label>
        <button id="aux-all">跨页全选</button><button id="aux-conditions">按条件选择</button>
        <label>准备范围<select id="aux-stage"><option value="camera">定标与相机初始化</option><option value="calibrate">仅定标与 CDR 转换</option><option value="spice">仅 SPICE 与相机核</option></select></label>
        <label class="check"><input id="aux-online" type="checkbox">联网查询缺项</label>
@@ -1769,9 +1826,17 @@
    <div class="button-row">
     <select id="an-source" aria-label="候选来源">
      <option value="online">当前检索</option><option value="production" hidden>本次输入</option>
+     <option value="processing-filter" hidden>处理页匹配</option>
      <option value="local-selected">本地勾选</option><option value="local">本地全部</option>
     </select>
     <label class="check"><input type="checkbox" id="an-selected">仅勾选的影像</label>
+    <label class="check" id="an-stage-field" hidden>数据状态
+     <select id="an-local-stage">
+      <option value="">不限 · 同景择优</option><option value="camera">已初始化</option>
+      <option value="calibrated">已定标</option><option value="cdr">归档定标 CDR</option>
+      <option value="raw">原片 EDR</option><option value="unknown">状态待确认</option>
+     </select>
+    </label>
     <span class="spacer"></span>
     <label class="check">共同有效 <select id="an-effective-status"><option value="all">所有状态</option><option value="known">均已分析</option><option value="unknown">未知及未分析</option><option value="zero">交集为 0%</option></select></label>
     <label class="check">排序 <select id="an-order"><option value="score">初筛评分</option><option value="effective_desc">共同有效 ↓</option><option value="effective_asc">共同有效 ↑</option><option value="coverage_desc">几何覆盖 ↓</option><option value="coverage_asc">几何覆盖 ↑</option></select></label>
@@ -1816,9 +1881,13 @@
    <p id="an-skipped" class="muted"></p>
    <div id="an-exclusions" hidden></div>
    <div id="an-dem-tools" class="button-row" hidden>
-    <strong>手动组合</strong>
+    <strong id="an-combination-title">手动组合</strong>
+    <button id="an-local-recommend" hidden title="优先选择共同有效区域互补的像对，缺少有效区时参考几何覆盖">推荐互补组合</button>
+    <button id="an-local-add" hidden>加入当前列表</button>
     <button id="an-combined">查看组合</button><button id="an-reset-pairs">清空组合</button>
     <button id="an-complete" class="primary">智能补缺</button>
+    <button id="an-local-send" class="primary" hidden>带入批量 DEM</button>
+    <div id="an-local-note" class="muted" role="status" hidden></div>
    </div>
    <div class="table-wrap"><table><thead><tr><th title="足迹、观测几何与光照等条件的初筛评分，未进行密集匹配">初筛评分</th><th>影像 / 观测 UTC</th><th title="重叠按较小足迹面积计算，几何覆盖按研究区面积计算">重叠 / 几何覆盖</th><th><button type="button" id="an-effective-sort">共同有效 ↕</button></th><th>交会角</th><th>分辨率比</th><th>入射角差</th><th>间隔</th><th>提示</th><th>操作</th></tr></thead><tbody id="an-list"></tbody></table></div>
    </div>
@@ -1836,6 +1905,7 @@
      <p id="an-combo-difference"></p>
      <button class="primary" id="an-combo-save" aria-haspopup="dialog">按此组合保存方案并加入清单</button>
     </div>
+    <button id="an-preview-send" class="primary" hidden>带入批量 DEM</button>
     <div id="an-dem-status" role="status"></div>
     <div id="an-dem-visual" hidden>
      <div id="an-dem-map" class="ef-map" tabindex="0" aria-label="预计可重建区域与缺口"></div>
@@ -1895,19 +1965,27 @@
   <div id="sensor-content" hidden>
     <div class="sensor-controls">
       <label>显示指标<select id="sensor-field"></select></label>
-      <label>图幅<select id="sensor-zoom"><option value="1">整景</option><option value="2">2 倍</option><option value="4">4 倍</option><option value="8">8 倍</option></select></label>
+      <div class="sensor-zoom-tools">
+        <label>缩放<select id="sensor-zoom">
+          <option value="1">1 倍</option><option value="2">2 倍</option><option value="4">4 倍</option><option value="8">8 倍</option>
+          <option value="16">16 倍</option><option value="32">32 倍</option><option value="64">64 倍</option><option value="128">128 倍</option>
+          <option id="sensor-custom" hidden></option>
+        </select></label>
+        <button type="button" id="sensor-reset" title="恢复整景并居中">整景</button>
+      </div>
       <div class="sensor-scale"><span id="sensor-min"></span><span class="sensor-ramp"></span><span id="sensor-max"></span><span class="sensor-empty"></span>未知</div>
     </div>
     <div class="sensor-layout">
-      <div id="sensor-scroll">
-        <div id="sensor-frame">
-          <div id="sensor-photo"><small>拉伸预览</small><img id="sensor-thumb" alt="原像预览"></div>
-          <div><small>质量图</small><canvas id="sensor-map" tabindex="0" aria-label="点击或用方向键查看原始行列范围和质量指标"></canvas></div>
+      <div id="sensor-frame">
+        <div class="sensor-headings"><span id="sensor-photo-label">拉伸预览</span><span>质量图</span></div>
+        <div id="sensor-scroll">
+          <div id="sensor-photo"><div class="sensor-sheet"><img id="sensor-thumb" alt="原像预览" draggable="false"></div></div>
+          <div id="sensor-quality"><div class="sensor-sheet"><canvas id="sensor-map" tabindex="0" aria-label="原像质量图" aria-describedby="sensor-hint sensor-position"></canvas></div></div>
         </div>
       </div>
       <div class="sensor-stats">
         <strong id="sensor-position"></strong>
-        <p class="section-note">点击图上区块或按方向键查看。行列从 1 开始。</p>
+        <p class="section-note" id="sensor-hint">滚轮缩放，按住拖动。点按图像或用方向键查看区块。行列从 1 开始。</p>
         <table><thead><tr><th>指标</th><th>当前区块</th><th>全景</th></tr></thead><tbody id="sensor-rows"></tbody></table>
         <p id="sensor-note"></p>
         <p class="section-note">特殊像元按 ISIS 编码计数。其余指标为块内抽样值，全景列为各块绝对值的中位数。高频残差会受地物边缘影响，仅供诊断。未据此剔除像元。</p>

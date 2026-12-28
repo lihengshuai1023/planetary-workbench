@@ -137,10 +137,16 @@ def import_cdr(ctx):
 
 def camera(ctx):
     image = ctx.image
-    if ctx.parents:
-        ctx.dependency(0, "source.cub")
-    else:
-        ctx.input(image, "source.cub")
+
+    def copy_input():
+        # 仅整型 CDR 转浮点时需要同时保留原始像元和转换结果以供核验。
+        name = "source.cub" if image.get("scaled_source") else "camera.cub"
+        if ctx.parents:
+            ctx.dependency(0, name)
+        else:
+            ctx.input(image, name)
+
+    copy_input()
     method = "attached"
     kernels = {}
     if image.get("scaled_source"):
@@ -155,17 +161,19 @@ def camera(ctx):
             raise ValidationError("整型转换后相机指向表发生变化，请检查 CDR 与 ISIS 配置")
         method="scaled_cdr"
     elif not image["attached_camera"]:
-        args = ["from=camera.cub", "shape=ellipsoid", "web=no", "attach=yes"]
-        ctx.copy(ctx.work / "source.cub", "camera.cub")
-        method = "spiceinit"
+        web = ctx.opts.get("spice_web") is True
+        # WEB=YES 与显式 ATTACH 互斥，保留 ISIS 默认的表附着并由 _cube 复验。
+        args = ["from=camera.cub", "shape=ellipsoid"]
+        args.extend(["web=yes"] if web else ["web=no", "attach=yes"])
+        method = "spice_web" if web else "spiceinit"
         extras = []
-        if image.get("scene_kernels"):
+        if not web and image.get("scene_kernels"):
             from .scene_kernels import prepare
 
             extras = prepare(ctx)
             kernels = image["scene_kernels"]
             method = "explicit_lro" if image["sensor"] == "nac" else "explicit_kplo"
-        elif image.get("lro_archive"):
+        elif not web and image.get("lro_archive"):
             from .lro_kernels import prepare_nac
 
             extras = prepare_nac(ctx)
@@ -174,19 +182,20 @@ def camera(ctx):
         try:
             ctx.command("spiceinit", *args, *extras)
         except ToolError as exc:
+            if web:
+                raise ToolError("ISIS 在线初始化失败，未改用本地核。请检查服务可用性或按景补齐 SPICE 后重新检查方案。"
+                                + str(exc)) from exc
             kernels = image.get("fallback", {})
             if not kernels or "kernel" not in str(exc).lower():
                 raise
             from .lro_kernels import kernel_paths
             files = kernel_paths(ctx.work, {key: check_source(record) for key, record in kernels.items()},
                                  fallback=True)
-            # 失败的 spiceinit 可能已经改了标签，回到干净的工作副本。
-            (ctx.work / "camera.cub").unlink()
-            ctx.copy(ctx.work / "source.cub", "camera.cub")
+            # 失败的 spiceinit 可能已改写标签。丢弃工作副本，重新按冻结摘要取原件。
+            (ctx.work / "camera.cub").unlink(missing_ok=True)
+            copy_input()
             method = "explicit_kplo"
             ctx.command("spiceinit", *args, *[key + "=" + str(files[key]) for key in ("ck", "spk")])
-    else:
-        (ctx.work / "source.cub").rename(ctx.work / "camera.cub")
     data = describe_camera(ctx.work / "camera.cub", declared=True)
     samples, lines = data["samples"], data["lines"]
     points = grid_points(samples, lines)

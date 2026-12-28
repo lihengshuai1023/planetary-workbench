@@ -73,13 +73,21 @@
     started:showSubmitted
   });
 
+  const webEnabled=()=>controls.get("WEB")?.p?.single_command_only&&controls.get("WEB").input.value==="true";
+  function webConflict(){
+    if(!webEnabled())return "";
+    if(controls.get("ATTACH")?.input.value==="false")return "WEB 开启时请将 ATTACH 改为默认或开启。";
+    const manual=[...controls].filter(([,c])=>c.p.mode==="file"&&c.input.value).map(([key])=>key);
+    return manual.length?"WEB 开启时不能同时指定 "+manual.join("、")+"。请清空手动核文件或关闭 WEB。":"";
+  }
   function updateActions(){
     const missing=definition?.parameters.find(p=>p.mode==="run"&&p.required&&!p.blocked&&!p.options?.length);
-    const issue=detectionSource()?.issue;
+    const issue=detectionSource()?.issue||webConflict();
     el("preview").disabled=pending||!definition?.runnable||!!missing||!!issue;
     el("queue").disabled=el("start").disabled=pending||!preview?.token;
     el("action-note").textContent=issue||(missing?missing.empty_note||"请先准备所需的命令成果。":
-      pending?"正在提交…":preview?"请核对命令和文件后再运行。":"预览后可运行，修改参数需重新预览。");
+      pending?"正在提交…":webEnabled()?"WEB 已开启，执行时会向 ISIS 服务发送影像标签。"+(preview?"":"请先预览。"):
+      preview?"请核对命令和文件后再运行。":"预览后可运行，修改参数需重新预览。");
   }
   function invalidate(){
     preview=null;
@@ -209,6 +217,7 @@
       if(source==="custom")custom.actions(head,info);
       if(info.runnable){
         const add=button("加入流程",()=>{
+          if(webEnabled())return message("自定义流程使用本地 SPICE。请先关闭 WEB 再加入流程，或直接运行本次在线命令。",true);
           if(!pipeline.canAppend())return;
           const params=readParams(false,true);
           resetFilters();setEngine("workflow");
@@ -273,8 +282,11 @@
         if(mismatch){customDrafts.delete(name);issue=issue||mismatch;}
         else restored=saved.params;
       }
-      drawFields(initial||restored||(draft?.name===name?draft.params:null));draft=null;
+      const fields=initial||restored||(draft?.name===name?draft.params:null);
+      const resetWeb=fields?.WEB&&info.parameters.some(p=>p.name==="WEB"&&p.single_command_only)&&/^(yes|true|1)$/i.test(fields.WEB);
+      drawFields(resetWeb?{...fields,WEB:""}:fields);draft=null;
       if(issue)message(issue,true);
+      else if(resetWeb)message("已恢复其他参数。需要联网初始化时，请重新开启 WEB。");
       else if(initial)message(notice||"已载入该次运行的参数。请重新核对输入文件与命令预览。");
       else if(restored)message("已恢复本任务中 "+name+" 的参数，运行前请重新预览。");
       if(notice&&info.runnable){
@@ -484,6 +496,7 @@
       if(p.suffixes?.length)heading.append(node("small",suffixes(p).join(" / ")));
       if(p.flag&&p.flag!==name)label.append(node("code",p.flag,"cmd-flag"));
       if(p.brief)label.append(node("span",p.brief,"muted"));
+      if(p.single_command_only)label.append(node("p","执行时向 ISIS 服务发送影像标签，将相机表写入副本。仅本次命令有效，不下载整套核文件。","muted"));
       if(suggestedValue(p))label.append(node("span","建议值 "+p.preset,"cmd-suggested"));
       if(p.blocked&&!section.blocked)label.append(node("p",p.blocked,reference?"muted":"error"));
       const id="cmd-param-"+name.replace(/[^A-Za-z0-9_-]/g,"_");label.htmlFor=id;field.append(label);
@@ -528,9 +541,10 @@
           for(const v of options)input.append(option(v,names.get(v)||v));
           if(value&&!options.includes(value))label.append(node("p","原运行记录不可用，请重新选择。","error"));
         }else if(options.length){
-          input=node("select");input.append(option("",fallback));
+          input=node("select");input.append(option("",p.single_command_only?"默认 · 本地（WEB=no）":fallback));
           for(const v of options){
-            const text=p.type==="boolean"?(String(v).toLowerCase()==="true"?"是":"否")+" · "+v:
+            const text=p.single_command_only?(v==="true"?"开启 · 在线初始化（WEB=yes）":"关闭 · 本地初始化（WEB=no）"):
+              p.type==="boolean"?(String(v).toLowerCase()==="true"?"是":"否")+" · "+v:
               ["ASP","custom"].includes(engineOf(definition))&&names.get(v)?v+" · "+names.get(v):v;
             input.append(option(v,text));
           }
@@ -588,7 +602,7 @@
     groups=[...byGroup.values()];
     const small=definition.parameters.filter(p=>!p.blocked).length<=12;
     groups.forEach(({box,rows},index)=>{
-      box.open=index===0||rows.some(({p})=>!p.blocked&&(small||p.required||["input","output","run"].includes(p.mode)));
+      box.open=index===0||rows.some(({p})=>!p.blocked&&(small||p.single_command_only||p.required||["input","output","run"].includes(p.mode)));
     });
     el("param-tools").hidden=!controls.size;
     filterParameters();
@@ -598,7 +612,7 @@
   function readParams(onlyValues=false,partial=false){
     const params=Object.create(null);
     for(const {p,input,ids} of controls.values()){
-      if(p.blocked||onlyValues&&p.mode!=="value")continue;
+      if(p.blocked||onlyValues&&(p.mode!=="value"||p.single_command_only))continue;
       if(ids){
         if(ids.length)params[p.name]=p.multiple?[...ids]:ids[0];
         else if(p.required&&!partial){
@@ -684,7 +698,7 @@
     const params=Object.create(null);
     for(const [key,raw] of Object.entries(item.params)){
       const entry=controls.get(key);
-      if(entry?.p.mode!=="value"||entry.p.blocked||typeof raw!=="string")
+      if(entry?.p.mode!=="value"||entry.p.blocked||entry.p.single_command_only||typeof raw!=="string")
         throw Error("预设中含有无法复用的参数 "+key);
       const value=definition?.spec?custom.displayValue(entry.p.type,raw):raw;
       if(!value.trim())continue;

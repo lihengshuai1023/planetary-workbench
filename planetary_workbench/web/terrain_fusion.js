@@ -449,7 +449,9 @@
     const root=el("actions");
     if(owner&&(busy||owner.key!==identity(run)||!live()))close();
     root.replaceChildren();
-    if(run.pair_results?.length&&!run.snapshot.options?.trial){
+    if(run.pair_results?.length&&!run.snapshot.options?.trial&&run.snapshot.options?.pair_mode==="local"){
+      root.append(node("span","本地各对 DEM 可分别查看。要融合，需在控制网中联合平差，再从同版相机组对重建。","muted"));
+    }else if(run.pair_results?.length&&!run.snapshot.options?.trial){
       const show=btn("DEM 质检与融合","tf-open",()=>open(run));
       show.className="primary";
       show.disabled=busy||!run.pair_results.some(p=>p.status==="succeeded");

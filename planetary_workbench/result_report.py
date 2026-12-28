@@ -13,7 +13,7 @@ SCHEMA="lunar-quality/1"
 STATS="n orbits bias median rmse mae nmad p90 p95 minimum maximum exceeded"
 RASTER=("resolution_m area_pixels valid_pixels missing_pixels coverage_percent largest_gap_pixels "
         "largest_gap_m2 min max mean source_count_histogram")
-SETTINGS=("mode resolution_m dem_resolution_m tile_size nac_spice confirm_calibrated confirm_ortho "
+SETTINGS=("mode resolution_m dem_resolution_m tile_size nac_spice spice_web confirm_calibrated confirm_ortho "
           "bundle windows auto_margin matching blend balance fallback transition halo_guard seam_tone protect_peaks seam_pairs guard_edges max_shift_px favour_texture "
           "feather_px seam_cost rules ortho_ids purpose diameter_m alert_m steep_deg step_id surface "
           "min_angle pixel_sigma position_sigma maximum_ray_error maximum_lr maximum_sigma conflict_m "

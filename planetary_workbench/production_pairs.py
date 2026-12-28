@@ -1,4 +1,4 @@
-"""One camera version, one preparation per scene and isolated stereo branches."""
+"""Shared scene preparation with isolated local or jointly adjusted stereo branches."""
 from collections import Counter
 from contextlib import contextmanager
 import uuid
@@ -7,13 +7,24 @@ from .auditstate import fingerprint
 from .domain import ValidationError
 
 MAX_PAIRS=128
+MAX_LOCAL_SCENES=64
 BACKUP_LIMITS={"max_gap_m2":1e14,"min_direct":100,"max_p95_m":10000,"max_lr_px":1000}
 
 
 def settings(raw,opts):
     rows=raw["pairs"]
     ids=opts["image_ids"]
-    if opts["mode"] not in ("dem","stereo_dom") or not opts.get("camera_solution"):
+    if "pair_mode" in raw:
+        if raw["pair_mode"]!="local" or opts["mode"]!="dem":
+            raise ValidationError("本地组片仅支持逐对 DEM 与试匹配")
+        if any(k in raw for k in ("camera_solution","control_network","camera_review","selection_version","camera_change")):
+            raise ValidationError("本地组片不能同时绑定联合平差、控制网或已保存的相机复核与选片版本")
+        if not 2<=len(ids)<=MAX_LOCAL_SCENES:
+            raise ValidationError(f"本地组片请选择 2–{MAX_LOCAL_SCENES} 景不同影像")
+        if not opts.get("auto_margin"):
+            raise ValidationError("本地组片需启用研究区自动裁窗")
+        opts["pair_mode"]="local"
+    elif opts["mode"] not in ("dem","stereo_dom") or not opts.get("camera_solution"):
         raise ValidationError("多像对生产需从控制网带入同一已核验相机版本并选择立体成果")
     if opts["mode"]!="dem":
         raise ValidationError("请先按多像对生成 DEM")
@@ -30,11 +41,11 @@ def settings(raw,opts):
             raise ValidationError("请选择本组中的试验像对，不要重复选择")
         opts["trial_pairs"]=sorted(picks)
         trial=opts["trial"]
-        if "zones" in trial:
+        if "zones" in trial or opts.get("bundle"):
             from .stereo_trial import METHODS
             # The production state document is bounded. Stay within the
             # previous maximum number of persisted trial step reports.
-            per_pair=len(trial["zones"])*(1+len(trial["methods"]))
+            per_pair=len(trial.get("zones",[trial["zone"]]))*(1+int(opts.get("bundle",False))+len(trial["methods"]))
             maximum=MAX_PAIRS*(1+len(METHODS))//per_pair
             if len(picks)>maximum:
                 raise ValidationError(f"本次试窗和方法组合最多保留 {maximum} 对诊断，请分批填写试验像对序号")
@@ -130,6 +141,15 @@ def observation(image):
 
 def identify(opts,images):
     lookup={img["id"]:i for i,img in enumerate(images)}
+    if opts.get("pair_mode")=="local":
+        from .stereo_pairs import identity
+        seen=set()
+        for image in images:
+            scene=identity(image["product_id"]) or image["product_id"]
+            key=(image["sensor"],scene)
+            if key in seen:
+                raise ValidationError(f"{scene} 含多个版本，请只保留一份原片、定标或相机影像并共用于各对")
+            seen.add(key)
     pairs=[]
     for i,row in enumerate(opts["pairs"]):
         a,b=(lookup[row[k]] for k in ("left","right"))
@@ -171,17 +191,26 @@ def steps(opts,images):
         a,b=p["indices"]
         members=[images[a],images[b]]
         method=p.get("matching",opts["matching"])
-        pair=adapt(build_steps("dem",members,method),opts)
+        pair=adapt(build_steps("dem",members,method,opts.get("bundle",False),bool(opts.get("auto_margin"))),opts)
+        # Reuse the single-pair graph, including a separate adjustment for
+        # every trial window. Only the two camera parents are shared.
+        names={s["id"]:cameras[p["indices"][s["index"]]] if s["kind"]=="camera"
+               else s["id"]+"-"+p["id"] for s in pair}
         for step in pair:
-            if step["kind"] not in ("dem","stereo","trial","trial_site"):
+            if step["kind"] not in ("bundle","dem","stereo","trial","trial_site"):
                 continue
-            kind=step["kind"]
-            deps=["stereo-"+p["id"]] if kind=="dem" else [cameras[a],cameras[b]]
-            if kind=="trial":
-                deps.append(step["dependencies"][-1]+"-"+p["id"])
-            result.append(dict(step,id=step["id"]+"-"+p["id"],pair=p,dependencies=deps,
+            deps=[names[k] for k in step["dependencies"]]
+            result.append(dict(step,id=names[step["id"]],pair=p,dependencies=deps,
                                label=f"{name} · {step['label']} · {images[a]['product_id']} ＋ {images[b]['product_id']}"))
     return result
+
+
+def active_images(opts,images):
+    """Keep all file identities frozen, prepare only the selected trial cameras."""
+    if opts.get("pair_mode")!="local" or "trial_pairs" not in opts:
+        return images
+    selected={opts["pairs"][n][side] for n in opts["trial_pairs"] for side in ("left","right")}
+    return [image for image in images if image["id"] in selected]
 
 
 def estimate(images,opts,grids):
@@ -189,7 +218,9 @@ def estimate(images,opts,grids):
     from .production_plan import estimate,RESERVE
     single={k:v for k,v in opts.items() if k!="pairs"}
     pair_images=[[images[i] for i in p["indices"]] for p in identify(opts,images)]
-    base=sum(im["size"]+im["samples"]*im["lines"]*16 for im in images)
+    base=sum(im["size"]+im["samples"]*im["lines"]*16 for im in active_images(opts,images))
+    if opts.get("pair_mode")=="local" and "trial_pairs" in opts:
+        pair_images=[pair_images[i] for i in opts["trial_pairs"]]
     if "map_spacing_m" in opts:
         from .stereo_trial import resample
         grid=resample(grids.get("dem",grids["output"]),opts["map_spacing_m"],128)
@@ -197,6 +228,13 @@ def estimate(images,opts,grids):
     else:
         projected=0
     workspace=max(estimate(items,single,grids) for items in pair_images)
+    if opts.get("bundle"):
+        # Every successful adjustment keeps two independent camera crops.
+        from .stereo_trial import LIMIT
+        pixels=[sum(im["samples"]*im["lines"] for im in pair) for pair in pair_images]
+        if "trial" in opts:
+            pixels=[min(n,2*LIMIT**2)*len(opts["trial"].get("zones",[None])) for n in pixels]
+        base+=sum(pixels)*4
     if "trial" in opts:
         # Each successful window retains the direct count and ray error rasters.
         from .stereo_trial import LIMIT
@@ -215,15 +253,21 @@ def view(ctx,step):
         yield
         return
     base,options=ctx.plan,ctx.opts
-    solution=base["camera_solution"]
     images=[base["images"][i] for i in pair["indices"]]
-    updated=[solution["updated"][i] for i in pair["indices"]]
-    if [v["image_id"] for v in updated]!=[i["id"] for i in images]:
-        raise ValidationError("像对相机绑定次序不一致，请重新检查方案")
+    plan=dict(base,images=images)
+    if options.get("pair_mode")=="local":
+        if "camera_solution" in base or "camera_solution" in options:
+            raise ValidationError("本地组片不能混用已绑定的联合平差相机")
+    else:
+        solution=base["camera_solution"]
+        updated=[solution["updated"][i] for i in pair["indices"]]
+        if [v["image_id"] for v in updated]!=[i["id"] for i in images]:
+            raise ValidationError("像对相机绑定次序不一致，请重新检查方案")
+        plan["camera_solution"]=dict(solution,updated=updated)
     ctx.opts=dict(options,image_ids=[i["id"] for i in images])
     if "matching" in pair:
         ctx.opts["matching"]=pair["matching"]
-    ctx.plan=dict(base,images=images,camera_solution=dict(solution,updated=updated),options=ctx.opts)
+    ctx.plan=dict(plan,options=ctx.opts)
     try:
         yield
     finally:
@@ -272,7 +316,7 @@ def status(snapshot,state,invalid):
         error=next((d[k] for d in (invalid,failures) for k in (stereo,key) if k not in reports and d.get(k)),None)
         phase=("invalid" if stereo in invalid or key in invalid else "succeeded" if key in reports else
                "failed" if error else "standby" if key in state.get("standby",[]) else
-               "running" if state.get("active_step") in (stereo,key) else "pending")
+               "running" if state.get("active_step") in (stereo,key,"bundle-"+p["id"]) else "pending")
         if phase in ("invalid","failed"):
             error="。".join(upstream(step,set())) or error
         cloud=reports.get(stereo,{}).get("cloud")
@@ -518,7 +562,7 @@ def run(ctx):
             if (ctx.run/"results"/key).exists():
                 raise
             if "zones" in ctx.opts.get("trial",{}):
-                if not p and "zone" not in step:
+                if not p and "zone" not in step and ctx.opts.get("pair_mode")!="local":
                     raise  # shared single-pair setup, no independent branch
                 # A damaged parent is not an ordinary bad crop or failed match.
                 from .production import inspect_report

@@ -70,7 +70,15 @@ async function check(changes={}){
   workbenchView.activity=1;await scrolled;
   assert.equal(document.activeElement,document.body,"滚动页面后不应抢回焦点");
   await (await check()).click();
+  assert.deepEqual(calls,[["dem",ids]]);
+  await (await check({route:"stereo_dom"})).click();
   assert.deepEqual(calls,[["camera",ids]]);
+  const local={...top,mode:"pairs",preparation:false,pairs:{succeeded:2},pair_mode:"local"};
+  const viewLocal=await check({lineage:[local]});
+  assert.equal(viewLocal.textContent,"查看成果");
+  await viewLocal.click();
+  assert.deepEqual(calls,[["run","parent"]]);
+  assert.equal((await check({lineage:[{...local,pair_mode:undefined}]})).textContent,"准备 DEM 融合");
   byId("df-join").onclick=()=>calls.push("join");
   const finalOrtho={...top,mode:"final_ortho",preparation:false,other_orthos:2};
   const choose=await check({route:"stereo_dom",lineage:[finalOrtho]});

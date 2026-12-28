@@ -163,7 +163,10 @@
     click("prod-all");
     await until(()=>$("prod-chosen").children.length===114,"处理跨页全选");
     click("prod-clear");change("prod-mode","dem");click("prod-all");
-    await until(()=>!$("prod-chosen").children.length&&text("prod-hint").includes("最多 2 景"),"两景限制禁止截断");
+    await until(()=>!$("prod-chosen").children.length&&$("analysis-dialog").open&&
+      $("an-source").value==="processing-filter"&&text("prod-all").includes("114 景"),"全量带入选对，禁止截成两景");
+    click("an-close");
+    await until(()=>!$("analysis-dialog").open,"取消组对");
     q("[data-section=data-center]").click();
     await until(()=>ready()&&!$("aux-conditions").disabled,"辅助数据勾选入口");
     change("aux-input","local");click("aux-conditions");change("ip-extension","cub");

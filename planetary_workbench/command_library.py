@@ -749,13 +749,35 @@ def detail(prefix, name):
     raise ValidationError("当前环境未找到该 ISIS 命令")
 
 
+def single_command(definition):
+    """仅给独立命令的交互表单和执行校验开放 WEB，保留原流程定义和指纹。"""
+    if definition.get("name") != "spiceinit" or not definition.get("runnable"):
+        return definition
+    fields = {p["name"]: p for p in definition["parameters"]}
+    web, attach = fields.get("WEB", {}), fields.get("ATTACH", {})
+    if (not web.get("offline_only") or fields.get("FROM", {}).get("type") != "cube"
+            or fields["FROM"]["mode"] != "input" or attach.get("type") != "boolean"
+            or attach["mode"] != "value" or attach["default"] != "true"):
+        return definition
+    # 只允许使用 ISIS 自带的 HTTPS 服务，URL、PORT 仍禁止手动覆盖。
+    if ("URL" in fields and not re.fullmatch(r"https://(?:[a-z0-9-]+\.)+usgs\.gov/[A-Za-z0-9_./-]*",
+                                              fields["URL"]["default"])
+            or "PORT" in fields and fields["PORT"]["default"] != "443"):
+        return definition
+    toggle = dict(web, disabled=False, blocked="", single_command_only=True,
+                  brief="通过 ISIS SPICE 服务在线初始化，默认关闭")
+    del toggle["offline_only"]
+    return dict(definition, parameters=[toggle if p is web else p for p in definition["parameters"]],
+                brief="默认查找本地 SPICE 内核。开启 WEB 后由 ISIS 在线初始化影像副本，保留原文件。")
+
+
 def _value(param, value):
     """仅接受表单标量。文件名与输入 ID 不作为命令行路径直接使用。"""
     name, kind = param["name"], param["type"]
     if (param.get("offline_only") and name == "WEB" and isinstance(value, str)
             and _BOOL.get(value.lower()) == "false"):
         return "false"
-    if param.get("blocked") or name in _LOCKED:
+    if param.get("blocked") or name in _LOCKED and not (name == "WEB" and param.get("single_command_only")):
         raise ValidationError(f"{name} 涉及网络或外部路径，不能手动指定")
     if param.get("multiple"):
         if (not isinstance(value, list) or not 1 <= len(value) <= 256
@@ -865,6 +887,13 @@ def validate(definition, params):
         if value == "" or (p["multiple"] and value == []):
             continue
         explicit[key] = _value(p, value)
+    if definition["name"] == "spiceinit" and explicit.get("WEB") == "true":
+        # ISIS 要求在线结果附在副本内，但 XML 排斥显式 ATTACH 参数。沿用已核对的 true 默认值。
+        if explicit.pop("ATTACH", "true") != "true":
+            raise ValidationError("WEB 开启时 ATTACH 必须保留默认开启")
+        conflicts = [key for key in _KERNELS if key in explicit]
+        if conflicts:
+            raise ValidationError("WEB 开启时不能手动指定内核，请清空 " + "、".join(conflicts))
     values = {k: explicit.get(k, p["default"]) for k, p in fields.items()}
     disabled = _disabled(fields, values, explicit)
     for key, p in fields.items():

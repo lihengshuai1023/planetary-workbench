@@ -430,7 +430,7 @@ class CommandJobs:
             raise ValidationError(definition.get("reason") or "该命令只支持查询")
         binary, signature = (None, None) if custom else _binary(prefix, name)
         validator = command_custom.validate if custom else command_library.validate
-        params = validator(definition, body["params"])
+        params = validator(definition if flow else command_library.single_command(definition), body["params"])
         if name == "spiceinit" and params.get("MODEL") and params.get("FROM") == params["MODEL"]:
             raise ValidationError("MODEL 半径模型不能与 FROM 相机影像相同，请核对输入顺序")
         refs = flow.refs if flow else {r["id"]: r for r in self.catalog.references(task_id)}
@@ -530,6 +530,8 @@ class CommandJobs:
             if size>=scale:
                 amount = f"{size/scale:.2f} {unit}"
         summary = f"使用 {len(copies)} 个输入副本（{amount}），在独立目录运行，保留原文件。"
+        if plan["name"] == "spiceinit" and plan["params"].get("WEB") == "true":
+            summary += " 运行时将联网向 ISIS SPICE 服务提交影像标签，返回的几何数据将写入副本。"
         if len(copies) < len(sources):
             summary += f"另有 {len(sources)-len(copies)} 个只读核文件或半径模型，请保留其原始路径。"
         if "crater" in plan:

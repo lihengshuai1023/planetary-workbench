@@ -420,7 +420,7 @@ class LocalFiles:
             if not references:
                 raise ValidationError(reason)
 
-        def confirm(db, staged):
+        def confirm(db, staged, _stats):
             # 在目录事务提交前复核已暂存文件。附加的检索库只读至事务结束，
             # 不在遍历文件时持有关联写锁，也不影响其他登记入口。
             for path in staged:

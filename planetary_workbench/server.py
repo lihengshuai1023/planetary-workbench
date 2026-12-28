@@ -576,6 +576,9 @@ class Handler(BaseHTTPRequestHandler):
             jobs=service.production
             if len(parts)==5 and self.command=='GET':
                 result=jobs.list(task_id)
+                if any(row.get("auto_register", {}).get("active") for row in result["items"]):
+                    from .workflow_follow import ensure
+                    ensure(service)
             elif len(parts)==5 and self.command=='POST':
                 result=jobs.start(task_id,self.read_json())
             elif len(parts)==6 and parts[5]=='plan' and self.command=='POST':
@@ -591,22 +594,13 @@ class Handler(BaseHTTPRequestHandler):
                 result=(production_draft.load(service.store,task_id) if self.command=='GET' else
                         production_draft.save(service.store,task_id,self.read_json()))
             elif len(parts)==6 and parts[5]=='inputs' and self.command=='GET':
-                service.store.get_task(task_id)
-                # 仅使用已检查的栅格类型，不为展示列表逐个打开用户文件。
-                with service.store.connection() as db:
-                    result=[dict(row) for row in db.execute("""
-                        SELECT p.id, p.path, p.size, t.selected, CAST(p.mtime_ns AS TEXT) AS mtime_ns,
-                               p.availability, p.availability_detail, p.availability_checked_at,
-                               json_extract(p.metadata, '$.raster_metadata.checked_at') AS raster_checked_at,
-                               json_extract(p.metadata, '$.raster_failure.checked_at') AS raster_failed_at,
-                               json_extract(p.metadata, '$.raster_failure.read_error') AS raster_read_error,
-                               json_extract(p.metadata, '$.raster_failure.check_incomplete') AS raster_incomplete,
-                               json_extract(p.metadata, '$.raster_failure.detail') AS raster_issue,
-                               json_extract(p.metadata, '$.raster_metadata.workbench_product') AS workbench_product
-                        FROM products p JOIN task_products t ON p.id=t.product_id
-                        WHERE t.task_id=? ORDER BY p.path""", (task_id,))]
+                from .production_catalog import inputs
+                result=inputs(service.store,task_id)
             elif len(parts)==6 and self.command=='GET':
                 result=jobs.detail(task_id,parts[5])
+            elif len(parts)==7 and parts[6]=='auto-register' and self.command=='POST':
+                from .production_registration import request
+                result=request(service,task_id,parts[5],self.read_json(4096))
             elif len(parts)==7 and parts[6]=='ortho-sources' and self.command=='GET':
                 from . import dom_groups
                 result=dom_groups.catalog(service,task_id,parts[5])

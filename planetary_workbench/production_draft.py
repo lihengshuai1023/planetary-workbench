@@ -1,6 +1,7 @@
 """每个任务保存一份可编辑的处理表单。草稿不能代替已检查方案或运行快照。"""
 
 import json
+import re
 
 from .auditstate import fingerprint
 from .domain import ConflictError, ValidationError
@@ -20,13 +21,56 @@ _FIELDS = {
 _FLAGS = {"bundle", "tiling", "trial", "resEdited", "binding"}
 
 
+def _local_batch(form):
+    """Only record editable scene labels and links. Production re-reads the files."""
+    from .production_pairs import BACKUP_LIMITS, MAX_LOCAL_SCENES, MAX_PAIRS, settings
+
+    batch = form["local_batch"]
+    order = form["order"]
+    if (form["binding"] or form["windows"] or form["values"]["mode"] != "dem"
+            or form["values"]["crop-mode"] != "auto" or not 2 <= len(order) <= MAX_LOCAL_SCENES
+            or not isinstance(batch, dict)
+            or batch.keys() != {"products", "rows", "limits", "trial_picks", "picks_stale"}):
+        return False
+    products, rows, limits = batch["products"], batch["rows"], batch["limits"]
+    if (not isinstance(products, list) or len(products) != len(order)
+            or any(not isinstance(p, str) or not re.fullmatch(r"M[0-9]{9,10}[LRS][EC]?", p) for p in products)
+            or not isinstance(rows, list) or len(rows) > MAX_PAIRS
+            or type(batch["picks_stale"]) is not bool or not isinstance(batch["trial_picks"], str)
+            or not re.fullmatch(r"[0-9，,\s]{0,1024}", batch["trial_picks"])
+            or not isinstance(limits, dict) or limits.keys() - BACKUP_LIMITS.keys()
+            or any(type(v) not in (float, int) or not 0 <= v <= BACKUP_LIMITS[k] for k, v in limits.items())):
+        return False
+    scenes = {item[0]: p.rstrip("EC") for item, p in zip(order, products)}
+    if len(set(scenes.values())) != len(order):
+        return False
+    links = []
+    for row in rows:
+        if (not isinstance(row, dict) or "method" in row and row["method"] not in _METHODS
+                or any(not isinstance(row.get(k), str) or row[k] not in scenes for k in ("left", "right"))):
+            return False
+        a, b = scenes[row["left"]], scenes[row["right"]]
+        if (a.endswith("S") != b.endswith("S")) or a[:-1] == b[:-1]:
+            return False
+        links.append({k: v for k, v in row.items() if k != "method"})
+    # Editors may have removed all pairs, or only the last use of a scene.
+    # Validate the remaining main/backup links exactly as the planner would.
+    if links:
+        used = {p[side] for p in links for side in ("left", "right")}
+        try:
+            settings(dict(pair_mode="local", pairs=links), dict(mode="dem", image_ids=used, auto_margin=64))
+        except ValidationError:
+            return False
+    return True
+
+
 def _valid(form):
     # 允许保留尚未填完的数值。联网、定标和单位确认、外部程序参数不在白名单内。
     if (not isinstance(form, dict) or type(form.get("follow_partition", False)) is not bool
             or form.get("follow_partition") and (not form.get("tiling") or form.get("tile") is not None)
             or type(form.get("fixed_tile", False)) is not bool
             or form.get("fixed_tile") and (not form.get("tiling") or form.get("tile") is None)
-            or set(form) - {"follow_partition", "fixed_tile", "partition_scope", "grid", "trial_zones"} != _FLAGS | {
+            or set(form) - {"follow_partition", "fixed_tile", "partition_scope", "grid", "trial_zones", "local_batch"} != _FLAGS | {
         "values", "target", "tile", "methods", "order", "windows", "reference"
     }):
         return False
@@ -65,9 +109,11 @@ def _valid(form):
     if (not isinstance(order, list) or len(order) > 240 or not isinstance(windows, list)
             or len(windows) > 2 or any(not isinstance(w, str) or len(w) > 256 for w in windows)):
         return False
-    return all(isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and len(row[0]) <= 64
-               and type(row[1]) is int and isinstance(row[2], str) and len(row[2]) <= 24
-               for row in _files(form)) and len({r[0] for r in order}) == len(order)
+    if not all(isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and len(row[0]) <= 64
+               and type(row[1]) is int and isinstance(row[2], str) and len(row[2]) <= 24 for row in _files(form)):
+        return False
+    return (len({r[0] for r in order}) == len(order)
+            and ("local_batch" not in form or _local_batch(form)))
 
 
 def _files(form):

@@ -7,13 +7,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from planetary_workbench import auxiliary_files, scene_kernels
+from planetary_workbench.auditstate import atomic_json
 from planetary_workbench.auxiliary_files import CAL_FILES, FilePlan
 from planetary_workbench.domain import ConflictError, ValidationError
 from planetary_workbench.production import locked
 from planetary_workbench.service import WorkbenchService
 from test_online_search import FIXTURE
 from test_production import shadow, nac
-from test_scene_kernels import FILES
+from test_scene_kernels import FILES, coverage
+from test_spice_web import attach_tables
 
 ISIS = os.environ.get("PLANETARY_TEST_ISIS_PREFIX")
 DATA = os.environ.get("PLANETARY_TEST_ISISDATA")
@@ -409,6 +411,95 @@ class AuxiliaryTests(unittest.TestCase):
         files.add_image({"sensor":"nac","level":"cdr","product_id":"M117027072RC"},"calibrate")
         files.add_image({"sensor":"shadowcam","level":"calibrated","attached_camera":True},"camera")
         self.assertFalse(files.files or files.blockers)
+
+    def failed_camera(self):
+        # 只冻结预览并合成失败状态，不启动生产进程。
+        for name in ("python", "spiceinit", "campt"):
+            write(self.prefix / "bin" / name).chmod(0o700)
+        for kind in ("ck", "spk"):
+            (self.data / "kplo/kernels" / kind).mkdir(parents=True)
+        paths = [shadow(self.root / f"{i}.cub", product=f"M01314280{i}SE", raw=False) for i in (2, 3, 4)]
+        attach_tables(paths[1])
+        ids = [self.add(self.task, path) for path in paths]
+        self.service.catalog.select(self.task, [ids[1]])
+        production = self.service.production
+        preview = production.plan(self.task, dict(mode="camera", image_ids=ids, confirm_calibrated=True))
+        self.assertTrue(preview["runnable"], preview["blockers"])
+        snap = preview["snapshot"]
+        run = production._task_folder(self.task, True) / ("a" * 32)
+        run.mkdir()
+        state = dict(task_id=self.task, revision=snap["revision"], id=run.name, hash=preview["hash"],
+                     count=len(snap["steps"]), completed=[], status="failed", active_step="camera-01", attempt=1)
+        atomic_json(run / "snapshot.json", snap)
+        atomic_json(run / "state.json", state)
+        return run, state, dict(stage="spice", run_id=run.name, online=False)
+
+    def support_camera(self):
+        for base, patterns in auxiliary_files.COMMON:
+            for name in patterns:
+                write(self.data / base / name.replace("?", "1"))
+        for kind, patterns in auxiliary_files.MISSION["shadowcam"].items():
+            for name in patterns:
+                write(self.data / "kplo/kernels" / kind / name.replace("?", "1"))
+        write(self.data / "kplo/kernels/ck/kplo_sc_20230104_20230105_v01.bc", bytes(1024))
+        write(self.data / "kplo/kernels/spk/kplo_d_20230104_20230105_v01.bsp", bytes(1024))
+
+    @patch.object(scene_kernels, "_coverage", side_effect=coverage)
+    def test_failed_camera_uses_original_group_not_catalog_selection(self, _):
+        run, state, opts = self.failed_camera()
+        ready = self.submit("plan", opts)
+        self.assertEqual(ready["status"], "ready", ready)
+        self.assertEqual(ready["plan"]["image_count"], 2)
+        self.assertEqual([s["product_id"] for s in ready["plan"]["scenes"]], ["M013142802SE", "M013142804SE"])
+        self.assertTrue(ready["plan"]["blockers"])
+        self.service.catalog.select(self.task, [])
+        self.assertEqual(self.aux.status(self.task), ready)
+        self.support_camera()
+        with patch.object(auxiliary_files, "remote_files", side_effect=AssertionError), \
+             patch.object(scene_kernels, "_online", side_effect=AssertionError):
+            ready = self.submit("plan", dict(opts, online=True))
+            self.assertEqual(ready["status"], "ready", ready)
+            self.assertFalse(ready["plan"]["blockers"])
+            result = self.submit("apply", dict(id=ready["plan"]["id"], confirm=True))
+        self.assertEqual(result["status"], "done", result)
+        snap = self.service.production.detail(self.task, run.name)["snapshot"]
+        new = self.service.production.plan(self.task, snap["options"])["snapshot"]
+        self.assertEqual(["scene_kernels" in i for i in new["images"]], [True, False, True])
+        self.assertNotEqual(snap["environment"]["isisdata"], new["environment"]["isisdata"])
+
+    @patch.object(scene_kernels, "_coverage", side_effect=coverage)
+    def test_failed_camera_recheck_on_retry_or_changed_file(self, _):
+        run, state, opts = self.failed_camera()
+        self.support_camera()
+        plan = self.aux.plan(self.task, opts)
+        self.assertEqual(self.submit("plan", opts)["status"], "ready")
+        atomic_json(run / "state.json", dict(state, attempt=2))
+        self.assertEqual(self.aux.status(self.task)["status"], "stale")
+        with self.assertRaises(ConflictError):
+            self.aux.apply(plan)
+        plan = self.aux.plan(self.task, opts)
+        path = self.root / "4.cub"
+        shadow(path, product="M013142804SE", raw=False)
+        self.add(self.task, path)
+        with self.assertRaises(ConflictError):
+            self.aux.apply(plan)
+        self.assertEqual(self.service.dependencies.profile()["isisdata"], str(self.data))
+
+    def test_failed_camera_rejects_wrong_scope_or_stale_snapshot(self):
+        run, state, opts = self.failed_camera()
+        for extra in (dict(stage="camera"), dict(image_ids=[]), dict(search_id="x"), dict(run_id=None)):
+            with self.subTest(extra=extra), self.assertRaises(ValidationError):
+                self.aux.plan(self.task, opts | extra)
+        with self.assertRaises(KeyError):
+            self.aux.plan(self.service.store.create_task({"name": "另一个任务"})["id"], opts)
+        for extra in (dict(active_step="camera-02"), dict(status="succeeded"), dict(hash="0" * 64)):
+            atomic_json(run / "state.json", state | extra)
+            with self.subTest(extra=extra), self.assertRaises((ValidationError, ConflictError)):
+                self.aux.plan(self.task, opts)
+        atomic_json(run / "state.json", state)
+        self.service.store.update_task(self.task, dict(task={"name": "新配置"}, revision=1, region=None))
+        with self.assertRaises(ConflictError):
+            self.aux.plan(self.task, opts)
 
     def test_online_selection_read_only_and_scope(self):
         with patch("planetary_workbench.online_search.fetch",return_value=(FIXTURE,"fixture")):

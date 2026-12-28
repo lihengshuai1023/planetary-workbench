@@ -42,6 +42,8 @@ def outline(kind,plan):
         opts=plan["options"]
         titles=[str(i.get("product_id") or Path(i.get("path","")).name or i.get("id","")[:8]) for i in plan["images"]]
         cues=[f"{len(titles)} 景"] if titles else []
+        if opts.get("spice_web") and any(i.get("spice_web") for i in plan["images"]):
+            cues.append("WEB 开启，执行时向 ISIS 服务发送影像标签")
         if opts.get("pairs"):
             cues.append(f"试验 {len(opts['trial_pairs'])} / {len(opts['pairs'])} 对" if "trial_pairs" in opts
                         else f"{len(opts['pairs'])} 对")
@@ -87,6 +89,8 @@ def outline(kind,plan):
     else:
         cues=[str(len(plan["sources"]))+" 份输入"]
         params=plan["params"]
+        if plan.get("name")=="spiceinit" and params.get("WEB")=="true":
+            cues.append("WEB 开启，执行时向 ISIS 服务发送影像标签")
         for k in ("TO","OUTPUT","METHOD","DEVICE","THREADS","SAMPLES"):
             if k in params and isinstance(params[k],(str,int,float)):
                 cues.append(f"{k}={params[k]}")

@@ -6,12 +6,23 @@
   let selected=new Set(), selectionPage=null, footprintMap=null, previewRow=null;
   let openedSearch,openedArea,openedRevision,shownSelection,traceSelection,session=0;
   // 处理页打开时只读核对实际输入，不跟随目录勾选，也不把核对结果写回目录。
-  let inputs=null,localCounts=null;
+  let inputs=null,localCounts=null,matchedFiles=null;
+  const fixedIds=source=>source==="processing-filter"?matchedFiles:source==="production"?inputs.images:null;
+  const stages={camera:"已初始化",calibrated:"已定标",cdr:"归档定标 CDR",raw:"原片 EDR",unknown:"状态待确认"};
+  function stageOptions(source){
+    const counts=inputs||localCounts;
+    const ids=fixedIds(source)??(source==="local-selected"?counts?.selectedIds:counts?.availableIds);
+    for(const option of el("local-stage").options||[]){
+      if(!option.value)continue;
+      const n=ids&&counts?.stages?ids.filter(id=>counts.stages[id]===option.value).length:null;
+      option.textContent=stages[option.value]+(n==null?"":" · "+n+" 项");
+    }
+  }
   const fromProcessing=()=>!!inputs&&el("source").value!=="online";
   function candidateCount(all=false){
     const source=el("source").value;
     if(source==="online")return (el("selected").checked&&!all?onlinePage?.selected_count:onlinePage?.total_loaded)??0;
-    if(source==="production"&&!all)return inputs.images.length;
+    if(!all&&fixedIds(source))return fixedIds(source).length;
     const counts=inputs||localCounts;
     if(source==="local-selected"&&!all)return counts?.selected??catalogPage?.selected??0;
     return counts?.all??catalogPage?.total??0;
@@ -22,6 +33,7 @@
     el("message").hidden=!text;
     el("message").classList.toggle("error",error);
     el("message").textContent=text;
+    if(error&&dialog.open&&results?.source==="local")el("message").scrollIntoView({block:"nearest"});
   }
   function resetPreview(){
     request++;
@@ -72,6 +84,8 @@
     const count=onlinePage?.selected_count||0,showing=!el("selection").hidden;
     autoControls();
     const online=el("source").value==="online",empty=!results&&tooFew();
+    el("stage-field").hidden=online;
+    el("pairs-tab").textContent=online?"手动配对":"立体配对";
     el("smart").hidden=fromSmart||!online||el("pairs").hidden||!onlineSession;
     el("selected").parentElement.hidden=!online||candidateCount(true)<2;
     el("intro").hidden=busy||!!results||showing;
@@ -94,7 +108,8 @@
     el("how").textContent=empty?(expand?"可切换到全部影像，也可以保留当前范围，返回补选。":
       "选择覆盖同一区域、观测角度不同的影像。已有 IMG 或 CUB 文件可以直接导入。"):online?
       "筛选后可预览单对 DEM，也可点「加入组合」查看多对联合覆盖。":
-      "点击「用于立体处理」可带入左右片。更换处理输入前会请你核对。";
+      current.region?"筛选后可推荐互补组合，或一次加入列表中的像对，再带入批量 DEM。单对可点「用于立体处理」。":
+      "单对可点「用于立体处理」。要预估覆盖或批量组对，请先保存研究区。";
     el("review").disabled=busy||tooFew();
     el("smart").disabled=busy||!onlineSession;
     el("online-actions").hidden=el("pairs").hidden||el("source").value!=="online"||(!count&&!showing);
@@ -114,6 +129,7 @@
   }
   function updateScope(){
     const source=el("source").value,online=source==="online";
+    if(!online)stageOptions(source);
     shownSelection=onlinePage?.selection_key;
     let note;
     if(tooFew()){
@@ -126,10 +142,10 @@
     if(online){
       note=(onlinePage?`当前检索已载入 ${onlinePage.total_loaded} 景，勾选 ${onlinePage.selected_count} 景。`:"请先检索影像或打开历史检索。")+
         (el("selected").checked?"跨页使用已勾选影像。":"分析全部记录，忽略列表临时筛选。");
-    }else if(source==="production"){
-      const n=inputs.images.length;
-      note=`本次输入 ${inputs.ids.length} 项，其中 IMG / CUB ${n} 景。`+
-        (n<=2&&n?inputs.images.map(id=>window.productionUI.inputPath(id)?.split("/").pop()).join("、")+"。":"");
+    }else if(fixedIds(source)){
+      const ids=fixedIds(source),n=ids.length;
+      note=(source==="processing-filter"?"处理页筛选匹配 "+n+" 项，包含所有匹配页。":`本次输入 ${inputs.ids.length} 项，其中 IMG / CUB ${n} 景。`)+
+        (n<=2&&n?ids.map(id=>window.productionUI.inputPath(id)?.split("/").pop()).join("、")+"。":"");
     }else{
       const only=source==="local-selected";
       const count=candidateCount(),marked=(inputs||localCounts)?.selected||0;
@@ -142,7 +158,7 @@
       note="本次按检索全部 "+onlinePage.total_loaded+" 景配对，列表筛出的 "+onlinePage.matched+" 景不作为限制。已勾选 "+onlinePage.selected_count+" 景。";
     }
     el("scope").textContent=note+(fromProcessing()?"筛选不更改目录勾选或处理输入。":"")+
-      (!online&&onlineSession?"同景缺失字段可从当前检索补充。":"")+
+      (!online?"状态数量按目录估算，同景多版本筛选后只取一份。":"")+
       ((online&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
     selectionControls();
   }
@@ -154,6 +170,7 @@
   }
   function scope(){
     combination.clear();combinedInfo=null;
+    localNotice="";
     pendingRestore=null;
     pair=null;
     if(el("view").value==="pair")el("view").value="manual";
@@ -268,7 +285,7 @@
     if(!el("goal").readOnly&&el("goal").checkValidity())remember("target",el("goal").value);
   });
   el("quality").addEventListener("change",()=>remember("quality",el("quality").value));
-  function open(source,terrain,smart=false,onlyPair=false){
+  function open(source,terrain,smart=false,onlyPair=false,batch=false,matched=null){
     if(!current||dialog.open||source==="online"&&onlineBusy)return;
     session++;generation++;
     if(busy)lock(false);
@@ -286,8 +303,11 @@
     el("filter").reset();
     catalogEntry=source==="local";
     inputs=source==="production"?window.productionUI.pairSources():null;
+    matchedFiles=matched;
     el("source").querySelector('[value="production"]').hidden=!inputs;
-    el("source").value=source;
+    el("source").querySelector('[value="processing-filter"]').hidden=!matched;
+    el("source").value=matched?"processing-filter":batch?(inputs.selected>=2?"local-selected":"local"):source;
+    el("local-stage").value="";
     if(smart){
       // 智能带入值只属于本次工作。切换到本地再回来时保留手动草稿，
       // 同一智能窗口重新进入时，只有上游参数改变才重新带入。
@@ -498,18 +518,52 @@
   // 组合以明确的像对为单位，独立于下载所用的逐景勾选。
   const combination=new Set();
   let demMap=null,demTicket=0,displayed=[],joint=false,combinedInfo=null;
+  let localNotice="";
+  const localReady=()=>results?.source==="local"&&!!results.region&&!!results.items.length;
+  const localPairKey=i=>{
+    const {left,right}=results.items[i];
+    return JSON.stringify([left.id,right.id].sort());
+  };
+  const localSceneCount=()=>new Set([...combination].flatMap(i=>{
+    const {left,right}=results.items[i];
+    return [left.id,right.id];
+  })).size;
+  function localControls(){
+    const local=localReady();
+    for(const name of ["local-add","local-recommend","local-send","local-note"])el(name).hidden=!local;
+    el("combination-title").textContent=local?"批量 DEM":"手动组合";
+    if(!local)return;
+    const n=combination.size,scenes=localSceneCount(),shown=results.items.length;
+    el("local-send").hidden=!n;
+    el("local-add").textContent="加入表内 "+shown+" 对";
+    el("local-add").disabled=busy||n===shown;
+    el("local-recommend").disabled=busy;
+    el("local-recommend").classList.toggle("primary",!n);
+    for(const name of ["local-send","preview-send"]){
+      el(name).disabled=busy||!n||scenes>64;
+      el(name).textContent=n?"带入批量 DEM（"+n+" 对 · "+scenes+" 景）":"带入批量 DEM";
+    }
+    const limit=results.matched>shown?"仅对当前排序前 "+shown+" 对推荐或批量加入，其余 "+(results.matched-shown)+" 对未纳入。":"";
+    el("local-note").classList.toggle("warning",scenes>64||!!limit);
+    el("local-note").textContent=limit+localNotice+(scenes>64?
+      "组合超过 64 景，请移出部分像对或用推荐组合。":
+      n?"带入后请检查方案，不会自动运行。":"可推荐互补覆盖，也可手动加入像对。推荐只用于初筛。");
+  }
   function closeDem(){
     demTicket++;
     demMap?.dispose();demMap=null;
     displayed=[];
     el("dem-pane").hidden=true;
     el("combo-actions").hidden=true;
+    el("preview-send").hidden=true;
     el("dem-visual").hidden=true;
     el("list").querySelector(".an-current")?.classList.remove("an-current");
   }
   function syncCombination(){
-    el("dem-tools").hidden=!combination.size;
+    el("dem-tools").hidden=!combination.size&&!localReady();
+    localControls();
     el("combined").textContent="查看组合（"+combination.size+" 对）";
+    el("combined").hidden=el("reset-pairs").hidden=!combination.size;
     for(const name of ["combined","reset-pairs","complete"])el(name).disabled=busy||!combination.size;
     for(const [i,row] of Array.from(el("list").rows).entries()){
       const control=row.querySelector(".an-combine");
@@ -521,14 +575,70 @@
   }
   function togglePair(i){
     if(busy)return;
+    localNotice="";
     combinedInfo=null;
-    if(combination.has(i))combination.delete(i);else combination.add(i);
+    if(combination.has(i))combination.delete(i);
+    else if(localReady()&&[...combination].some(j=>localPairKey(j)===localPairKey(i)))
+      localNotice="该像对已加入。";
+    else combination.add(i);
     syncCombination();
     if(combination.size)previewDem([...combination],true);
     else closeFootprints();
   }
+  el("local-add").onclick=()=>action(()=>{
+    check();
+    if(!localReady())return;
+    const before=combination.size,seen=new Set([...combination].map(localPairKey));
+    for(const i of results.items.keys()){
+      const key=localPairKey(i);
+      if(!seen.has(key)){seen.add(key);combination.add(i);}
+    }
+    const added=combination.size-before;
+    localNotice="新增 "+added+" 对，跳过已加入或重复的 "+(results.items.length-added)+" 对。";
+    syncCombination();
+    previewDem([...combination],true);
+  });
+  el("local-recommend").onclick=()=>action(async live=>{
+    check();
+    if(!localReady())return;
+    const data=results,mask=el("quality").value;
+    el("local-note").textContent="正在比较 "+data.items.length+" 对在研究区内可补充的覆盖范围…";
+    const rec=await api(url()+"pairs/coverage","POST",{
+      token:data.selection_token,indices:[...data.items.keys()],mask,recommend:true
+    });
+    if(!live()||results!==data||el("quality").value!==mask)return;
+    check();
+    const next=rec.indices;
+    if(!Array.isArray(next)||next.some(i=>!Number.isInteger(i)||!data.items[i])||
+       new Set(next.map(localPairKey)).size!==next.length)throw Error("推荐像对与列表不一致，请重新筛选。");
+    if(!next.length){
+      localNotice=(rec.message||"未找到合适的互补像对。")+(combination.size?"已保留原组合。":"");
+      return;
+    }
+    const old=[...combination];
+    if(old.length&&(old.length!==next.length||next.some((i,j)=>old[j]!==i))&&
+       !confirm("用推荐的 "+next.length+" 对替换当前 "+old.length+" 对组合？目录勾选和本次处理输入不变。"))return;
+    combination.clear();
+    for(const i of next)combination.add(i);
+    localNotice=rec.message||"已推荐 "+next.length+" 对，请核对覆盖范围。";
+    syncCombination();
+    previewDem(next,true);
+  });
+  el("local-send").onclick=el("preview-send").onclick=()=>action(async live=>{
+    check();
+    if(!localReady()||!combination.size||localSceneCount()>64)return;
+    const data=results,guard=()=>live()&&results===data&&!dirty&&!saving;
+    const pairs=[...combination].map(i=>{
+      const {left,right}=data.items[i];
+      return {left,right};
+    });
+    if(await window.productionUI.useLocalPairs(pairs,guard)&&live())leavePicker();
+  });
   const pairKey=p=>[p.left.scene,p.right.scene].join("+");
-  const pairIds=p=>JSON.stringify([p.left.id,p.right.id]);
+  // 同一目录 ID 对应的文件发生变化后，重排不能把新文件自动放回旧组合。
+  const pairIds=p=>JSON.stringify([p.left,p.right].map(side=>[
+    side.id,side.input_stage,side.file_version?.path,side.file_version?.size,side.file_version?.mtime_ns
+  ]));
   function combinationScope(){
     const ids=new Set(displayed.flatMap(i=>[results.items[i].left.id,results.items[i].right.id]));
     const outside=[...selected].filter(id=>!ids.has(id)).length;
@@ -650,6 +760,7 @@
     displayed=indices;joint=combined;
     dialog.classList.add("with-footprints");
     el("dem-pane").hidden=false;
+    el("preview-send").hidden=!combined||!localReady();
     el("dem-title").textContent=combined?"联合预估 · "+indices.length+" 对":"单对预估 · 第 "+(indices[0]+1)+" 对";
     if(!combined)el("list").rows[indices[0]]?.classList.add("an-current");
     el("dem-status").textContent="正在计算研究区内的共同覆盖…";
@@ -706,8 +817,12 @@
   el("dem-close").onclick=closeFootprints;
   el("dem-fit").onclick=()=>demMap?.map.fit("region");
   el("combined").onclick=()=>previewDem([...combination],true);
-  el("quality").onchange=()=>{combinedInfo=null;autoControls();updateVerification();if(displayed.length)previewDem(displayed,joint);};
-  el("reset-pairs").onclick=()=>{combination.clear();combinedInfo=null;syncCombination();closeFootprints();};
+  el("quality").onchange=()=>{
+    combinedInfo=null;autoControls();updateVerification();
+    if(localReady()){localNotice=combination.size?"已更新预估，保留原组合。":"";localControls();}
+    if(displayed.length)previewDem(displayed,joint);
+  };
+  el("reset-pairs").onclick=()=>{combination.clear();combinedInfo=null;localNotice="";syncCombination();closeFootprints();};
   function leavePicker(){
     if(fromSmart)$("smart-dialog").close();
     dialog.close();
@@ -859,8 +974,16 @@
     const currentPair=twoLocal&&source==="production"&&inputs?.ids.length===2;
     if(missingOutline)el("count").textContent=`读取 ${data.read} 景 · 可计算重叠 ${data.usable} 景 · 暂无法配对`;
     const notes=Object.entries(data.skipped).map(([reason,count])=>reason+" "+count+" 景");
+    if(!online&&data.stage_counts){
+      const summary=Object.entries(data.stage_counts).filter(([,n])=>n>0)
+        .map(([key,n])=>(stages[key]||key)+" "+n+" 景");
+      if(summary.length)notes.unshift("可用："+summary.join("、"));
+      if(el("local-stage").value&&!data.read)notes.push("所选范围没有此状态的影像，请切换数据状态或候选来源。");
+    }
     if(data.source_issues)notes.push(...data.source_issues);
-    if(data.supplemented)notes.push("当前检索补充 "+data.supplemented+" 景");
+    if(data.supplemented)notes.push("同景资料补充 "+data.supplemented+" 景");
+    if(!online&&data.items.some(p=>p.left.sampled_outline||p.right.sampled_outline))
+      notes.push("部分足迹取自相机采样轮廓，交会角按观测资料估算。");
     if(missingOutline){
       let advice=data.missing_window_footprints?
         "裁片不能套用整景的地理边界，请提供裁片本身的足迹。":
@@ -958,8 +1081,12 @@
         }
         const when=node("time",times[i].replace("T"," ").slice(0,sameDay?19:10)||"—");
         when.title=times[i]||"观测时间未知";
-        line.append(node("span",scene.scene),when);
-        line.title=scene.product+" · "+fmt(scene.resolution," m/px")+(scene.supplemented?" · 当前检索补充":"");
+        line.append(node("span",scene.scene));
+        if(!online&&scene.input_stage)line.append(node("small",stages[scene.input_stage]||scene.input_stage,"an-stage"));
+        line.append(when);
+        line.title=scene.product+" · "+fmt(scene.resolution," m/px")+(scene.supplemented?" · 同景资料补充":"")+
+          (scene.sampled_outline?" · 相机采样轮廓":"");
+        if(!online&&scene.file_version?.path)line.title+="\n"+scene.file_version.path;
         names.append(line);
       }
       const apply=node("button",online?"勾选两景":"用于立体处理",online?"an-pick":"an-use");
@@ -1061,7 +1188,8 @@
       ...(online&&openedArea?{expected_area_key:openedArea}:{}),
       ...(online&&el("selected").checked&&shownSelection?{selection_key:shownSelection}:{}),
       ...(kind==="local-selected"&&(inputs||localCounts)?.selectedIds?{selected_ids:(inputs||localCounts).selectedIds}:{}),
-      ...(kind==="production"?{input_ids:inputs.images}:{}),
+      ...(fixedIds(kind)?{input_ids:fixedIds(kind)}:{}),
+      ...(!online&&el("local-stage").value?{input_stage:el("local-stage").value}:{}),
       order:el("order").value,effective_status:el("effective-status").value};
   }
   async function screen(body,restore=null){
@@ -1368,7 +1496,7 @@
   };
   el("view").onchange=direction;
   el("filter").oninput=event=>{
-    if(event.target===el("source"))restoreSource();
+    if(event.target===el("source")){el("local-stage").value="";restoreSource();}
     else if(numeric.includes(event.target))rememberLimits();
     else if(event.target===el("selected")){
       remember("only",el("selected").checked);
@@ -1415,6 +1543,13 @@
     else el("filter").requestSubmit();
   });
   $("prod-pairs").onclick=()=>open("production",false);
+  window.analysisUI={openLocalBatch(ids){
+    if(selectionPending){status("正在保存本地勾选，请稍后再打开立体像对。");return;}
+    if(ids!==undefined&&(!Array.isArray(ids)||ids.some(id=>typeof id!=="string"||!id))){
+      status("处理页匹配的文件记录不完整，请重新筛选。",true);return;
+    }
+    open("production",false,false,false,true,ids===undefined?null:[...new Set(ids)]);
+  }};
   $("local-pairs").onclick=()=>{
     if(selectionPending){status("正在保存本地勾选，请稍后再打开立体像对。");return;}
     open("local",false);

@@ -148,7 +148,33 @@ def checked_local_ids(service, task_id, expected, references=None):
     return ids
 
 
-def records(service, task_id, source, search_id, selected=False, requested=None):
+def supplement(item, other, *, strict=False):
+    a, b = utc(item["observed_at"]), utc(other["observed_at"])
+    if ((strict and (a is None or b is None)) or (a is not None and b is not None and abs(a-b)>2)
+            or item["scene"] != other["scene"] or item["sensor"] != other["sensor"]):
+        return
+    for key in ("footprint","observer","sun","resolution","incidence","observed_at"):
+        if item[key] is None and other[key] is not None:
+            item[key] = other[key]
+            item["supplemented"] = True
+    item["flags"] = sorted(set(item["flags"] + other["flags"]))
+    item["dim"] |= other["dim"]
+
+
+def _compatible_frame(item, row):
+    """原始 ShadowCam 的 72 个偏置列不计入定标画幅。其它已知尺寸须相同。"""
+    raw = row.get("raw_metadata") or {}
+    shadow = item["sensor"] == "ShadowCam"
+    lines = numeric(raw,"lines" if shadow else "image_lines")
+    width = numeric(raw,"line_samples")
+    if lines and item.get("frame_lines") and lines != item["frame_lines"]:
+        return False
+    if width and item.get("frame_samples") and width != item["frame_samples"]:
+        return shadow and {width,item["frame_samples"]} == {3144,3072}
+    return True
+
+
+def records(service, task_id, source, search_id, selected=False, requested=None, input_stage=None, *, explain=False):
     """本地只对有同一产品族、相机和相容拍摄时间的记录补字段。"""
     if source not in ("online","local") or type(selected) is not bool:
         raise ValidationError("请选择在线检索或本地输入")
@@ -157,6 +183,7 @@ def records(service, task_id, source, search_id, selected=False, requested=None)
             if requested is None or row["id"] in requested:
                 yield compact(row)
         return
+    from .pair_inputs import LocalReview, Unusable
     local = []
     products = service.catalog.list(task_id, ids=requested)
     if requested is not None:
@@ -165,54 +192,56 @@ def records(service, task_id, source, search_id, selected=False, requested=None)
         if set(requested) != indexed.keys():
             raise ValidationError("本次输入已变化或不属于当前任务，请回到影像处理重新选择")
         products = [indexed[key] for key in dict.fromkeys(requested)]
+    if not products:
+        return
+    review = LocalReview(service, task_id, products)
     for product in products:
         if selected and not product["selected"]:
             continue
         if Path(product["path"]).suffix.lower() not in (".img",".cub"):
             continue
-        if product["metadata"].get("label_conflicts") or inspect_reference(product,include_metadata=True)["status"] != "attributes_match":
-            yield None
+        stage = review.index.get(product["id"], {}).get("input_stage", "unknown")
+        if input_stage is not None and stage != input_stage:
             continue
-        meta = product["metadata"]
-        if meta.get("metadata_status") == "user_sidecar_unverified":
-            meta = service.catalog.detail(task_id, product["id"])["metadata"]
-        item = compact({**meta, "id":product["id"]}, True)
-        if item:
-            # 裁片沿用原始 ProductId 和时刻。不能将原幅足迹、覆盖或视向补给裁片。
-            # 用户提供的本地几何仍然保留。无变换声明时，CUB 与地图使用相同的标准景名判断。
-            supplement = True
-            if Path(product["path"]).suffix.lower() == ".cub":
-                item["windowed"]=bool(meta.get("label_metadata", {}).get("alpha_window"))
-                supplement = not item["windowed"] and bool(local_scene({
-                    "path": product["path"], "product_id": item["product"], "conflicts": False,
-                    "target": meta.get("target"), "instrument": meta.get("instrument")}))
-            local.append((item, supplement))
-        else:
-            yield None
-    by_scene = {}
-    keys = {item["scene"] for item, supplement in local if supplement}
-    if search_id is not None and keys:
-        for row in search_rows(service, task_id, search_id, False):
-            if identity(row["product_id"]) in keys:
-                remote = compact(row)
-                by_scene[remote["scene"]] = remote
-    for item, supplement in local:
-        remote = by_scene.get(item["scene"]) if supplement else None
-        if remote:
-            a, b = utc(item["observed_at"]), utc(remote["observed_at"])
-            if a is None or b is None or abs(a-b) <= 2:
-                for key in ("footprint","observer","sun","resolution","incidence","observed_at"):
-                    if item[key] is None and remote[key] is not None:
-                        item[key] = remote[key]
-                        item["supplemented"] = True
-                item["flags"] = sorted(set(item["flags"] + remote["flags"]))
-                item["dim"] |= remote["dim"]
+        try:
+            local.append(review.resolve(product, stage))
+        except Unusable as exc:
+            yield {"issue":str(exc)} if explain else None
+    eligible = {}
+    for item, allow in local:
+        if allow:
+            eligible.setdefault(item["scene"], []).append(item)
+    if eligible:
+        searches = service.searches
+        if search_id is not None:
+            if not isinstance(search_id,str) or len(search_id)>128:
+                raise ValidationError("请先打开本任务的一次检索")
+            searches._record(task_id, search_id)
+        with searches.connection() as db:
+            ids = [search_id] if search_id is not None else []
+            if any(item.get("verified_scene") for item, _ in local):
+                ids.extend(r[0] for r in db.execute("SELECT id FROM searches WHERE task_id=? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 5", (task_id,)) if r[0]!=search_id)
+            for sid in ids:
+                for row in _matching_rows(db, sid, eligible):
+                    scene = identity(row["product_id"])
+                    if scene not in eligible or row.get("instrument") != eligible[scene][0]["sensor"]:
+                        continue
+                    remote = compact(row)
+                    for item in eligible[scene]:
+                        strict = item.get("verified_scene",False)
+                        if (sid == search_id or strict) and _compatible_frame(item,row):
+                            supplement(item, remote, strict=strict)
+    for item, _ in local:
         yield item
 
 
 def _filters(payload, region):
-    if not isinstance(payload, dict) or set(payload)-{"source","search_id","selected","filters","order","effective_status","input_ids"}:
+    if not isinstance(payload, dict) or set(payload)-{"source","search_id","selected","filters","order","effective_status","input_ids","input_stage"}:
         raise ValidationError("像对筛选参数无效")
+    if "input_stage" in payload and (payload.get("source") != "local"
+            or payload["input_stage"] not in ("raw", "cdr", "calibrated", "camera", "unknown")):
+        raise ValidationError("请选择本地影像的处理级别")
     if "input_ids" in payload:
         from .production_plan import MAX_BATCH_IMAGES
         ids=payload["input_ids"]
@@ -314,7 +343,8 @@ def _within_limit(key, values, limit):
 
 
 def _public(item):
-    return {k:item[k] for k in ("id","scene","product","observed_at","resolution","sensor","supplemented")}
+    return {k:item[k] for k in ("id","scene","product","observed_at","resolution","sensor","supplemented",
+                                "input_stage","file_version","sampled_outline") if k in item}
 
 
 def _selection_outline(row):
@@ -471,11 +501,15 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
     missing_window = 0
     total = 0
     source = prepared if prepared is not None else records(
-        service,task_id,payload.get("source"),payload.get("search_id"),payload.get("selected",False),payload.get("input_ids"))
+        service,task_id,payload.get("source"),payload.get("search_id"),payload.get("selected",False),
+        payload.get("input_ids"),payload.get("input_stage"),explain=True)
     for item in source:
         total += 1
         if total%250==0:
             progress(stage="整理观测元数据",read=total)
+        if item and "issue" in item:
+            skipped[item["issue"]]+=1
+            continue
         if total<=2 and item and payload["source"]=="local":
             pair_inputs.append(item)
         if not item:
@@ -501,6 +535,7 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
     positions={}
     def priority(item):
         return (item["observer"] is not None,
+                {"camera":4, "calibrated":3, "cdr":2, "raw":1}.get(item.get("input_stage"),0),
                 sum(item[k] is not None for k in ("observed_at","resolution","sun","incidence")),
                 not item["supplemented"])
 
@@ -535,6 +570,8 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
                 matched=0, compared=0, filters=limits, items=[], matched_ids=[], verification_ids=[], footprints={}, limit=MAX_RESULTS,
                 order=order, effective_status=status, effective_known=0, effective_unknown=0,
                 effective_key=effective_key)
+    if payload["source"] == "local":
+        result["stage_counts"] = dict(Counter(item.get("input_stage","unknown") for item in entries))
     if total <= 2 and source_issues:
         result["source_issues"] = source_issues
     if missing_window:
@@ -799,8 +836,16 @@ class PairReview:
         return result, outlines
 
     def coverage(self, task_id, body):
-        from .pair_coverage import estimate
+        from .pair_coverage import estimate, recommend
+        choosing = isinstance(body, dict) and body.get("recommend") is True
+        if choosing:
+            body = body.copy()
+            del body["recommend"]
         result, outlines = self.preview(task_id, body)
+        if choosing:
+            choice = recommend(self.service, task_id, result, body["indices"], body["mask"], outlines)
+            self.preview(task_id, body)
+            return choice
         return estimate(self.service, task_id, result, body["indices"], body["mask"], outlines)
 
     def mark(self, task_id, body):
@@ -864,7 +909,8 @@ class PairReview:
                     and "selected_ids" in body):
                 body = body.copy()
                 local_ids = checked_local_ids(self.service,task_id,body.pop("selected_ids"))
-                options["prepared"] = records(self.service,task_id,"local",body.get("search_id"),requested=local_ids)
+                options["prepared"] = records(self.service,task_id,"local",body.get("search_id"),requested=local_ids,
+                                              input_stage=body.get("input_stage"),explain=True)
             result = evaluate(self.service,task_id,body,progress,**options)
             progress()
             token = uuid.uuid4().hex

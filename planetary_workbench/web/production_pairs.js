@@ -7,7 +7,7 @@
   function option(select,text,value){
     const opt=node("option",text);opt.value=value;select.append(opt);
   }
-  const observation=c=>c.product_id.replace(/[LRS][EC]$/,"");
+  const observation=c=>c.product_id.replace(/[LRS][EC]?$/,"");
   const pairKey=(a,b)=>JSON.stringify([a,b].sort());
   const used=rows=>new Set(rows.flatMap(r=>[r.left,r.right]));
   const instrument=c=>c.sensor==="nac"?"NAC":"ShadowCam";
@@ -201,10 +201,10 @@
   function read(solution,opts){
     if(solution.requireReview&&!solution.review)throw Error("更换相机后请先用「平差后智能选片」重新复核并应用，旧的覆盖估算已解除。");
     const rows=solution.batch;
-    if(!rows.length)throw Error("请添加主像对，或从已保存的选片方案导入像对。");
+    if(!rows.length)throw Error(solution.local?"请重新筛选或手动添加像对。":"请添加主像对，或从已保存的选片方案导入像对。");
     const needed=used(rows);
     opts.image_ids=opts.image_ids.filter(id=>needed.has(id));
-    if(opts.image_ids.length!==needed.size)throw Error("影像已变化，请从同一平差版本重新带入。");
+    if(opts.image_ids.length!==needed.size)throw Error(solution.local?"影像已变化，请重新筛选本地像对。":"影像已变化，请从同一平差版本重新带入。");
     opts.pairs=rows.map(({method,...r})=>r);
     if(rows.some(r=>r.method))opts.pair_methods=rows.map(r=>r.method||null);
     if(rows.some(r=>r.backup_for!=null)&&solution.backupLimits&&Object.keys(solution.backupLimits).length){
@@ -218,7 +218,7 @@
   const calibration=$("prod-cal-field");
   const anchor=document.createComment("ShadowCam declaration");
   calibration.before(anchor);
-  function edit(solution,invalidate){
+  function edit(solution,invalidate,save){
     const root=el("batch");
     root.hidden=!solution;
     if(solution===rendered)return;
@@ -355,10 +355,18 @@
       update(false);invalidate("已解除复核绑定，保留当前像对");
       message("现按手动分组处理，已保存的复核记录保留。");
     });
-    actions.append(review,split,bring);
     const manual=node("div",undefined,"button-row");manual.append(add);
-    root.append(node("strong","多像对 DEM"),node("p","仅列出同一解算组中可组对的不同观测。共用影像只准备一次。未组对的锚景和桥接景保留在平差解中。","prod-note"),
-      actions,linked,calibration,choices,manual,notice,extra,totals,list);
+    if(solution.local){
+      actions.append(node("strong","本地批量 DEM"),button("重新筛选像对",()=>window.analysisUI.openLocalBatch()));
+      const more=node("details");
+      more.append(node("summary","手动添加主对或备用对"),choices,manual);
+      root.append(actions,calibration,totals,notice,list,more,extra);
+    }else{
+      actions.append(review,split,bring);
+      root.append(node("strong","多像对 DEM"),node("p","仅列出同一解算组中可组对的不同观测。共用影像只准备一次。未组对的锚景和桥接景保留在平差解中。","prod-note"),
+        actions,linked,calibration,choices,manual,notice,extra,totals,list);
+    }
+    const stage=id=>({camera:"已初始化",calibrated:"已定标",cdr:"CDR",raw:"原片"})[byID.get(id).input_stage]||"状态待确认";
     const exists=(a,b)=>rows.some(r=>pairKey(a,b)===pairKey(r.left,r.right));
     const canAdd=(a,b)=>rows.length<128&&compatible(byID.get(a),byID.get(b))&&!exists(a,b);
     function refreshRight(){
@@ -379,7 +387,8 @@
     }
     let declaredFor="";
     function update(changed=true){
-      const shadow=[...used(rows)].filter(id=>byID.get(id)?.sensor==="shadowcam").sort();
+      const shadow=[...used(rows)].filter(id=>byID.get(id)?.sensor==="shadowcam"&&
+        (!solution.local||!["raw","cdr"].includes(byID.get(id).input_stage))).sort();
       const ids=shadow.join(",");
       if(declaredFor&&ids!==declaredFor)$("prod-cal").checked=false;
       declaredFor=ids;
@@ -409,7 +418,7 @@
       const available=Array.from(left.options).filter(o=>!o.disabled);
       left.value=available.find(o=>o.value===before)?.value||available[0]?.value||"";
       refreshRight();setRole();
-      if(!available.length)message("已添加所有可用组合或达到 128 对上限。");
+      if(!available.length&&!solution.local)message("已添加所有可用组合或达到 128 对上限。");
       const n=rows.filter(r=>r.backup_for==null).length;
       extra.hidden=rows.length===n;
       extra.open=!!Object.keys(solution.backupLimits||{}).length;
@@ -428,7 +437,8 @@
         const flip=button("交换",()=>{[r.left,r.right]=[r.right,r.left];delete r.method;update();});
         const line=node("div");
         line.append(node("strong",`${i+1} · ${name(r.left)} ＋ ${name(r.right)}`),
-          node("div",instrument(byID.get(r.left))+" · "+(main?"主对":`备用 · 第 ${r.backup_for+1} 对失败`+(r.backup_below?`或覆盖低于 ${r.backup_below}%`:"")),"prod-note"));
+          node("div",instrument(byID.get(r.left))+" · "+(solution.local?stage(r.left)+" ＋ "+stage(r.right)+" · ":"")+
+            (main?"主对":`备用 · 第 ${r.backup_for+1} 对失败`+(r.backup_below?`或覆盖低于 ${r.backup_below}%`:"")),"prod-note"));
         const method=node("select");
         option(method,"正式匹配 · 沿用统一设置","");
         for(const choice of $("prod-matching").options)option(method,choice.textContent,choice.value);
@@ -444,6 +454,7 @@
         for(const b of [flip,remove])b.setAttribute("aria-label",b.textContent+"第 "+(i+1)+" 对");
         row.append(flip,remove);list.append(row);
       });
+      if(solution.local&&changed)save();
     }
     left.onchange=()=>{refreshRight();setRole();};
     right.onchange=()=>{add.disabled=!canAdd(left.value,right.value);};

@@ -54,7 +54,8 @@
     if(solution!==liveBatch){
       // Keep even an invalid entry with its own draft. A blank means all pairs.
       if(liveBatch)batchSelections.set(liveBatch,selected.value);
-      selected.value=batchSelections.get(solution)??solution?.trialPicks?.map(i=>i+1).join(",")??"";
+      selected.value=batchSelections.get(solution)??solution?.trialPicks?.map(i=>i+1).join(",")??solution?.savedPicks??"";
+      if(solution?.picksStale)needsPicks.add(solution);
       liveBatch=solution;
     }else if(solution&&selected.value.trim()&&
         (keys.length!==batchKeys.length||keys.some((k,i)=>k!==batchKeys[i]))){
@@ -228,7 +229,7 @@
   function onChange(callback){
     notifyChange=callback;
     selected.oninput=()=>{
-      if(liveBatch){delete liveBatch.trialPicks;needsPicks.delete(liveBatch);}
+      if(liveBatch){delete liveBatch.trialPicks;delete liveBatch.picksStale;needsPicks.delete(liveBatch);}
       callback();
     };
     allPairs.onclick=()=>{selected.value="";selected.oninput();selected.focus();};
@@ -647,5 +648,6 @@
       box.append(note);
     }catch{ /* 旧试验不可读时保留本次完整结果。 */ }
   }
-  window.trialsUI={baseline,name,reference,restore,options,values,update,onChange,card,compare,appendStats,matcherFields,problem,describe,canTryBundle,pairKey};
+  const batchDraft=()=>({trial_picks:selected.value,picks_stale:needsPicks.has(liveBatch)});
+  window.trialsUI={baseline,name,reference,restore,options,values,update,onChange,card,compare,appendStats,matcherFields,problem,describe,canTryBundle,pairKey,batchDraft};
 })();

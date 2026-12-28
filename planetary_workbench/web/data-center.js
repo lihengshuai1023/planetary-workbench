@@ -50,7 +50,7 @@
     dc("progress").classList.toggle("error",bad);
   }
   let tab="aux", owner=null, generation=0, busy=false, timer=null, indexReady=false, page=null;
-  let pendingLoad=null, pageKey="", sourceVersion=0, jobVersion=0;
+  let pendingLoad=null, pageKey="", sourceVersion=0, jobVersion=0, spaceTasks=[];
   const active=ticket=>ticket===generation&&owner===current?.id&&$("workspace").dataset.view==="data-center";
   const chosen=new Set(), dispositions=new Map(), advice=new Set(), leftovers=new Set();
   const cleanupLabels={cache:"可预览清理",kernel:"可回收按景核",locked:"手动锁定",protected:"受保护",companion:"配套记录"};
@@ -143,32 +143,35 @@
     if(window.commandsUI?.openPipeline)return window.commandsUI.openPipeline();
     window.workbenchView.show("commands-panel");
   }
-  let entryTask=null,returnSource=null;
+  let entryTask=null,returnSource=null,failedRun=null,checkOnOpen=false;
   const originLinks={
     local:["workflow-panel","返回任务总览"],
+    failed:["results-panel","返回失败记录"],
     production:["production-panel","返回影像处理"],
     pipeline:["commands-panel","返回流程编辑"]
   };
   function auxiliaryHint(){
     const source=aux("input").value,search=source==="online",pipeline=source==="pipeline";
-    const production=source==="production",explicit=production||pipeline,locked=aux("input").disabled;
-    if(search)aux("stage").value="spice";
-    aux("stage").disabled=search||locked;
-    const count=pipeline?pipelineIds().length:search?onlinePage?.selected_count:production?window.productionUI.auxiliaryInputs().ids.length:catalogPage?.selected;
+    const failed=source==="failed",production=source==="production",explicit=production||pipeline||failed,locked=aux("input").disabled;
+    if(search||failed)aux("stage").value="spice";
+    aux("stage").disabled=search||failed||locked;
+    const count=failed?failedRun?.snapshot.steps.filter(s=>s.kind==="camera"&&s.tools?.includes("spiceinit")).length:
+      pipeline?pipelineIds().length:search?onlinePage?.selected_count:production?window.productionUI.auxiliaryInputs().ids.length:catalogPage?.selected;
     const total=search?onlinePage?.total_loaded:catalogPage?.total;
     const back=dc("aux").querySelector(".panel-heading [data-go]");
     const origin=originLinks[returnSource];
     back.hidden=!origin;
     if(origin){
       [back.dataset.go,back.textContent]=origin;
-      back.onclick=returnSource==="pipeline"?backToPipeline:()=>window.workbenchView.show(origin[0]);
+      back.onclick=returnSource==="pipeline"?backToPipeline:returnSource==="failed"?
+        ()=>window.productionUI.showRun(failedRun.id):()=>window.workbenchView.show(origin[0]);
     }
     aux("check").disabled=locked||!count;
     aux("all").hidden=explicit||!total;
     aux("all").textContent="全选 "+(total||0)+" 景";
     aux("all").title="包含全部页，同步到"+(search?"当前检索":"本地输入")+"的勾选";
     aux("conditions").textContent=pipeline?"调整流程输入":production?"调整处理输入":total?"按条件选择":search?"去在线检索":"去本地输入";
-    aux("conditions").hidden=explicit&&returnSource===source;
+    aux("conditions").hidden=failed||explicit&&returnSource===source;
     aux("conditions").disabled=locked;
     aux("all").disabled=explicit||aux("conditions").disabled||count===total;
     if(!count){
@@ -179,11 +182,12 @@
       return;
     }
     aux("hint").textContent=(Number.isInteger(count)?"已选 "+count+" 景 · ":"")+
-      (search?"按本次检索的观测时间准备核文件。定标需读取本地影像标签。":
+      (failed?"按运行 "+failedRun.id.slice(0,8)+" 中需要初始化的影像检查姿态与轨道，忽略当前目录勾选。":
+        search?"按本次检索的观测时间准备核文件。定标需读取本地影像标签。":
         production&&aux("stage").value==="spice"?"可登记含 lro 或 kplo 的目录，或导入单个文件，再检查各景姿态与轨道。":
         "已定标影像跳过定标文件，已有相机表的影像跳过核文件。")+
       (aux("online").checked?" 仅查询缺项，确认后才下载。":" 当前只检查本地。")+
-      (pipeline?" 仅检查流程输入，保留本地目录勾选。":production?"":search?" 勾选与当前检索同步。":" 勾选与本地输入同步。");
+      (pipeline?" 仅检查流程输入，保留本地目录勾选。":production||failed?"":search?" 勾选与当前检索同步。":" 勾选与本地输入同步。");
   }
   function updatedSelection(){resetPlan();auxiliaryHint();}
   aux("conditions").onclick=()=>{
@@ -214,7 +218,7 @@
   for(const key of ["input","stage","online"])aux(key).onchange=()=>{
     if(key==="stage")lastStage=aux("stage").value;
     if(key==="input"&&aux("input").value!=="online")aux("stage").value=lastStage;
-    if(key==="input"&&aux("input").value==="pipeline")aux("online").checked=false;
+    if(key==="input"&&(failedRun||aux("input").value==="pipeline"))aux("online").checked=false;
     resetPlan();auxiliaryHint();
   };
   function options(){
@@ -223,6 +227,9 @@
     if(aux("input").value==="online"){
       if(!onlineSession||onlineBusy)throw Error("请先完成在线检索并勾选需要的影像");
       opts.search_id=onlineSession;
+    }else if(aux("input").value==="failed"){
+      if(failedRun?.task_id!==owner||failedRun.revision!==current.revision)throw Error("运行版本已变化，请回到运行记录重新检查。");
+      opts.run_id=failedRun.id;
     }else if(aux("input").value==="production")opts.image_ids=window.productionUI.auxiliaryInputs().ids;
     else if(aux("input").value==="pipeline"){
       opts.image_ids=pipelineIds();
@@ -234,7 +241,7 @@
   function sameInputs(plan){
     try{
       const now=options(),was=plan.options;
-      return now.stage===was.stage&&now.online===was.online&&now.search_id===was.search_id&&
+      return now.stage===was.stage&&now.online===was.online&&now.search_id===was.search_id&&now.run_id===was.run_id&&
         JSON.stringify(now.image_ids)===JSON.stringify(was.image_ids);
     }catch{return false;}
   }
@@ -289,7 +296,7 @@
     try{job=await api(jobURL());}
     catch(e){
       if(!valid())return;
-      if(!retry)throw e;
+      if(!retry){jobBusy(false);throw e;}
       // Submitted jobs may still be running. Only retry the read, never the submission.
       aux("job").hidden=false;
       aux("status").textContent="暂时无法读取进度，正在重试。"+e.message;
@@ -354,6 +361,21 @@
     }
     planDetails(p,job);
     if(job.result?.previous)aux("detail").prepend(node("p","原目录保留，可在基础配置中切回 · "+job.result.previous,"muted"));
+    if(job.status==="done"&&!job.result.cached&&p.options.run_id&&failedRun){
+      const run=failedRun, line=node("div",undefined,"dc-line");
+      line.append(node("strong","SPICE 已启用。请检查新方案，旧运行仍按原环境核验。"));
+      if(run.snapshot.options.mode==="camera"){
+        const load=btn("用原输入准备新方案",async()=>{
+          if(!valid()||!sameInputs(p))return;
+          load.disabled=true;
+          try{await window.productionUI.restoreCamera(run);}
+          catch(e){if(valid())error(e);}
+          finally{load.disabled=false;}
+        });
+        load.classList.add("primary");line.append(load);
+      }else line.append(btn("前往影像处理",()=>window.workbenchView.show("production-panel")));
+      aux("detail").prepend(line);
+    }
   }
   function start(name,body){
     if(current?.id!==owner||aux("check").disabled)return;
@@ -377,6 +399,9 @@
   };
   function openInputs(source,stage){
     if(!current?.id)return;
+    if(source!=="failed"&&failedRun){
+      failedRun=null;aux("failed").hidden=true;aux("online").checked=false;
+    }
     entryTask=current.id;tab="aux";aux("input").value=source;aux("stage").value=lastStage=stage;
     if(source==="pipeline")aux("online").checked=false;
     window.workbenchView.show("data-center");
@@ -600,7 +625,8 @@
     if(tab==="files")renderPage(result,key);
     else if(tab==="space"){
       const [list,history]=await Promise.all([post("recommendations"),api("data/history")]);
-      if(ticket!==generation)return;
+      if(!active(ticket))return;
+      spaceTasks=result.facets?.tasks||[];
       suggestions(list);records(history);
       if(scrollToTrash){scrollToTrash=false;dc("records").open=true;dc("records").scrollIntoView({block:"center"});}
     }
@@ -796,14 +822,15 @@
       "文件仍占用磁盘。可还原到原目录，或稍后在「空间与清理」的回收站中处理。");
     dc("explain").textContent=guidance.join(" ");
     const labels={removed:"已清理",skipped:"已跳过",partial:"部分清理",pending:"待核实",trashed:"在回收站",restored:"已还原"};
+    const tasks=tab==="space"?spaceTasks:page?.facets.tasks;
     dc("targets").replaceChildren(table(["文件与配套记录","涉及任务",kernel?"文件大小":"空间","处理结果"],data.items.map(i=>
-      row(cell(i.path,i.related_paths?.join("、"),"dc-path"),i.task_ids?.map(k=>page?.facets.tasks.find(t=>t.id===k)?.name||k).join("、")||"无",
+      row(cell(i.path,i.related_paths?.join("、"),"dc-path"),i.task_ids?.map(k=>tasks?.find(t=>t.id===k)?.name||k).join("、")||"无",
           kernel&&preview&&i.eligible?cell(bytes(i.size),"占用 "+bytes(i.estimated_bytes)):
             bytes(kernel?i.size:preview?i.estimated_bytes:i.released_bytes),cell(preview?(i.eligible?(kernel?"可回收":"可清理"):"保留"):labels[i.status],i.reason))
     )).firstChild);
     dc("targets").scrollTop=0;
     dc("dialog-note").textContent=preview&&count?
-      (kernel?"仅移动本批通过核验的本地按景核。":"只删除通过复核的缓存及配套记录。")+"预览有效至 "+date(data.expires_at):"";
+      (kernel?"仅移动本批通过核验的本地按景核。":"只删除本批通过复核的临时文件、缓存及配套记录。")+"预览有效至 "+date(data.expires_at):"";
     dc("confirm").hidden=!preview||!count;
     dc("confirm").disabled=!preview||!count;
     dc("confirm").textContent=kernel?"确认移入回收站":"确认清理";
@@ -1015,12 +1042,20 @@
       if(inDirectory(ticket)&&b.dataset.request===request){b.disabled=false;error(e);}
     }
   };
-  let returnOrder=null;
+  let returnOrder=null,returnProduction=null;
   dc("return-order").onclick=()=>{
     const item=returnOrder;
     returnOrder=null;
     dc("return-order").hidden=true;
     if(item?.task===current?.id)window.computeUI.showOrder(item.id,item.run);
+  };
+  dc("return-production").onclick=()=>{
+    const item=returnProduction;
+    if(!item||item.task!==current?.id||!active(generation)||tab!=="space")return;
+    returnProduction=null;
+    dc("production-space").hidden=true;
+    if(item.run)return window.productionUI.showRun(item.run);
+    window.workbenchView.show("production-panel");
   };
   function close(){
     generation++;
@@ -1035,6 +1070,10 @@
     close();
     if(next!=="space"||returnOrder?.task!==current?.id)returnOrder=null;
     dc("return-order").hidden=!returnOrder;
+    if(next!=="space"||returnProduction?.task!==current?.id)returnProduction=null;
+    dc("production-space").hidden=!returnProduction;
+    if(returnProduction)dc("return-production").textContent=returnProduction.run?
+      "返回运行与成果 · "+returnProduction.run.slice(0,8):"返回影像处理";
     tab=next;const ticket=generation;
     note();
     for(const b of document.querySelectorAll("[data-dc]"))b.setAttribute("aria-pressed",String(b.dataset.dc===next));
@@ -1052,11 +1091,32 @@
     const before=sourceVersion,version=++jobVersion;
     api("data/sources").then(data=>{if(active(ticket)&&before===sourceVersion)renderSources(data);})
       .catch(e=>{if(before===sourceVersion)onError(e);});
-    poll(ticket,version).catch(e=>{if(version===jobVersion)onError(e);});
+    const check=checkOnOpen&&aux("input").value==="failed";
+    checkOnOpen=false;
+    if(check)jobBusy(true);
+    poll(ticket,version).then(()=>{
+      // 不覆盖正在执行的辅助作业，也不把一次查询许可带到其他来源。
+      if(check&&active(ticket)&&version===jobVersion&&tab==="aux"&&!aux("check").disabled)start("plan");
+    }).catch(e=>{if(version===jobVersion)onError(e);});
   }
   for(const button of document.querySelectorAll("[data-dc]"))button.onclick=()=>show(button.dataset.dc);
-  window.dataCenter={close,openSpace(job){
+  window.dataCenter={close(){
+    returnProduction=null;
+    close();
+  },openSpace(job){
+    returnProduction=null;
     returnOrder={task:job.task_id,id:job.id,run:job.run_id};
+    tab="space";window.workbenchView.show("data-center");
+  },openProductionSpace(runId=null){
+    if(!current?.id||runId!==null&&(typeof runId!=="string"||!runId))return;
+    returnOrder=null;
+    returnProduction={task:current.id,run:runId};
+    scrollToTrash=false;
+    // 新入口只读建议，不沿用上次的勾选。即使本次索引读取失败，也不能提交旧建议。
+    advice.clear();leftovers.clear();spaceTasks=[];
+    dc("advice").replaceChildren();dc("suggest").textContent="";
+    dc("pick").textContent="全选建议";dc("review").textContent="预览清理";
+    dc("scratch").hidden=dc("pick").disabled=dc("review").disabled=true;
     tab="space";window.workbenchView.show("data-center");
   },openDirectory(){
     tab="directory";window.workbenchView.show("data-center");
@@ -1066,11 +1126,24 @@
     // A blocked production plan is a new local check, never consent to networking.
     aux("online").checked=false;
     openInputs("production","spice");
+  },openRunKernels(run,online){
+    if(!run||run.task_id!==current?.id||run.status!=="failed"||run.revision!==current.revision)return;
+    failedRun=run;
+    aux("failed").hidden=false;
+    aux("failed").textContent="失败运行 · "+run.id.slice(0,8);
+    checkOnOpen=true;
+    aux("online").checked=online===true;
+    openInputs("failed","spice");
   },openPipeline(){
     openInputs("pipeline","camera");
   },open(){
+    if(failedRun&&(failedRun.task_id!==current.id||failedRun.revision!==current.revision)){
+      failedRun=null;checkOnOpen=false;aux("failed").hidden=true;
+      if(aux("input").value==="failed"){aux("input").value="local";aux("online").checked=false;}
+    }
     if(owner!==current.id){
-      owner=current.id;chosen.clear();advice.clear();leftovers.clear();aux("online").checked=false;
+      owner=current.id;chosen.clear();advice.clear();leftovers.clear();
+      if(!checkOnOpen)aux("online").checked=false;
       page=null;pageKey="";dispositions.clear();
       dc("filter").reset();moreFilters(false);
       for(const id of ["rows","advice","leftovers","log","groups"])dc(id).replaceChildren();

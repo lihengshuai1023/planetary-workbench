@@ -53,6 +53,13 @@ class TaskStore:
                 revision INTEGER NOT NULL, source_id TEXT NOT NULL, kind TEXT NOT NULL,
                 signature TEXT NOT NULL, focus TEXT NOT NULL, count INTEGER NOT NULL,
                 status TEXT NOT NULL, message TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            # 逐项登记独立于任务总览的接续授权，也不写入计算快照或断点。
+            db.execute("""CREATE TABLE IF NOT EXISTS production_registrations (
+                task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT NOT NULL,
+                hash TEXT NOT NULL, attempt INTEGER NOT NULL, receipt TEXT NOT NULL,
+                status TEXT NOT NULL, message TEXT NOT NULL, handled TEXT NOT NULL DEFAULT '[]',
+                added INTEGER NOT NULL DEFAULT 0, errors TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY(task_id,run_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS camera_preflight (
                 task_id TEXT NOT NULL REFERENCES tasks(id), digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
                 membership TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(task_id,digest))""")

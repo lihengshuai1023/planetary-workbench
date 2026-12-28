@@ -178,6 +178,14 @@ dialog.pick-page>.panel-heading:first-child{
 #an-tables #an-list button.an-combine{color:var(--accent);border-color:var(--line);background:var(--selected)}
 #an-tables #an-list button.an-combine[aria-pressed=true]{border-color:var(--accent)}
 #an-dem-tools{padding:0 0 8px}
+#an-dem-tools button{white-space:nowrap}
+#an-local-note{flex-basis:100%;font-size:.9rem;line-height:1.5}
+#an-local-note.warning{color:var(--caution)}
+#an-preview-send{width:100%;margin:6px 0}
+#an-list .an-stage{font-size:12px;color:var(--accent)}
+@container (max-width:840px){
+  #an-list .an-scene{flex-wrap:wrap;column-gap:5px;row-gap:0}
+}
 #analysis-dialog #an-intro,#smart-dialog #sm-initial{
   margin:clamp(22px,7vh,86px) auto 24px;max-width:610px;padding:20px;line-height:1.75
 }

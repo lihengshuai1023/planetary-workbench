@@ -391,7 +391,8 @@ def execute(ctx,key,trial):
         for i in range(2):
             adjusted_camera(ctx,i)
         adjustments = ["--bundle-adjust-prefix","ba"]
-        bundle_id=ctx.step["dependencies"][0] if trial else "bundle"
+        # Use the same parent as adjusted_camera, including pair/window suffixes.
+        bundle_id=ctx.step["dependencies"][0]
         record = next(r["result"] for r in ctx.state["completed"] if r["id"]==bundle_id)
         windows,locations = record["windows"],record["locations"]
     else:

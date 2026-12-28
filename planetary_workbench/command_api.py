@@ -161,6 +161,7 @@ def dispatch(service, task, action, method, read):
             return workflow(name,True)
         entry = available(command_custom.detail(service.store, prefix, name)
                           if command_custom.recognizes(name) else command_library.detail(prefix,name))
+        entry = command_library.single_command(entry)
         if entry.get("spec"):
             # 编辑版本仅供界面提交，不进入导出的定义和已有流程的编译指纹。
             entry["command_schema"] = fingerprint(entry)

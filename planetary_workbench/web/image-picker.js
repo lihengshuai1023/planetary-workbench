@@ -32,7 +32,7 @@ window.imagePicker=(()=>{
     }
     return values;
   }
-  function open({title,fields,initial={},preview,apply,filterOnly,more,validate,unit="景",note="",valid=()=>true,selected=0,selectionKey}){
+  function open({title,fields,initial={},preview,apply,filterOnly,more,validate,unit="景",note="",valid=()=>true,selected=0,selectionKey,actionLabel}){
     const owner=current.id,dialog=node("dialog",undefined,"image-picker"),form=node("form");
     dialog.id="image-picker";dialog.setAttribute("aria-label",title);
     const head=node("div",undefined,"panel-heading"),grid=node("div",undefined,"ip-grid");
@@ -107,7 +107,7 @@ window.imagePicker=(()=>{
     function controls(){
       const n=active?.data.matched||0;
       const label={replace:"仅选匹配",add:selected?"追加匹配":"全选匹配",remove:"取消匹配"}[operation.value];
-      submit.textContent=label+(n?"（"+n+" "+unit+"）":"");
+      submit.textContent=(n&&actionLabel?.(active.data,operation.value))||label+(n?"（"+n+" "+unit+"）":"");
       submit.disabled=!n||submitting;
       if(filter)filter.disabled=submit.disabled;
     }
@@ -201,9 +201,10 @@ window.imagePicker=(()=>{
     return [...ids];
   }
   // 处理、控制网、命令、流程的选择都只在本次列表生效，不覆盖本地目录。
-  function inputs({title,items,chosen,change,max,query="",valid,note=""}){
+  function inputs({title,items,chosen,change,max,query="",valid,note="",selectionLabel}){
     const previous=[...chosen];
     open({title,fields:localFields,initial:{q:query},selected:previous.length,valid,
+      actionLabel:selectionLabel&&((data,op)=>selectionLabel(combine(previous,data.ids,op).length)),
       note:" 仅选择当前功能可用的输入，保留已有顺序。"+(max?"单次最多 "+max+" 景。":"")+note,
       async preview(values){
         const set=new Set((await localPreview(values)).ids);

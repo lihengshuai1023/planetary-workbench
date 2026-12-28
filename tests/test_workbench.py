@@ -223,7 +223,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(json.loads(self.request("GET",route)[1]),{"items":[],"revision":1})
         self.assertEqual(json.loads(self.request("GET",route+"/inputs")[1]),[])
         self.assertEqual(self.request("GET",route+absent)[0],404)
-        for path in ("","/plan",absent+"/resume",absent+"/dem/register"):
+        for path in ("","/plan",absent+"/resume",absent+"/dem/register",absent+"/auto-register"):
             with self.subTest(path=path):
                 self.assertEqual(self.request("POST",route+path,{"path":"/tmp/raster.tif"})[0],400)
                 self.assertEqual(self.request("POST",route+path,{},{"Authorization":""})[0],401)

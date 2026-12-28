@@ -289,7 +289,7 @@ def catalog(service,tid):
         try:
             state=production.document(path/"state.json")
             snap=production.snapshot_for(path,state)
-            if (snap["options"].get("pairs") and "trial" not in snap["options"]
+            if (snap["options"].get("pairs") and snap.get("camera_solution") and "trial" not in snap["options"]
                     and snap.get("region")==task.get("region")):
                 rows.append(overview(snap,state,details=True))
         except (ValueError,OSError,TypeError,KeyError,IndexError,AttributeError):

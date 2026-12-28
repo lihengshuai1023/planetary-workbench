@@ -11,7 +11,7 @@ function ui(api){
   const nodes={},timers=new Set(),failures=[];
   class Element{
     constructor(text="",value=""){
-      this.value=value;this.textContent=text;this.children=[];this.classList={toggle(){}};
+      this.value=value;this.textContent=text;this.children=[];this.classList={toggle(){},add(){}};
       this.dataset={};this.checked=this.disabled=this.hidden=this.open=false;
     }
     append(...items){this.children.push(...items);}
@@ -58,6 +58,111 @@ async function productionKernels(){
   assert.equal(aux("stage").value,"spice");
   assert(!aux("online").checked&&!aux("check").disabled);
   assert.match(aux("hint").textContent,/已选 2 景.*只检查本地/);
+  assert.deepEqual(failures,[]);
+}
+
+async function productionSpace(){
+  const events=[],previews=[],late=defer();
+  let delay=false;
+  const item={id:"cache",name:"a",path:"/cache/a",estimated_bytes:20};
+  const listing={items:[item],count:1,suggested_bytes:20,scratch_count:1,
+    scratch:[{...item,id:"temp",name:"b",path:"/tmp/b",task_names:["其他任务"]}]};
+  const {dc,ctx,failures}=ui(async(path,method,body)=>{
+    switch(path){
+      case "data/sources": return sources;
+      case "tasks/task/auxiliary": return {status:"idle"};
+      case "data/refresh": return {};
+      case "data/history": return [];
+      case "data/page": return {summary:{settings:{},warnings:[],total:2,by_kind:[],by_task:[]},
+        facets:{tasks:[{id:"other",name:"其他任务"}]}};
+      case "data/recommendations": return delay?late.promise:listing;
+      case "data/preview":
+        previews.push(Array.from(body.ids));
+        return {eligible_count:1,protected_count:0,items:[{id:body.ids[0],eligible:true,task_ids:["other"]}]};
+      default: events.push(["unexpected",path]);throw Error(path);
+    }
+  });
+  await flush();
+  const {window,$}=ctx,center=window.dataCenter;
+  window.workbenchView={show(page){
+    $("workspace").dataset.view=page;
+    if(page==="data-center")center.open();
+    else {center.close();events.push(["view",page]);}
+  }};
+  window.productionUI={showRun:run=>events.push(["run",run])};
+  window.computeUI={showOrder:(id,run)=>events.push(["order",id,run])};
+  const job={task_id:"task",id:"queue",run_id:"queued"};
+  center.openSpace(job);await flush();
+  assert(!dc("return-order").hidden&&dc("production-space").hidden);
+  center.openProductionSpace(null);await flush();
+  assert(dc("return-order").hidden&&!dc("production-space").hidden&&!dc("space").hidden);
+  assert.equal(dc("return-production").textContent,"返回影像处理");
+  assert(dc("review").disabled&&dc("leftover-review").disabled);
+  assert.deepEqual(previews,[]);
+  dc("pick").onclick();await dc("review").onclick();
+  assert(dc("dialog").open);dc("cancel").onclick();
+  dc("leftover-pick").onclick();await dc("leftover-review").onclick();
+  assert.match(JSON.stringify(dc("targets").children),/其他任务/);
+  assert.deepEqual(previews,[["cache"],["temp"]]);
+  dc("cancel").onclick();
+  dc("return-production").onclick();assert.deepEqual(events,[["view","production-panel"]]);
+  center.openProductionSpace("123456789");await flush();
+  assert.match(dc("return-production").textContent,/返回运行与成果.*12345678/);
+  assert(dc("review").disabled&&dc("leftover-review").disabled);
+  dc("return-production").onclick();
+  center.openProductionSpace("another-run");await flush();
+  center.openSpace(job);await flush();
+  assert(dc("production-space").hidden);
+  dc("return-production").onclick();dc("return-order").onclick();
+  delay=true;center.openProductionSpace("stale");
+  await flush();
+  ctx.current.id="changed";dc("return-production").onclick();
+  delay=false;center.open();await flush();
+  late.resolve({...listing,count:9});await flush();
+  assert(dc("production-space").hidden&&dc("return-order").hidden);
+  assert.match(dc("suggest").textContent,/^1 项/);
+  assert.deepEqual(events,[["view","production-panel"],["run","123456789"],["order","queue","queued"]]);
+  assert.deepEqual(failures,[]);
+}
+
+async function failedRunKernels(){
+  const sent=[];
+  let job={status:"idle"};
+  const {aux,ctx,failures}=ui(async(path,method,body)=>{
+    if(path==="data/sources")return {...sources,current:{path:"/new"}};
+    if(method==="POST"){
+      sent.push([path,{...body}]);
+      if(path.endsWith("/plan"))job={status:"ready",plan:{...ready.plan,id:"test",options:body,
+        image_count:2,files:[{relative_path:"kplo/ck",products:["A"],size:10}],download_count:1,bytes:10}};
+      else job={...job,status:"done",message:"已核验并启用",result:{current:"/new",changed:true}};
+    }
+    return job;
+  });
+  await flush();
+  const {window}=ctx;
+  const run={task_id:"task",id:"failed01",revision:1,status:"failed",snapshot:{options:{mode:"camera"},
+    steps:[["spiceinit"],["campt"],["spiceinit"]].map(tools=>({kind:"camera",tools}))}};
+  ctx.current.revision=1;
+  let loaded,confirmed=false;
+  ctx.confirm=()=>confirmed;
+  window.productionUI={auxiliaryInputs:()=>({ids:["unrelated"]}),invalidate(){},restoreCamera:r=>{loaded=r;}};
+  window.workbenchView={show:page=>{assert.equal(page,"data-center");window.dataCenter.open();}};
+  window.dataCenter.openRunKernels(run,true);await flush();
+  assert.equal(aux("input").value,"failed");assert.equal(aux("stage").value,"spice");
+  assert(aux("stage").disabled&&aux("online").checked&&!aux("apply").hidden);
+  assert.match(aux("hint").textContent,/已选 2 景.*failed01/);
+  assert.deepEqual(sent,[["tasks/task/auxiliary/plan",{stage:"spice",online:true,run_id:"failed01"}]]);
+  aux("apply").onclick();assert.equal(sent.length,1);
+  confirmed=true;aux("apply").onclick();await flush();
+  assert.deepEqual(sent[1],["tasks/task/auxiliary/apply",{id:"test",confirm:true}]);
+  await aux("detail").firstChild.lastChild.onclick();
+  assert.equal(loaded,run);
+  window.dataCenter.openRunKernels(run,false);await flush();
+  assert.equal(sent[2][1].online,false);
+  aux("input").value="production";aux("input").onchange();
+  assert.ok(aux("job").hidden&&!aux("online").checked);
+  ctx.current.id="another";window.dataCenter.open();await flush();
+  assert.ok(aux("failed").hidden&&aux("job").hidden);
   assert.deepEqual(failures,[]);
 }
 
@@ -182,8 +287,8 @@ async function batch(warning=false){
 }
 
 (async()=>{
-  for(const test of [productionKernels,delayedImport,exactPaths,progress,filter,batch,()=>batch(true)]){
+  for(const test of [productionSpace,productionKernels,failedRunKernels,delayedImport,exactPaths,progress,filter,batch,()=>batch(true)]){
     try{await test();}catch(error){console.error(error);process.exitCode=1;}
   }
-  if(!process.exitCode)console.log("数据管理的导入、进度重试、筛选及分批清理验证通过");
+  if(!process.exitCode)console.log("空间预览与返回、数据管理的导入、进度重试、筛选及分批清理验证通过");
 })();

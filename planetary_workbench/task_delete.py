@@ -265,6 +265,9 @@ class TaskDelete:
                 if db.execute("""SELECT 1 FROM workflow_follows WHERE task_id=?
                               AND status IN ('waiting','registering','stopping')""",(task_id,)).fetchone():
                     raise ConflictError("此任务仍在后台接续，请先到「任务总览」停止等待，或等登记完成。")
+                if db.execute("""SELECT 1 FROM production_registrations WHERE task_id=?
+                              AND status IN ('waiting','registering')""", (task_id,)).fetchone():
+                    raise ConflictError("此任务仍在自动登记，请先到「运行与成果」关闭自动登记，或等登记完成。")
                 for conn, table in ((db, "runs"), (jobs, "download_jobs")):
                     if conn.execute(f"SELECT 1 FROM {table} WHERE task_id=? AND status IN ('queued','running')",
                                     (task_id,)).fetchone():

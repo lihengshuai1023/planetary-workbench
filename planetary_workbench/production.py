@@ -25,6 +25,7 @@ from .store import now
 
 ACTIVE = ("queued", "running")
 RETRYABLE = ("paused", "interrupted", "failed", "cancelled", "partial")
+REGISTER_KINDS = frozenset(("camera", "calibrate", "cdr", "dem", "geometry", "ortho", "mosaic"))
 MAX_DOCUMENT = 16 * 1024**2
 
 
@@ -534,6 +535,8 @@ class Production:
                     if "relative_adjustment" in row:
                         sources[rid]["height_adjustment"] = row["relative_adjustment"]
         runs.sort(key=lambda i: (i["created_at"], i["id"]), reverse=True)
+        from .production_registration import attach
+        attach(self.store, task_id, runs)
         result = {"items": runs, "revision": task["revision"]}
         from .workflow_product import describe
         versions=describe(self,task)
@@ -581,9 +584,13 @@ class Production:
         elif snapshot.get("targets"):
             from .production_targets import check
             state["target_report"] = check(snapshot, state["completed"], state["invalid_steps"])
+        from .production_registration import current
         with self.store.connection() as db:
+            db.execute("BEGIN")
             registered = {r[0]:(r[1],r[2]) for r in db.execute(
                 "SELECT path,size,mtime_ns FROM products JOIN task_products ON products.id=product_id WHERE task_id=?", (task_id,))}
+            if registration := current(db, task_id, state):
+                state["auto_register"] = registration
         state["registered_steps"] = []
         for step in state["completed"]:
             for file in step["files"]:
@@ -786,36 +793,41 @@ class Production:
         state = read_status(run)
         snapshot = snapshot_for(run, state)
         steps = {s["id"]: s for s in state["completed"]}
-        if step_id not in steps or steps[step_id]["kind"] not in (
-            "camera",
-            "calibrate",
-            "cdr",
-            "dem",
-            "geometry",
-            "ortho",
-            "mosaic",
-        ):
+        if step_id not in steps or steps[step_id]["kind"] not in REGISTER_KINDS:
             raise ValidationError("该步骤没有可登记的已完成主成果")
         invalid = invalid_steps(run, state, snapshot)
         if step_id in invalid:
             raise ValidationError(invalid[step_id])
-        step = steps[step_id]
+        return self._register_product(run, snapshot, steps[step_id])
+
+    def _register_product(self, run, snapshot, step, *, poll=lambda: None, on_commit=None):
+        """单件、批量和后台登记共用文件核验，读大文件时不持有数据库写锁。"""
+        task_id, step_id = run.parent.name, step["id"]
         if step.get("result",{}).get("candidate"):
             raise ValidationError("局部匹配候选含外扩，未按选择范围合并。请登记本次重新融合后的 DEM")
         if step.get("result",{}).get("raster",{}).get("valid_pixels")==0:
             raise ValidationError("这份成果没有有效像元。请检查覆盖范围、冲突或质量门槛后再登记")
-        folder = directory(run / "results", step_id)
+        folder = directory(directory(run, "results"), step_id)
         primary = next(f for f in step["files"] if f["role"] == "product")
-        path = artifact(folder, primary, full=True)
-        result = self.catalog.import_references(task_id, {path: primary["attrs"]})
-        if not result["errors"]:
-            result["product_id"] = next(
-                p["id"] for p in self.catalog.references(task_id) if p["path"] == str(path)
-            )
-            spec = next(s for s in snapshot["steps"] if s["id"] == step_id)
-            source = product_source(run_id,snapshot,step,spec)
-            with self.store.connection() as db:
-                db.execute("""UPDATE products SET metadata=json_set(metadata,'$.production_source',json(?))
-                              WHERE id=? AND size=? AND mtime_ns=?""",
-                           (json.dumps(source,ensure_ascii=False),result["product_id"],*primary["attrs"][2:4]))
-        return result
+        path = artifact(folder, primary, full=True, poll=poll)
+        spec = next(s for s in snapshot["steps"] if s["id"] == step_id)
+        source = product_source(run.name, snapshot, step, spec)
+
+        def confirm(db, staged, stats):
+            if stats["errors"]:
+                return
+            self.store._active_task(db, task_id)
+            if staged != [path] or artifact(folder, primary) != path:
+                raise ConflictError("登记时成果已变化，请刷新后核对")
+            row = db.execute("""SELECT id FROM products JOIN task_products ON product_id=id
+                                WHERE task_id=? AND path=? AND size=? AND mtime_ns=?""",
+                             (task_id, str(path), *primary["attrs"][2:4])).fetchone()
+            if not row:
+                raise ConflictError("登记时目录已变化，请刷新后核对")
+            stats["product_id"] = row["id"]
+            db.execute("""UPDATE products SET metadata=json_set(metadata,'$.production_source',json(?))
+                          WHERE id=?""", (json.dumps(source, ensure_ascii=False), row["id"]))
+            if on_commit:
+                on_commit(db, stats)
+
+        return self.catalog.import_references(task_id, {path: primary["attrs"]}, before_commit=confirm)

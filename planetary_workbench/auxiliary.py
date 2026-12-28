@@ -17,7 +17,7 @@ from .data_inventory import reserve_auxiliary
 from .domain import ConflictError, ValidationError
 from .environment import small_json
 from .isis_download import rclone_base
-from .production import directory, locked
+from .production import directory, locked, read_status, snapshot_for
 from .production_inputs import check_source, describe_camera, reference
 from .store import now
 
@@ -231,6 +231,33 @@ class Auxiliary:
             atomic_json(self.root / "sources.json", {"roots": list(map(str, roots))})
             return self.sources()
 
+    def _failed_cameras(self, task_id, run_id):
+        """失败运行重新制订方案时，需要整组原输入中尚未附相机表的影像。"""
+        from .production_plan import MODES
+        from .production_recheck import verified
+
+        run = self.service.production._run(task_id, run_id)
+        state = read_status(run)
+        snap = snapshot_for(run, state)
+        if state["status"] != "failed" or snap["revision"] != self.service.store.get_task(task_id)["revision"]:
+            raise ConflictError("原运行状态或任务版本已变化，请从当前影像处理输入检查 SPICE")
+        opts = snap["options"]
+        if (opts.get("mode") not in MODES or opts["mode"] in ("calibrate", "mosaic")
+                or any(k in snap for k in ("upstream", "camera_solution", "control_network"))):
+            raise ValidationError("仅支持从相机初始化失败的运行检查 SPICE")
+        images = verified(snap, state)["images"]
+        ids = [i["id"] for i in images]
+        if ids != opts.get("image_ids") or len(set(ids)) != len(ids):
+            raise ValidationError("原运行的输入顺序或编号不一致，请重新检查处理方案")
+        steps = [s for s in snap["steps"] if s["kind"] == "camera" and "spiceinit" in s["tools"]]
+        required = {idx for idx, i in enumerate(images) if i.get("attached_camera") is False}
+        if (not any(s["id"] == state.get("active_step") for s in steps)
+                or len(steps) != len(required) or {s["index"] for s in steps} != required):
+            raise ValidationError("失败步骤不属于这组影像的相机初始化，请重新检查处理方案")
+        # 同一运行重试后即使再次失败，也必须重新确认这次的补齐计划。
+        attempt = (state["hash"], state.get("attempt"), state["active_step"])
+        return {item["id"]: item for idx, item in enumerate(images) if idx in required}, attempt
+
     def _images(self, task_id, options, poll=lambda:None):
         images = []
         if "search_id" in options:
@@ -247,7 +274,11 @@ class Auxiliary:
         else:
             catalog = self.service.catalog
             ids = options.get("image_ids")
-            if ids is None:
+            frozen = None
+            if "run_id" in options:
+                frozen, attempt = self._failed_cameras(task_id, options["run_id"])
+                ids = list(frozen)
+            elif ids is None:
                 ids = [p["id"] for p in catalog.references(task_id) if p["selected"]]
             if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
                 raise ValidationError("请选择不同的任务输入")
@@ -257,6 +288,8 @@ class Auxiliary:
                 if item["metadata"].get("label_conflicts"):
                     raise ValidationError("输入的伴随元数据与标签冲突，请先核对")
                 ref = reference(item)
+                if frozen and any(frozen[key].get(k) != ref[k] for k in ("path", "attrs")):
+                    raise ConflictError(f"{ref['name']} 已不匹配原运行的文件，请从当前输入重新检查")
                 path = Path(ref["path"])
                 try:
                     image = describe_camera(path, declared=True)
@@ -265,15 +298,22 @@ class Auxiliary:
                 except ValidationError as exc:
                     raise ValidationError(f"{path.name} · {exc}") from exc
                 check_source(ref)
+                if frozen:
+                    if any(frozen[key].get(k) != image[k] for k in
+                           ("sensor", "product_id", "start", "stop", "attached_camera", "label_sha256")):
+                        raise ConflictError(f"{path.name} 标签已不匹配原运行，请从当前输入重新检查")
+                    image["failed_attempt"] = attempt
                 images.append({**ref, **image})
         if not images:
             raise ValidationError("请先勾选影像，或在影像处理中添加本次输入")
         return images
 
     def plan(self, task_id, options, *, poll=lambda:None):
-        if (not isinstance(options, dict) or set(options) - {"stage", "search_id", "image_ids", "online"}
+        if (not isinstance(options, dict) or set(options) - {"stage", "search_id", "image_ids", "run_id", "online"}
                 or options.get("stage") not in ("calibrate", "camera", "spice")
-                or type(options.get("online")) is not bool or "search_id" in options and "image_ids" in options):
+                or type(options.get("online")) is not bool
+                or len({"image_ids", "search_id", "run_id"}.intersection(options)) > 1
+                or "run_id" in options and (options["stage"] != "spice" or not isinstance(options["run_id"], str))):
             raise ValidationError("请选择处理阶段、影像来源与是否联网检查")
         report, current = self._context()
         if not report["selected_prefix"]:
@@ -488,6 +528,11 @@ class Auxiliary:
 
     def _selection_matches(self, task_id, plan):
         opts = plan["options"]
+        if "run_id" in opts:
+            try:
+                return fingerprint(self._images(task_id, opts)) == plan["selection"]
+            except (ValueError, KeyError, TypeError, OSError):
+                return False
         if "image_ids" in opts:
             # 影像处理页的临时顺序由前端与 options 比对。
             return True
@@ -509,6 +554,8 @@ class Auxiliary:
                 if plan["sources"] != self._source_version():
                     return {"status": "stale", "message": "辅助来源已变化，请重新点击「检查所需文件」。"}
                 if not self._selection_matches(task_id, plan):
+                    if "run_id" in plan["options"]:
+                        return {"status": "stale", "message": "原运行或影像已变化，请从影像处理页重新检查 SPICE。"}
                     return {"status": "stale", "message": "影像勾选已变化，请重新点击「检查所需文件」。"}
                 job["plan"] = {k: plan[k] for k in ("id", "image_count", "download_count", "bytes",
                                "warnings", "blockers", "options","resumed")}

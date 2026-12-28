@@ -52,6 +52,69 @@ class Drafts(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 drafts.save(self.store,self.task,dict(self.body,version=3,form=form|dict(trial_zones=bad)))
 
+    def local_form(self):
+        order = list(self.form["order"])
+        for i in (2, 3, 4):
+            path = self.root / f"scene-{i}.cub"
+            path.write_bytes(b"cub")
+            ids = []
+            Catalog(self.store).import_path(self.task, str(path), imported_ids=ids)
+            order.append([ids[0], 3, str(path.stat().st_mtime_ns)])
+        a, b, c, _ = [r[0] for r in order]
+        links = [dict(left=c, right=b, method="asp_mgm"),
+                 dict(left=b, right=a, backup_for=0, backup_below=72.4)]
+        batch = dict(products=["M123456781LE", "M123456782R", "M123456783LC", "M123456784SE"],
+                     rows=links, limits=dict(min_direct=45, max_lr_px=0.3), trial_picks="1，2,", picks_stale=False)
+        return dict(self.form, order=order, windows=[], values=self.form["values"] | {"crop-mode": "auto"},
+                    bundle=True, local_batch=batch)
+
+    def test_local_pairs_keep_unused_inputs_main_backup_and_incomplete_picks(self):
+        form = self.local_form()
+        drafts.save(self.store, self.task, dict(self.body, form=form))
+        reopened = drafts.load(TaskStore(self.root), self.task)
+        self.assertEqual(reopened["form"], form)
+        self.assertEqual(reopened["invalid"], [])
+        (self.root / "scene-2.cub").write_bytes(b"edited")
+        self.assertEqual(drafts.load(self.store, self.task)["invalid"], [form["order"][1][0]])
+        Catalog(self.store).import_path(self.task, str(self.root / "scene-2.cub"))
+        with self.assertRaises(ConflictError):
+            drafts.save(self.store, self.task, dict(self.body, form=form, version=1))
+
+    def test_empty_local_links_can_be_reopened_and_draft_can_return_to_single(self):
+        form = self.local_form()
+        form["local_batch"].update(rows=[], trial_picks="", picks_stale=True)
+        for version, f in enumerate([form, self.form]):
+            drafts.save(self.store, self.task, dict(self.body, version=version, form=f))
+            self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], f)
+
+    def test_local_draft_rejects_ambiguous_links_paths_and_bad_thresholds(self):
+        form = self.local_form()
+        batch = form["local_batch"]
+        first, second = batch["rows"]
+        a, b, c, d = [r[0] for r in form["order"]]
+        for changes in (dict(products=batch["products"][:3]), dict(products=["/input.cub", *batch["products"][1:]]),
+                        dict(products=["M123456782RE", *batch["products"][1:]]),
+                        dict(products=["M123456782LE", *batch["products"][1:]]),
+                        dict(trial_picks="/other"), dict(trial_picks="0"*1025), dict(picks_stale=1),
+                        dict(rows=[dict(left=a, right=d)]), dict(rows=[dict(first, method=None)]),
+                        dict(rows=[dict(first, left=[])]), dict(rows=[dict(first, right="unregistered")]),
+                        dict(rows=[dict(first, left=b)]), dict(rows=[first, dict(left=b, right=c)]),
+                        dict(rows=[dict(first, path="root")]), dict(rows=[dict(first, backup_below=20)]),
+                        dict(rows=[first, dict(second, backup_for=1)]),
+                        dict(rows=[first, second, dict(left=c, right=a, backup_for=1)]),
+                        dict(rows=[first, dict(second, backup_below=float("nan"))]),
+                        dict(limits=dict(max_gap_m2=None)), dict(limits=dict(max_p95_m=float("nan"))),
+                        dict(limits=dict(min_direct=True)), dict(limits=dict(min_direct=101)),
+                        dict(limits=dict(max_lr_px=float("inf"))), dict(limits=dict(other=1)), dict(spice_web=True)):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, self.body | {"form": dict(form, local_batch=batch | changes)})
+        for changes in (dict(binding=True), dict(windows=[""]), dict(local_batch=[]),
+                        dict(values=form["values"] | {"mode":"stereo_dom"}),
+                        dict(values=form["values"] | {"crop-mode":"manual"})):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, self.body | {"form": form | changes})
+        self.assertEqual(drafts.load(self.store, self.task), {"version":0, "form":None})
+
     def test_local_scope_is_persisted_without_accepting_geometry_or_paths(self):
         scope=dict(grid_key="f"*64,options=dict(mode="grid",rows=3,cols=3),tile_ids=["R1C2"])
         form=dict(self.form,partition_scope=scope)

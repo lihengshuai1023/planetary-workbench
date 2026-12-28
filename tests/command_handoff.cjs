@@ -440,6 +440,39 @@ test("按程序和任务恢复调参，换脚本时不套用旧草稿或同名�
   await select(def.name);
   assert.equal(controls.get("GAIN").input.value,"2");
 });
+test("spiceinit 单次 WEB 选择只随明确预览提交，禁用冲突且不带入流程、预设或复用记录",async()=>{
+  const {context,controls,el,select,window,readParams,submit}=fixture(),sent=[];
+  const field=(name,extra={})=>({name,type:"boolean",mode:"value",...extra});
+  const detail={name:"spiceinit",engine:"ISIS",runnable:true,parameters:[
+    field("WEB",{default:"false",single_command_only:true}),field("ATTACH",{default:"true"}),
+    field("CK",{type:"filename",mode:"file"}),field("PORT",{type:"integer",blocked:"不可改"})]};
+  context.api=async(path,method,body)=>{
+    if(path.endsWith("spiceinit"))return detail;
+    sent.push(body);return {token:"preview",argv:["spiceinit","WEB=true"],summary:"在线"};
+  };
+  await select("spiceinit");
+  const web=controls.get("WEB").input;
+  assert.ok(!web.disabled&&controls.get("PORT").input.disabled);
+  assert.equal(readParams().WEB,undefined);
+  web.value="true";web.oninput();
+  assert.match(el("action-note").textContent,/发送影像标签/);
+  assert.equal(readParams(true).WEB,undefined);
+  el("detail").querySelectorAll("button").find(b=>b.textContent==="加入流程").onclick();
+  assert(!window.step);assert.match(el("message").textContent,/关闭 WEB/);
+  await submit(false);
+  assert.equal(sent[0].params.WEB,"true");
+  assert(!el("start").disabled);
+  const attach=controls.get("ATTACH").input,ck=controls.get("CK").input;
+  attach.value="false";attach.onchange();
+  assert.ok(el("start").disabled&&el("preview").disabled);
+  assert.match(el("action-note").textContent,/ATTACH/);
+  attach.value="";ck.value="/local/time.bc";ck.oninput();
+  assert.match(el("action-note").textContent,/CK/);
+  web.value="false";web.onchange();assert(!el("preview").disabled);
+  await select("spiceinit",{WEB:"true",ATTACH:"true"});
+  assert.equal(readParams().WEB,undefined);assert.equal(readParams().ATTACH,"true");
+  assert.match(el("message").textContent,/重新开启/);
+});
 test("原脚本的选项不同，历史参数不能错套，预览和预设操作须带本表单的定义版本",async()=>{
   const {el,context,select,controls,submit}=fixture(),sent=[];
   const def={name:"custom_calc",title:"计算",runnable:true,engine:"custom",spec:program("calc"),

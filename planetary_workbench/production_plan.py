@@ -75,6 +75,13 @@ def grid_options(raw):
 
 def options(raw):
     from . import production_derived
+    if isinstance(raw, dict) and "spice_web" in raw:
+        if type(raw["spice_web"]) is not bool:
+            raise ValidationError("ISIS 在线相机初始化选项须为布尔值")
+        # 不为旧方案增加默认字段，保持原有断点、方案摘要和离线行为。
+        if not raw["spice_web"]:
+            raw = raw.copy()
+            raw.pop("spice_web")
     if isinstance(raw,dict) and raw.get("mode") in production_derived.MODES:
         return production_derived.options(raw)
     if not isinstance(raw, dict) or not isinstance(raw.get("mode"), str) or raw["mode"] not in MODES:
@@ -111,6 +118,12 @@ def options(raw):
         if type(raw.get("nac_spice", False)) is not bool:
             raise ValidationError("LRO 归档查询选项须为布尔值")
         result["nac_spice"] = raw.get("nac_spice", False)
+    if raw.get("spice_web"):
+        if mode in ("calibrate", "mosaic") or "camera_solution" in raw or "control_network" in raw:
+            raise ValidationError("当前流程不执行新的相机初始化，请关闭 ISIS 在线初始化")
+        if result.get("nac_spice"):
+            raise ValidationError("ISIS 在线初始化和 NASA LRO 核文件下载只能选择一种")
+        result["spice_web"] = True
     if mode in MOSAIC:
         blend = raw.get("blend", "mean")
         if blend not in ("mean", "first"):
@@ -382,7 +395,7 @@ def auxiliary_signatures(data, images, mode):
         if mode != "calibrate" and not image["attached_camera"]:
             folders.update("base/kernels/" + key for key in ("fk", "lsk", "pck", "spk"))
             folders.update(f"{mission}/kernels/{key}" for key in ("fk", "iak", "ik", "pck", "sclk", "tspk"))
-            if not image.get("lro_archive") and not image.get("scene_kernels"):
+            if not image.get("lro_archive") and not image.get("scene_kernels") and not image.get("spice_web"):
                 folders.update(f"{mission}/kernels/{key}" for key in ("spk", "ck"))
     signatures = {}
     for name in sorted(folders):
@@ -399,7 +412,7 @@ def auxiliary_signatures(data, images, mode):
     return signatures
 
 
-def _environment(report, steps, images, mode, warnings, blockers):
+def _environment(report, steps, images, mode, warnings, blockers, *, active=None):
     prefix = Path(report["selected_prefix"])
     raw = next((a["path"] for a in report["auxiliary"] if a["name"] == "ISISDATA"), None)
     data = Path(raw).resolve() if raw else None
@@ -422,11 +435,11 @@ def _environment(report, steps, images, mode, warnings, blockers):
             blockers.append("请在「基础配置」中接入 ISISDATA")
         else:
             nac_missing = None
-            for image in images:
+            for image in images if active is None else active:
                 mission = "kplo" if image["sensor"] == "shadowcam" else "lro"
                 if image["level"] == "edr" and not (data / mission / "calibration").is_dir():
                     blockers.append(f"未发现 {mission} 定标数据")
-                if mode == "calibrate" or image["attached_camera"] or image.get("scene_kernels"):
+                if mode == "calibrate" or image["attached_camera"] or image.get("scene_kernels") or image.get("spice_web"):
                     continue
                 if mission == "kplo":
                     image["fallback"] = shadow_kernels(data, image)
@@ -573,6 +586,8 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
             pair = frozen_network
         check_pair(pair, opts, images)
     steps = processing_steps(opts, images)
+    from .production_pairs import active_images
+    active=active_images(opts,images)
     tools = {t for step in steps for t in step["tools"]}
     for key in opts.get("isis",{}):
         if key.split(".")[0] not in tools:
@@ -595,7 +610,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         if translated and opts.get("auto_margin"):
             from .camera_native import describe_runtime
             solution["locator"]=describe_runtime(report,tools=())
-    if any(i["level"] == "cdr" for i in images):
+    if any(i["level"] == "cdr" for i in active):
         warnings.append("NAC CDR 已定标，按原始标签的缩放系数恢复 I/F，不再进行辐射定标或回波校正")
     blockers = []
     audit=mode in ("ortho","dom") and (opts.get("trace_m") or opts.get("sun_m"))
@@ -608,6 +623,10 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         warnings.append(f"共 {len(opts['pairs'])} 对、去重后 {len(images)} 景。每景准备一次，按像对单独保存断点与 DEM。共用影像的高度误差可能相关")
         if "backup_limits" in opts:
             warnings.append("备用对还会检查主对的缺口和点云质量。任一所选指标未达标或缺少证据，均会启用对应备用对。")
+    if opts.get("pair_mode")=="local":
+        adjustment="每对、每个试窗独立平差，正式生产按正式范围重算。" if "trial" in opts else "各对独立平差。"
+        warnings.append("本地组片按景复用或准备相机。" + (adjustment if opts["bundle"] else "") +
+                        "未绑定联合平差相机，逐对 DEM 不能直接进入地形融合。需要融合时请先在控制网统一平差后重建。")
     if mode == "geometry":
         warnings.append("只按半径 1737400 m 的月球球体校正，不消除地形起伏造成的位移")
     if mode in STEREO:
@@ -647,6 +666,17 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
             warnings.append("立体匹配将读取两景全幅，最后按研究区生成 DEM。大景可先指定左右匹配窗口")
     if mode in MOSAIC and "trial" not in opts:
         warnings.append("按有效像元镶嵌，不自动进行跨景辐射平衡或人工接缝编辑")
+    if opts.get("spice_web"):
+        pending = [i for i in active if not i["attached_camera"]]
+        if pending:
+            for image in pending:
+                image["spice_web"] = True
+            warnings.append(
+                f"运行时将向 ISIS 默认 SPICE 服务发送 {len(pending)} 景未初始化影像的标签。"
+                "服务和时段覆盖可能不可用，失败不会自动改用本地核。续跑未完成的初始化步骤仍会联网"
+            )
+        else:
+            warnings.append("全部影像已有相机表，跳过 ISIS 在线初始化，不会发送标签")
     data = next((a["path"] for a in report["auxiliary"] if a["name"] == "ISISDATA"), None)
     if data and mode not in ("calibrate", "mosaic"):
         from .scene_kernels import attach
@@ -655,7 +685,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
             from .camera_native import surface
             from .labels import parse_label
             from .production_inputs import _value
-            for image in images:
+            for image in active:
                 if not image["attached_camera"]:
                     continue
                 with check_source(image).open("rb") as f:
@@ -668,8 +698,9 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
                     # Other ISIS models retain the original all-points requirement.
                     continue
                 image["radius_cube"]=dict(radius,id="terrain-"+fingerprint(radius))
-        attach(report["selected_prefix"], data, images)
-    lro = [i for i in images if i.get("sensor") == "nac" and not i["attached_camera"]
+        if not opts.get("spice_web"):
+            attach(report["selected_prefix"], data, active)
+    lro = [i for i in active if i.get("sensor") == "nac" and not i["attached_camera"]
            and not i.get("scene_kernels")]
     archive_bytes = 0
     if opts.get("nac_spice") and lro:
@@ -681,7 +712,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         warnings.append(
             "按观测时段使用 NASA NAIF 的 LRO 姿态和轨道文件。启动后下载缺项到工作台缓存，复用前核对官方 MD5"
         )
-    elif lro and data and mode not in ("calibrate", "mosaic"):
+    elif lro and data and mode not in ("calibrate", "mosaic") and not opts.get("spice_web"):
         from .scene_kernels import attach_cached_nac
 
         try:
@@ -691,7 +722,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         except (OSError, ValidationError) as exc:
             # 自动尝试不能代用户联网。沿用原来的逐景阻断并给出本地复查原因。
             warnings.append("未能核实本地 NAC 核缓存 · " + str(exc)[:200])
-    environment = _environment(report, steps, images, mode, warnings, blockers)
+    environment = _environment(report, steps, images, mode, warnings, blockers, active=active)
     minimum = estimate(images, opts, grids) + archive_bytes
     if terrain and mode in STEREO:
         minimum += terrain["size"]
@@ -723,6 +754,8 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
     if grids and not legacy_alignment:
         # 仅更改栅格方案的摘要。旧断点继续沿用当时的对齐策略。
         snapshot["raster_alignment"] = "pixel_spacing_v1"
+    if opts.get("pair_mode")=="local":
+        snapshot["title"]="本地"+snapshot["title"]
     if audit:
         from . import height_native
         snapshot["geometry"]=height_native.describe(report)

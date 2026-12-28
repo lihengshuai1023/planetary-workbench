@@ -7,6 +7,43 @@
     throw Error(step+" / "+$("sensor-status").textContent);
   }
   function assert(value,label){if(!value)throw Error(label);}
+  async function navigation(map){
+    const thumb=$("sensor-thumb"),pane=$("sensor-scroll"),zoom=$("sensor-zoom");
+    const box=src=>src.parentElement.getBoundingClientRect(),position=()=>$("sensor-position").textContent;
+    const near=(a,b)=>Math.abs(a-b)<1;
+    const photo=box(thumb),view=pane.getBoundingClientRect();
+    const point={clientX:Math.round(photo.left+photo.width*.6),clientY:Math.round(view.top+view.height*.35)};
+    const u=(point.clientX-photo.left)/photo.width,v=(point.clientY-photo.top)/photo.height;
+    const before=position();
+    for(let n=0;n<20;n++){
+      const event=new WheelEvent("wheel",{...point,bubbles:true,cancelable:true,deltaY:-5});
+      thumb.dispatchEvent(event);
+      assert(event.defaultPrevented,"缩放滚轮不能同时滚动弹窗");
+    }
+    const scaled=box(thumb),quality=box(map);
+    assert(+zoom.value>4&&+zoom.value<8&&scaled.width>photo.width,"滚轮连续缩放");
+    assert(near(scaled.left+u*scaled.width,point.clientX)&&near(scaled.top+v*scaled.height,point.clientY),
+      "连续缩放时指向的位置漂移");
+    assert(near(scaled.top,quality.top)&&near(scaled.width,quality.width)&&near(scaled.height,quality.height),
+      "预览与质量图应同步缩放");
+    const pointer=(src,type,p)=>src.dispatchEvent(new PointerEvent(type,{...p,pointerId:7,pointerType:"mouse",
+      isPrimary:true,button:0,buttons:type==="pointerup"?0:1,bubbles:true}));
+    const start={clientX:Math.round(quality.left+u*quality.width),clientY:point.clientY};
+    const end={clientX:start.clientX-6,clientY:start.clientY+24};
+    pointer(map,"pointerdown",start);await delay(310);
+    assert(pane.classList.contains("dragging"),"长按未进入拖动");
+    pointer(map,"pointermove",end);pointer(map,"pointerup",end);
+    map.dispatchEvent(new MouseEvent("click",{...end,bubbles:true}));
+    assert(position()===before&&!pane.classList.contains("dragging"),"缩放或拖动误选了区块");
+    assert(near(box(map).left,quality.left-6)&&near(box(map).top,quality.top+24)&&
+      near(box(thumb).left,scaled.left-6)&&near(box(thumb).top,scaled.top+24),"拖动时两图没有同步平移");
+    pointer(thumb,"pointerdown",point);pointer(thumb,"pointerup",point);
+    thumb.dispatchEvent(new MouseEvent("click",{...point,bubbles:true}));
+    assert(position()!==before&&document.activeElement===map,"拖动后点按预览应重新选择区块");
+    const selected=position();
+    $("sensor-reset").click();
+    assert(zoom.value==="1"&&box(map).height<=pane.clientHeight&&position()===selected,"整景复位应保留点选结果");
+  }
   try{
     await openTask(fixture.task);
     document.querySelector("[data-section=results-panel]").click();
@@ -29,9 +66,10 @@
         await delay(300); t.capture="quality-"+i;
         await wait(()=>!t.capture,"界面截图");
       }
-      const old=map.height;
+      const old=map.getBoundingClientRect().height;
       $("sensor-zoom").value="4"; $("sensor-zoom").dispatchEvent(new Event("change"));
-      assert(map.height>old&&$("sensor-scroll").scrollTop>0,"放大未定位到当前行");
+      assert(map.getBoundingClientRect().height>old&&$("sensor-scroll").scrollTop>0,"放大未定位到当前行");
+      await navigation(map);
       panel.querySelector("[data-close]").click();
       await wait(()=>!panel.open,"关闭");
       await delay(70);

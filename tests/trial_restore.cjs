@@ -106,7 +106,7 @@ async function trial(zone="weak",failedBackup=false){
   if(options.map_spacing_m||zone==="steep")snapshot.reference=structuredClone(files[3]);
   let comparison;
   if(options.pairs){
-    snapshot.camera_solution={updated:cameras};
+    if(options.camera_solution)snapshot.camera_solution={updated:cameras};
     comparison={groups:[{...group,pair:{number:1,indices:[0,1]}}]};
     if(failedBackup)comparison.groups.push({pair:{number:2,indices:[1,2]},method:null,ranking:[],
       windows:windows.map(w=>({zone:w.zone,status:"failed",records:[]})),usable:0,comparable:0,
@@ -188,7 +188,68 @@ async function catalogPair(){
   for(const key of ["pairs","camera_solution","pair_methods","selection_version","backup_limits"])
     assert.equal(result[key],undefined);
 }
+async function localBatch(){
+  await open("local");
+  await change("mode","dem");
+  let picked;
+  ctx.window.analysisUI={openLocalBatch:keys=>{picked=Array.from(keys);}};
+  el("all").onclick();
+  assert.deepEqual(picked,ids);
+  const sides=files.slice(0,3).map((f,i)=>({id:f.id,product:f.product_id,scene:f.product_id.slice(0,-1),
+    input_stage:i===2?"calibrated":"camera",sensor:"LROC NAC",file_version:{path:f.path,size:f.size,mtime_ns:f.mtime_ns}}));
+  const pairs=[{left:sides[0],right:sides[1]},{left:sides[1],right:sides[2]}];
+  const send=()=>ui.useLocalPairs(pairs,()=>true);
+  await change("bundle",true);
+  await change("trial",true);
+  el("web").checked=true;
+  accept=false;
+  assert.equal(await send(),false);
+  assert.ok(el("trial").checked&&el("web").checked);
+  accept=true;
+  sides[2].file_version.mtime_ns="102";
+  await assert.rejects(send(),/文件已变更/);
+  assert.ok(el("trial").checked&&el("web").checked);
+  sides[2].file_version.mtime_ns="101";
+  assert.ok(await send());
+  assert.ok(!el("trial").checked&&!el("web").checked&&!el("pair-batch").hidden);
+  assert.equal(el("bundle").disabled,false);
+  assert.match(el("pair-batch").textContent,/已初始化.*已定标/);
+  assert.doesNotMatch(el("pair-batch").textContent,/平差后智能选片/);
+  assert.ok(el("start").disabled);
+  assert.equal(forms.length,0);
+  const initial=await plan();
+  assert.deepEqual(initial.image_ids,ids);
+  assert.deepEqual(initial.pairs,[primary,{left:"1",right:"2"}]);
+  assert.equal(initial.pair_mode,"local");
+  assert.ok(initial.bundle&&initial.auto_margin&&!initial.camera_solution&&!initial.spice_web);
+  setMethod(2,"local_mgm");
+  const pilot=await trial();
+  assert.equal(run.snapshot.camera_solution,undefined);
+  assert.deepEqual(pilot.trial_pairs,[0]);
+  await click(/带入逐对参数/);
+  const formal=await plan();
+  assert.deepEqual(formal.pairs,initial.pairs);
+  assert.deepEqual(formal.pair_methods,["asp_mgm","local_mgm"]);
+  assert.ok(formal.pair_mode==="local"&&formal.bundle&&!formal.trial&&!formal.camera_solution);
+  let saved;
+  ctx.api=async(path,method,body)=>{
+    if(!path.endsWith("/draft"))return api(path,method,body);
+    if(method==="PUT"){saved=structuredClone(body.form);return {version:1,saved_at:0};}
+    return {version:1,revision:1,invalid:[],form:saved};
+  };
+  await ui.flushDraft();
+  assert.deepEqual(saved.order.map(row=>row[0]),ids);
+  assert.deepEqual(saved.local_batch.products,files.slice(0,3).map(f=>f.product_id));
+  assert.equal(saved.local_batch.trial_picks,"1");
+  await open("local-reopened");
+  ctx.api=api;
+  assert.deepEqual(await plan(),formal);
+  await change("trial",true);
+  assert.deepEqual((await plan()).trial_pairs,[0]);
+  delete ctx.window.analysisUI;
+}
 (async()=>{
+  await localBatch();
   await catalogPair();
   // A partial or sole single-window result must not displace a formal per-pair choice.
   for(const status of ["paused","failed-method","only","tied"]){

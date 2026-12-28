@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from . import production
+from . import production, production_registration
 from .compute_worker import wake
 from .domain import ConflictError, ValidationError
 from .store import now
@@ -42,7 +42,8 @@ def _pending(service):
 def ensure(service):
     # Launch and exit use the same start lock. No process for a passive visit.
     items = _pending(service)
-    if items:
+    registrations = production_registration.pending(service)
+    if items or registrations:
         try:
             wake(service.store.data_dir, service.tool_bins, follow=True)
         except (OSError, ValidationError):
@@ -57,6 +58,8 @@ def ensure(service):
                 pass
             for item in items:
                 _change(service, item, "waiting", "blocked", "无法启动后台登记，请检查任务库权限后重试。")
+            for item in registrations:
+                production_registration.blocked(service, item, "无法启动自动登记，请检查任务库权限后重试。")
 
 
 def request(service, tid, body):
@@ -227,15 +230,23 @@ def main():
     recover(service)
     while True:
         items = _pending(service)
-        if not items:
+        registrations = production_registration.pending(service)
+        if not items and not registrations:
             with production.locked(root/"workflow-follow-start.lock", wait=True):
-                if not _pending(service):
+                if not _pending(service) and not production_registration.pending(service):
                     os.close(slot)
                     return
         for item in items:
             if item["status"] == "waiting":
                 advance(service, item)
-        if _pending(service):
+        more = False
+        for item in registrations:
+            more = production_registration.advance(service, item) or more
+        if more:
+            continue
+        if production_registration.pending(service):
+            time.sleep(2)
+        elif _pending(service):
             time.sleep(5)
 
 
