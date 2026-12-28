@@ -26,6 +26,10 @@ class MissingLabel(ValidationError):
     """产品没有归档这份标签。"""
 
 
+class MultipleTargets(ValidationError):
+    """同一原片标签列出了多个观测目标，不能将其轮廓视为月面足迹。"""
+
+
 def _source(raw):
     product = raw.get("identifier") if isinstance(raw, dict) else None
     if not isinstance(product, str) or not re.fullmatch(r"M[0-9]{9}S[CE]", product):
@@ -182,6 +186,12 @@ def _observation(raw):
     if _text(area, PDS + "logical_identifier") != expected or not re.fullmatch(r"[0-9]{1,10}\.[0-9]{1,10}", version):
         raise ValidationError("ShadowCam 原片标签观测号或版本不符")
     observation = _one(root, PDS + "Observation_Area")
+    targets = observation.findall(PDS + "Target_Identification")
+    if len(targets) > 1:
+        names = {_text(target, PDS + "name").casefold() for target in targets}
+        if len(names)>1:
+            detail = "同时列出月球和地球" if names=={"moon","earth"} else "列出多个观测目标"
+            raise MultipleTargets(f"官方原片标签{detail}，无法确认月面足迹")
     if _text(_one(observation, PDS + "Target_Identification"), PDS + "name").casefold() != "moon":
         raise ValidationError("原片标签观测目标与月球目录不一致")
     if not observation.findall(".//" + GEOM + "Footprint_Vertices"):

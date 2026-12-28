@@ -116,7 +116,7 @@ def _check_candidates(prefix, support, candidates):
     for scene, kind, item in candidates:
         key = item["path"], _body(scene, kind)
         requests[key].append((scene["start"], scene["stop"]))
-        keys[key].append((scene["product_id"], kind, item["relative_path"]))
+        keys[key].append((scene["product_id"], kind, item["path"]))
     status, errors = {}, []
     if requests:
         for key, result in zip(requests, _coverage(prefix, support, requests), strict=True):
@@ -139,12 +139,38 @@ def _rank(scene, kind, item):
     start, stop = lro._utc(scene["start"]), lro._utc(scene["stop"])
     # 仅缩小候选范围，最终必须由 CSPICE 逐景计算真实覆盖。
     pad = timedelta(days=int(kind in lro.KINDS))
-    if start < first - pad or stop >= last + pad + timedelta(days=1):
+    if first - start > pad or stop - last >= pad + timedelta(days=1):
         return None
     return (first <= start and stop < last, -item["size"], version, min(start - first, last - stop))
 
 
-def _local(data_dir, roots, kind):
+@lru_cache(maxsize=4)
+def _archive_names(folder, version):
+    """目录版本只用于复用文件名清单。候选文件的身份按次另查。"""
+    names = defaultdict(list)
+    for path in folder.iterdir():
+        digest, _, name = path.name.partition("-")
+        kind = name.partition("_")[0]
+        if kind in lro.KINDS and path.suffix in (".bc", ".bsp") and re.fullmatch("[0-9a-f]{32}", digest):
+            names[kind].append((path, name))
+    return names
+
+
+@lru_cache(maxsize=4)
+def _archive_hashes(folder, version):
+    hashes = defaultdict(set)
+    for row in lro._cached_index(folder):
+        hashes[row["name"]].add(row["md5"])
+    return hashes
+
+
+@lru_cache(maxsize=512)
+def _archive_valid(path, version):
+    # 只复用同一路径、设备、inode、大小、mtime 与 ctime 均未变的文件校验。
+    return lro._matches(path, {"md5": path.name.split("-", 1)[0], "size": version[2]}, lambda: None)
+
+
+def _local(data_dir, roots, kind, window=None):
     mission, types = MISSIONS["nac" if kind in lro.KINDS else "shadowcam"]
     folder, ext = types[kind]
     cache = Path(data_dir) / (mission + "-spice")
@@ -155,28 +181,34 @@ def _local(data_dir, roots, kind):
     for directory, source in paths:
         if not directory.is_dir():
             continue
-        for path in directory.glob("*." + ext):
-            name = path.name
-            if source == "cache" and mission == "lro":
-                name = re.sub(r"^[0-9a-f]{32}-", "", name)
-            if not name.startswith(kind + "_") or not path.is_file():
-                continue
+        if source == "cache" and mission == "lro":
+            entries = _archive_names(directory, tuple(attrs(directory.stat()))).get(kind, ())
+        else:
+            entries = ((p, p.name) for p in directory.glob(kind + "_*." + ext))
+        for path, name in entries:
             try:
                 relative = _relative(kind, name)
-                _dates(kind, name)
-            except ValueError:
+                first, last, _ = _dates(kind, name)
+                if window and (first - window[1] > timedelta(days=1) or window[0] - last >= timedelta(days=2)):
+                    continue
+            except (ValueError, OverflowError):
                 continue
-            if not 1024 <= path.stat().st_size <= lro.MAX_FILE:
-                continue
-            if source == "cache" and path.is_symlink():
+            if (source == "cache" and path.is_symlink()) or not path.is_file():
                 continue
             resolved = path.resolve()
             actual = "cache" if resolved.parent == cache else source
-            if name in found and (found[name]["source"] == "local" or actual == "cache"):
+            if mission == "lro" and actual == "cache":
+                if resolved.parent != cache or not re.fullmatch(r"[0-9a-f]{32}-" + re.escape(name), resolved.name):
+                    continue
+            stat = resolved.stat()
+            if not 1024 <= stat.st_size <= lro.MAX_FILE:
                 continue
-            found[name] = {
+            key = (name, resolved) if mission == "lro" else name
+            if key in found and (found[key]["source"] == "local" or actual == "cache"):
+                continue
+            found[key] = {
                 "name": name, "kind": kind, "source": actual, "relative_path": relative,
-                "path": str(resolved), "attrs": attrs(path.stat()), "size": path.stat().st_size,
+                "path": str(resolved), "attrs": attrs(stat), "size": stat.st_size,
             }
     return list(found.values())
 
@@ -186,9 +218,49 @@ def _cache_valid(item):
         return True
     path = Path(item["path"])
     if item["kind"] in lro.KINDS:
-        md5 = path.name.split("-", 1)[0]
-        return lro._matches(path, {"md5": md5, "size": item["size"]}, lambda: None)
+        return _archive_valid(path, tuple(item["attrs"]))
     return kplo.matches(path)
+
+
+def _nac_conflicts(folder, local, warnings):
+    """同名先看本地索引；未保存索引的旧缓存只接受唯一校验有效的内容。"""
+    grouped = defaultdict(list)
+    for items in local.values():
+        for item in items:
+            if item["source"] == "cache":
+                grouped[item["name"]].append(item)
+    excluded = set()
+    index = folder / "index.json"
+    hashes = (_archive_hashes(folder, tuple(attrs(index.stat())))
+              if grouped and not index.is_symlink() and index.is_file() else {})
+    for name, copies in grouped.items():
+        expected = hashes.get(name)
+        if expected:
+            for item in copies:
+                if expected != {Path(item["path"]).name.split("-", 1)[0]}:
+                    excluded.add(item["path"])
+            if all(i["path"] in excluded for i in copies):
+                warnings.append("核缓存与本机索引摘要不一致 " + name)
+        elif len(copies) > 1 and sum(_cache_valid(i) for i in copies) > 1:
+            excluded.update(i["path"] for i in copies)
+            warnings.append("同名核缓存有多个有效摘要，请核对归档索引 " + name)
+    return excluded
+
+
+def _partial_copies(candidates, checked):
+    """同一映射路径只可登记一个副本。存在全覆盖副本时，不分景争用局部覆盖的同名文件。"""
+    covered = defaultdict(lambda: defaultdict(set))
+    for scene, kind, item in candidates:
+        product = scene["product_id"]
+        if checked.get((product, kind, item["path"])) is True:
+            covered[item["relative_path"]][item["path"]].add(product)
+    partial = set()
+    for relative, copies in covered.items():
+        if len(copies) > 1:
+            needed = set().union(*copies.values())
+            if needed in copies.values():
+                partial.update((relative, path) for path, products in copies.items() if products != needed)
+    return partial
 
 
 def _once(cache, key, fetch):
@@ -218,7 +290,7 @@ def _online(data_dir, scene, kind, tables, probes):
     return {**item, "path": None, "kind": kind, "relative_path": _relative(kind, item["name"])}
 
 
-def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None):
+def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None, _lro_support=None):
     """只读核对。仅明确允许联网时可取官方索引或范围头，不下载整份核。"""
     if type(online) is not bool:
         raise ValidationError("联网选项无效")
@@ -236,15 +308,19 @@ def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None):
         group = [s for s in scenes.values() if s["sensor"] == sensor]
         if not group:
             continue
-        support = _time_sources(roots, mission)
-        local = {kind: _local(data_dir, roots, kind) for kind in kinds}
+        support = _lro_support if mission == "lro" and _lro_support else _time_sources(roots, mission)
+        window = None
+        if mission == "lro":
+            window = min(lro._utc(s["start"]) for s in group), max(lro._utc(s["stop"]) for s in group)
+        local = {kind: _local(data_dir, roots, kind, window) for kind in kinds}
+        excluded = _nac_conflicts(Path(data_dir) / "lro-spice", local, warnings) if window else set()
         candidates, available, validated = [], defaultdict(list), {}
         for scene in group:
             poll()
             for kind in kinds:
                 for item in local[kind]:
                     rank = _rank(scene, kind, item)
-                    if rank is None:
+                    if rank is None or item["path"] in excluded:
                         continue
                     if item["path"] not in validated:
                         validated[item["path"]] = _cache_valid(item)
@@ -253,10 +329,12 @@ def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None):
                         continue
                     candidates.append((scene, kind, item))
                     available[scene["product_id"], kind].append((rank, item))
-        checked = {}
+        checked, partial = {}, set()
         if len(support) == 2:
             checked, errors = _check_candidates(prefix, support, candidates)
             warnings.extend(errors)
+            if mission == "lro" and len(group) > 1:
+                partial = _partial_copies(candidates, checked)
         else:
             warnings.append(mission + " 等待补齐闰秒或航天器时钟核，当前仅按文件日期筛选候选")
         for scene in group:
@@ -267,7 +345,8 @@ def plan(data_dir, prefix, roots, images, online=False, *, poll=lambda:None):
             for kind in kinds:
                 items = [
                     (rank, item) for rank, item in available[product, kind]
-                    if len(support) < 2 or checked.get((product, kind, item["relative_path"])) is True
+                    if (item["relative_path"], item["path"]) not in partial and (
+                        len(support) < 2 or checked.get((product, kind, item["path"])) is True)
                 ]
                 if items:
                     _, chosen = max(items, key=lambda pair: (pair[1]["source"] == "local", pair[0]))
@@ -353,7 +432,7 @@ def _profile(scene, root, support):
         if relative != _relative(kind, Path(relative).name):
             raise ValidationError("场景核类型和相对路径不符 " + relative)
         records[kind] = _record(root, relative)
-    if any(any(c in record["path"] for c in "(),+$\r\n") for record in records.values()):
+    if any(any(c in Path(record["path"]).name for c in "(),+$\r\n") for record in records.values()):
         raise ValidationError("核文件路径包含 ISIS 参数分隔符")
     return records
 
@@ -368,7 +447,7 @@ def _recheck(prefix, scenes):
         probes = [(s, kind, s["files"][kind]) for s in group for kind in kinds]
         checked, errors = _check_candidates(prefix, group[0]["files"], probes)
         for scene, kind, item in probes:
-            if checked.get((scene["product_id"], kind, item["relative_path"])) is not True:
+            if checked.get((scene["product_id"], kind, item["path"])) is not True:
                 cause = " · " + errors[0] if errors else ""
                 raise ValidationError(
                     f"{scene['product_id']} 的 {kind} 未连续覆盖整景，请检查 {item['relative_path']}" + cause
@@ -490,11 +569,69 @@ def attach(prefix, root, images):
     _recheck(prefix, check)
 
 
+def missing_nac_dirs(root):
+    """保留本机 ISIS 的默认选核通路；空目录无法提供索引或核文件。"""
+    missing = []
+    for kind in ("ck", "spk"):
+        folder = root / "lro/kernels" / kind
+        if folder.is_dir():
+            try:
+                with os.scandir(folder) as entries:
+                    if any(not e.name.startswith(".") and e.is_file() and e.stat().st_size for e in entries):
+                        continue
+            except OSError as exc:
+                raise ValidationError(f"无法核对 lro/kernels/{kind}，请检查目录权限和完整性") from exc
+        missing.append(kind)
+    return missing
+
+
+def attach_cached_nac(data_dir, prefix, root, images):
+    """本地 ISIS 缺索引目录时，逐景尝试已下载的核。只读，不登记或补下载。"""
+    root = Path(root).resolve()
+    cache = Path(data_dir) / "lro-spice"
+    if cache.is_symlink() or not cache.is_dir() or cache.resolve() != cache:
+        return
+    candidates = [image for image in images if image.get("sensor") == "nac"
+                  and not any(image.get(k) for k in ("attached_camera", "scene_kernels", "lro_archive"))]
+    if not candidates or not missing_nac_dirs(root):
+        return
+    clocks = _time_sources([root], "lro")
+    if len(clocks) < 2:
+        return "本地 NAC 缓存缺少配套闰秒或航天器时钟核，无法核验整景覆盖"
+    support = clocks.copy()
+    for key, name in LRO_SUPPORT.items():
+        support[key] = _record(root, "lro/kernels/tspk/" + name)
+    # 与辅助数据准备共用 MD5、左右相机及 CSPICE 整段覆盖检查，不凭核文件名放行。
+    report = plan(data_dir, prefix, [root], candidates, online=False, _lro_support=clocks)
+    for item in (*support.values(), *report["files"]):
+        if attrs(Path(item["path"]).lstat()) != item["attrs"]:
+            raise ValidationError("本地核在检查时发生变化，请重新检查方案")
+    files = {item["relative_path"]: item for item in report["files"]}
+    profiles = {}
+    for scene in report["scenes"]:
+        if scene["status"] != "verified" or set(scene["files"]) != set(lro.KINDS):
+            continue
+        records = support.copy()
+        for kind, relative in scene["files"].items():
+            item = files[relative]
+            record = {k: item[k] for k in ("path", "relative_path", "attrs", "name", "size", "source")}
+            if item["source"] == "cache":
+                record["md5"] = Path(item["path"]).name.split("-", 1)[0]
+            records[kind] = record
+        profiles[scene["product_id"]] = records
+    for image in candidates:
+        if image["product_id"] in profiles:
+            image["scene_kernels"] = profiles[image["product_id"]]
+    if len(profiles) < len(report["scenes"]):
+        reason = report["warnings"][0] if report["warnings"] else "未找到连续覆盖整景的姿态和轨道核"
+        return "本地 NAC 核缓存未能补齐所选影像 · " + reason[:200]
+
+
 def prepare(ctx):
     from .production_inputs import check_source
 
     records = ctx.image["scene_kernels"]
-    files = {kind: check_source(item) for kind, item in records.items()}
+    files = lro.kernel_paths(ctx.work, {kind: check_source(item) for kind, item in records.items()})
     mission = MISSIONS[ctx.image["sensor"]][0]
     clock = Path(records["sclk"]["relative_path"]).name
     root = lro.overlay(ctx.work, Path(ctx.env["isisdata"]), clock, mission=mission)

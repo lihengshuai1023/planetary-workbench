@@ -23,6 +23,7 @@ def run(root, args):
     service = WorkbenchService(root / "state")
     service.basemaps.save_preferences({"source": "2k", "opacity": 1.0, "show_grid": True})
     fixture = prepare(service, root / "本地影像")
+    fixture["empty"] = service.store.create_task({"name":"空任务校验"})["id"]
     fixture["scenes"] = ["M016000000S", "M016000001S"]
     masks(service, fixture["task"], fixture["scenes"])
     # 第三景只查了四分之一，不能混进完整、未分析或确认为零的结果。

@@ -121,23 +121,43 @@ def _custom(row,number,orbits):
                  group_basis=basis,native_id=native_id)
 
 
+def _columns(rows,opts,official=False):
+    fields=[s.lower().strip() for s in next(rows,[])]
+    names=set(fields)
+    is_ode=REQUIRED_ODE<=names
+    if len(names)!=len(fields) or not fields or "" in fields:
+        raise ValidationError("请提供带唯一列名的 UTF-8 光斑 CSV")
+    if not is_ode:
+        if official or opts["kind"]!="csv":
+            raise ValidationError("未识别 ODE 逐点表，请选 Point per Row CSV")
+        if (not {"longitude","latitude"}<=names or len({"height_m","radius_m"}&names)!=1
+                or not names<=CUSTOM):
+            raise ValidationError("请使用一套明确的米制列名，至少含 longitude、latitude 和 height_m 或 radius_m"
+                                  +("。未知列 "+"、".join(sorted(names-CUSTOM)[:6]) if names-CUSTOM else ""))
+        if opts.get("frame") not in ("MOON_ME_DE421","MOON_ME","unverified"):
+            raise ValidationError("导入本地点表前请确认月球坐标框架和基准")
+    return fields,is_ode
+
+
+def check_csv(path,opts,job):
+    """估算时只检查表头和首条非空记录的列数，逐点质量仍在取点阶段核验。"""
+    with path.open("r",encoding="utf-8-sig",newline="") as f:
+        rows=csv.reader(f,strict=True)
+        fields,_=_columns(rows,opts)
+        for number,line in enumerate(rows,2):
+            if number%2048==0:
+                job.check()
+            if line:
+                if len(line)!=len(fields):
+                    raise ValidationError(f"点表第 {number} 行列数不符，可能不完整")
+                return
+    raise ValidationError("本地 CSV 没有光斑记录，请在表头下填写数据后重新导入")
+
+
 def _csv(path,orbits,opts,job,stats,*,official=False):
     with path.open("r",encoding="utf-8-sig",newline="") as f:
         rows=csv.reader(f,strict=True)
-        fields=[s.lower().strip() for s in next(rows,[])]
-        names=set(fields)
-        is_ode=REQUIRED_ODE<=names
-        if len(names)!=len(fields) or not fields or "" in fields:
-            raise ValidationError("请提供带唯一列名的 UTF-8 光斑 CSV")
-        if not is_ode:
-            if official or opts["kind"]!="csv":
-                raise ValidationError("未识别 ODE 逐点表，请选 Point per Row CSV")
-            if (not {"longitude","latitude"}<=names or len({"height_m","radius_m"}&names)!=1
-                    or not names<=CUSTOM):
-                raise ValidationError("请使用一套明确的米制列名，至少含 longitude、latitude 和 height_m 或 radius_m"
-                                      +("。未知列 "+"、".join(sorted(names-CUSTOM)[:6]) if names-CUSTOM else ""))
-            if opts.get("frame") not in ("MOON_ME_DE421","MOON_ME","unverified"):
-                raise ValidationError("导入本地点表前请确认月球坐标框架和基准")
+        fields,is_ode=_columns(rows,opts,official)
         batch=[]
         for number,line in enumerate(rows,2):
             if not line:
@@ -249,7 +269,7 @@ def collect(path,sources,area,orbits,options,job):
         for i,source in enumerate(sources):
             job.check()
             job.update(stage=f"按光斑位置裁剪第 {i+1} / {len(sources)} 份数据",done=i,total=len(sources))
-            if source["count"]==0:
+            if source["count"]==0 and options["kind"]=="ode":
                 continue
             prior=stats["read"]
             kind=options["kind"]
@@ -261,6 +281,8 @@ def collect(path,sources,area,orbits,options,job):
                 job.check()
                 _insert(db,rows,area,i,stats)
                 job.update(points=stats["points"])
+            if kind=="csv" and stats["read"]==prior:
+                raise ValidationError("本地 CSV 没有光斑记录，请在表头下填写数据后重新导入")
             if source["count"] is not None and stats["read"]-prior!=source["count"]:
                 raise ValidationError("读取记录数与光斑来源不符，请重新获取点表")
             db.commit()

@@ -29,7 +29,12 @@ def interpolation_grid(grid):
         "height": grid["height"] + 2 * padding,
     }
     if grid.get("tiling"):
-        padded["tiling"]=layout(padded,grid["tiling"]["edge"])
+        edge=grid["tiling"]["edge"]
+        # A dense snapshot (including legacy plans) has no sparse key. Keep
+        # its padded checkpoint numbering whenever that dense layout fits.
+        dense=math.ceil(padded["width"]/edge)*math.ceil(padded["height"]/edge)
+        context=padded if "active" in grid["tiling"] or dense>MAX_TILES else dict(padded,mask=None)
+        padded["tiling"]=layout(context,edge,support=padding)
     return padded
 
 
@@ -186,6 +191,14 @@ def _fits(grid):
     return max(width, height) <= MAX_EDGE and width * height <= MAX_PIXELS
 
 
+def _scoped_grid(region, resolution, partition_scope=None):
+    grid=_project_grid(region,resolution)
+    if partition_scope is not None:
+        from .production_scope import resolve,clip
+        grid=clip(grid,resolve(region,partition_scope))
+    return grid
+
+
 def _suggest_grid(region, grid):
     """按边长和总像元数估算，再用同一投影和向外取整规则验证建议值。"""
     width, height = grid["width"], grid["height"]
@@ -196,7 +209,7 @@ def _suggest_grid(region, grid):
     for step in range(3):
         candidate = min(MAX_RESOLUTION, (math.ceil(estimate * scale) + step) / scale)
         try:
-            trial = _project_grid(region, candidate)
+            trial = _scoped_grid(region, candidate, grid.get("partition_scope"))
         except ValidationError:
             return None
         if _fits(trial):
@@ -224,16 +237,70 @@ class GridLimitError(ValidationError):
         super().__init__(message)
 
 
-def layout(grid, edge):
+def _active_tiles(grid, edge, rows, cols, support):
+    """Conservative core intersections. Include the terrain read margin even inside holes."""
+    if not grid.get("mask") or rows * cols == 1:
+        return None
+    try:
+        import shapely as sh
+        from shapely.geometry import shape
+    except ImportError:
+        return None
+    geometry = shape(grid["mask"])
+    if geometry.is_empty or not geometry.is_valid:
+        # The raster validator will diagnose invalid boundaries. Never drop work on that basis.
+        return None
+    step = grid["resolution_m"]
+    west, _, _, north = grid["extent"]
+    width, height = grid["width"], grid["height"]
+    # All potentially valid pixel centres plus another quarter pixel against rounding.
+    inset = (.25 - support) * step
+    sh.prepare(geometry)
+    active = []
+    def visit(x, y, stop_x, stop_y):
+        if len(active) > MAX_TILES:
+            return
+        box = sh.box(west+x*edge*step+inset, north-min(height,stop_y*edge)*step+inset,
+                     west+min(width,stop_x*edge)*step-inset, north-y*edge*step-inset)
+        if not geometry.intersects(box):
+            return
+        if stop_x == x+1 and stop_y == y+1:
+            active.append(y*cols+x)
+        elif geometry.covers(box):
+            if len(active)+(stop_y-y)*(stop_x-x) > MAX_TILES:
+                raise ValidationError(f"有效分块超过 {MAX_TILES} 块。请增大分块边长或减少选块")
+            active.extend(j*cols+i for j in range(y,stop_y) for i in range(x,stop_x))
+        elif stop_x-x > stop_y-y:
+            mid = (x+stop_x)//2
+            visit(x,y,mid,stop_y)
+            visit(mid,y,stop_x,stop_y)
+        else:
+            mid = (y+stop_y)//2
+            visit(x,y,stop_x,mid)
+            visit(x,mid,stop_x,stop_y)
+    visit(0,0,cols,rows)
+    if not active:
+        raise ValidationError("所选范围没有可用格心，请减小米/像元或扩大选区")
+    return sorted(active) if len(active)<rows*cols else None
+
+
+def layout(grid, edge, *, support=0):
     if type(edge) is not int or edge not in TILE_SIZES:
         raise ValidationError("请使用 128–8192 之间的二次幂作为分块边长")
+    if type(support) is not int or support < 0:
+        raise ValidationError("地形分块邻域需为非负整数格，请重新检查方案")
     width, height = grid["width"], grid["height"]
     cols, rows = math.ceil(width / edge), math.ceil(height / edge)
     if max(width, height) > MAX_TILED_EDGE or width * height > MAX_TILED_PIXELS:
         raise ValidationError("分块合并后单边最多 131072 像元，总量最多 20 亿像元。请增大米/像元值或缩小研究区")
-    if cols * rows > MAX_TILES:
-        raise ValidationError(f"预计 {cols*rows} 块，超过 {MAX_TILES} 块。请增大分块边长或缩小研究区")
-    return dict(edge=edge, cols=cols, rows=rows, count=cols * rows)
+    active = _active_tiles(grid,edge,rows,cols,support)
+    count = len(active) if active is not None else cols*rows
+    if count > MAX_TILES:
+        raise ValidationError(f"有效分块超过 {MAX_TILES} 块。请增大分块边长或缩小研究区")
+    blocks = dict(edge=edge, cols=cols, rows=rows, count=count)
+    if active is not None:
+        blocks.update(active=active,skipped=cols*rows-count,support_px=support)
+    return blocks
 
 
 def tiles(grid, *, halo=4):
@@ -241,18 +308,20 @@ def tiles(grid, *, halo=4):
     edge = grid["tiling"]["edge"]
     res = grid["resolution_m"]
     west, _, _, north = grid["extent"]
-    for y in range(0, grid["height"], edge):
-        for x in range(0, grid["width"], edge):
-            w, h = min(edge, grid["width"]-x), min(edge, grid["height"]-y)
-            x0, y0 = max(0, x-halo), max(0, y-halo)
-            x1, y1 = min(grid["width"], x+w+halo), min(grid["height"], y+h+halo)
-            extent = [round(value, 4) for value in (
-                west+x0*res, north-y1*res, west+x1*res, north-y0*res)]
-            yield {"window": [x, y, w, h], "extent": extent, "resolution_m": res, "proj": grid["proj"]}
+    cols = math.ceil(grid["width"]/edge)
+    for index in grid["tiling"].get("active",range(cols*math.ceil(grid["height"]/edge))):
+        row,col=divmod(index,cols)
+        x,y=col*edge,row*edge
+        w, h = min(edge, grid["width"]-x), min(edge, grid["height"]-y)
+        x0, y0 = max(0, x-halo), max(0, y-halo)
+        x1, y1 = min(grid["width"], x+w+halo), min(grid["height"], y+h+halo)
+        extent = [round(value, 4) for value in (
+            west+x0*res, north-y1*res, west+x1*res, north-y0*res)]
+        yield {"window": [x, y, w, h], "extent": extent, "resolution_m": res, "proj": grid["proj"]}
 
 
-def make_grid(region, resolution, *, kind=None, tile_size=None):
-    grid = _project_grid(region, resolution)
+def make_grid(region, resolution, *, kind=None, tile_size=None, partition_scope=None):
+    grid = _scoped_grid(region, resolution, partition_scope)
     if tile_size is not None:
         grid["tiling"] = layout(grid, tile_size)
         return grid
@@ -264,6 +333,24 @@ def make_grid(region, resolution, *, kind=None, tile_size=None):
             f"（每边不超过 {MAX_EDGE}，合计不超过 {MAX_PIXELS:,} 像元）"
         )
     return grid
+
+
+def inherited_edge(region, parent, resolution):
+    """以冻结地形的物理块宽为目标。格距变化时仍按原投影像元边界切块。"""
+    edge = parent.get("tiling", {}).get("edge")
+    if type(edge) is not int or edge not in TILE_SIZES:
+        raise ValidationError("上游没有可沿用的地形分块，请指定正射分块边长")
+    out = _scoped_grid(region, pixel_size(resolution), parent.get("partition_scope"))
+    span = edge * pixel_size(parent["resolution_m"])
+    # 先保证块数、合并尺寸合规，再选最接近原块宽的二次幂。
+    layout(out, TILE_SIZES[-1])
+    for size in sorted(TILE_SIZES,key=lambda s: abs(math.log(s * resolution / span))):
+        try:
+            layout(out,size)
+            return size
+        except ValidationError:
+            continue
+    raise ValidationError("没有可沿用的分块边长，请缩小范围")
 
 
 def recommend_tiles(service, task_id, raw):
@@ -279,10 +366,11 @@ def recommend_tiles(service, task_id, raw):
         raise ValidationError("仅能按当前生产格距及检查距离推荐分块")
     task = service.store.get_task(task_id)
     region = task.get("region")
-    grids = {"dem" if mode == "dem" else "image": _project_grid(region, opts["resolution_m"])}
+    scope = opts.get("partition_scope")
+    grids = {"dem" if mode == "dem" else "image": _scoped_grid(region, opts["resolution_m"], scope)}
     if mode == "stereo_dom":
-        grids["dem"] = _project_grid(region, opts["dem_resolution_m"])
-    saved = effective_coverage.settings(service.searches, task_id, region)
+        grids["dem"] = _scoped_grid(region, opts["dem_resolution_m"], scope)
+    saved = scope["options"] if scope else effective_coverage.settings(service.searches, task_id, region)
     prefs = partitions.validate(saved)
 
     # 光照、通视检查还会增大参考地形的邻域，沿用实际正射方案的推算规则。
@@ -329,5 +417,7 @@ def recommend_tiles(service, task_id, raw):
     else:
         chosen = min(edge for edge in plans if edge >= 4096)
         source = "有效区采用自动分区" if saved else "已保存的研究区暂无有效区分区记录，按生产网格自动推荐"
+    if scope:
+        source = f"仅所选 {len(scope['tile_ids'])} 块 · " + source
     return dict(revision=task["revision"], source=source, edits=len(prefs["edits"]), warning=warning,
                 tile_size=chosen, grids=plans[chosen])

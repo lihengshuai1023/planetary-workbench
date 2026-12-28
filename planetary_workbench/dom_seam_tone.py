@@ -4,7 +4,9 @@ Start from the frozen unadjusted display, not either older offset. The
 illumination classification, primary scene and protection bits are inputs.
 A 0-255 level correction never changes eligibility, masks or physical data.
 """
+from functools import partial
 import math
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -36,6 +38,28 @@ PARAMETERS = dict(halo_px=HALO, max_offset=AMPLITUDE, paired_px=8, neighbourhood
                   max_profile_px=WIDTH, growth=[1.40,1.85], rounded_growth=[1.90,1.99],
                   display_rounding="nearest-even", source="unadjusted", review_px=48,
                   tolerance=2., base_limits=base.PARAMETERS)
+
+# Keep a safety margin around nearest-even ties after Float32 addition.
+# A change strictly below one level moves each rounded sample by at most
+# one, bounding the change of a difference of two group means by two.
+PROTECTED_OFFSET = .9999
+PEAK_LIMITED = 32768
+PEAK_TAPER = 8
+# The optional correction uses the final v3 audit, then another local
+# projection and a fresh audit. A 48-wide triplet spans 143 neighbours.
+PROJECT_RADIUS = STEPS+1+8+2
+PROTECTED_HALO = HALO+PEAK_TAPER+PROJECT_RADIUS+3*PARAMETERS["review_px"]-1
+
+
+def engine(options):
+    """Bind identical display parameters for the writer and independent replay."""
+    protect = options.get("protect_peaks",False)
+    flags = dict(FLAGS,peak_limited=PEAK_LIMITED) if protect else FLAGS
+    params = (dict(PARAMETERS,protect_peaks=True,protected_offset=PROTECTED_OFFSET,
+                   peak_taper_px=PEAK_TAPER,halo_px=PROTECTED_HALO)
+              if protect else PARAMETERS)
+    return SimpleNamespace(VERSION=VERSION,FLAGS=flags,PARAMETERS=params,HALO=params["halo_px"],
+                           AMPLITUDE=AMPLITUDE,compute=partial(compute,protect_peaks=protect))
 
 
 def targets(z, label, guard, sensor, light):
@@ -294,15 +318,20 @@ def peaks(z,d,label,width,rounded=False,ceiling=None,reduce=False):
             before = prefix(np.rint(a.astype("f8")*unit))
             after = prefix(np.rint(b.astype("f8")*unit))
             bad = prefix(label.ravel()[ids]==0)
-            moving = prefix(np.diff(after)!=np.diff(before))
-            if not moving[-1]:
+            delta = after-before
+            if not delta.any():
                 continue
-            for k in range(1,width+1):
-                starts = np.flatnonzero(remaining>=3*k)
-                if not len(starts):
-                    break
-                end = starts+3*k
-                i = starts[(bad[starts]==bad[end])&(moving[starts]!=moving[end])]
+            for k in range(1,min(width,int(remaining.max())//3)+1):
+                threshold = (min(ceiling) if ceiling else 0.)*unit*k
+                # Prominence is the lesser of two signed differences. If it
+                # grew past the threshold, at least one difference changed
+                # by that much. Use the same integer prefixes and round the
+                # bound down, then apply the original exact tests below.
+                sums = delta[k:]-delta[:-k]
+                changed = np.abs(sums[k:]-sums[:-k]) >= max(1, int(threshold))
+                possible = changed[:-k]|changed[k:]
+                starts = np.flatnonzero(possible & (remaining[:len(possible)]>=3*k))
+                i = starts[bad[starts]==bad[starts+3*k]]
                 if not len(i):
                     continue
                 mids = i+k
@@ -313,7 +342,7 @@ def peaks(z,d,label,width,rounded=False,ceiling=None,reduce=False):
                 sign = np.sign(left)
                 peak = np.minimum(np.abs(left),sign*right)
                 # A negative or zero prominence is not a peak or a trough.
-                check = peak>((min(ceiling) if ceiling else 0.)*unit*k)
+                check = peak>threshold
                 if not check.any():
                     continue
                 old_l,old_r = slopes(before)
@@ -385,7 +414,7 @@ def rounding(z,d,label,sensor):
     return np.copysign(a,d.ravel()).reshape(d.shape)
 
 
-def apply(z,label,guard,sensor,light):
+def apply(z,label,guard,sensor,light,*,protect_peaks=False):
     """Compute one offset, independent of both earlier transition versions."""
     qa = np.zeros(z.shape,"u4")
     z = z.astype("f8",copy=False)
@@ -397,9 +426,11 @@ def apply(z,label,guard,sensor,light):
     qa[~seed&(d!=0)] |= FLAGS["propagated"]
     if light is None:
         qa[(d!=0)|seed] |= FLAGS["unverified"]
-    def project(a):
+    def project(a,local=None):
         v = limit(z,a,label,sensor)
         v = base.limits(z,v,label)
+        if local is not None:
+            v[~local] = a[~local]
         qa[np.abs(v)<np.abs(a)] |= FLAGS["limited"]
         return v
     d = project(d)
@@ -422,7 +453,26 @@ def apply(z,label,guard,sensor,light):
     # saved representation so 8-bit and floating decisions agree on ties.
     d = project(d.astype("f8")).astype("f4")
     qa &= np.uint32(0xffffffff ^ AUDIT_FLAGS)
-    audit(z,d,label,sensor,qa)
+    # Check the saved v3 representation *after* rollback. A rollback can
+    # expose a previously hidden peak. Intersect all over-amplified windows,
+    # limit their contributors and project only within the dependency radius.
+    enhanced = np.zeros_like(d,bool) if protect_peaks else None
+    audit(z,d,label,sensor,qa,enhanced)
+    if enhanced is not None:
+        limited = enhanced & (np.abs(d)>PROTECTED_OFFSET)
+        if limited.any():
+            # Abrupt clipping at a profile boundary can create a new
+            # extremum. Taper within the same image and illumination only.
+            owner = label if light is None else np.where(label!=0,8*label+light,0)
+            taper = np.abs(profiles.spread(owner,np.sign(d).astype("f8"),enhanced,guard,radius=PEAK_TAPER))
+            cap = AMPLITUDE-(AMPLITUDE-PROTECTED_OFFSET)*taper
+            take = (taper>0)&(np.abs(d)>cap)
+            d[take] = np.copysign(cap[take],d[take])
+            qa[take] |= FLAGS["limited"]
+            qa[limited] |= PEAK_LIMITED
+            d = project(d.astype("f8"),base.distance(take)<=PROJECT_RADIUS).astype("f4")
+            qa &= np.uint32(0xffffffff ^ AUDIT_FLAGS)
+            audit(z,d,label,sensor,qa)
     qa[((qa&(FLAGS["limited"]|FLAGS["crest"]|FLAGS["quantized"]|FLAGS["rollback"]))!=0)&(d==0)] |= FLAGS["reverted"]
     if (np.any(d[guard!=0]) or np.any(d[label==0]) or np.any(~np.isfinite(d))
             or np.any(np.abs(d)>AMPLITUDE+1e-5) or np.any(qa[label==0])):
@@ -433,7 +483,7 @@ def apply(z,label,guard,sensor,light):
 AUDIT_FLAGS = sum(FLAGS[k] for k in ("new_peak","round_turn","existing_peak","conflict","seam_check","increased"))
 
 
-def audit(z,d,label,sensor,qa):
+def audit(z,d,label,sensor,qa,enhanced=None):
     """Flag signs of new features separately from amplification of old ones.
 
     Check all valid starts out to twice the fitted profile width. A flag is
@@ -464,21 +514,23 @@ def audit(z,d,label,sensor,qa):
             centre = start+(k//2)*step
             qa.ravel()[centre[growth]] |= FLAGS["existing_peak"]
             qa.ravel()[centre[~growth]] |= FLAGS["round_turn" if rounded else "new_peak"]
-            new = start[~growth]
-            for i in range(0,len(new),1024):
-                bad[new[i:i+1024,None]+np.arange(-k,2*k)*step] = True
+            for mask,which in ((bad,~growth),(enhanced,growth)):
+                if mask is None:
+                    continue
+                centres = start[which]
+                for i in range(0,len(centres),1024):
+                    mask.ravel()[centres[i:i+1024,None]+np.arange(-k,2*k)*step] = True
     return bad.reshape(d.shape)&(d!=0)
 
 
 
-def compute(layers,outer,core,sensor):
+def compute(layers,outer,core,sensor,*,protect_peaks=False):
     z,_,source,guard,light,ok = profiles.read_window(layers,outer,sensor,direct=True)
-    d,qa = apply(z,source,guard,sensor,light)
+    d,qa = apply(z,source,guard,sensor,light,protect_peaks=protect_peaks)
     stats = profiles.diagnostic(z,None,d,source,sensor,light,qa,core)
     return dict(product=np.clip(z+d,0.,255.),tone_shift=d,tone_review=qa),ok,stats
 
 
 def generate(req,inputs,files,edge,reuse,op):
-    import sys
-    return profiles.generate(req,inputs,files,edge,reuse,op,direct=sys.modules[__name__])
+    return profiles.generate(req,inputs,files,edge,reuse,op,direct=engine(req["options"]))
 

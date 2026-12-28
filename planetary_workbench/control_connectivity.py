@@ -155,5 +155,5 @@ def compare(net, solved=None):
         _fit_evidence(original, active, adjusted, solved)
     from .control_support import spread
     before = _stage(size, original, minimum)
-    spread(net, before, adjusted, active, solved)
+    spread(net, before, adjusted, original, active, solved)
     return dict(original=before, adjusted=adjusted, sensors=sensors, minimum=minimum)

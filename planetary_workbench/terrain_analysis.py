@@ -102,23 +102,49 @@ def _command(prefix, work, fd, request):
         raise ValidationError("地形分析失败或超时，请检查 GDAL 环境或缩小范围") from exc
 
 
+def _checked_ids(service,task_id,body):
+    """核对提交时看到的成员，按固定 ID 分析。明确指定像对时不依赖目录勾选。"""
+    if body["source"]=="local":
+        return pairs.checked_local_ids(service,task_id,body["selected_ids"])
+    sid,key=body.get("search_id"),body["selection_key"]
+    if not isinstance(sid,str) or not 0<len(sid)<=128 or not isinstance(key,str):
+        raise ValidationError("请先核对检索勾选")
+    try:
+        _,document,selection=service.searches._record(task_id,sid)
+        ids=pairs.require_selection(document,selection,key)
+    except (ConflictError,KeyError) as exc:
+        raise ConflictError("检索勾选已变化，请核对影像后再分析") from exc
+    if not 1<=len(ids)<=2:
+        raise ValidationError("请先勾选一至两幅可识别的影像")
+    return [r["id"] for r in service.searches._selected(document,ids)]
+
+
 def analyze(service,task_id,body):
     if not isinstance(body,dict) or body.get("source") not in ("online","local","manual"):
         raise ValidationError("请指定地形分析方向")
     manual = body["source"]=="manual"
     keys={"source","resolution_m","distance_m","revision"}
     keys.update(("azimuth","elevation") if manual else ("search_id","ids"))
+    checked=None
     if not manual and "ids" not in body:
-        rows = list(pairs.records(service,task_id,body["source"],body.get("search_id"),selected=True))
-        if not 1<=len(rows)<=2 or not all(rows):
+        field="selection_key" if body["source"]=="online" else "selected_ids"
+        if field in body:
+            checked=body
+            ids=_checked_ids(service,task_id,body)
+            body=body.copy()
+            del body[field]
+        else:
+            rows=pairs.records(service,task_id,body["source"],body.get("search_id"),selected=True)
+            ids=[row["id"] if row else None for row in rows]
+        if not 1<=len(ids)<=2 or not all(ids):
             raise ValidationError("请先勾选一至两幅可识别的影像")
-        body={**body,"ids":[row["id"] for row in rows]}
+        body={**body,"ids":ids}
     ids=body.get("ids",[])
     if (set(body)-keys or not manual and (not isinstance(ids,list) or len(ids) not in (1,2)
             or not all(isinstance(v,str) and 0<len(v)<=256 for v in ids) or len(set(ids))!=len(ids))):
         raise ValidationError("地形分析参数无效，请指定方向或一至两幅影像")
     task=service.store.get_task(task_id)
-    if body.get("revision")!=task["revision"]:
+    if type(body.get("revision")) is not int or body["revision"]!=task["revision"]:
         raise ConflictError("研究区或参考地形已变更，请重新打开任务")
     distance=pairs.number(body.get("distance_m"),1,100000,"分析距离（米）")
     grid=_grid(task,body.get("resolution_m"),distance,len(ids) or 1)
@@ -144,8 +170,6 @@ def analyze(service,task_id,body):
         check_source(dem)
         result=_command(prefix,work,fd,request)
         check_source(dem)
-        if service.store.get_task(task_id)["revision"] != task["revision"]:
-            raise ConflictError("分析过程中任务已变化，未发布旧结果")
         publish=work/"publish"
         publish.mkdir()
         _preview(work,publish,grid)
@@ -156,20 +180,51 @@ def analyze(service,task_id,body):
                 "coverage_note":status["coverage"]["detail"],
                 "sha256":{name:hashlib.sha256((publish/name).read_bytes()).hexdigest() for name in PRODUCTS}}
         atomic_json(publish/"report.json",report)
+        if checked is not None:
+            _checked_ids(service,task_id,checked)
+        if service.store.get_task(task_id)["revision"] != task["revision"]:
+            raise ConflictError("分析过程中任务已变化，未发布旧结果")
         publish.rename(target)
     service.inventory.record_use([dem["path"]],task_id)
     return report
 
 
+def _valid_stats(item):
+    if not isinstance(item,dict):
+        return False
+    counts=[item.get(name) for name in ("clear","blocked","unknown")]
+    return (all(type(n) is int and n>=0 for n in counts)
+            and type(item.get("total")) is int and sum(counts)==item["total"]>0)
+
+
+def _valid_view(view):
+    if not isinstance(view,dict):
+        return False
+    if "product" in view:
+        return isinstance(view["product"],str) and bool(view["product"])
+    return (type(view.get("azimuth")) in (int,float) and 0<=view["azimuth"]<=360
+            and type(view.get("elevation")) in (int,float) and 0<=view["elevation"]<=90)
+
+
 def _report(folder, task_id):
     path=folder/"report.json"
-    if path.is_symlink() or folder.is_symlink():
+    if path.is_symlink() or folder.is_symlink() or not path.is_file():
         raise ValidationError("分析记录不是工作台文件")
     try:
         record=small_json(path,131072)
-        if record["task_id"]==task_id and record["id"]==folder.name:
+        views,stats=record["views"],record["individual"]
+        if (record["task_id"]==task_id and record["id"]==folder.name
+                and isinstance(record["created_at"],str) and type(record["revision"]) is int
+                and isinstance(views,list) and len(views) in (1,2) and all(map(_valid_view,views))
+                and isinstance(stats,list) and len(stats)==len(views) and all(map(_valid_stats,stats))
+                and _valid_stats(record["combined"]) and isinstance(record["sha256"],dict)
+                and type(record["distance_m"]) in (int,float) and 1<=record["distance_m"]<=100000
+                and isinstance(record["grid"],dict) and type(record["grid"]["resolution_m"]) in (int,float)
+                and 0<record["grid"]["resolution_m"]<=1000):
+            # 与服务端对整份历史的序列化约束一致，隔离非有限值等损坏数据。
+            json.dumps(record,allow_nan=False)
             return record
-    except (OSError,ValueError,KeyError):
+    except (OSError,ValueError,KeyError,RecursionError):
         pass
     raise ValidationError("地形分析记录不完整")
 
@@ -183,7 +238,11 @@ def history(service,task_id):
     reports=[]
     for folder in root.iterdir():
         if re.fullmatch("[a-f0-9]{32}",folder.name):
-            reports.append(_report(folder,task_id))
+            try:
+                reports.append(_report(folder,task_id))
+            except ValidationError:
+                # 独立保存的结果彼此不依赖，单份记录损坏不应阻塞其它预览和导出。
+                continue
     return sorted(reports,key=lambda r:r["created_at"],reverse=True)[:50]
 
 

@@ -26,6 +26,80 @@ def image(key,sensor="nac",obs=None):
 
 
 class Grouping(unittest.TestCase):
+    def test_single_window_only_recommends_a_finished_comparison(self):
+        from types import SimpleNamespace
+        for batch in (False,True):
+            for case in ("pending","last_pending","failed","only","tied","faster","finished","missing"):
+                with self.subTest(batch=batch,case=case):
+                    methods=["asp_bm"] if case=="only" else ["asp_bm","asp_mgm"]
+                    if case=="last_pending":
+                        methods.append("local_mgm")
+                    trial=dict(zone="center",width_m=256,methods=methods)
+                    opts=make(trial=trial,trial_pairs=[0]) if batch else options(dict(
+                        mode="dem",resolution_m=5,auto_margin=80,image_ids=["a","b"],trial=trial))
+                    steps=processing_steps(opts,[image(k) for k in opts["image_ids"]])
+                    plan=dict(options=opts,steps=steps)
+                    state=dict(completed=[])
+                    for step in steps:
+                        if step["kind"]!="trial":
+                            continue
+                        method=step["method"]
+                        other=method=="asp_mgm"
+                        if other and case=="pending" or method=="local_mgm":
+                            continue
+                        cloud=dict(direct_percent=91 if other and case in ("finished","last_pending") else 70,inside_points=40)
+                        if other and case=="missing":
+                            del cloud["direct_percent"]
+                        row=dict(method=method,success=not (other and case=="failed"),
+                                 seconds=1 if other and case=="faster" else 2,cloud=cloud)
+                        state["completed"].append(dict(id=step["id"],kind="trial",result=dict(trial=row)))
+                    result=pairs.trials(plan,state,{})
+                    if batch:
+                        result=result["groups"][0]
+                    self.assertEqual(result["pending"],case in ("pending","last_pending"))
+                    self.assertEqual(result["tied"],case=="tied")
+                    self.assertEqual(result["method"],"asp_mgm" if case in ("finished","faster") else None)
+                    self.assertEqual(result["eligible"],2 if case in ("tied","finished","faster","last_pending") else 1)
+                    self.assertIn("asp_bm",[r["method"] for r in result["ranking"]])
+                    if batch and not result["pending"]:
+                        ctx=SimpleNamespace(plan=plan,state=state,opts=opts)
+                        self.assertEqual(pairs._trial_outcome(ctx,{})["status"],"succeeded")
+
+    def test_selected_group_keeps_current_region_scene_and_role(self):
+        from planetary_workbench import coverage_grid as cg
+        from planetary_workbench.domain import ConflictError
+        import sqlite3,json
+        from contextlib import closing
+        keys=["M117027072R","M117027073R","M117027074L"]
+        images=[dict(image(k),product_id=s+"C") for k,s in zip("abc",keys)]
+        doc=dict(version=2,region_key=cg.key({}),groups=[dict(key="p",scenes=keys[1:])],
+                 backups=[dict(primary="p",scenes=keys[:2],below=70)])
+        with tempfile.TemporaryDirectory() as d:
+            with closing(sqlite3.connect(Path(d)/"search.sqlite3")) as db,db:
+                db.execute("CREATE TABLE smart_plans(task_id,document)")
+                db.execute("CREATE TABLE effective_settings(task_id,area,options)")
+                db.execute("INSERT INTO smart_plans VALUES(?,?)",("t",json.dumps(doc)))
+            opts=make([dict(left="c",right="b"),dict(left="a",right="b",backup_for=0,backup_below=70)],
+                      selection_version=2)
+            pairs.verify_selection(Path(d),"t",images,opts,{})
+            region={"area":"east"}
+            with closing(sqlite3.connect(Path(d)/"search.sqlite3")) as db,db:
+                db.execute("INSERT INTO effective_settings VALUES(?,?,?)",("t",cg.key(region,version=2),'{"sample_m":5}'))
+                db.execute("UPDATE smart_plans SET document=?",(json.dumps(dict(doc,region_key=cg.key(region,5,version=2))),))
+            with self.assertRaises(ConflictError):
+                pairs.verify_selection(Path(d),"t",images,opts,region)
+            with closing(sqlite3.connect(Path(d)/"search.sqlite3")) as db,db:
+                db.execute("UPDATE smart_plans SET document=?",(json.dumps(dict(doc,region_key=cg.key(region,5))),))
+            pairs.verify_selection(Path(d),"t",images,opts,region)
+            with closing(sqlite3.connect(Path(d)/"search.sqlite3")) as db,db:
+                db.execute("UPDATE smart_plans SET document=?",(json.dumps(doc),))
+            for o,r in [(dict(opts,selection_version=3),{}),(opts,{"different":1}),(make(selection_version=2),{})]:
+                with self.assertRaises(ConflictError):
+                    pairs.verify_selection(Path(d),"t",images,o,r)
+            images[0]["product_id"]=keys[0][:-1]+"LE"
+            with self.assertRaises(ConflictError):
+                pairs.verify_selection(Path(d),"t",images,opts,{})
+
     def test_validation(self):
         raw=make()
         self.assertEqual(raw,options(raw))
@@ -62,6 +136,38 @@ class Grouping(unittest.TestCase):
         for ids in ("ba","aa","ax"):
             with self.assertRaises(ValidationError):
                 pairs.match_steps(snap,[dict(id=k) for k in ids])
+
+    def test_backup_confidence_limits_and_trial_choices(self):
+        a,b=make()["pairs"]
+        cfg=make([a,dict(b,backup_for=0)],pair_methods=["asp_bm","asp_mgm"],
+                 backup_limits=dict(max_gap_m2=25,min_direct=30,max_p95_m=2,max_lr_px=.5))
+        self.assertEqual(options(cfg),cfg)
+        steps=processing_steps(cfg,[image(k) for k in "abc"])
+        p=steps[-1]["pair"]
+        self.assertIn("parallel_stereo",steps[-2]["tools"])
+        primary=p["backup_for"]
+        raster=dict(coverage_percent=70,largest_gap_m2=25)
+        cloud=dict(region_cells=10,occupied_cells=3,intersection_m=dict(p95=2),
+                   disparity=dict(left_right_px=dict(mean=.5)))
+        records={"dem-"+primary:dict(result=dict(raster=raster)),"stereo-"+primary:dict(result=dict(cloud=cloud))}
+        self.assertTrue(pairs.standby(p,records,cfg["backup_limits"]))
+        raster["largest_gap_m2"]=26
+        cloud.update(disparity={},occupied_cells=2,intersection_m=dict(p95=3))
+        reason=pairs.trigger(p,records,cfg["backup_limits"])
+        for word in ("最大无值缺口","直接落点覆盖率","P95","左右差均值未知"):
+            self.assertIn(word,reason)
+        for value in (dict(backup_limits=dict(max_gap_m2=-1)),dict(backup_limits=dict(min_direct=True)),
+                      dict(backup_limits=dict(nope=2)),dict(pair_methods=["asp_mgm"]),
+                      dict(pair_methods=[None,"unknown"])):
+            with self.assertRaises(ValidationError):
+                options({**cfg,**value})
+        trial=dict(zone="center",methods=["asp_mgm"])
+        for picks in ([],[1,1],[2],[True]):
+            with self.assertRaises(ValidationError):
+                make(trial_pairs=picks,trial=trial)
+        only=processing_steps(make(trial_pairs=[1],trial=trial),[image(k) for k in "abc"])
+        self.assertEqual([s["kind"] for s in only],["camera","camera","trial_site","trial"])
+        self.assertEqual(only[-1]["pair"]["number"],2)
 
 
 class BranchTests(unittest.TestCase):
@@ -139,6 +245,161 @@ class BranchTests(unittest.TestCase):
         self.run_and_check("succeeded")
         self.assertEqual(self.called,[self.s1,self.d1])
         self.assertEqual(self.ctx.state["completed"][-2:],before)
+
+    def test_single_trial_without_points_is_not_success(self):
+        # Run the actual dispatcher and preserve its small per-method reports.
+        for second in (False,True):
+            with self.subTest(other_worked=second):
+                self.prepare(options(dict(mode="dem",resolution_m=5,auto_margin=80,image_ids=["a","b"],
+                    trial=dict(zone="center",width_m=300,methods=["asp_bm","asp_mgm"]))))
+                ctx=self.ctx
+                ctx.state.update(attempt=1,count=len(ctx.plan["steps"]))
+                ctx.inputs=lambda:None
+                def test_method(worker):
+                    self.stage(worker)
+                    if worker.step["kind"]=="trial_site":
+                        return dict(site=dict(width=300))
+                    method=worker.step["method"]
+                    return dict(trial=dict(method=method,success=method=="asp_mgm" and second,
+                        cloud=dict(direct_percent=50,disparity={},intersection_m=dict(p95=1)),seconds=1))
+                with patch.dict(STAGES,dict(trial_site=test_method,trial=test_method)):
+                    ctx.run_pipeline()
+                self.assertEqual(ctx.state["status"],"succeeded" if second else "failed",ctx.state.get("error"))
+                self.assertEqual(len(ctx.state["completed"]),ctx.state["count"])
+                self.assertIn("1/2" if second else "0/2",ctx.state["activity"])
+                if not second:self.assertIn("窗口",ctx.state["error"])
+                from planetary_workbench.stereo_trial import compare
+                ranking=compare(ctx.state["completed"],{})
+                self.assertEqual(ranking["method"],"asp_mgm" if second else None)
+
+    def test_real_dispatch_keeps_trial_rankings_separate(self):
+        from planetary_workbench.stereo_trial import current_site
+        a,b=make()["pairs"]
+        self.prepare(make([a,dict(b,backup_for=0)],trial=dict(zone="center",width_m=300,
+                                                             methods=["asp_bm","asp_mgm"])))
+        def trial(ctx):
+            self.stage(ctx)
+            n=ctx.step["pair"]["number"]
+            if ctx.step["kind"]=="trial_site":
+                return dict(site=dict(number=n))
+            self.assertEqual(current_site(ctx)["number"],n)
+            method=ctx.step["method"]
+            good=(n==1)==(method=="asp_bm")
+            cloud=dict(direct_percent=80 if good else 45,disparity={},intersection_m=dict(p95=1))
+            return dict(trial=dict(success=True,seconds=2,method=method,cloud=cloud))
+        with patch.dict(STAGES,dict(trial_site=trial,trial=trial)):
+            self.run_and_check("succeeded")
+        groups=pairs.trials(self.ctx.plan,self.ctx.state,{})["groups"]
+        self.assertEqual([g["method"] for g in groups],["asp_bm","asp_mgm"])
+        self.assertEqual(len(self.called),9)
+        self.assertFalse(any(k.startswith("dem-") for k in self.called))
+
+    def window_stage(self,worker):
+        from planetary_workbench.stereo_trial import current_site
+        self.stage(worker)
+        step=worker.step
+        number=step.get("pair",{}).get("number",1)
+        zone=step["zone"]
+        if step["kind"]=="trial_site":
+            x=100*worker.opts["trial"]["zones"].index(zone)
+            return dict(site=dict(extent=[x,0,x+100,100],zone=zone,number=number))
+        site=current_site(worker)
+        self.assertEqual((site["zone"],site["number"]),(zone,number))
+        if step["kind"]=="bundle":
+            return dict(extent=site["extent"])
+        if worker.opts["bundle"]:
+            parent=next(s for s in worker.state["completed"] if s["id"]==step["dependencies"][0])
+            self.assertEqual(parent["result"]["extent"],site["extent"])
+        method=step["method"]
+        direct=70 if (method=="asp_bm")==bool(number==1) else 60
+        return dict(trial=dict(success=True,seconds=1,method=method,
+                    cloud=dict(direct_percent=direct,disparity={},intersection_m=dict(p95=1))))
+
+    def test_single_pair_multi_window_dispatch_pauses_and_resumes_failed_site_only(self):
+        opts=options(dict(mode="dem",resolution_m=5,auto_margin=80,image_ids=["a","b"],bundle=True,
+                          trial=dict(zones=["center","dark","weak"],methods=["asp_bm","asp_mgm"])))
+        self.prepare(opts)
+        ctx=self.ctx
+        ctx.inputs=lambda:None
+        ctx.state.update(attempt=1,count=len(ctx.plan["steps"]))
+        stages=dict.fromkeys(("trial","trial_site","bundle"),self.window_stage)
+        self.broken={"trial-site-dark"}
+        with patch.dict(STAGES,stages):
+            ctx.run_pipeline()
+            self.assertEqual(ctx.state["status"],"partial",ctx.state.get("error"))
+            self.assertEqual(jobs.invalid_steps(ctx.run,ctx.state,ctx.plan),{})
+            rows=pairs.trials(ctx.plan,ctx.state,{})
+            self.assertEqual(rows["method"],"asp_bm")
+            self.assertEqual(rows["usable"],2)
+            self.assertEqual(rows["windows"][1]["status"],"failed")
+            self.assertIn("window outside",rows["windows"][1]["reason"])
+            self.assertNotIn("trial-asp_mgm-dark",self.called)
+            preserved=list(ctx.state["completed"])
+            self.called.clear()
+            self.broken.clear()
+            self.pause="trial-asp_mgm-dark"
+            ctx.run_pipeline()
+            self.assertEqual(ctx.state["status"],"paused")
+            self.assertEqual(self.called,["trial-site-dark","bundle-dark","trial-asp_bm-dark",self.pause])
+            self.called.clear()
+            self.pause=None
+            ctx.run_pipeline()
+            self.assertEqual(ctx.state["status"],"succeeded",ctx.state.get("error"))
+            self.assertEqual(self.called,["trial-asp_mgm-dark"])
+            self.assertTrue(all(row in ctx.state["completed"] for row in preserved))
+            self.assertEqual(jobs.invalid_steps(ctx.run,ctx.state,ctx.plan),{})
+            self.assertEqual(pairs.trials(ctx.plan,ctx.state,{})["usable"],3)
+            (ctx.run/"results"/"trial-site-center"/"file.tif").write_bytes(b"bad")
+            self.assertEqual(set(jobs.invalid_steps(ctx.run,ctx.state,ctx.plan)),
+                             {"trial-site-center","bundle-center","trial-asp_bm-center","trial-asp_mgm-center"})
+            self.called.clear()
+            ctx.run_pipeline()
+            self.assertEqual(ctx.state["status"],"succeeded",ctx.state.get("error"))
+            self.assertEqual(self.called,["trial-site-center","bundle-center","trial-asp_bm-center","trial-asp_mgm-center"])
+
+    def test_multi_pair_window_failure_and_recovery_do_not_cross_cameras(self):
+        a,b=make()["pairs"]
+        self.prepare(make([a,dict(b,backup_for=0)],trial=dict(zones=["flat","steep","weak"],
+                                                           methods=["asp_bm","asp_mgm"])))
+        plan=self.ctx.plan
+        groups=[s for s in plan["steps"] if s["kind"]=="trial"]
+        self.assertEqual(len(groups),12)
+        key=groups[0]["id"]
+        self.broken={key}
+        with patch.dict(STAGES,dict(trial_site=self.window_stage,trial=self.window_stage)):
+            self.run_and_check("partial")
+            data=pairs.trials(plan,self.ctx.state,{})["groups"]
+            self.assertEqual([r["method"] for r in data],["asp_mgm","asp_mgm"])
+            self.assertEqual(data[0]["windows"][0]["status"],"partial")
+            self.assertEqual(data[1]["windows"][0]["status"],"ready")
+            self.called.clear()
+            self.broken.clear()
+            self.run_and_check("succeeded")
+            self.assertEqual(self.called,[key])
+            data=pairs.trials(plan,self.ctx.state,{})["groups"]
+            self.assertEqual([r["method"] for r in data],["asp_bm","asp_mgm"])
+
+    def test_multi_window_fatal_source_change_interrupts_remaining_sites(self):
+        self.prepare(make(trial=dict(zones=["weak","dark"],methods=["asp_bm"])))
+        def damage(worker):
+            self.called.append(worker.step["id"])
+            Path(worker.plan["images"][0]["path"]).write_bytes(b"changed")
+            raise ValidationError("outside")
+        with patch.dict(STAGES,dict(trial_site=damage)),self.assertRaises(ValidationError):
+            pairs.run(self.ctx)
+        self.assertEqual(sum(k.startswith("trial-site") for k in self.called),1)
+
+    def test_missing_requested_evidence_enables_backup_and_keeps_reason(self):
+        a,b=make()["pairs"]
+        self.prepare(make([a,dict(b,backup_for=0)],backup_limits=dict(min_direct=20)))
+        self.ctx.plan["camera_review"]=dict(details=[dict(key="main"),dict(key="spare")],
+            alternatives=[dict(key="main",critical_percent=20)],backups=[dict(primary="main",key="spare",
+            replace_percent=80,remaining_loss=4,shared=["b"])])
+        primary,backup=self.run_and_check("succeeded")
+        self.assertIn("直接落点覆盖率未知",backup["trigger"])
+        self.assertEqual(backup["status"],"succeeded")
+        self.assertEqual(backup["backup_forecast"],dict(critical=20,replacement=80,remaining=4,shared=True))
+        self.assertNotIn("backup_forecast",primary)
 
     def test_only_selected_retry_rebuilds_its_own_steps(self):
         self.broken={self.d1,self.s2}

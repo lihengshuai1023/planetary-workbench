@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -20,7 +21,8 @@ PYTHON = "python3.14"
 PYDIR = Path("/usr/lib") / PYTHON
 SYSTEM = Path("/usr/lib/python3/dist-packages")
 DOCS = ("WORKBENCH_UI", "COMMAND_LIBRARY", "DATA_MANAGEMENT", "CUSTOM_COMMANDS",
-        "OBSERVATION_ANALYSIS", "LUNAR_PRODUCTION", "CONTROL_NETWORK", "BASIC_SETUP")
+        "OBSERVATION_ANALYSIS", "LUNAR_PRODUCTION", "CONTROL_NETWORK", "BASIC_SETUP",
+        "PRODUCTION_CHECK", "DATA_FORMATS", "COMPUTE_NODES")
 LAUNCH = r"""#!/bin/sh
 set -eu
 umask 077
@@ -57,23 +59,40 @@ sys.executable = os.path.join(sys.prefix, "bin", "pwb-python")
 MENU = r"""#!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$root/runtime/bin/pwb-python" -I -B - "$root" <<'PYINSTALL'
+exec "$root/runtime/bin/pwb-python" -I -B - "$root" "$@" <<'PYINSTALL'
 import os,sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 root=Path(sys.argv[1])
-target=Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'applications'
-target.mkdir(parents=True,exist_ok=True)
+data=Path(os.environ.get('XDG_DATA_HOME',''))
+target=(data if data.is_absolute() else Path.home()/'.local/share')/'applications'
 file=target/'planetary-workbench.desktop'
+if len(sys.argv)!=2:
+    raise SystemExit(f"安装应用菜单请运行 ./install-menu.sh。要移除菜单入口，请删除 {file}")
+launcher,icon=root/'launch.sh',root/'workbench.svg'
+if any(c in str(root) for c in '\r\n'):
+    raise SystemExit("请使用不含换行的安装路径")
+if not launcher.is_file() or not os.access(launcher,os.X_OK) or not icon.is_file():
+    raise SystemExit("请完整解压安装包并确认 launch.sh 有执行权限，原菜单未更改。")
+if file.is_symlink():
+    raise SystemExit(f"菜单入口是符号链接，请先核对其指向，原文件未更改。{file}")
+def value(p):
+    return str(p).replace('\\','\\\\')
 def quoted(p):
     text=str(p)
-    if any(c in text for c in '\r\n'):
-        raise SystemExit("请使用不含换行的安装路径")
     for char in ('\\','"','`','$'):
         text=text.replace(char,'\\'+char)
-    return '"'+text.replace('%','%%').replace('\\','\\\\')+'"'
-file.write_text('[Desktop Entry]\nType=Application\nName=行星摄影测量工作台\nExec='+quoted(root/'launch.sh')+
-                '\nIcon='+str(root/'workbench.svg')+'\nTerminal=false\nCategories=Science;Geography;\n')
-file.chmod(0o755)
+    return '"'+value(text.replace('%','%%'))+'"'
+# GIO 在展开 %% 前就检查 Exec 的可执行文件。脚本路径只作为参数，不能用 sh -c。
+entry=('[Desktop Entry]\nType=Application\nName=行星摄影测量工作台\n'
+       f'TryExec={value(launcher)}\nExec=/bin/sh {quoted(launcher)}\nIcon={value(icon)}\n'
+       'Terminal=false\nCategories=Science;Geography;\n')
+target.mkdir(parents=True,exist_ok=True)
+with TemporaryDirectory(dir=target,prefix=".pwb-menu-") as staging:
+    new=Path(staging)/'entry'
+    new.write_text(entry,encoding='utf-8')
+    new.chmod(0o755)
+    new.replace(file)
 print("已添加到当前用户的应用菜单",file)
 PYINSTALL
 """
@@ -139,28 +158,64 @@ def desktop(folder):
     for pkg in sorted(notices):
         copy(Path("/usr/share/doc")/pkg/"copyright",folder/"licenses"/(pkg+".txt"))
     write(runtime/"lib"/PYTHON/"sitecustomize.py",CUSTOMIZE)
-    write(runtime/"bin/pwb-python",INTERPRETER,0o755)
+    launchers(folder)
+
+
+def launchers(folder):
+    write(folder/"runtime/bin/pwb-python",INTERPRETER,0o755)
     write(folder/"launch.sh",LAUNCH,0o755)
     write(folder/"install-menu.sh",MENU,0o755)
     svg = (ROOT/"planetary_workbench/web/index.html").read_text().split("<svg ",1)[1].split("</svg>",1)[0]
     write(folder/"workbench.svg", '<svg xmlns="http://www.w3.org/2000/svg" '+svg+'</svg>\n')
 
 
-def application(folder):
-    source=ROOT/"planetary_workbench"
-    for file in source.glob("*.py"):
-        copy(file, folder/"planetary_workbench"/file.name)
-    for sub in ("web","resources"):
-        tree(source/sub, folder/"planetary_workbench"/sub)
+def check_doc_links(folder):
+    for document in [folder/"开始使用.md", *(folder/"docs").rglob("*.md")]:
+        for link in re.findall(r"\]\(([^)]+)\)", document.read_text()):
+            url = urlsplit(link)
+            if url.scheme or url.netloc or not url.path:
+                continue
+            target = (document.parent/unquote(url.path)).resolve()
+            if not target.is_relative_to(folder.resolve()) or not target.is_file():
+                raise ValueError(f"{document.name} 缺少本地文档或附件 {link}")
+
+
+def documentation(folder):
+    # 开发记录和验收脚本只在源码树内提供，离线包中标明路径，不留下打不开的链接。
+    source_only = {
+        "PROGRESS.md": "docs/PROGRESS.md", "ROADMAP.md": "docs/ROADMAP.md",
+        **{"../tests/"+name: "tests/"+name for name in
+           ("lunar_production.py", "lunar_archive_pair.py", "lunar_pixels.py")},
+    }
+    def reference(match):
+        path = source_only.get(match[2])
+        return f"{match[1]}（源码目录 `{path}`）" if path else match[0]
     for doc in DOCS:
-        copy(ROOT/"docs"/(doc+".md"),folder/"docs"/(doc+".md"))
+        raw = (ROOT/"docs"/(doc+".md")).read_text()
+        write(folder/"docs"/(doc+".md"),re.sub(r"\[([^\]\n]+)\]\(([^)\n]+)\)", reference, raw))
+    copy(ROOT/"docs/custom-image-sha256.json",folder/"docs/custom-image-sha256.json")
     for doc in ("AI_GUIDE.md", "nac-edr.pwf.json", "window.pwf.json"):
         copy(ROOT/"docs/workflows"/doc, folder/"docs/workflows"/doc)
     intro = (ROOT/"docs/BASIC_SETUP.md").read_text().replace("](", "](docs/")
     release = "https://github.com/lihengshuai1023/planetary-workbench"
     guide = (f"[图文操作手册]({release}/tree/v{__version__}/guide) · "
-             f"[下载 PDF]({release}/blob/v{__version__}/guide/workbench-production-zh.pdf)")
+             f"[下载 PDF]({release}/releases/download/v{__version__}/planetary-workbench-{__version__}-guide-zh.pdf)")
+    if ".dev" in __version__:
+        guide = "开发版 · 参阅随附的 docs 目录，正式版手册可能与当前界面有差异。"
     write(folder/"开始使用.md", intro.replace("## 启动", f"v{__version__} · {guide}\n\n## 启动", 1))
+    check_doc_links(folder)
+
+
+def application(folder):
+    source=ROOT/"planetary_workbench"
+    for file in source.glob("*.py"):
+        copy(file, folder/"planetary_workbench"/file.name)
+    # 相机核验及高程求解在用户的 ISIS/ASP 环境编译，规划时也要核对源码摘要。
+    for name in ("native_camera.cpp", "height_camera.cpp"):
+        copy(source/name, folder/"planetary_workbench"/name)
+    for sub in ("web","resources"):
+        tree(source/sub, folder/"planetary_workbench"/sub)
+    documentation(folder)
     copy(ROOT/"scripts/package_crater_extension.py",folder/"scripts/package_crater_extension.py")
     write(folder/"components/distribution",__version__+"\n")
 

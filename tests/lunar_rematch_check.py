@@ -1,8 +1,8 @@
 """Independently audit a small two-pair remeasurement using only delivered grids."""
+import argparse
 from pathlib import Path
 import hashlib
 import json
-import sys
 
 import numpy as np
 from osgeo import gdal
@@ -15,10 +15,12 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def pair_products(base):
+def pair_products(base,expected_hash):
     steps={}
     state=read(base/"state.json")
-    assert state["status"]=="succeeded"
+    if (state["status"]!="succeeded" or state["id"]!=base.name or state["task_id"]!=base.parent.name
+            or state["hash"]!=expected_hash):
+        raise ValueError(f"重匹配运行 {base.name} 未完成或与引用不符")
     for step in state["completed"]:
         if step["kind"]!="terrain_pair" and step["id"]!="merged":
             continue
@@ -28,6 +30,8 @@ def pair_products(base):
             with path.open("rb") as f:
                 assert hashlib.file_digest(f,"sha256").hexdigest()==row["sha256"],path
             product[row["role"]]=path
+        if not product or step["id"] in steps:
+            raise ValueError(f"步骤 {step['id']} 缺少文件或重复")
         steps[step["id"]]=product
     return steps,{s["id"]:s["result"] for s in state["completed"]}
 
@@ -47,11 +51,16 @@ def check(root,name):
     op=settings["rematch"]
     action=snap["rematch"]
     parent=base/op["id"]
+    if parent.samefile(new):
+        raise ValueError("重匹配父版和新版指向同一运行")
     old=read(parent/"snapshot.json")
     assert snap["camera_solution"]==old["camera_solution"] and snap["upstream"]==old["upstream"]
     assert snap["groups"]==old["groups"] and len(snap["groups"])==2
-    old_files,old_reports=pair_products(parent)
-    new_files,new_reports=pair_products(new)
+    old_files,old_reports=pair_products(parent,op["hash"])
+    new_files,new_reports=pair_products(new,ref["hash"])
+    expected={"review-"+group["id"] for group in snap["groups"]}|{"merged"}
+    if len(expected)!=3 or set(old_files)!=expected or set(new_files)!=expected:
+        raise ValueError("父版和新版均须包含两个不同的像对和融合结果")
     x,y,w,h=action["core"]
     focus="review-"+op["pair"]
     for key,previous in old_files.items():
@@ -64,8 +73,12 @@ def check(root,name):
     start,valid=raster(previous,"product")
     final,ok=raster(after,"product")
     core=np.zeros_like(valid)
+    if min(x,y)<0 or min(w,h)<=0 or x+w>core.shape[1] or y+h>core.shape[0]:
+        raise ValueError("重匹配核心范围为空或超出栅格")
     core[y:y+h,x:x+w]=True
     lineage,area=raster(after,"match_generation")
+    if not (core&area).any():
+        raise ValueError("重匹配范围没有研究区内像元")
     old_lineage=raster(previous,"match_generation")[0] if "match_generation" in previous else np.zeros_like(lineage)
     chosen=area&(lineage==action["generation"])
     result=new_reports[focus]["rematched"]
@@ -116,5 +129,9 @@ def check(root,name):
 
 
 if __name__=="__main__":
-    for fixture in sys.argv[2:]:
-        check(Path(sys.argv[1]),fixture)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root",type=Path)
+    parser.add_argument("fixtures",nargs="+")
+    args=parser.parse_args()
+    for fixture in args.fixtures:
+        check(args.root,fixture)

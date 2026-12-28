@@ -213,6 +213,18 @@ class DataCleanupTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.execute(plan)
 
+    def test_post_commit_scan_failure_does_not_turn_removal_into_error(self):
+        path = self.tile()
+        plan = self.preview(path)
+        with patch.object(self.inventory, 'refresh', side_effect=[self.inventory.refresh(), OSError('busy')]):
+            receipt = self.execute(plan)
+        self.assertFalse(path.exists() or path.with_suffix('.json').exists())
+        self.assertEqual(receipt['removed_count'], 1)
+        self.assertIn('busy', receipt.pop('refresh_warning'))
+        self.assertEqual(self.cleanup.history(receipt['id']), receipt)
+        with self.assertRaises(ConflictError):
+            self.execute(plan)
+
     def test_scene_kernel_coverage_cache_and_references_created_after_preview(self):
         kplo, lro = self.kplo_kernel(), self.kernel()
         lro.with_suffix('.size.json').unlink()

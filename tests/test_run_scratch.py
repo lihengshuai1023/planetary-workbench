@@ -1,7 +1,10 @@
 """所有中断、替换和清理实验均使用独立临时作业。"""
+import errno
 import fcntl
+import json
 import os
 from pathlib import Path
+from unittest.mock import Mock, patch
 import subprocess
 import sys
 import tempfile
@@ -40,6 +43,47 @@ with workspace(Path(sys.argv[1])) as (folder, lease):
     path = Path(returned.stdout.decode().strip())
     atomic_json(run / "state.json", dict(id=run.name, task_id=task, status="interrupted"))
     return run, path
+
+
+class WriteFailureTests(unittest.TestCase):
+    def test_distinguishes_quota_from_free_space(self):
+        hint = run_scratch.storage_hint
+        self.assertIn("配额", hint(OSError(errno.EDQUOT, "quota")))
+        self.assertIn("配额", hint(tool_log="_tiffSeekProc: Disk quota exceeded."))
+        self.assertIn("空间", hint(OSError(errno.ENOSPC, "full")))
+        self.assertNotIn("配额", hint(tool_log="GDAL: No space left on device"))
+        self.assertFalse(hint(OSError(errno.EACCES, "permission denied")))
+        self.assertFalse(hint(tool_log="TIFFReadDirectory:Failed to read"))
+
+    def test_production_preserves_failure_when_logging_exceeds_quota(self):
+        from planetary_workbench.production_worker import Worker
+        with tempfile.TemporaryDirectory() as root:
+            worker = Worker.__new__(Worker)
+            worker.run = Path(root)
+            worker.state = {"attempt": 1, "hash": "test", "completed": [{"id": "camera-01"}]}
+            worker.inputs = Mock(side_effect=OSError(errno.EDQUOT, "quota"))
+            worker.log = Mock(side_effect=[None, OSError(errno.ENOSPC, "full")])
+            with patch("planetary_workbench.production_worker.traceback.print_exc",
+                       side_effect=OSError(errno.ENOSPC, "cannot log")):
+                worker.run_pipeline()
+            saved = json.loads((worker.run / "state.json").read_text())
+            self.assertEqual(saved["status"], "failed")
+            self.assertIn("配额", saved["error"])
+            self.assertEqual(saved["completed"], [{"id": "camera-01"}])
+
+    def test_command_preserves_space_error_when_log_is_full(self):
+        from planetary_workbench.command_jobs import Worker
+        with tempfile.TemporaryDirectory() as root:
+            worker = Worker.__new__(Worker)
+            worker.run = Path(root)
+            worker.state = {"status": "queued"}
+            worker.step_label = "检查"
+            with patch("planetary_workbench.command_jobs.document", side_effect=OSError(errno.ENOSPC, "full")), \
+                    patch("builtins.print", side_effect=OSError(errno.ENOSPC, "cannot log")):
+                worker.run_command()
+            saved = json.loads((worker.run / "state.json").read_text())
+            self.assertEqual(saved["status"], "failed")
+            self.assertIn("检查 · 磁盘空间", saved["message"])
 
 
 class Scratch(unittest.TestCase):

@@ -12,11 +12,17 @@ _EXPORT_NAMES = frozenset({
     "download-manifest.json", "download-manifest.csv", "download-report.json",
     "shadowcam-sampling.json", "lunar-camera-sampling.json", "production-report.json",
     "stereo-pairs.json", "terrain-visibility.tif", "command-preset.json", "custom-command.json",
-    "control-network.json", "control-network.csv", "LOLA-points.csv", "lunar-profile.csv",
+    "control-network.json", "control-network.csv", "control-measures-template.csv", "LOLA-points.csv", "lunar-profile.csv",
     "lunar-source-changes.csv", "lunar-seams.csv",
+    "external-height.csv", "planar-measures.csv", "planar-check.csv", "planar-template.csv",
+    "lunar-height-paired.csv", "lunar-common.json", "lunar-comparisons.csv", "lunar-comparisons.json",
+    "lunar-difference.json", "lunar-difference-regions.csv",
 })
 _CAMERA_EXPORT = re.compile(
-    r"camera-(?:contrast-[0-9a-f]{8}-[0-9a-f]{8}|review-[0-9a-f]{8}|[0-9a-f]{8}-(?:residuals|measurements|rays|height|predictions|ground))\.csv"
+    r"(?:camera-contrast-[0-9a-f]{8}-[0-9a-f]{8}"
+    r"|camera-(?:review|remeasurement|neighborhood)-[0-9a-f]{8}"
+    r"|camera-[0-9a-f]{8}-(?:residuals|measurements|rays|height|predictions|ground)"
+    r"|remeasure-neighborhood-[0-9a-f]{8}-(?:forward|reverse|same))\.csv"
 )
 
 
@@ -167,7 +173,7 @@ def run_desktop(server, smoke_test=False):
         def checked(webview, pending, _data):
             nonlocal checking_close
             try:
-                unsaved = webview.evaluate_javascript_finish(pending).to_boolean()
+                unsaved = webview.call_async_javascript_function_finish(pending).to_boolean()
             except GLib.Error:
                 unsaved = True
             if unsaved:
@@ -180,7 +186,9 @@ def run_desktop(server, smoke_test=False):
                     checking_close = False
                     return
             begin_close()
-        view.evaluate_javascript("typeof hasDraft === 'function' && hasDraft()", -1, None, None, None, checked, None)
+        view.call_async_javascript_function(
+            "await window.productionUI?.flushDraft(); return typeof hasDraft === 'function' && hasDraft();",
+            -1, None, None, None, None, checked, None)
         return True
 
     def navigation(_view, decision, kind):
@@ -253,10 +261,22 @@ def run_desktop(server, smoke_test=False):
             chooser.add_filter(supported)
         chooser.add_buttons('取消', Gtk.ResponseType.CANCEL, '选择文件' if single_file else '选择目录', Gtk.ResponseType.ACCEPT)
         try:
-            if chooser.run() == Gtk.ResponseType.ACCEPT and chooser.get_filename():
-                path = json.dumps(chooser.get_filename())
+            if chooser.run() == Gtk.ResponseType.ACCEPT and (selected := chooser.get_filename()):
+                # 单行输入框会静默去掉换行，可能误用同目录中的另一份文件。
+                if "\n" in selected or "\r" in selected:
+                    error = Gtk.MessageDialog(transient_for=chooser, modal=True,
+                        message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE,
+                        text="所选路径含换行，原输入未变")
+                    error.format_secondary_text("请选择不含换行的路径，或先在文件管理器中重命名文件或目录。")
+                    error.run()
+                    error.destroy()
+                    return
+                path = json.dumps(selected)
+                # 与手填路径一致，父表单也要收到变更，及时作废旧目录的空间预估和导出计划。
+                event = ("new CustomEvent('input',{bubbles:true,detail:{singleFile:true}})"
+                         if single_file and target == 'catalog-path' else "new Event('input',{bubbles:true})")
                 view.evaluate_javascript(f"document.getElementById('{target}').value={path};"
-                                         f"document.getElementById('{target}').dispatchEvent(new Event('input')); void 0",
+                                         f"document.getElementById('{target}').dispatchEvent({event}); void 0",
                                          -1, None, None, None, None, None)
         finally:
             chooser.destroy()
@@ -303,6 +323,23 @@ def run_desktop(server, smoke_test=False):
             answer=chooser.run()
             filename=chooser.get_filename()
             chooser.destroy()
+            if suggested=="planar-measures.csv":
+                # A "finished" signal is also sent after a failure. Only acknowledge
+                # a completed file, and only to the viewer that requested this blob.
+                uri=download.get_request().get_uri()
+                failed=False
+                def not_saved(*_):
+                    nonlocal failed
+                    failed=True
+                def acknowledge(*_):
+                    if closing or not (view.get_uri() or "").startswith(server.origin+"/"):
+                        return
+                    ok=not failed and bool(filename) and answer==Gtk.ResponseType.ACCEPT
+                    view.evaluate_javascript(
+                        f"window.resultView?.exported({json.dumps(uri)},{json.dumps(ok)});void 0",
+                        -1, None, None, None, None, None)
+                download.connect("failed",not_saved)
+                download.connect("finished",acknowledge)
             if answer==Gtk.ResponseType.ACCEPT and filename:
                 download.set_allow_overwrite(True)
                 download.set_destination(Path(filename).as_uri())
@@ -323,7 +360,8 @@ def run_desktop(server, smoke_test=False):
         (async () => {
           const until = async (check,attempts=100) => {
             for (let i=0;i<attempts;i++) {if(check()) return; await new Promise(r=>setTimeout(r,100));}
-            throw new Error('UI wait timeout');
+            const detail=document.querySelector('dialog[open] :is(#region-result,#catalog-result)')?.textContent;
+            throw new Error('UI wait timeout · '+String(check).slice(0,180)+(detail?' · '+detail:''));
           };
           try {
             await until(()=>document.body.dataset.ready==='true');
@@ -382,17 +420,28 @@ def run_desktop(server, smoke_test=False):
             const transfer=new DataTransfer();
             transfer.items.add(new File([JSON.stringify({type:'Polygon',coordinates:[[[340,-85],[350,-85],[345,-80],[340,-85]]]})],'region.geojson',{type:'application/json'}));
             document.getElementById('region-file').files=transfer.files;
+            document.getElementById('region-file').dispatchEvent(new Event('change'));
             document.getElementById('region-longitudes').value='360';
+            document.getElementById('region-longitudes').dispatchEvent(new Event('change'));
             document.getElementById('confirm-moon').checked=true;
             document.getElementById('region-form').requestSubmit(document.querySelector('#region-form button[type=submit]'));
             await until(()=>!document.getElementById('region-dialog').open);
             if(__SHAPE_FIXTURE__){
               document.getElementById('import-region').click();
+              const range=document.getElementById('region-longitudes');
+              if(range.value!=='180'||document.getElementById('confirm-moon').checked||document.getElementById('region-file').files.length)
+                throw new Error('Region import reused the previous file, longitude range or consent');
               const shapeTransfer=new DataTransfer();
               for(const item of __SHAPE_FIXTURE__){const bytes=Uint8Array.from(atob(item.data),char=>char.charCodeAt(0));shapeTransfer.items.add(new File([bytes],item.name));}
               document.getElementById('region-file').files=shapeTransfer.files;
               document.getElementById('region-file').dispatchEvent(new Event('change'));
               await until(()=>!document.getElementById('shapefile-options').hidden);
+              // 本次地理坐标样例使用 340°–350° 东经，米制样例由 PRJ 决定。
+              if(range.disabled!==__PROJECTED_MODE__)throw new Error('Shapefile coordinate controls do not match its CRS');
+              if(!range.disabled){
+                range.value='360';
+                range.dispatchEvent(new Event('change'));
+              }
               document.getElementById('confirm-moon').checked=true;
               document.getElementById('region-form').requestSubmit(document.querySelector('#region-form button[type=submit]'));
               await until(()=>!document.getElementById('region-dialog').open);
@@ -421,16 +470,32 @@ def run_desktop(server, smoke_test=False):
               document.getElementById('region-download').click();
               await until(()=>!document.getElementById('region-export-dialog').open);
             }
-            document.getElementById('catalog-import').click();
-            document.getElementById('catalog-path').value=__SMOKE_INPUT__;
-            document.getElementById('catalog-form').requestSubmit(document.querySelector('#catalog-form button[type=submit]'));
-            await until(()=>document.getElementById('catalog-result').textContent.includes('扫描完成'));
+            window.workbenchView.show('input-panel');
+            const catalogAction = id => {
+              const button=document.getElementById(id);
+              if(!button.getClientRects().length)document.querySelector('[aria-controls="catalog-more"]').click();
+              if(!button.getClientRects().length||button.disabled)throw new Error('Catalog action unavailable: '+id);
+              button.click();
+            };
+            const importFile = async path => {
+              const previous=products.filter(p=>p.selected).map(p=>p.id);
+              const total=catalogPage.total;
+              catalogAction('catalog-import');
+              const field=document.getElementById('catalog-path');
+              field.value=path;
+              field.dispatchEvent(new Event('input',{bubbles:true}));
+              document.getElementById('catalog-form').requestSubmit(document.querySelector('#catalog-form button[type=submit]'));
+              await until(()=>!document.getElementById('catalog-dialog').open&&catalogPage.total===total+1);
+              if(!products.some(p=>p.path===path&&!p.selected)||catalogPage.selected!==previous.length||
+                 !previous.every(id=>products.some(p=>p.id===id&&p.selected)))
+                throw new Error('Expected a new unselected file and unchanged previous selection');
+            };
+            await importFile(__SMOKE_INPUT__);
             if(document.querySelectorAll('#products tr').length!==1)throw new Error('Catalog import failed');
-            document.querySelector('[data-close="catalog-dialog"]').click();
             if(catalogPage.selected)throw new Error('New input was automatically selected');
             document.getElementById('catalog-select-all').click();
             await until(()=>!selectionPending&&catalogPage.selected===1);
-            document.getElementById('check-page').click();
+            catalogAction('check-page');
             await until(()=>document.getElementById('status').textContent.startsWith('本页文件检查完成'));
             if(!document.getElementById('products').textContent.includes('检查时属性符合'))throw new Error('File availability state missing');
             document.querySelector('#products button').click();
@@ -443,8 +508,9 @@ def run_desktop(server, smoke_test=False):
             if(labelRecord.metadata.label_metadata.fields.instrument!=='SHADOWCAM'||labelRecord.metadata.lines!==2)
               throw new Error('PDS label was not parsed through the UI');
             document.querySelector('[data-close="product-dialog"]').click();
-            document.getElementById('workflow-plan').click();
-            await until(()=>document.querySelectorAll('#workflow-nodes details').length>4);
+            window.workbenchView.show('workflow-panel');
+            await until(()=>document.querySelector('#workflow-nodes .wf-reference p strong'));
+            window.workbenchView.show('input-panel');
             document.getElementById('history').click();
             await until(()=>document.getElementById('history-dialog').open);
             if(document.querySelectorAll('.history-row').length!==3)throw new Error('History snapshots missing');
@@ -461,6 +527,8 @@ def run_desktop(server, smoke_test=False):
                 throw new Error('Native environment verification did not pass all six tools');
             }
             document.getElementById('close-environment').click();
+            catalogAction('audit-open');
+            await until(()=>document.getElementById('audit-dialog').open&&document.getElementById('runs').children.length);
             document.getElementById('start-audit').click();
             await until(()=>document.getElementById('runs').textContent.includes('文件属性审计完成'));
             document.querySelector('#runs button').click();
@@ -475,13 +543,11 @@ def run_desktop(server, smoke_test=False):
             if(!resumeButton)throw new Error('Resume control missing');
             resumeButton.click();
             await until(()=>document.querySelector('#runs .history-row')?.textContent.includes('恢复运行')&&document.querySelector('#runs .history-row')?.textContent.includes('文件属性审计完成'));
-            document.getElementById('catalog-export').click();
+            document.querySelector('[data-close="audit-dialog"]').click();
+            catalogAction('catalog-export');
             if(__SMOKE_DEM__){
               await until(()=>document.getElementById('status').textContent.startsWith('已生成所选产品清单'));
-              document.getElementById('catalog-import').click();document.getElementById('catalog-path').value=__SMOKE_DEM__;
-              document.getElementById('catalog-form').requestSubmit(document.querySelector('#catalog-form button[type=submit]'));
-              await until(()=>document.getElementById('catalog-result').textContent.includes('扫描完成'));
-              document.querySelector('[data-close="catalog-dialog"]').click();
+              await importFile(__SMOKE_DEM__);
               document.querySelector('[data-inspect-raster]').click();
               await until(()=>document.getElementById('product-dialog').open);
               if(!JSON.parse(document.getElementById('product-detail').textContent).metadata.raster_metadata.candidate)throw new Error('Reference DEM header rejected');
@@ -492,16 +558,15 @@ def run_desktop(server, smoke_test=False):
               document.getElementById('dem-close').click();
               document.getElementById('goal').value='dom';document.getElementById('goal').dispatchEvent(new Event('input'));
               document.getElementById('save').click();await until(()=>document.getElementById('status').textContent.startsWith('已保存任务'));
-              document.getElementById('workflow-plan').click();
+              window.workbenchView.show('workflow-panel');
               await until(()=>document.getElementById('workflow-nodes').textContent.includes('指定参考地形与高程约定检查'));
               if(document.getElementById('workflow-nodes').textContent.includes('立体处理'))throw new Error('External DEM DOM unexpectedly includes stereo generation');
+              window.workbenchView.show('input-panel');
             }
             if(__SMOKE_CAMERA__){
               await until(()=>document.getElementById('status').textContent.startsWith('已生成所选产品清单')||document.getElementById('workflow-nodes').textContent.includes('指定参考地形与高程约定检查'));
-              document.getElementById('catalog-import').click();document.getElementById('catalog-path').value=__SMOKE_CAMERA__;
-              document.getElementById('catalog-form').requestSubmit(document.querySelector('#catalog-form button[type=submit]'));
-              await until(()=>document.getElementById('catalog-result').textContent.includes('扫描完成'));
-              document.querySelector('[data-close="catalog-dialog"]').click();document.querySelector('[data-camera-diagnostic]').click();
+              await importFile(__SMOKE_CAMERA__);
+              document.querySelector('[data-camera-diagnostic]').click();
               await until(()=>document.getElementById('product-dialog').open,200);
               const diagnostic=JSON.parse(document.getElementById('product-detail').textContent).metadata.camera_diagnostic;
               if(!['failed','passed_single_point'].includes(diagnostic.status)||diagnostic.status==='failed'&&!diagnostic.error)throw new Error('Camera diagnostic result or failure detail missing');
@@ -527,7 +592,10 @@ def run_desktop(server, smoke_test=False):
                 const section=document.querySelector('.sampling-result');
                 if(section.querySelectorAll('tbody tr').length!==sample.isis.measured+sample.asp.measured)
                   throw new Error('Camera measurement rows missing');
-                section.querySelector('button').click();
+                const exportSample=section.querySelector('[data-export-sampling]');
+                if(!exportSample||exportSample.dataset.exportSampling!==sample.id)
+                  throw new Error('Current camera sampling export is unavailable');
+                exportSample.click();
                 document.querySelector('[data-close="product-dialog"]').click();
               }
             }
@@ -620,7 +688,9 @@ def run_desktop(server, smoke_test=False):
               if(count!==646)throw new Error('Provided SHP vertex count differs from independent readonly check');
               document.getElementById('online-source').value='shadowcam';document.getElementById('online-text').value='';document.getElementById('online-start').value='';document.getElementById('online-end').value='';document.getElementById('online-resolution').value='';
               const previous=onlineSession;document.getElementById('search-current-region').click();
-              await until(()=>onlineSession&&onlineSession!==previous&&!onlineBusy,400);
+              // 空目录首次同步可能需要多个 UTC 批次，失败时立即报告界面上的具体原因。
+              await until(()=>!onlineBusy,8400);
+              if(!onlineSession||onlineSession===previous)throw new Error('Provided region search failed · '+document.getElementById('online-status').textContent);
               if(onlinePage.region_source!=='request_snapshot'||onlinePage.total_loaded<1)throw new Error('Provided draft region did not produce real candidate results');
               if(!dirty||JSON.stringify(current.region)!==savedRegionBefore)throw new Error('Draft search unexpectedly saved task configuration');
             }
@@ -673,6 +743,7 @@ def run_desktop(server, smoke_test=False):
                         if os.environ.get('PLANETARY_TEST_SEARCH'):required.update({'online-search.csv','download-manifest.json','download-manifest.csv'})
                         if os.environ.get('PLANETARY_TEST_CAMERA_SAMPLING'):required.add('shadowcam-sampling.json')
                         if not required<=completed_downloads:
+                            result["pending_exports"]=sorted(required-completed_downloads)
                             return
                         if os.environ.get('PLANETARY_TEST_CAMERA_SAMPLING'):
                             sample=json.loads(smoke_sampling.read_text())
@@ -717,14 +788,17 @@ def run_desktop(server, smoke_test=False):
         def timeout():
             if closing:
                 return False
-            print("DESKTOP_SMOKE_TIMEOUT", file=sys.stderr, flush=True)
+            print("DESKTOP_SMOKE_TIMEOUT", "missing exports" if result.get("pending_exports") else "UI",
+                  result.get("pending_exports", []), file=sys.stderr, flush=True)
             result["code"] = 1
             begin_close()
             return False
 
         view.connect("load-changed", loaded)
         GLib.timeout_add(300, poll)
-        GLib.timeout_add_seconds(90 if any(os.environ.get(k) for k in ('PLANETARY_TEST_TREK','PLANETARY_TEST_ENVIRONMENT','PLANETARY_TEST_DEM','PLANETARY_TEST_CAMERA_EXAMPLE','PLANETARY_TEST_SEARCH','PLANETARY_TEST_REGION_FILE')) else 30, timeout)
+        checks=('PLANETARY_TEST_TREK','PLANETARY_TEST_ENVIRONMENT','PLANETARY_TEST_DEM','PLANETARY_TEST_CAMERA_EXAMPLE','PLANETARY_TEST_SEARCH')
+        seconds=900 if provided_region_path else (90 if any(os.environ.get(k) for k in checks) else 30)
+        GLib.timeout_add_seconds(seconds, timeout)
 
     view.load_uri(server.launch_url)
     window.show_all()

@@ -207,6 +207,9 @@ def configure(data_dir, prefix, payload):
     _validate(bindings)
     if directory:
         _check_manifest(directory, bindings)
+        # 扩展包可以只提供检测或匹配。只校验并更新本包组件，保留已指定的外部解释器等路径。
+        previous, _, _ = _read(data_dir)
+        bindings = previous | bindings
     root = Path(data_dir) / "dependencies"
     if root.is_symlink():
         raise ValidationError("工作台配置目录不能为符号链接")

@@ -91,14 +91,83 @@ class ReferenceDemTests(unittest.TestCase):
         self.assertNotIn('raster_metadata',self.catalog.detail(self.task['id'],self.product['id'])['metadata'])
         self.assertTrue(any('尚未读取' in s for s in self.service.workflow(self.task['id'])['reference_dem']['blockers']))
 
+    def replace_preserving_size_and_time(self):
+        before=self.dem.stat()
+        other=self.root/'other.tif'
+        other.write_bytes(b'x'*before.st_size)
+        os.utime(other,ns=(before.st_atime_ns,before.st_mtime_ns))
+        other.replace(self.dem)
+        self.assertEqual((self.dem.stat().st_size,self.dem.stat().st_mtime_ns),(before.st_size,before.st_mtime_ns))
+
+    def test_replaced_raster_cannot_reuse_a_checked_header_after_restart(self):
+        from planetary_workbench.filechecks import inspect_reference
+        before=self.inspect()
+        task=self.bind()
+        tid=task['id']
+        self.assertTrue(reference_status(task,before)['metadata_ready'])
+        inputs=snapshot_for(task,self.catalog.references(tid))
+        self.assertEqual(inputs,snapshot_for(task,self.catalog.list(tid)))
+        frozen=next(p for p in inputs['inputs'] if p['id']==before['id'])
+        self.replace_preserving_size_and_time()
+        reopened=WorkbenchService(self.root/'state').catalog
+        after=reopened.detail(tid,before['id'])
+        self.assertFalse(reference_status(task,after)['metadata_ready'])
+        self.assertEqual(inspect_reference(frozen)['status'],'changed')
+        self.assertEqual(reopened.check(tid,[before['id']])['results'][0]['status'],'changed')
+        self.assertEqual(reopened.import_path(tid,str(self.dem))['updated'],1)
+        after=reopened.detail(tid,before['id'])
+        self.assertNotIn('raster_metadata',after['metadata'])
+        self.assertTrue(after['selected'])
+        self.assertNotEqual(self.inspect()['metadata']['raster_metadata']['file_version'],
+                            before['metadata']['raster_metadata']['file_version'])
+
+    def test_replacement_during_first_header_probe_does_not_publish_stale_header(self):
+        def swap(*args,**kwargs):
+            self.replace_preserving_size_and_time()
+            return copy.deepcopy(HEADER)
+        tid,key=self.task['id'],self.product['id']
+        with patch('planetary_workbench.raster_metadata.probe_raster',side_effect=swap):
+            with self.assertRaisesRegex(ValidationError,'发生变化'):
+                self.catalog.inspect_raster(tid,key,'/prefix')
+        self.assertNotIn('raster_metadata',self.catalog.detail(tid,key)['metadata'])
+
     def test_failed_probe_or_concurrent_change_preserves_original_index(self):
         before=self.catalog.detail(self.task['id'],self.product['id'])
         with patch('planetary_workbench.raster_metadata.probe_raster',side_effect=ValidationError('unavailable')),self.assertRaises(ValidationError):
             self.catalog.inspect_raster(self.task['id'],self.product['id'],'/fixture')
-        self.assertEqual(before,self.catalog.detail(self.task['id'],self.product['id']))
+        after=self.catalog.detail(self.task['id'],self.product['id'])
+        issue=after['metadata'].pop('raster_failure')
+        self.assertFalse(issue['read_error'])
+        self.assertEqual(issue['detail'],'unavailable')
+        self.assertEqual(before,after)
         def change(*args,**kwargs):self.dem.write_bytes(b'concurrent new input');return HEADER
         with patch('planetary_workbench.raster_metadata.probe_raster',side_effect=change),self.assertRaises(ValidationError):
             self.catalog.inspect_raster(self.task['id'],self.product['id'],'/fixture')
+        self.assertEqual(self.catalog.detail(self.task['id'],self.product['id'])['metadata']['raster_failure'],issue)
+
+    def test_concurrent_replacement_cannot_persist_old_header_failure(self):
+        from planetary_workbench.raster_metadata import RasterReadError
+        task,key=self.task['id'],self.product['id']
+        def replace(*args,**kwargs):
+            self.dem.write_bytes(b'newly replaced')
+            raise RasterReadError("previous file")
+        with patch('planetary_workbench.raster_metadata.probe_raster',side_effect=replace),self.assertRaisesRegex(ValidationError,"发生变化"):
+            self.catalog.inspect_raster(task,key,'/fixture')
+        item=self.catalog.detail(task,key)
+        self.assertNotIn('raster_failure',item['metadata'])
+        self.assertEqual(item['availability'],'changed')
+        self.catalog.import_path(task,str(self.dem))
+        self.assertIn('raster_metadata',self.inspect()['metadata'])
+
+    def test_unavailable_checker_does_not_clear_prior_read_failure(self):
+        from planetary_workbench.raster_metadata import RasterReadError
+        task,key=self.task['id'],self.product['id']
+        for issue in (RasterReadError("invalid TIFF"),ValidationError("missing GDAL")):
+            with patch('planetary_workbench.raster_metadata.probe_raster',side_effect=issue),self.assertRaises(ValidationError):
+                self.catalog.inspect_raster(task,key,'/fixture')
+        failure=self.catalog.detail(task,key)['metadata']['raster_failure']
+        self.assertTrue(failure['read_error'] and failure['check_incomplete'])
+        self.assertNotIn('raster_failure',self.inspect()['metadata'])
 
     def test_reference_ownership_history_clear_and_legacy_update_preservation(self):
         self.inspect();bound=self.bind();ref=bound['reference_dem']
@@ -162,6 +231,8 @@ ds=gdal.GetDriverByName('GTiff').Create(sys.argv[1],3,2,1,gdal.GDT_Float32)
 ds.SetGeoTransform([10,.01,0,-80,0,-.01])
 ds.SetProjection(sys.argv[2])
 ds.GetRasterBand(1).SetNoDataValue(-9999)
+ds.GetRasterBand(1).SetUnitType("m")
+ds.SetMetadataItem("HEIGHT_REFERENCE","sphere_1737400")
 ds=None
 '''
             env=child_environment(prefix);env.update(HOME=scratch,PYTHONDONTWRITEBYTECODE='1')
@@ -169,5 +240,7 @@ ds=None
             before=path.read_bytes();stamp=path.stat().st_mtime_ns
             result=probe_raster(path,prefix)
             self.assertEqual(result['width'],3);self.assertTrue(assess_header(result)['candidate'])
+            self.assertEqual(result['bands'][0]['unit'],'m')
+            self.assertEqual(result['height_reference'],'sphere_1737400')
             self.assertEqual(before,path.read_bytes());self.assertEqual(stamp,path.stat().st_mtime_ns)
             self.assertEqual(sorted(p.name for p in Path(scratch).iterdir()),['tiny.tif'])

@@ -38,6 +38,9 @@
         await until(()=>!d("start").disabled||d("message").classList.contains("error"),"预检结果");
         check(!d("start").disabled,d("message").textContent);
         check(d("checks").querySelector(".dt-impact svg"),"未标出影响范围");
+        const impact=d("checks").querySelector(".dt-impact");
+        if(impact.innerText.includes("整幅更新"))check(impact.querySelector(".dt-reason")?.innerText,"看不到整幅更新的原因");
+        check(d("checks").querySelector("details p"),"缺少完整核验说明");
         return d("checks").innerText.slice(0,185);
       }
       state.impact=await inspect();await capture("planned");
@@ -50,11 +53,14 @@
       const entry=document.querySelector(".rv-spot-revisions");
       check(entry,"同点对照入口");
       entry.querySelector("select").value=f.spots;
-      check(entry.querySelector("select").value===f.spots,"找不到调参版 B");
+      entry.querySelector("select").dispatchEvent(new Event("change",{bubbles:true}));
+      check(entry.querySelector("select").value===f.spots,"找不到同点对照版 B");
       entry.querySelector("button").click();
       await until(()=>r("dialog").open&&r("paired-spots")&&loaded(),"逐光斑对照");
       check(r("change-info").textContent.includes(f.spots.slice(0,8)),"缺 B 版本号");
-      check(r("paired-spots").textContent.includes("调参组")&&r("paired-spots").textContent.includes("轨"),"没有同点计数");
+      const paired=r("paired-spots").textContent;
+      check(paired.includes(f.comparisonOnly?"仅作高程对照":"调参组")&&paired.includes("轨"),"记录用途或同点计数不符");
+      if(f.comparisonOnly)check(!paired.includes("调参组")&&paired.includes("不参与平差"),"对照点集误作调参组");
       check(r("right").scrollWidth<=r("right").clientWidth+1,"高差对照侧栏溢出");
       await capture("spots-compare");
       for(const k of ["worst","best"]){
@@ -62,6 +68,7 @@
         await until(()=>r("readout").querySelector(".rv-spot-point")&&loaded(),"光斑定位");
         check(r("method").value==="spots"&&Number(r("map").dataset.spots)>0,"无光斑变化标记");
         check(r("readout").textContent.includes(k==="worst"?"增加":"减小"),"高差方向有误");
+        check(r("readout").textContent.includes("A 版原值与来源"),"B 版地图下须标清原值的版本");
         state[k]=r("readout").textContent.slice(0,116);
         if(k==="worst")await capture("spot-worst");
         r("fit").click();await until(loaded,"光斑分布");
@@ -73,6 +80,65 @@
     const trigger=document.querySelector(`button[data-view="${f.step}"]`);
     check(trigger,"缺少查看成果入口");trigger.click();
     await until(()=>r("dialog").open&&loaded(),"图层未载入");
+    if(f.switchTo){
+      // 使用真实图层与交付目录，只延后一次响应并模拟两次临时读取失败。
+      const other=await api("tasks/"+f.task+"/production/"+f.switchTo);
+      const fetchLive=window.fetch;
+      let hold,release,failed,seen=[];
+      const pending=new Promise(resolve=>release=resolve);
+      window.fetch=async(url,opts)=>{
+        if(String(url).endsWith("/view/layers")&&String(url).includes(f.switchTo)&&!hold){
+          hold=true;await pending;
+        }
+        if(String(url).endsWith("/view/delivery_setup"))seen.push(JSON.parse(opts.body).layer);
+        if(failed&&String(url).endsWith("/view/"+failed)){
+          failed=null;
+          return new Response(JSON.stringify({error:"模拟临时读取失败"}),{status:503,headers:{"Content-Type":"application/json"}});
+        }
+        return fetchLive(url,opts);
+      };
+      try{
+        const former=r("export").onclick;
+        const opening=window.resultView.show(other,"removed/product");
+        await until(()=>hold,"未请求新运行");
+        r("export").click();former();
+        check(r("export").disabled&&!seen.length&&!r("export-dialog").open,"目录未返回时导出了原运行");
+        release();await opening;
+        check(r("message").textContent.includes("指定图层已不可用")&&!loaded()&&r("export").disabled,
+          "缺失图层时不应改选第一层");
+        await capture("result-layer-missing");
+        check(!r("recover").hidden,"缺失图层应有入口");
+        r("list").click();r("recover-action").click();
+        check(!r("left").hidden&&r("layers").contains(document.activeElement),"未回到可选图层");
+        const buttons=[...r("layers").querySelectorAll("button")];
+        const main=buttons.find(b=>b.dataset.layer.endsWith("/product"));
+        const second=buttons.find(b=>b!==main);
+        check(main&&second,"切换复查至少需主成果与另一图层");
+        main.click();await until(()=>loaded()&&!r("export").disabled,"手动选回主成果");
+        r("line").click();await sleep(220);tap(.36,.47);await sleep(420);tap(.65,.58);
+        await until(()=>!r("csv").disabled,"未读取第二版剖面");
+        failed="inspect";second.click();
+        await until(()=>r("message").textContent.includes("模拟临时读取失败"),"未呈现切层失败");
+        check(!loaded()&&r("csv").disabled&&r("profile").hidden&&!r("grid").textContent&&r("export").disabled,
+          "切层失败残留旧图或可导出内容");
+        await capture("result-switch-failed");
+        check(!r("recover").hidden&&r("recover-action").textContent.includes("重试"),"缺少图层重试入口");
+        r("recover-action").click();await until(()=>loaded()&&r("recover").hidden,"未恢复选中的图层");
+        check(second.getAttribute("aria-current")==="true","重试时意外换层");
+        main.click();await until(()=>loaded()&&!r("export").disabled,"重新打开有效图层");
+        r("close").click();
+        failed="delivery_status";
+        await window.resultDelivery.show(other,main.dataset.layer.split("/")[0]);
+        check(r("export-dialog").open&&!r("export-recheck").hidden&&r("export-go").disabled,
+          "关窗事件误关了独立交付或查询未完成就允许提交");
+        r("export-recheck").click();
+        await until(()=>!r("export-options").disabled,"重查没有恢复交付窗口");
+        check(r("export-about").textContent.includes(f.switchTo.slice(0,8))&&seen.length===1&&seen[0]===main.dataset.layer,
+          "重新查询关联了另一版运行或图层");
+        await capture("result-delivery-recovered");
+        r("export-close").click();state.ok=state.done=true;return;
+      }finally{release();window.fetch=fetchLive;}
+    }
     if(f.sites){
       r("gaps").click();
       await until(()=>r("issue-rows"),"缺口列表");
@@ -94,6 +160,7 @@
       const ij=state.first.match(/行 (\d+) · 列 (\d+)/);
       check(ij&&r("readout").textContent.includes("行 "+ij[1]+" · 列 "+ij[2]),"实际位置与列表不符");
       check(!r("dialog").querySelector(".rv-site[aria-busy]"),"仍在加载");
+      await capture("site-"+f.sites);
       if(f.step==="merged"){
         if(f.sites==="cross"){
           const filter=r("issue-panel").querySelector('[data-source="cross"]');
@@ -108,10 +175,13 @@
         check(!details.querySelector(".error"),details.textContent);
         const second=details.querySelectorAll("button[data-pair]")[1];
         state.pair=second.parentNode.textContent;
-        check(state.pair.includes("纯立体贡献")&&!state.pair.includes("贡献 待核实")&&state.pair.includes("改正 "),"单对证据不完整 "+state.pair);
+        const missing=state.pair.includes("该对在本格缺测");
+        check(state.pair.includes("纯立体贡献")&&!state.pair.includes("贡献 待核实")&&
+          (missing?state.pair.includes("纯立体贡献 0%")&&!state.pair.includes("改正 "):state.pair.includes("改正 ")),"单对证据不完整 "+state.pair);
         second.click();
         check(r("match-pair").value===second.dataset.pair&&r("fix-start").disabled,"未带入指定像对");
-        check(r("readout").textContent.includes("该对在此格有值"),"缺少对原有量测的提醒");
+        check(r("readout").textContent.includes("复核位置 · 行 "+ij[1]+" 列 "+ij[2])&&
+          r("readout").textContent.includes("该对在此格有值")===!missing,"复核位置或对原有量测的提示不符");
         r("fix-cancel").click();
         await until(()=>r("pair-review")&&r("pair-review")!==details,"取消后没有返回点位");
       }
@@ -234,6 +304,7 @@
         panel.open=false;
       }else change(field,r(field).options[1].value);
       check(!r("fix-plan").disabled&&r("fix-start").disabled,"指定来源后预演状态有误");
+      await capture("site-"+f.sites+"-scope");
       if(f.sites==="cross"){
         r("fix-plan").click();
         await until(()=>!r("fix-plan").disabled,"量测预演未完成");
@@ -342,8 +413,21 @@
         await until(loaded,"地形分析 "+style);
       }
       await capture("result-shade");
+      change("az","312.5");
+      await until(loaded,"小数方位角");
+      check(!r("message").classList.contains("error"),"有效光源方位被拒绝");
+      change("az","361");
+      check(r("message").classList.contains("error"),"越界方位应保留上次渲染并说明");
       change("style","values");
       await until(loaded,"原值显示");
+      check(r("sunlight").hidden&&!r("message").classList.contains("error"),"错误的光源角阻止切回原图");
+      change("style","shade");
+      await until(loaded,"恢复阴影显示");
+      check(r("az").valueAsNumber===312.5,"应保留上次有效的光源方位");
+      change("sun","");
+      check(r("message").classList.contains("error")&&loaded(),"光源高度空值不应清空底图");
+      change("style","values");await until(loaded,"空值后切回原图");
+      check(r("sunlight").hidden&&r("sun").valueAsNumber===45,"恢复合法光源高度");
       r("terrain").click();r("contours").click();
       await until(()=>r("isolines").textContent,"等高线",90);
       await capture("result-contours");
@@ -417,6 +501,7 @@
     if(high&&f.kind==="elevation"&&!f.rework){
       high.open=true;high.querySelector("button").click();
       await until(()=>r("readout").textContent.includes("相邻最大高差")&&r("readout").textContent.includes("落点"),"高差位置核验",90);
+      check(r("right").scrollWidth<=r("right").clientWidth+1,"查值操作挤出详情栏");
       await capture("result-peak");
       state.peak=r("readout").textContent.slice(0,200);
       high.open=false;
@@ -449,7 +534,12 @@
       check(r("rematch"),"重匹配入口");r("rematch").click();
       check(r("match-pair").length>=2,"像对范围");
       if(!r("match-pair").value)change("match-pair",r("match-pair").options[1].value);
+      change("match-method","map_bm");
+      check(!r("match-spacing").disabled&&r("match-spacing").required,"预投影格距未启用");
+      change("match-method","custom");
+      check(r("match-spacing").disabled&&!r("match-custom").closest("fieldset").hidden,"自定义参数未启用");
       change("match-method","local_mgm");
+      check(r("match-custom").closest("fieldset").disabled&&r("match-spacing").disabled,"其他算法参数影响本次方法");
       r("fix-plan").click();
       await until(()=>!r("fix-start").disabled||r("readout").querySelector(".error"),"重匹配预演",300);
       check(!r("fix-start").disabled,r("readout").textContent);

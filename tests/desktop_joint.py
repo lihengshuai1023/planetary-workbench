@@ -45,6 +45,7 @@ def main():
     p.add_argument("--preflight",action="store_true")
     p.add_argument("--evidence",action="store_true")
     p.add_argument("--support",action="store_true")
+    p.add_argument("--stale-sources",action="store_true",help="inspect a saved solution with changed original images")
     p.add_argument("--connectivity",action="store_true",help="inspect fit connections without final check tracks")
     p.add_argument("--survey",action="store_true")
     p.add_argument("--capture",type=Path)
@@ -213,7 +214,12 @@ def main():
               for s in app.adjustments.history(fixture["task"],r["id"])
               if s["status"]=="succeeded" and s["options"]["mode"]=="joint"]
         fixture.update(run=jobs[0]["run_id"],version=jobs[0]["version"])
-        if args.connectivity:
+        if args.stale_sources:
+            record=app.control.detail(fixture["task"],fixture["run"],fixture["version"])
+            assert record["stale"] and record["stale_images"]
+            fixture["changed"]=[record["images"][i]["name"] for i in record["stale_images"]]
+            fixture["solution"]=jobs[0]["id"]
+        elif args.connectivity:
             chosen=jobs[0]
             record=app.adjustments.detail(fixture["task"],chosen["run_id"],chosen["id"])
             fixture.update(solution=chosen["id"],nscenes=len(record["cameras"]),connectivity=True)

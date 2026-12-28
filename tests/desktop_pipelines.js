@@ -7,7 +7,12 @@
   const check=(ok,msg)=>{if(!ok)throw Error(msg);};
   const visible=element=>element?.getClientRects().length>0;
   const ready=id=>visible(el(id))&&!el(id).disabled&&!el(id).closest("[inert]");
-  const click=id=>{check(ready(id),"不可点击 "+id);el(id).click();};
+  const templateAction=id=>ready("manage")&&!el(id).hidden&&el("actions").contains(el(id));
+  const click=id=>{
+    if(el("actions").contains(el(id))&&el("actions").hidden)click("manage");
+    check(ready(id),"不可点击 "+id);el(id).click();
+  };
+  const removeCurrent=()=>q('#pipeline-steps [aria-pressed=true]').closest(".pipeline-step").querySelector(".pipeline-unlink").click();
   function edit(id,value){
     const field=el(id);
     check(field&&!field.disabled,"无法填写 "+id);
@@ -59,15 +64,25 @@
     await crop();
     $("cmd-param-SAMPLE").value="7";
     $("cmd-add-step").click();
-    await until(()=>ready("discard")&&el("param-SAMPLE")?.value==="7","首步参数与草稿");
+    await until(()=>templateAction("discard")&&el("param-SAMPLE")?.value==="7","首步参数与草稿");
+    check(el("actions").hidden&&!visible(el("discard")),"丢弃草稿不应常驻工具栏");
+    click("manage");check(visible(el("discard"))&&!el("discard").disabled&&el("manage").getAttribute("aria-expanded")==="true","模板操作打不开");
+    await capture("pipeline-actions");
+    el("discard").focus();
+    el("discard").dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true}));
+    check(el("actions").hidden&&document.activeElement===el("manage"),"关闭模板操作后焦点丢失");
     edit("title","临时裁剪");
     engine("ISIS");engine("workflow");
     await until(()=>ready("title")&&el("title").value==="临时裁剪","返回流程应优先显示草稿");
     check(el("param-SAMPLE").value==="7"&&el("delete").hidden,"未保存草稿的操作");
+    check(!q("#pipeline-list .pipeline-clear")&&!visible(q(".pf-search input")),"重复丢弃入口或参数查找未收起");
+    q(".pf-search button").click();
+    check(visible(q(".pf-search input")),"参数查找无法展开");
+    $("cmd-reference").querySelector("summary").click();
     q('#cmd-list [data-command="gdal_mosaic"]').click();
     await until(()=>$("cmd-edit-pipeline"),"内置说明与自定义流程编辑入口");
     $("cmd-edit-pipeline").click();
-    check(ready("discard")&&el("param-SAMPLE").value==="7","内置说明页返回原流程");
+    check(templateAction("discard")&&el("param-SAMPLE").value==="7","内置说明页返回原流程");
     engine("ISIS");await crop();$("cmd-add-step").click();
     await until(()=>el("steps").children.length===2&&el("param-FROM")?.value==="step:0","追加命令自动串接");
     await capture("pipeline-draft");
@@ -81,12 +96,12 @@
     el("steps").querySelector("[aria-pressed]").click();
     check(el("param-SAMPLE").value==="7"&&!ready("undo-remove"),"撤销应恢复原参数且不能重复撤销");
     answer(true,removeFirst);
-    click("remove");
-    check(!ready("save")&&!ready("preview")&&ready("discard"),"清空步骤后仍应能丢弃草稿");
+    removeCurrent();
+    check(!ready("save")&&!ready("preview")&&templateAction("discard"),"清空步骤后仍应能丢弃草稿");
     answer(false,()=>click("discard"));
     check(el("title").value==="临时裁剪","取消丢弃应保留草稿");
-    answer(true,()=>q("#pipeline-list .pipeline-clear").click());
-    check(!hasDraft()&&!el("title").value&&!q("#pipeline-list .pipeline-entry")&&!ready("undo-remove"),"侧栏丢弃草稿");
+    answer(true,()=>click("discard"));
+    check(!hasDraft()&&!el("title").value&&!q("#pipeline-list .pipeline-entry")&&!ready("undo-remove"),"编辑器丢弃草稿");
   }
   try{
     await openTask(fixture.task);
@@ -140,27 +155,41 @@
     check(el("heading").textContent.includes("第 2 步")&&document.activeElement===el("param-SAMPLE"),
       "应直接定位到错误的参数 · "+el("note").textContent+" · "+document.activeElement.id);
     edit("param-SAMPLE","4");
-    click("save");
+    const original=api;
+    let finish;
+    try{
+      api=async(path,...rest)=>{
+        const result=await original(path,...rest);
+        if(path.endsWith("/pipelines/save"))await new Promise(resolve=>{finish=resolve;});
+        return result;
+      };
+      click("save");
+      q('[data-section="study-panel"]').click();
+      await until(()=>finish,"离开编辑器后收到保存结果");finish();
+      await until(()=>!hasDraft(),"隐藏的编辑器未接收流程保存回执");
+    }finally{api=original;}
+    q('[data-section="commands-panel"]').click();
     await until(()=>ready("import-open")&&el("list").textContent.includes(fixture.title),"保存可复用流程");
+    check(el("list").children.length===1&&templateAction("copy"),"保存后出现重复草稿或未取得模板编号");
     check(!hasDraft(),"流程已保存仍提示未保存");
-    click("remove");
+    removeCurrent();
     check(el("steps").children.length===1&&el("discard").textContent==="放弃更改","编辑已保存模板");
     click("undo-remove");
     check(!hasDraft()&&el("steps").children.length===2,"撤销移除后应恢复已保存状态");
-    click("remove");
+    removeCurrent();
     answer(true,()=>click("discard"));
-    await until(()=>ready("copy")&&el("steps").children.length===2&&!hasDraft(),"放弃更改恢复原模板");
+    await until(()=>templateAction("copy")&&el("steps").children.length===2&&!hasDraft(),"放弃更改恢复原模板");
     click("copy");edit("title","待删除副本");click("save");
-    await until(()=>ready("copy")&&!hasDraft()&&el("list").children.length===2,"另存模板");
+    await until(()=>templateAction("copy")&&!hasDraft()&&el("list").children.length===2,"另存模板");
     click("new");edit("title","保留此草稿");
     const removeCopy=()=>[...el("list").children].find(b=>b.textContent.includes("待删除副本")).querySelector(".pipeline-clear").click();
     check(answer(false,removeCopy).includes("所有任务")&&el("list").children.length===3,"跨任务删除应提示并允许取消");
     answer(true,removeCopy);
-    await until(()=>ready("discard")&&el("list").children.length===2,"只删除指定的模板");
+    await until(()=>templateAction("discard")&&el("list").children.length===2,"只删除指定的模板");
     check(el("title").value==="保留此草稿"&&hasDraft(),"删除别的模板不影响当前草稿");
     answer(true,()=>click("discard"));
     el("list").querySelector(".pipeline-open").click();
-    await until(()=>ready("copy")&&el("title").value===fixture.title,"重开保留的模板");
+    await until(()=>templateAction("copy")&&el("title").value===fixture.title,"重开保留的模板");
     click("import-open");edit("path",fixture.folder);
     await capture("pipeline-import");
     click("import");
@@ -250,10 +279,10 @@
     answer(true,()=>click("discard"));
     check(!rows().length&&!hasDraft(),"丢弃草稿后不应沿用本批输入");
     el("list").querySelector(".pipeline-open").click();
-    await until(()=>ready("copy")&&el("steps").children.length===2,"重新打开模板");
+    await until(()=>templateAction("copy")&&el("steps").children.length===2,"重新打开模板");
     click("copy");click("save");
-    await until(()=>ready("delete")&&el("list").children.length===2,"保存待删除的模板副本");
-    answer(true,()=>click("remove"));
+    await until(()=>templateAction("delete")&&el("list").children.length===2,"保存待删除的模板副本");
+    answer(true,removeCurrent);
     check(answer(false,()=>click("delete")).includes("未保存")&&hasDraft(),"删除修改中的模板应提示未保存更改");
     answer(true,()=>click("delete"));
     await until(()=>ready("new")&&el("list").children.length===1&&!hasDraft(),"删除当前模板");

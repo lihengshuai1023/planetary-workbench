@@ -25,8 +25,10 @@ def presets():
 
 
 def validate(data):
-    if not isinstance(data, dict) or set(data) != set(presets()["standard"]["values"]):
+    if not isinstance(data, dict) or set(data)-{"repeat_basis"} != set(presets()["standard"]["values"]):
         raise ValidationError("生产目标字段不完整，请重新打开生产目标")
+    if data.get("repeat_basis","pairs") not in ("pairs","disjoint"):
+        raise ValidationError("请选择合格像对或互不共景像对作为 DEM 覆盖次数依据")
     if not isinstance(data["preset"], str) or data["preset"] not in PRESETS:
         raise ValidationError("请选择生产预设")
     if type(data["repeat"]) is not int or not 1 <= data["repeat"] <= 8:
@@ -35,6 +37,9 @@ def validate(data):
             or len(set(data["fills"])) != len(data["fills"])):
         raise ValidationError("补缺方式须选择 LOLA、局部插值或均不选")
     result = dict(data, dem_m=pixel_size(data["dem_m"]), dom_m=pixel_size(data["dom_m"]))
+    # Avoid changing the hashes of legacy targets and their downstream snapshots.
+    if result.get("repeat_basis")=="pairs":
+        del result["repeat_basis"]
     for field, minimum, maximum, name in (
         ("coverage", .001, 100, "目标覆盖率（%）"),
         ("horizontal_m", .01, 10000, "平面 RMSE（米）"),
@@ -102,6 +107,9 @@ def selection_inputs(opts, record):
     """共用目标时以冻结的版本为准，避免切换任务后隐式沿用旧值。"""
     values = record["settings"]
     opts.update(target=values["coverage"], repeat=values["repeat"], budget=values["budget"])
+    opts.pop("repeat_basis",None)
+    if opts["mode"]!="single" and values.get("repeat_basis")=="disjoint":
+        opts["repeat_basis"]="disjoint"
     if opts["mode"] == "precision":
         if values["vertical_m"] is None:
             raise ValidationError("请先在生产目标中填写高程 RMSE，或改用同源立体模式")
@@ -130,29 +138,66 @@ def predict(snapshot):
     images = snapshot["images"]
     if "pairs" in opts:
         warnings.append("多像对分别验收。共景可能导致误差相关，立体覆盖次数与无共景保障分开报告")
+        if settings.get("repeat_basis")=="disjoint":
+            warnings.append(f"DEM 按每格至少 {repeat} 对互不共景验收。同次曝光的左右片归为同一观测。")
     elif mode in ("stereo_dom", "dem") and repeat > 1:
         warnings.append(f"本次只生成 1 对的 DEM，需合并其他合格像对后再检查 {repeat} 次覆盖")
     elif mode in ("dom", "mosaic", "ortho") and len(images) < repeat:
         warnings.append(f"仅有 {len(images)} 景输入，达不到至少 {repeat} 景覆盖")
     rate = settings["seconds_per_mpx"]
-    counts = [i.get("samples", 0)*i.get("lines", 0) for i in images]
+    def pixels(image):
+        width,height=image.get("samples"),image.get("lines")
+        if type(width) is int and type(height) is int and width>0 and height>0:
+            return width*height
+        return None
+    counts=[pixels(image) for image in images]
     if "pairs" in opts:
-        pixels=dict(zip(opts["image_ids"],counts))
-        counts=[pixels[p[k]] for p in opts["pairs"] for k in ("left","right")]
-    snapshot["budget"].update(input_mpx=round(sum(counts) / 1e6, 5) if all(counts) else None,
-                              estimated_seconds=math.ceil(sum(counts) / 1e6 * rate) if rate and all(counts) else None)
+        by_id=dict(zip(opts["image_ids"],counts))
+        counts=[by_id[p[k]] for p in opts["pairs"] for k in ("left","right")]
+    snapshot["budget"].update(input_timing(counts,rate))
+
+
+def input_timing(counts, rate):
+    if not counts or not all(counts):
+        return dict(input_mpx=None,estimated_seconds=None)
+    megapixels=sum(counts)/1e6
+    return dict(input_mpx=round(megapixels,5), estimated_seconds=math.ceil(megapixels*rate) if rate else None)
+
+
+def support_goal(snapshot):
+    """Only the sampling rule is required by the local or isolated raster worker."""
+    settings=(snapshot.get("targets") or {}).get("settings") or {}
+    if settings.get("repeat",1)<=1:
+        return {}
+    basis=settings.get("repeat_basis","pairs") if snapshot["options"]["mode"]=="terrain_fusion" else "observations"
+    return {"support_goal":dict(repeat=settings["repeat"],basis=basis)}
+
+
+def _repeat_coverage(hist, repeat, n, valid):
+    if (not isinstance(hist,(list,tuple)) or not hist or any(type(v) is not int or v<0 for v in hist)
+            or sum(hist)!=n or sum(hist[1:])!=valid):
+        return None
+    return 100*sum(hist[repeat:])/n
+
+
+def _gap_area(value, missing):
+    # 原始无值区和次数不足区都按整格计数，有缺口时面积不可能为零。
+    if (type(value) in (int,float) and math.isfinite(value) and value>=0
+            and (missing>0)==(value>0)):
+        return value
+    return None
 
 
 def check(snapshot, completed, invalid=()):
     """只对确有依据的栅格检查。拒绝用影像数、回投误差或 DEM 格距证明独立精度。"""
-    if not snapshot.get("targets"):
+    if (snapshot.get("targets") or {}).get("settings") is None:
         return None
     record = snapshot["targets"]
     settings = record["settings"]
     by_id = {s["id"]: s for s in snapshot["steps"]}
     images = snapshot["images"]
     observations = {(i.get("sensor"), i.get("observation")) for i in images if i.get("observation")}
-    independent_ids = len(observations) == len(images)
+    independent_ids = bool(images) and len(observations) == len(images)
     results = []
     for step in completed:
         if step["id"] in invalid or step["result"].get("candidate"):
@@ -160,47 +205,101 @@ def check(snapshot, completed, invalid=()):
         kind = by_id[step["id"]]["kind"]
         if kind not in ("dem", "mosaic", "ortho", "geometry", "dom_fusion"):
             continue
-        stats = step["result"].get("raster", {})
+        stats = step["result"].get("raster") or {}
         final=stats
         fusion=step["result"].get("fusion")
         display=step["result"].get("display")
-        if fusion:
-            stats=fusion["stereo"]
-        elif display:
-            stats=display["eligible"]
-        n = stats.get("area_pixels")
-        if not n or not stats.get("resolution_m"):
+        # 融合层不能用补缺或仅供显示的最终栅格代替纯立体、可用影像统计。
+        if ((kind=="dom_fusion" and not display) or
+                (kind=="dem" and snapshot.get("options",{}).get("mode")=="terrain_fusion" and not fusion)):
+            continue
+        if fusion is not None:
+            stats=fusion.get("stereo") or {}
+        elif display is not None:
+            stats=display.get("eligible") or {}
+        n,valid,resolution=stats.get("area_pixels"),stats.get("valid_pixels"),stats.get("resolution_m")
+        if (type(n) is not int or n<=0 or type(valid) is not int or not 0<=valid<=n
+                or type(resolution) not in (int,float) or not math.isfinite(resolution) or resolution<=0):
             continue
         is_dem = kind == "dem"
         spacing = settings["dem_m" if is_dem else "dom_m"]
         repeat = settings["repeat"]
         histogram = stats.get("source_count_histogram")
-        pct = 100 * stats["valid_pixels"] / n
+        pct = 100 * valid / n
         multi = None
         if fusion:
-            multi=100*sum(fusion["histogram"]["pairs"][repeat:])/n
+            counts=fusion.get("histogram")
+            def coverage(key):
+                hist=counts.get(key) if isinstance(counts,dict) else None
+                return _repeat_coverage(hist,repeat,n,valid)
+            basis=settings.get("repeat_basis","pairs")
+            multi=coverage(basis)
         elif repeat == 1:
             multi = pct
         elif is_dem or kind in ("ortho", "geometry"):
             multi = 0
-        elif histogram and independent_ids:
-            multi = 100 * sum(histogram[repeat:]) / n
-        elif histogram and sum(histogram[repeat:]) == 0:
-            multi = 0
-        gap = stats.get("largest_gap_m2")
+        else:
+            measured=_repeat_coverage(histogram,repeat,n,valid)
+            if independent_ids or display or measured==0:
+                multi=measured
+        gap = _gap_area(stats.get("largest_gap_m2"),n-valid)
         limit = settings["max_gap_m2"]
+        # A count histogram alone does not describe the location of weak cells.
+        # Retain the original hole statistic for legacy reports.
+        support=stats.get("support_gap") or {}
+        rule=basis if fusion else "observations"
+        support_gap=gap if repeat==1 or multi==pct else None
+        if (multi is not None and isinstance(support,dict) and support.get("repeat")==repeat and support.get("basis")==rule
+                and type(support.get("missing_pixels")) is int
+                and support.get("missing_pixels")==n-round(multi*n/100)):
+            support_gap=_gap_area(support.get("largest_gap_m2"),support["missing_pixels"])
+        threshold_gap=support_gap if fusion or display or (histogram and independent_ids) else gap
+        gap_ok=None if limit is None or threshold_gap is None else threshold_gap<=limit
+        if limit is not None and gap is not None and gap>limit:
+            gap_ok=False
         results.append(dict(id=step["id"], label=by_id[step["id"]]["label"], kind=kind,
                             spacing=stats["resolution_m"], spacing_target=spacing,
                             spacing_ok=stats["resolution_m"] <= spacing, coverage=pct,
                             repeat_coverage=multi, coverage_ok=None if multi is None else multi >= settings["coverage"],
-                            largest_gap_m2=gap, gap_ok=None if limit is None or gap is None else gap <= limit,
+                            largest_gap_m2=gap, largest_support_gap_m2=support_gap, gap_ok=gap_ok,
                             accuracy_target=settings["vertical_m" if is_dem else "horizontal_m"],
                             accuracy_status="not_evaluated"))
-        if display:
-            results[-1].update(basis="usable",completeness=100*final["valid_pixels"]/n)
+        if display or fusion:
+            filled=final.get("valid_pixels")
+            complete=(100*filled/n if type(filled) is int and 0<=filled<=n and final.get("area_pixels",n)==n else None)
+            results[-1].update(basis="usable" if display else "stereo",completeness=complete)
         if fusion:
-            counts=fusion["histogram"]
-            results[-1].update(basis="stereo",completeness=100*final["valid_pixels"]/n,
-                observation_coverage=100*sum(counts["observations"][repeat:])/n,
-                disjoint_coverage=100*sum(counts["disjoint"][repeat:])/n)
-    return dict(version=record["version"], results=results, settings=settings)
+            results[-1].update(repeat_basis=basis,pair_coverage=coverage("pairs"),
+                observation_coverage=coverage("observations"),disjoint_coverage=coverage("disjoint"))
+    result=dict(version=record["version"], results=results, settings=settings)
+    subset=snapshot.get("grids",{}).get("output",{}).get("partition_scope")
+    if subset:
+        result["partition_ids"]=subset["tile_ids"]
+    return result
+
+
+def require_stereo(snapshot, completed):
+    """Automatic ortho must pass the same frozen coverage tests as result review."""
+    if (snapshot.get("targets") or {}).get("settings") is None:
+        return
+    report=check(snapshot,completed)
+    goal=report["settings"]
+    row=next((item for item in report["results"] if item["id"]=="merged" and item.get("basis")=="stereo"),None)
+    issues=[]
+    if not row:
+        issues.append("缺少纯立体支撑记录")
+    else:
+        if not row["spacing_ok"]:
+            issues.append(f"DEM 格距 {row['spacing']:g} m 超过目标 {row['spacing_target']:g} m")
+        if row["coverage_ok"] is not True:
+            basis="互不共景" if goal.get("repeat_basis")=="disjoint" else "合格"
+            measured=row["repeat_coverage"]
+            evidence="未核验" if measured is None else f"{measured:.5g}%"
+            issues.append(f"≥{goal['repeat']} 对{basis}覆盖 {evidence}，要求 ≥{goal['coverage']:g}%")
+        if goal["max_gap_m2"] is not None and row["gap_ok"] is not True:
+            area=row["largest_support_gap_m2"]
+            evidence="未核验" if area is None else f"{area:g} m²"
+            issues.append(f"最大连续支撑缺口 {evidence}，上限 {goal['max_gap_m2']:g} m²")
+    if issues:
+        raise ValidationError(f"生产目标 v{report['version']} 未通过，已停止自动正射。" + "。".join(issues)
+                              + "。请核对支撑图并补选像对，或人工复核后单独设置正射。")

@@ -25,7 +25,13 @@
   try{
     check($("environment").getClientRects().length,"首页缺少配置入口");
     if(f.auto){
-      await until(()=>dialog.open&&baseReady()&&!$("setup-progress").hidden,"离线版启动时没有显示进度");
+      await until(()=>!$("environment-note").hidden&&$("environment-note").textContent.includes("补齐中"),"离线版启动时没有显示进度");
+      check(!dialog.open&&!$("welcome-create").disabled,"离线版首次安装不应遮住任务库");
+      $("welcome-create").click();
+      await until(()=>$("create-name").getClientRects().length,"后台补齐时无法新建任务");
+      $("cancel-create").click();
+      $("environment").click();
+      await until(()=>dialog.open&&baseReady()&&!$("setup-progress").hidden,"没有打开安装详情");
       check($("setup-fill").hidden&&$("setup-job-note").textContent.includes("独立科研环境"),"不能重复安装");
       await capture("automatic");
       $("close-environment").click();
@@ -44,6 +50,15 @@
     await capture("setup");
     $("setup-fill").click();
     await until(()=>plan.open,"展示补齐计划");
+    if(f.low_space){
+      check($("setup-note").textContent.includes("还差")&&$("setup-fill").textContent.includes("方案"),"低空间时应先核对方案");
+      check($("dependency-execute").hidden&&!$("dependency-space").hidden&&$("dependency-error").textContent.includes("还差"),"空间不足仍允许确认");
+      await capture("shortage");
+      $("dependency-space").click();
+      await until(()=>$("dependency-space").hidden&&!$("dependency-execute").hidden,"释放空间后可继续");
+      check(!$("setup-note").textContent.includes("还差"),"重新检测后仍提示空间不足");
+      check(plan.open&&!await api("environment/active"),"复查空间不能自动启动补齐");
+    }
     check($("dependency-steps").children.length===3&&$("dependency-summary").textContent.includes("200 MB"),"未显示计划详情");
     await capture("plan");
     $("dependency-cancel").click();

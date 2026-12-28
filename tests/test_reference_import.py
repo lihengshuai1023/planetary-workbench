@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -73,6 +74,48 @@ class ReferenceImportTests(ReferenceFixture):
         self.assertEqual([p["id"] for p in self.catalog.list(self.tid) if p["selected"]], [first["id"]])
         json.dumps(options, allow_nan=False)
 
+    def test_buffer_choice_must_match_preserved_run_task_and_files(self):
+        from planetary_workbench.archive_files import attrs
+        from planetary_workbench.auditstate import fingerprint
+        from planetary_workbench.production import digest
+        other = self.service.store.create_task({"name": "提供原 DEM 的任务"})
+        base = self.service.store.data_dir / "production" / other["id"] / ("a"*32)
+        folder = base / "results" / "dem"
+        folder.mkdir(parents=True)
+        main = folder / "terrain-DEM.tif"
+        extra = folder / "interpolation-DEM.tif"
+        main.write_bytes(b"mock product")
+        extra.write_bytes(b"mock buffer")
+        entry = self.register(main)
+        self.assertIn("边缘可能缺值", entry["edge_warning"])
+        self.assertNotIn("buffer", entry)  # 同目录、同名仍然缺少运行依据。
+        files = [dict(role=role,name=src.name,size=src.stat().st_size,sha256=digest(src),attrs=attrs(src.stat()))
+                 for src,role in [(main,"product"),(extra,"interpolation")]]
+        step = dict(id="dem",kind="dem",label="立体地形",dependencies=[],index=None)
+        snap = dict(task_id=other["id"],revision=1,options=dict(mode="stereo_dom"),images=[],steps=[step])
+        report = dict(step,files=files,inputs={},parents={},plan_hash=fingerprint(snap))
+        state = dict(id=base.name,task_id=other["id"],count=1,hash=fingerprint(snap),revision=1,
+                     status="succeeded",completed=[report],input_hashes={})
+        for filename,record in ((base/"snapshot.json",snap),(base/"state.json",state),(folder/"step.json",report)):
+            filename.write_text(json.dumps(record))
+        option, = list_dems(self.service,self.tid)
+        link=option["buffer"]
+        self.assertEqual(link["path"],str(extra))
+        with self.assertRaisesRegex(ValidationError,"已变化"):
+            import_dem(self.service,other["id"],main,buffer_token=link["token"])
+        with self.assertRaisesRegex(ValidationError,"已变化"):
+            import_dem(self.service,self.tid,main,buffer_token="stale")
+        with patch("planetary_workbench.reference_import._prefix",return_value="/mock"), \
+                patch("planetary_workbench.raster_metadata.probe_raster",return_value=HEADER):
+            accepted=import_dem(self.service,self.tid,main,buffer_token=link["token"])
+        self.assertEqual(accepted["path"],str(extra))
+        self.assertEqual(self.service.store.get_task(self.tid),self.task)
+        self.assertFalse(any(p["selected"] for p in self.catalog.list(self.tid)))
+        extra.write_bytes(b"changed")
+        self.assertFalse(any("buffer" in item for item in list_dems(self.service,self.tid)))
+        with self.assertRaisesRegex(ValidationError,"已变化"):
+            import_dem(self.service,self.tid,main,buffer_token=link["token"])
+
     def test_changed_file_and_invalid_raster_cannot_masquerade_as_candidates(self):
         self.dem.write_bytes(b"fixture")
         invalid = self.register(self.dem, HEADER | {"band_count": 3})
@@ -92,6 +135,85 @@ class ReferenceImportTests(ReferenceFixture):
             with self.subTest(path=path), self.assertRaises(ValidationError):
                 import_dem(self.service, self.tid, path)
         self.assertEqual(self.catalog.list(self.tid), [])
+
+    def test_dem_suffix_with_trailing_space_cannot_use_an_adjacent_tiff(self):
+        padded = self.dem.with_name(self.dem.name + " ")
+        padded.write_bytes(b"not a supported suffix")
+        self.dem.write_bytes(b"other")
+        with self.assertRaisesRegex(ValidationError, "空白"):
+            self.register(padded)
+        self.assertFalse(self.catalog.list(self.tid))
+
+    def test_empty_dem_does_not_reach_catalog_or_probe(self):
+        self.dem.touch()
+        with self.assertRaisesRegex(ValidationError, "空文件"):
+            self.register(self.dem)
+        self.assertFalse(self.catalog.list(self.tid))
+
+    def test_contradictory_height_tags_block_import_history_and_bound_use(self):
+        from planetary_workbench.raster_metadata import reference_status
+        self.dem.write_bytes(b"fixture")
+        for unit, tags, marker in (("km", {}, "km"), ("Feet", {}, "Feet"),
+                                   ("m", {"workbench_unit":"cm"}, "cm"),
+                                   ("m", {"height_reference":"sphere_1738000"}, "1738000")):
+            with self.subTest(unit=unit, tags=tags):
+                header=HEADER|tags|{"bands":[HEADER["bands"][0]|{"unit":unit}]}
+                entry=self.register(self.dem,header)
+                self.assertFalse(entry["candidate"])
+                self.assertIn(marker,str(entry["blockers"]))
+                history,=list_dems(self.service,self.tid)
+                self.assertFalse(history["candidate"])
+                task=self.task|{"reference_dem":dict(product_id=entry["id"],height_units="m",
+                                                      height_reference="sphere_1737400")}
+                status=reference_status(task,self.catalog.detail(self.tid,entry["id"]))
+                self.assertFalse(status["preparation_ready"])
+                self.assertIn(marker,str(status["blockers"]))
+
+    def test_unknown_or_missing_height_tags_still_allow_explicit_declaration(self):
+        band=HEADER["bands"][0].copy()
+        band.pop("unit")
+        self.dem.write_bytes(b"fixture")
+        for tags in ({},{"unit":""},{"unit":"unknown"},{"unit":"metre"}):
+            with self.subTest(tags=tags):
+                entry=self.register(self.dem,HEADER|{"bands":[band|tags]})
+                self.assertTrue(entry["candidate"])
+                self.assertFalse(entry["bound"])
+        for tag in ({"scale":0.5},{"offset":1737400}):
+            entry=self.register(self.dem,HEADER|{"bands":[band|tag|{"unit":"m"}]})
+            self.assertFalse(entry["candidate"])
+            self.assertIn("比例/偏移",str(entry["blockers"]))
+
+    def test_replacement_preserving_size_and_mtime_changes_review_identity(self):
+        from planetary_workbench.archive_files import attrs
+        from planetary_workbench.auditstate import fingerprint
+        self.dem.write_bytes(b"first")
+        signed=HEADER|{"file_version":fingerprint(attrs(self.dem.lstat()))}
+        before=self.register(self.dem,signed)
+        self.assertTrue(before["candidate"])
+        original=self.dem.stat()
+        replacement=self.root/"replacement.tiff"
+        replacement.write_bytes(b"other")
+        os.utime(replacement,ns=(original.st_atime_ns,original.st_mtime_ns))
+        replacement.replace(self.dem)
+        after,=list_dems(self.service,self.tid)
+        self.assertEqual(after["id"],before["id"])
+        self.assertNotEqual(after["file_version"],before["file_version"])
+        self.assertFalse(after["candidate"])
+        self.assertIn("重新导入",str(after["blockers"]))
+        self.assertTrue(self.register(self.dem)["candidate"])
+
+    def test_latest_failed_probe_supersedes_previously_accepted_header(self):
+        from planetary_workbench.raster_metadata import RasterReadError
+        self.dem.write_bytes(b"terrain")
+        candidate=self.register(self.dem)
+        for failure in (RasterReadError("无法打开栅格"),ValidationError("检查工具不可用")):
+            with patch("planetary_workbench.raster_metadata.probe_raster",side_effect=failure), self.assertRaises(ValidationError):
+                self.catalog.inspect_raster(self.tid,candidate["id"],"/mock")
+            failed,=list_dems(self.service,self.tid)
+            self.assertFalse(failed["candidate"])
+            self.assertIn("重新检查",str(failed["blockers"]))
+        self.assertTrue(self.register(self.dem)["candidate"])
+        self.assertTrue(list_dems(self.service,self.tid)[0]["candidate"])
 
 
 @unittest.skipUnless(AVAILABLE, "需要区域坐标依赖")
@@ -132,6 +254,7 @@ class LolaConversionTests(ReferenceFixture):
         self.assertEqual(product["geotransform"], self.product["geotransform"])
         self.assertEqual(product["pixel_unit"], "m")
         self.assertEqual(product["band"]["unit"], "m")
+        self.assertEqual(product["height_reference"], "sphere_1737400")
         raster = gdal.Open(str(self.dem))
         self.assertEqual(raster.GetMetadataItem("HEIGHT_REFERENCE"), "sphere_1737400")
         self.assertEqual(struct.unpack("8f", raster.ReadRaster()),
@@ -144,6 +267,8 @@ class LolaConversionTests(ReferenceFixture):
         entry = import_dem(self.service, self.tid, globe)
         self.assertEqual(entry["coverage"]["status"], "boundary_samples_inside")
         self.assertEqual(entry["geotransform"], [-180, 90, 0, 90, 0, -90])
+        self.assertEqual(entry["pixel_unit"], "degree")
+        self.assertEqual(entry["band"]["unit"], "m")
         self.assertIsNone(entry["band"]["nodata"])
         raster = gdal.Open(str(globe))
         self.assertEqual(struct.unpack("8f", raster.ReadRaster()), (-16384, 0, -1.5, 3.5, 16.5, 2, -.5, 200))

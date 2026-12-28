@@ -17,6 +17,10 @@ REQUEST_LIMIT = 56
 TYPES = {1:1, 2:1, 3:2, 4:4, 5:8, 6:1, 7:1, 8:2, 9:4, 10:8, 11:4, 12:8, 13:4, 16:8, 17:8, 18:8}
 
 
+class _Budget(ValidationError):
+    """当前层无法继续读取，仍可尝试已有目录的较粗概览。"""
+
+
 class Ranges:
     """同一份对象、有限字节预算。忽略 Range 时发现响应头即关闭。"""
     def __init__(self, product, url, poll=lambda: None, *, limit=LIMIT):
@@ -27,18 +31,18 @@ class Ranges:
         self.bytes = self.requests = 0
 
     def read(self, start, amount):
-        if (start < 0 or not 0 < amount <= BLOCK_LIMIT or self.bytes+amount > self.limit
+        if (type(start) is not int or type(amount) is not int or start < 0 or not 0 < amount <= BLOCK_LIMIT
                 or self.size is not None and start+amount > self.size):
             raise ValidationError("分段范围或读取量超出预览预算，请缩小研究区")
         end = start+amount-1
-        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
-        if self.etag:
-            headers["If-Range"] = self.etag
         for retry in range(2):
             self.poll()
+            if self.bytes+amount > self.limit or self.requests>=REQUEST_LIMIT:
+                raise _Budget("此景分段请求或字节数已达预算，请缩小研究区")
+            headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+            if self.etag:
+                headers["If-Range"] = self.etag
             self.requests += 1
-            if self.requests > REQUEST_LIMIT:
-                raise ValidationError("此景的分段请求过多，请缩小范围后重试")
             try:
                 with archive.request(self.url, headers=headers, asset_url=self.url, timeout=18) as resp:
                     if resp.status != 206:
@@ -56,8 +60,18 @@ class Ranges:
                     if not tag or tag.startswith("W/"):
                         raise ValidationError("归档未提供稳定的分段文件标识，已停止预览")
                     self.size, self.etag = size, tag
-                    data = resp.read(amount+1)
+                    try:
+                        data = resp.read(min(amount+1,self.limit-self.bytes))
+                    except http.client.IncompleteRead as exc:
+                        self.bytes += len(exc.partial)
+                        raise
+                    except (OSError,http.client.HTTPException):
+                        # 超时中断未给出实际读取长度，按请求全长保守扣减重试预算。
+                        self.bytes += amount
+                        raise
                     self.bytes += len(data)
+                    if len(data)>amount:
+                        raise ValidationError("归档返回的影像分段超过请求范围")
                     if len(data) != amount:
                         raise http.client.IncompleteRead(data, amount-len(data))
                     self.poll()
@@ -68,7 +82,7 @@ class Ranges:
                     raise archive.SourceBusy("影像归档限流，请稍后继续，已完成的分析会保留") from exc
                 raise ValidationError(f"无法读取影像分段（HTTP {exc.code}），未下载完整数据") from exc
             except (OSError, http.client.HTTPException) as exc:
-                if retry or self.bytes+amount > self.limit:
+                if retry:
                     raise ValidationError("影像分段传输中断，请稍后重试") from exc
 
 
@@ -88,12 +102,22 @@ class SparseTIFF:
     def __init__(self, remote, path):
         self.remote, self.path = remote, Path(path)
         self.pages, self.spans = {}, []
-        start = remote.read(0,16384)
+        budget=remote.limit
+        try:
+            remote.limit=min(budget,HEADER_LIMIT)
+            self._open()
+        finally:
+            remote.limit=budget
+
+    def _open(self):
+        remote=self.remote
+        # 首次只取 Classic/BigTIFF 文件头。小型压缩预览也不能假定至少有 16 KiB。
+        start = remote.read(0,16)
         self.endian = {b"II":"<",b"MM":">"}.get(start[:2])
         if not self.endian:
             raise ValidationError("远程产品不是可识别的 TIFF")
         version = self.number(start[2:4])
-        if version not in (42,43) or version == 43 and self.number(start[4:6]) != 8:
+        if version not in (42,43) or version == 43 and (self.number(start[4:6]) != 8 or self.number(start[6:8])):
             raise ValidationError("无法识别 TIFF 目录格式")
         self.width = width = 8 if version==43 else 4
         with self.path.open("xb") as stream:
@@ -111,20 +135,37 @@ class SparseTIFF:
     def number(self, data):
         return int.from_bytes(data, "little" if self.endian == "<" else "big")
 
+    def _missing(self,start,end):
+        """只取未传输的半开区间，目录预读与像元块部分重叠时不重复计费。"""
+        for a,b in sorted(self.spans):
+            if a>=end:
+                break
+            if start<a:
+                yield start,a
+            start=max(start,b)
+            if start>=end:
+                return
+        if start<end:
+            yield start,end
+
     def fetch(self, start, length, pad=False):
         if start < 0 or length < 1 or start+length > self.remote.size:
             raise ValidationError("影像目录或数据块越界")
-        if any(a<=start and start+length<=b for a,b in self.spans):
-            with self.path.open("rb") as stream:
-                stream.seek(start)
-                return stream.read(length)
-        amount = min(self.remote.size-start, max(length,4096) if pad else length)
-        data = self.remote.read(start,amount)
-        with self.path.open("r+b") as stream:
+        need=list(self._missing(start,start+length))
+        if (need and pad and length<4096 and self.remote.size>=16384
+                and self.remote.bytes+4096<=self.remote.limit):
+            need=list(self._missing(start,min(self.remote.size,start+4096)))
+        for a,b in need:
+            data = self.remote.read(a,b-a)
+            with self.path.open("r+b") as stream:
+                stream.seek(a)
+                stream.write(data)
+            self.spans.append((a,b))
+            if (a,b)==(start,start+length):
+                return data
+        with self.path.open("rb") as stream:
             stream.seek(start)
-            stream.write(data)
-        self.spans.append((start,start+amount))
-        return data[:length]
+            return stream.read(length)
 
     def _directory(self, offset):
         width = self.width
@@ -179,6 +220,8 @@ class SparseTIFF:
         for offset, tags in self.pages.items():
             if 256 not in tags or 257 not in tags:
                 continue
+            if 254 in tags and self.values(tags[254],[0])[0]&4:
+                continue  # 掩膜目录不能用作原像浏览图。
             width, height = [self.values(tags[i],[0])[0] for i in (256,257)]
             if not 1 <= min(width,height) <= max(width,height) <= 4096:
                 continue
@@ -194,7 +237,10 @@ class SparseTIFF:
             return
         if len(indices)>256:
             raise ValidationError("预览区域涉及过多数据块")
-        offsets, sizes = [self.values(tags[key],indices) for key in index]
+        try:
+            offsets, sizes = [self.values(tags[key],indices) for key in index]
+        except _Budget:
+            return False
         chunks=[]
         for start,n in zip(offsets,sizes):
             if not n and not start:
@@ -204,9 +250,12 @@ class SparseTIFF:
             # 研究区和整景可能使用同一概览，已在稀疏文件中的块不再占用预算。
             if not any(lo<=start and start+n<=hi for lo,hi in self.spans):
                 chunks.append((start,start+n))
-        merged = _groups(chunks, 24576)
-        if (self.remote.bytes+sum(b-a for a,b in merged)>self.remote.limit
-                or len(merged)+self.remote.requests>REQUEST_LIMIT):
+        for gap in (24576,0):
+            merged = [span for a,b in _groups(chunks,gap) for span in self._missing(a,b)]
+            if (self.remote.bytes+sum(b-a for a,b in merged)<=self.remote.limit
+                    and len(merged)+self.remote.requests<=REQUEST_LIMIT):
+                break
+        else:
             return False
         for start,end in merged:
             self.fetch(start,end-start)

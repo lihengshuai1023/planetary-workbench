@@ -6,6 +6,12 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
   const bar=()=>node("div",undefined,"cmd-line");
   const pageSize=50,maxInputs=256;
   let rows=[],byId=new Map(),ids=[],page=0,checked=new Set(),matches=[],pickPage=0;
+  const available=()=>ids.filter(id=>byId.has(id));
+  const issue=()=>{
+    if(ids.length>maxInputs)return "已超出 "+maxInputs+" 景上限，请在「选择本地输入」中分批勾选。";
+    const first=ids.findIndex(id=>!byId.has(id));
+    return first<0?"":"第 "+(first+1)+" 份输入已移除。请移除缺位或重新选择，并核对输入顺序。";
+  };
   let generation=0,locked=false,importing=false;
   root.classList.add("pi-root");
 
@@ -44,10 +50,10 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
     add.disabled=!path.value.trim()||locked||importing;
     run.disabled=add.disabled||!quickAllowed||!!ids.length;
   };
-  function setQuickAllowed(value){
+  function setQuickAllowed(value,issue=""){
     quickAllowed=value;
-    runHint.textContent=ids.length?"已有本次输入。若只运行新导入的文件，请先清空本次输入。":
-      !value?"先保存流程，之后可直接导入并运行。":"「导入并运行」将按路径顺序自动检查和执行。如需调整左右片顺序，请选「导入并添加」。";
+    runHint.textContent=issue||(ids.length?"已有本次输入。若只运行新导入的文件，请先清空本次输入。":
+      !value?"先保存流程，之后可直接导入并运行。":"「导入并运行」将按路径顺序自动检查和执行。如需调整左右片顺序，请选「导入并添加」。");
     path.oninput();
   }
   path.onkeydown=event=>{
@@ -112,15 +118,17 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
     browse.setAttribute("aria-expanded",String(!importer.hidden));
     choose.setAttribute("aria-expanded",String(!picker.hidden));
     if(!picker.hidden){
-      checked=new Set(ids);pickPage=0;query.value="";
+      checked=new Set(available());pickPage=0;query.value="";
       renderPicker();
       query.focus();
     }else if(!importer.hidden)path.focus();
     update();
   }
   function editPanel(box){
+    const back=box?null:importer.hidden?choose:browse;
     toggle(box);
     changed();
+    back?.focus();
   }
   function update(){
     root.inert=locked||importing;
@@ -177,20 +185,22 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
   }
   function renderOrder(focus){
     const count=ids.length;
-    summary.textContent=count?count+" 景 · "+humanBytes(ids.reduce((n,id)=>n+byId.get(id).size,0)):"";
+    const valid=available();
+    summary.textContent=count?(valid.length===count?count+" 景":"可用 "+valid.length+" / "+count+" 份")+" · "+
+      humanBytes(valid.reduce((n,id)=>n+byId.get(id).size,0)):"";
     list.replaceChildren();
     if(!count)list.append(node("div","请选择本地输入，或直接导入影像。此处调整不会改变本地勾选。","muted"));
     const start=page*pageSize,fragment=document.createDocumentFragment();
     ids.slice(start,start+pageSize).forEach((id,offset)=>{
       const item=byId.get(id),index=start+offset,row=bar();
       row.dataset.id=id;
-      const name=node("span",item.path.split("/").pop(),"pi-filename");
-      name.title=item.path;name.dir="auto";
+      const name=node("span",item?item.path.split("/").pop():"原输入已移除",item?"pi-filename":"pi-filename error");
+      name.title=item?.path||"保留原序号，避免后续影像自动前移";name.dir="auto";
       const up=button("上移",()=>move(index,index-1)),down=button("下移",()=>move(index,index+1));
       up.disabled=!index;down.disabled=index===count-1;
       const remove=button("移除",()=>commit(ids.filter(other=>other!==id),Math.min(index,count-2)));
       for(const b of [up,down,remove])b.setAttribute("aria-label",b.textContent+"输入 "+(index+1)+" "+name.textContent);
-      row.append(node("span",String(index+1),"muted"),name,node("small",humanBytes(item.size),"muted"),up,down,remove);
+      row.append(node("span",String(index+1),"muted"),name,node("small",item?humanBytes(item.size):"","muted"),up,down,remove);
       fragment.append(row);
     });
     list.append(fragment);
@@ -220,7 +230,7 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
     importing=true;update();changed();
     notify("正在登记影像…");
     try{
-      const result=await request("pipelines/import",{path:path.value.trim(),recursive:recursive.checked});
+      const result=await request("pipelines/import",{path:path.value,recursive:recursive.checked});
       if(ticket!==generation||!root.isConnected)return;
       setInputs(result.inputs);
       refreshInputs(result.inputs);
@@ -229,7 +239,7 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
         append(result.ids,result.message,result.warning);
         ready=auto&&!result.warning&&ids.length<=maxInputs;
         if(auto&&!ready)notify("导入未完整通过，未启动流程。"+(result.warning||limit.textContent),true);
-      }else notify(result.warning||result.message,true);
+      }else{renderOrder();notify(result.warning||result.message,true);}
     }catch(error){
       if(ticket===generation)notify(error.message,true);
     }finally{
@@ -242,14 +252,15 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
   function reset(inputs,selected=[]){
     generation++;importing=false;
     setInputs(inputs);
-    ids=[...new Set(selected)].filter(id=>byId.has(id));
+    // 固定影像、半径模型和逐景成果都按原位置绑定。缺项由用户明确移除或重新选片。
+    ids=[...new Set(selected)];
     page=0;path.value="";recursive.checked=false;
     toggle();renderOrder();
-    if(ids.length<selected.length)notify("部分输入已移除或重复，请核对本次文件与顺序。",true);
+    if(ids.length<selected.length)notify("已合并重复输入，请核对本次文件与顺序。",true);
   }
   reset([]);
   return {
     reset,setQuickAllowed,ids:()=>ids.slice(),setBusy(value){locked=!!value;update();},
-    busy:()=>importing,pending:()=>!picker.hidden||!importer.hidden
+    available,issue,busy:()=>importing,pending:()=>!picker.hidden||!importer.hidden||!!issue()
   };
 };

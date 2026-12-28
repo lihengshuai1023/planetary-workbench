@@ -20,6 +20,7 @@ else:
 
 TILE=384
 BUCKET=np.dtype([("index","u4"),("h","f4"),("ray","f4"),("lr","f4")])
+LOCATED=np.dtype(BUCKET.descr+[("x","f8"),("y","f8"),("sample","u4"),("line","u4")])
 FLAGS={"no_direct":1,"unknown_geometry":2,"angle":4,"ray_or_lr":8,"isolated_spike":16,
        "point_count":32,"dispersion":64,"no_raster":128,"sigma":256,"lr_unknown":512}
 
@@ -60,7 +61,11 @@ def layer(name,grid,kind,run,dtype=gdal.GDT_Float32,unit=None):
 
 
 def write(ds,x,y,values,valid):
-    band=ds.GetRasterBand(1)
+    write_band(ds,1,x,y,values,valid)
+
+
+def write_band(ds,i,x,y,values,valid):
+    band=ds.GetRasterBand(i)
     data=np.where(valid&np.isfinite(values),values,band.GetNoDataValue())
     band.WriteArray(data,x,y)
 
@@ -69,6 +74,7 @@ def points_by_tile(req):
     """Bucket real ASP points on disk. Keep original direct support independent
     from point2dem and retain the corresponding rectified-image LR residual."""
     source=req["files"]
+    located=req["options"].get("point_fusion",False)
     mode=gdal.OF_RASTER|gdal.OF_READONLY
     cloud=gdal.OpenEx(source["stereo"],mode,allowed_drivers=["GTiff"])
     if cloud.RasterCount!=4 or cloud.RasterXSize*cloud.RasterYSize>720_000_000:
@@ -93,10 +99,15 @@ def points_by_tile(req):
         xyz=data[:3,valid]+offset[:,None]
         radii=np.linalg.norm(xyz,axis=0)
         lunar=np.abs(radii-1737400)<=25000
-        rows,cols,ok=geo.point_cells(xyz[:,lunar],radii[lunar],grid,indices=True)
+        rows,cols,ok,*xy=geo.point_cells(xyz[:,lunar],radii[lunar],grid,indices=True,projected=located)
         if not len(rows):
             continue
-        rec=np.empty(len(rows),dtype=BUCKET)
+        rec=np.empty(len(rows),dtype=LOCATED if located else BUCKET)
+        if located:
+            rec["x"],rec["y"]=xy
+            line,sample=np.nonzero(valid)
+            rec["sample"]=win[0]+sample[lunar][ok]
+            rec["line"]=win[1]+line[lunar][ok]
         rec["index"]=(rows%TILE)*TILE+(cols%TILE)
         rec["h"]=radii[lunar][ok]-1737400
         rec["ray"]=data[3,valid][lunar][ok]
@@ -115,39 +126,62 @@ def points_by_tile(req):
     return bool(lr)
 
 
-def aggregate(key,h,w,opts):
+def aggregate(key,h,w,opts,*,spacing=None,rejected=None):
     """Screen individual points before aggregation, with bounded heap use."""
     sums=np.zeros((7,TILE*TILE),dtype="f8")
     raw,n,z,z2,ray,nlr,lr=sums
     path=Path(f"points-{key}.bin")
+    located=opts.get("point_fusion",False)
     if path.exists():
-        with path.open("rb") as stream:
-            while True:
-                chunk=np.fromfile(stream,dtype=BUCKET,count=500_000)
-                if not len(chunk):
-                    break
-                mask=np.ones(len(chunk),bool)
-                for field,option in (("ray","maximum_ray_error"),("lr","maximum_lr")):
-                    if opts[option] is not None:
-                        mask&=chunk[field]<=opts[option]
-                def add(target,index,values=None):
-                    target+=np.bincount(index,weights=values,minlength=target.size)
-                add(raw,chunk["index"])
-                c=chunk[mask]
-                i=c["index"]
-                add(n,i)
-                add(z,i,c["h"])
-                add(z2,i,c["h"].astype("f8")**2)
-                add(ray,i,c["ray"])
-                known=np.isfinite(c["lr"])
-                add(nlr,i[known])
-                add(lr,i[known],c["lr"][known])
+        def collect(first=None,out=None):
+            with path.open("rb") as stream:
+                while True:
+                    chunk=np.fromfile(stream,dtype=LOCATED if located else BUCKET,count=200_000)
+                    if not len(chunk):
+                        break
+                    mask=np.ones(len(chunk),bool)
+                    for field,option in (("ray","maximum_ray_error"),("lr","maximum_lr")):
+                        if opts[option] is not None:
+                            mask&=chunk[field]<=opts[option]
+                    def add(target,index,values=None):
+                        target+=np.bincount(index,weights=values,minlength=target.size)
+                    if first is not None:
+                        mask&=point_module().consistent(chunk["index"],chunk["h"],first,spacing)
+                    add(raw,chunk["index"])
+                    c=chunk[mask]
+                    if out is not None:
+                        c.tofile(out)
+                    i=c["index"]
+                    add(n,i)
+                    add(z,i,c["h"])
+                    add(z2,i,c["h"].astype("f8")**2)
+                    add(ray,i,c["ray"])
+                    known=np.isfinite(c["lr"])
+                    add(nlr,i[known])
+                    add(lr,i[known],c["lr"][known])
+        collect()
+        if located:
+            first=sums[1:4].copy()
+            sums.fill(0)
+            with Path(f"screened-{key}.bin").open("xb") as out:
+                collect(first,out)
+            if rejected is not None:
+                rejected[:]=(first[0]-n).reshape(TILE,TILE)[:h,:w]
         path.unlink()
     z/=np.maximum(n,1)
     z2[:]=np.sqrt(np.maximum(0,z2/np.maximum(n,1)-z*z))
     ray/=np.maximum(n,1)
     lr/=np.maximum(nlr,1)
     return sums.reshape(7,TILE,TILE)[:,:h,:w]
+
+
+def point_module():
+    # The raster-only node kernel never receives the local point table.
+    if __package__:
+        from . import terrain_points
+    else:
+        import terrain_points
+    return terrain_points
 
 
 def sample_heights(ds,grid,cell):
@@ -197,8 +231,9 @@ def geometry(req,ds):
     with open("camera-samples.csv","w",encoding="utf8",newline="") as out:
         csvrows=csv.writer(out)
         csvrows.writerow(["row0","column0","height_m","angle_deg","estimated_sigma_z_m"])
+        dx,dy=req.get("offset",(0,0))
         for (r,c,h),a,s in zip(pos[valid],ang,sigma,strict=True):
-            csvrows.writerow([int(r),int(c),h,a if np.isfinite(a) else "",s if np.isfinite(s) else ""])
+            csvrows.writerow([int(r)+dy,int(c)+dx,h,a if np.isfinite(a) else "",s if np.isfinite(s) else ""])
     return field,dict(step_px=cell,step_m=cell*req["grid"]["resolution_m"],sampled=len(ang),
                       angle=summary(ang),sigma=summary(sigma),pixel_sigma=opts["pixel_sigma"],
                       position_sigma=opts["position_sigma"])
@@ -234,6 +269,12 @@ def stats_for(file,grid,mask,height=True,*,allow_empty=False):
 
 
 def review(req):
+    # Recount the points in the original frame. Only place the reviewed cells
+    # on the union lattice. Missing neighbours must remain NoData, even in count layers.
+    output=req["grid"]
+    dx,dy=req.get("offset",(0,0))
+    if "native_grid" in req:
+        req=dict(req,grid=req["native_grid"])
     opts,grid,sources=req["options"],req["grid"],req["files"]
     dem=aligned(sources["dem"],grid)
     density=aligned(sources["direct_count"],grid)
@@ -250,14 +291,22 @@ def review(req):
     files=[["camera-samples.csv","camera_samples"]]
     for role,kind,unit in specs:
         name=role+".tif" if role!="product" else "screened-DEM.tif"
-        layers[role]=layer(name,grid,kind,req["run_id"],
+        layers[role]=layer(name,output,kind,req["run_id"],
                            gdal.GDT_UInt32 if role in ("accepted","risks") else gdal.GDT_Float32,unit)
+        if (grid["height"],grid["width"])!=(output["height"],output["width"]):
+            band=layers[role].GetRasterBand(1)
+            band.Fill(band.GetNoDataValue())
+            band=None
         files.append([name,role])
     nx=math.ceil(grid["width"]/TILE)
     counts={"raw":0,"passed":0,"direct":0,"direct_screened":0,"neighbour":0,"accepted":0,
             "outside_dem":0,"raw_dem":0,"unknown":0,**dict.fromkeys(FLAGS,0)}
     cell=req["cell_pixels"]
-    strict=opts["maximum_lr"] is not None or opts["maximum_ray_error"] is not None
+    located=opts.get("point_fusion",False)
+    strict=located or opts["maximum_lr"] is not None or opts["maximum_ray_error"] is not None
+    if located:
+        files.append([point_module().screen_table(),"screened_points"])
+        counts.update(robust_reject=0,screened_points=0)
     for (x,y,w,h),window,core in tiles(grid,margin=1):
         raw_v,valid=geo.pixels(dem,window)
         local=local_risk(raw_v,valid,core,grid["resolution_m"]) if opts["local_review"] else np.zeros((h,w),bool)
@@ -266,7 +315,8 @@ def review(req):
         rows,cols=(y+np.arange(h))//cell,(x+np.arange(w))//cell
         angle,sigma=field[:,rows[:,None],cols[None,:]]
         key=y//TILE*nx+x//TILE
-        raw,n,avg,scatter,ray,nlr,lr=aggregate(key,h,w,opts)
+        rejected=np.zeros((h,w)) if located else None
+        raw,n,avg,scatter,ray,nlr,lr=aggregate(key,h,w,opts,spacing=grid["resolution_m"],rejected=rejected)
         if not np.array_equal(raw[area],density.ReadAsArray(x,y,w,h)[area]):
             raise ValueError("点云复算的直接落点数与立体记录不一致，请检查点云和网格")
         e,ev=geo.pixels(intersection,(x,y,w,h))
@@ -277,7 +327,7 @@ def review(req):
         if strict:
             z=avg
         tests=dict(no_direct=raw==0,unknown_geometry=unknown,angle=angle<opts["min_angle"],
-                   ray_or_lr=(n<raw),isolated_spike=local,point_count=n<opts["min_points"],
+                   ray_or_lr=((n+rejected if located else n)<raw),isolated_spike=local,point_count=n<opts["min_points"],
                    dispersion=(scatter>grid["resolution_m"]),no_raster=~has,
                    sigma=sigma>opts["maximum_sigma"] if opts["maximum_sigma"] is not None else np.zeros_like(has),
                    lr_unknown=(nlr<n))
@@ -299,6 +349,12 @@ def review(req):
         reliability=support/(1+(local_error/grid["resolution_m"])**2)
         reliability*=np.where(nlr>0,1/(1+lr**2),.7)
         reliability*=np.where(local,.1,1.)*np.where(tests["dispersion"],.5,1.)*np.where(unknown,.25,1.)
+        if located:
+            counts["robust_reject"]+=int(rejected[area].sum())
+            flag[rejected>0]|=1024
+            point_module().save_records(key,keep,angle,sigma,np.maximum(reliability,1e-8),flag,
+                req.get("patch",{}).get("generation",0),x+dx,y+dy)
+            counts["screened_points"]+=int(n[keep].sum())
         counts["raw"]+=int(raw[area].sum())
         counts["passed"]+=int(n[area].sum())
         counts["direct"]+=int((area&(raw>0)).sum())
@@ -312,17 +368,20 @@ def review(req):
                              ("mean-lr",lr,area&(nlr>0)),("angle",angle,has),("sigma",sigma,has),
                              ("quality",np.maximum(reliability,1e-8),keep),("risks",flag,area),
                              ("scatter",scatter,area&(n>0))):
-            write(layers[key],x,y,value,ok)
+            write(layers[key],x+dx,y+dy,value,ok)
     for role in list(layers):
         layers.pop(role).FlushCache()
-    raster=stats_for("screened-DEM.tif",grid,mask,allow_empty=True)
+    if output!=grid:
+        mask=None
+        mask=geo.area_mask(output)
+    raster=stats_for("screened-DEM.tif",output,mask,allow_empty=True)
     if raster["valid_pixels"]!=counts["accepted"]:
         raise ValueError("筛选后高程未通过逐格回读")
-    if raster["valid_pixels"] and (pic:=geo.preview(aligned("screened-DEM.tif",grid))):
+    if raster["valid_pixels"] and (pic:=geo.preview(aligned("screened-DEM.tif",output))):
         files.append(["preview.png","preview"])
         raster.update(preview=pic)
-    info=dict(counts=counts,geometry=geometry_stats,flags=FLAGS,lr_available=lr_available,
-              aggregation="direct_mean" if strict else "point2dem",id=req["group"]["id"],
+    info=dict(counts=counts,geometry=geometry_stats,flags=dict(FLAGS,robust_reject=1024) if located else FLAGS,lr_available=lr_available,
+              aggregation="screened_points" if located else "direct_mean" if strict else "point2dem",id=req["group"]["id"],
               sensor=req["group"]["sensor"],number=req["group"]["number"])
     return dict(files=files,raster=raster,screening=info,unit="m",height_reference="sphere_1737400")
 

@@ -11,19 +11,21 @@
     const standby=new Set(run.standby||[]);
     return steps.map((step,i)=>{
       const report=done.get(step.id);
-      const error=run.invalid_steps?.[step.id]||run.branch_errors?.[step.id]||report?.result?.trial?.failure;
+      const invalid=run.invalid_steps?.[step.id],branch=run.branch_errors?.[step.id],trial=report?.result?.trial;
+      const error=invalid||branch||trial?.failure;
+      const blocked=branch&&step.dependencies?.some(id=>!done.has(id)||run.invalid_steps?.[id]);
       const failed=run.status==="failed";
-      const culprit=!!run.branch_errors?.[step.id]||failed&&!report&&
+      const culprit=!!branch||trial?.success===false||failed&&!report&&
         (run.active_step===step.id||(!run.active_step&&steps.length===1));
-      const state=culprit?"failed":error?"invalid":report?"finished":standby.has(step.id)?"skipped":
+      const state=invalid?"invalid":blocked?"blocked":culprit?"failed":error?"invalid":report?"finished":standby.has(step.id)?"skipped":
         inFlight.has(step.id)?"current":failed||run.status==="cancelled"?"blocked":"pending";
       const image=Number.isInteger(step.index)&&images[step.index];
       let label=step.label;
       if (image&&stages[step.kind]) {
         const batch=step.batch?"第 "+step.batch+" 批 · ":"";
         label=batch+"第 "+(step.index+1)+" 景 · "+stages[step.kind]+" · "+image.product_id;
-      } else if(step.pair) label="第 "+step.pair.number+" 对 · "+(step.kind==="stereo"?"立体匹配":"DEM");
-      else if(step.kind==="trial") label=window.trialsUI.name(step.method);
+      } else if(step.pair&&["stereo","dem"].includes(step.kind))
+        label="第 "+step.pair.number+" 对 · "+(step.kind==="stereo"?"立体匹配":"DEM");
       return {id:step.id, number:i+1, kind:step.kind, label, full:step.label, state, saved:!!report, error};
     });
   }
@@ -40,6 +42,7 @@
     }
     if(run.status==="succeeded"||run.status==="partial"||run.revision!==run.current_revision) return "";
     if(Object.keys(run.invalid_steps||{}).length) return "";
+    if(run.snapshot.options.trial&&list.every(row=>row.saved))return "";
     if(run.pair_results) return "继续时逐对核对已保存成果。各对的状态和重试入口见下方。";
     const next=list.find(r=>!r.saved&&r.state!=="skipped");
     if(!next) return list.length?"步骤均已保存，继续后复核成果并确认完成。":"";
@@ -51,13 +54,29 @@
   function navigate(row) {
     const card=$("prod-result-"+row.id);
     if (!card) return;
+    if(row.kind==="trial"||row.kind==="trial_site")card.open=true;
     card.scrollIntoView({block:"center"});
     card.focus({preventScroll:true});
   }
+  function issue(run) {
+    const invalid=run.invalid_steps||{};
+    const affected=run.snapshot.steps.filter(step=>invalid[step.id]);
+    const roots=affected.filter(step=>!step.dependencies?.some(id=>invalid[id]));
+    const first=roots[0]||affected[0];
+    const count=affected.length-roots.length;
+    const summary=roots.length&&count?
+      roots.length+" 步需先检查，另有 "+count+" 步依赖这些结果。":
+      Object.keys(invalid).length+" 步需检查。";
+    const message=summary+"请先核对原任务库和文件，再点“刷新记录”。下方保留运行时统计。";
+    const step=first&&run.completed.find(item=>item.id===first.id);
+    return {message,number:step?run.snapshot.steps.indexOf(first)+1:0,open:()=>navigate(step)};
+  }
+
   function update() {
-    const filter=el("step-filter").value, term=el("step-query").value.trim().toLowerCase();
+    const compact=value=>value.toLowerCase().replace(/\s+/g,"");
+    const filter=el("step-filter").value, term=compact(el("step-query").value);
     const match=rows.filter(row=>(!filter||filter===row.state)&&
-      (!term||[row.label,row.full,row.id,"第 "+row.number+" 步"].join(" ").toLowerCase().includes(term)));
+      (!term||[row.label,row.full,row.id,"第 "+row.number+" 步"].some(v=>v&&compact(v).includes(term))));
     el("step-count").textContent=match.length+" / "+rows.length+" 步";
     el("step-clear").hidden=!filter&&!term;
     el("step-none").hidden=!!match.length;
@@ -97,11 +116,18 @@
     }
     rows=describe(run,busy);
     const lines=[];
-    for (const [kind,stage] of Object.entries(stages)) {
+    // Explain multi-image progress in the same order as the actual plan.
+    for (const kind of new Set(rows.map(r=>r.kind))) {
+      const stage=stages[kind];
+      if (!stage)continue;
       const group=rows.filter(r=>r.kind===kind&&r.state!=="skipped");
-      if(group.length>1) lines.push(stage+" "+group.filter(r=>r.state==="finished").length+"/"+group.length+" 景");
+      if(group.length>1){
+        const saved=group.filter(r=>r.saved).length;
+        const affected=group.filter(r=>r.saved&&r.state==="invalid").length;
+        lines.push(stage+" "+saved+"/"+group.length+" 景"+(affected?"（"+affected+" 景需检查）":""));
+      }
     }
-    el("stage-totals").hidden=!lines.length;
+    el("stage-totals").hidden=!lines.length||run.status==="succeeded"&&rows.every(r=>r.state==="finished"||r.state==="skipped");
     el("stage-totals").textContent=lines.length?"已保存 · "+lines.join("　"):"";
     const next=el("boundary"), message=boundary(run,rows,busy,waitFor);
     if(next.textContent!==message)next.textContent=message;
@@ -127,5 +153,5 @@
     el("step-query").value=el("step-filter").value="";
     filter();el("step-query").focus();
   });
-  window.productionProgress={draw,reset};
+  window.productionProgress={draw,reset,issue};
 })();

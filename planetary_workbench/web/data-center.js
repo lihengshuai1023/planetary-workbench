@@ -50,24 +50,45 @@
     dc("progress").classList.toggle("error",bad);
   }
   let tab="aux", owner=null, generation=0, busy=false, timer=null, indexReady=false, page=null;
+  let pendingLoad=null, pageKey="", sourceVersion=0, jobVersion=0;
+  const active=ticket=>ticket===generation&&owner===current?.id&&$("workspace").dataset.view==="data-center";
   const chosen=new Set(), dispositions=new Map(), advice=new Set(), leftovers=new Set();
   const cleanupLabels={cache:"可预览清理",kernel:"可回收按景核",locked:"手动锁定",protected:"受保护",companion:"配套记录"};
-  function error(e){note(e.message,true);fail(e);}
+  let lastFailure="";
+  function error(e){lastFailure=e.message;note(e.message,true);fail(e);}
   async function action(label, work){
-    if(busy)return;
+    if(busy||!active(generation))return;
     const ticket=generation;
-    busy=true;dc("refresh").disabled=true;note(label);
+    busy=true;dc("refresh").disabled=true;note(label);updateControls();
     try {
       const result=await work(ticket);
-      if(ticket===generation)note(result||"");
-    }catch(e){if(ticket===generation)error(e);}
-    finally{if(ticket===generation){busy=false;dc("refresh").disabled=false;}}
+      if(active(ticket)){
+        note(result||"");
+        if(lastFailure&&$("status").textContent===lastFailure)status("");
+        lastFailure="";
+      }
+    }catch(e){if(active(ticket))error(e);}
+    finally{
+      if(active(ticket)){
+        busy=false;dc("refresh").disabled=false;
+        const next=pendingLoad;
+        pendingLoad=null;
+        if(next)reload(next.offset,next.refresh);else updateControls();
+      }
+    }
   }
   function renderSources(data){
+    sourceVersion++;
     const list=aux("sources");list.replaceChildren();
     function line(title, entry, remove=false) {
       const r=node("div",undefined,"dc-source");
-      r.append(node("span",title),node("p",entry?.path||"尚未配置"),node("small",entry?.missions.join(" · ")||"未识别"));
+      const spaces=entry?.path?.match(/ +$/)?.[0].length;
+      const suffix=spaces?"（末尾 "+spaces+" 个空格）":"";
+      r.append(node("span",title),node("p",entry?.path?entry.path+suffix:"尚未配置"));
+      if(entry?.path){
+        const missions=entry.missions?.join(" · ");
+        r.append(node("small",missions||"未识别数据组",missions?"":"dc-unknown"));
+      }
       if(remove)r.append(btn("取消登记",()=>source("remove",entry.path)));
       list.append(r);
     }
@@ -77,8 +98,8 @@
         if(!confirm("所有任务将切回 "+data.previous+"。已准备的文件保留。确认切换？"))return;
         action("正在切换辅助目录…",async ticket=>{
           const restored=await post("restore",{current:data.current.path,previous:data.previous,confirm:true});
-          if(ticket!==generation)return;
-          window.productionUI?.invalidate();renderSources(restored);resetPlan();indexReady=false;
+          if(!active(ticket))return;
+          window.productionUI?.invalidate();sourceChanged(restored);
           return "已切回 "+restored.current.path;
         });
       }));
@@ -91,20 +112,27 @@
     aux("job").hidden=aux("apply").hidden=aux("fill").hidden=aux("stop").hidden=aux("transfer").hidden=true;aux("detail").replaceChildren();
     aux("status").textContent="";
   }
+  function sourceChanged(data){
+    jobVersion++;clearTimeout(timer);
+    renderSources(data);resetPlan();jobBusy(false);indexReady=false;
+  }
   function source(name,path){
     action("正在检查辅助来源…",async ticket=>{
       const body={path};
-      if(name==="import")body.relative_path=aux("relative").value.trim();
+      if(name==="import")body.relative_path=aux("relative").value;
       const result=await post(name,body);
-      if(ticket!==generation)return;
-      renderSources(result);resetPlan();indexReady=false;
-      if(name==="add")aux("root").value="";
-      if(name==="import"){aux("file").value=aux("relative").value="";}
+      if(!active(ticket))return;
+      sourceChanged(result);
+      if(name==="add"&&aux("root").value===path)aux("root").value="";
+      if(name==="import"){
+        if(aux("file").value===path)aux("file").value="";
+        if(aux("relative").value===body.relative_path)aux("relative").value="";
+      }
       return name==="import"?"已导入副本 · "+result.imported:name==="remove"?"已取消登记，原文件和已启用的目录保留":"已识别并登记本地目录";
     });
   }
-  aux("add").onclick=()=>source("add",aux("root").value.trim());
-  aux("import").onclick=()=>source("import",aux("file").value.trim());
+  aux("add").onclick=()=>source("add",aux("root").value);
+  aux("import").onclick=()=>source("import",aux("file").value);
   let lastStage=aux("stage").value;
   function pipelineIds(){
     if(!owner||owner!==current?.id)return [];
@@ -115,6 +143,12 @@
     if(window.commandsUI?.openPipeline)return window.commandsUI.openPipeline();
     window.workbenchView.show("commands-panel");
   }
+  let entryTask=null,returnSource=null;
+  const originLinks={
+    local:["workflow-panel","返回任务总览"],
+    production:["production-panel","返回影像处理"],
+    pipeline:["commands-panel","返回流程编辑"]
+  };
   function auxiliaryHint(){
     const source=aux("input").value,search=source==="online",pipeline=source==="pipeline";
     const production=source==="production",explicit=production||pipeline,locked=aux("input").disabled;
@@ -123,22 +157,31 @@
     const count=pipeline?pipelineIds().length:search?onlinePage?.selected_count:production?window.productionUI.auxiliaryInputs().ids.length:catalogPage?.selected;
     const total=search?onlinePage?.total_loaded:catalogPage?.total;
     const back=dc("aux").querySelector(".panel-heading [data-go]");
-    back.dataset.go=pipeline?"commands-panel":"production-panel";
-    back.textContent=pipeline?"返回流程编辑":"返回影像处理";
-    back.onclick=pipeline?backToPipeline:()=>window.workbenchView.show("production-panel");
-    aux("check").disabled=locked||(pipeline&&!count);
-    aux("all").hidden=explicit;
+    const origin=originLinks[returnSource];
+    back.hidden=!origin;
+    if(origin){
+      [back.dataset.go,back.textContent]=origin;
+      back.onclick=returnSource==="pipeline"?backToPipeline:()=>window.workbenchView.show(origin[0]);
+    }
+    aux("check").disabled=locked||!count;
+    aux("all").hidden=explicit||!total;
     aux("all").textContent="全选 "+(total||0)+" 景";
     aux("all").title="包含全部页，同步到"+(search?"当前检索":"本地输入")+"的勾选";
-    aux("conditions").textContent=pipeline?"调整流程输入":production?"调整处理输入":"按条件选择";
-    aux("conditions").disabled=locked||(!explicit&&!total);
+    aux("conditions").textContent=pipeline?"调整流程输入":production?"调整处理输入":total?"按条件选择":search?"去在线检索":"去本地输入";
+    aux("conditions").hidden=explicit&&returnSource===source;
+    aux("conditions").disabled=locked;
     aux("all").disabled=explicit||aux("conditions").disabled||count===total;
-    if(pipeline&&!count){
-      aux("hint").textContent="当前任务没有流程输入。请回到命令库选择影像，再检查辅助数据。";
+    if(!count){
+      aux("hint").textContent=pipeline?"当前任务没有流程输入。请回到命令库选择影像，再检查辅助数据。":
+        production?"本次处理还没有输入。请在影像处理中添加影像，再检查辅助数据。":
+        total?"还未勾选影像。可全选或按条件选择，勾选会同步到"+(search?"当前检索。":"本地输入。"):
+        search?"请先在线检索并勾选影像，再按观测时间检查核文件。":"请先在本地输入导入并勾选影像，再检查辅助数据。";
       return;
     }
     aux("hint").textContent=(Number.isInteger(count)?"已选 "+count+" 景 · ":"")+
-      (search?"按本次检索的观测时间准备核文件。定标需读取本地影像标签。":"已定标影像跳过定标文件，已有相机表的影像跳过核文件。")+
+      (search?"按本次检索的观测时间准备核文件。定标需读取本地影像标签。":
+        production&&aux("stage").value==="spice"?"可登记含 lro 或 kplo 的目录，或导入单个文件，再检查各景姿态与轨道。":
+        "已定标影像跳过定标文件，已有相机表的影像跳过核文件。")+
       (aux("online").checked?" 仅查询缺项，确认后才下载。":" 当前只检查本地。")+
       (pipeline?" 仅检查流程输入，保留本地目录勾选。":production?"":search?" 勾选与当前检索同步。":" 勾选与本地输入同步。");
   }
@@ -146,7 +189,10 @@
   aux("conditions").onclick=()=>{
     if(aux("input").value==="pipeline")return backToPipeline();
     if(aux("input").value==="production")return window.workbenchView.show("production-panel");
-    (aux("input").value==="online"?openOnlineConditions:openCatalogConditions)(updatedSelection);
+    const search=aux("input").value==="online";
+    if(!(search?onlinePage?.total_loaded:catalogPage?.total))
+      return window.workbenchView.show(search?"online-search-panel":"input-panel");
+    (search?openOnlineConditions:openCatalogConditions)(updatedSelection);
   };
   aux("all").onclick=async()=>{
     const source=aux("input").value;
@@ -233,10 +279,23 @@
       box.append(list);
     }
   }
-  async function poll(ticket){
-    if(ticket!==generation||tab!=="aux"||current?.id!==owner)return;
-    const job=await api(jobURL());
-    if(ticket!==generation||current?.id!==owner)return;
+  async function poll(ticket,version,retry=false){
+    const valid=()=>active(ticket)&&tab==="aux"&&version===jobVersion;
+    if(!valid())return;
+    const again=ms=>{
+      timer=setTimeout(()=>poll(ticket,version,true).catch(e=>{if(valid())error(e);}),ms);
+    };
+    let job;
+    try{job=await api(jobURL());}
+    catch(e){
+      if(!valid())return;
+      if(!retry)throw e;
+      // Submitted jobs may still be running. Only retry the read, never the submission.
+      aux("job").hidden=false;
+      aux("status").textContent="暂时无法读取进度，正在重试。"+e.message;
+      again(2500);return;
+    }
+    if(!valid())return;
     const p=job.plan, running=job.status==="running";
     jobBusy(running);aux("job").hidden=job.status==="idle";aux("apply").hidden=aux("fill").hidden=true;
     aux("status").classList.toggle("error",job.status==="failed");
@@ -245,10 +304,10 @@
     aux("stop").disabled=!!job.stopping;
     aux("stop").textContent=job.stopping?"正在停止…":"停止本批";
     aux("stop").onclick=async()=>{
-      if(ticket!==generation||current?.id!==owner)return;
+      if(!valid())return;
       aux("stop").disabled=true;
       try{await api(jobURL()+"/stop","POST",{id:job.run_id});}
-      catch(e){if(ticket===generation)error(e);}
+      catch(e){if(valid())error(e);}
     };
     const transfer=job.progress;
     aux("transfer").hidden=!running||!transfer;
@@ -258,7 +317,7 @@
       aux("amount").textContent="  "+bytes(transfer.position)+" / "+bytes(transfer.size)+" · 本批已缓存 "+job.completed.length+" 个";
     }
     if(running){
-      timer=setTimeout(()=>poll(ticket).catch(e=>{if(ticket===generation){jobBusy(false);error(e);}}),800);return;
+      again(800);return;
     }
     if(p&&!sameInputs(p)){resetPlan();return;}
     if(["failed","stopped"].includes(job.status)&&aux("online").checked){
@@ -276,10 +335,10 @@
       aux("apply").hidden=blocked?!partial:!p.files.length;
       aux("apply").textContent=partial?"补齐可下载项":p.download_count?"下载补齐并启用":"核验并启用";
       aux("apply").onclick=()=>{
-        if(ticket!==generation||current?.id!==owner)return;
+        if(!valid()||busy||aux("apply").hidden)return;
         if(!sameInputs(p)){resetPlan();auxiliaryHint();note("输入已更改，请重新检查所需文件。",true);return;}
-        const note=partial?"仍有缺项，仅缓存可下载文件，保留当前 ISISDATA。":"核验通过后可能切换全工作台的 ISISDATA，旧运行续算需恢复原目录。";
-        if(!confirm("将准备 "+p.image_count+" 景所需文件，下载 "+p.download_count+" 个（"+bytes(p.bytes)+"）。"+note+"确认继续？"))return;
+        const impact=partial?"仍有缺项，仅缓存可下载文件，保留当前 ISISDATA。":"核验通过后可能切换全工作台的 ISISDATA，旧运行续算需恢复原目录。";
+        if(!confirm("将准备 "+p.image_count+" 景所需文件，下载 "+p.download_count+" 个（"+bytes(p.bytes)+"）。"+impact+"确认继续？"))return;
         if(!partial)window.productionUI?.invalidate();
         start(partial?"cache":"apply",{id:p.id,confirm:true});
       };
@@ -287,7 +346,7 @@
     if(job.status==="done"){
       indexReady=false;
       const data=await api("data/sources");
-      if(ticket!==generation||current?.id!==owner||!sameInputs(p))return;
+      if(!valid()||!sameInputs(p))return;
       renderSources(data);
       if((data.current?.path||null)!==job.result.current){resetPlan();return;}
       aux("status").textContent=job.message+(job.result.current?" · "+job.result.current:"");
@@ -300,11 +359,11 @@
     if(current?.id!==owner||aux("check").disabled)return;
     action("正在提交…",async ticket=>{
       resetPlan();clearTimeout(timer);
-      const payload=body||options();
+      const payload=body||options(),version=++jobVersion;
       jobBusy(true);
       try{
         await api(jobURL()+"/"+name,"POST",payload);
-        await poll(ticket);
+        await poll(ticket,version,true);
       }catch(e){
         if(ticket===generation&&current?.id===owner)jobBusy(false);
         throw e;
@@ -316,7 +375,6 @@
     if(busy||aux("check").disabled)return;
     aux("online").checked=true;auxiliaryHint();start("plan");
   };
-  let entryTask=null;
   function openInputs(source,stage){
     if(!current?.id)return;
     entryTask=current.id;tab="aux";aux("input").value=source;aux("stage").value=lastStage=stage;
@@ -328,6 +386,14 @@
     openInputs("production",mode==="calibrate"?"calibrate":"camera");
   };
   const filters={task_id:"task",kind:"kind",instrument:"instrument",category:"category",stage:"stage",status:"state",cleanup:"cleanup"};
+  function moreFilters(show=!dc("extra").hidden){
+    const selected=["instrument","category","stage","state"].map(dc).filter(input=>input.value);
+    dc("extra").hidden=!show;
+    dc("more").setAttribute("aria-expanded",String(show));
+    dc("more").textContent=(show?"收起筛选":"更多筛选")+(selected.length?" · "+selected.length:"");
+    dc("more").title=selected.map(input=>input.selectedOptions?.[0]?.textContent).join(" · ")||"仪器、产品类型、处理阶段、文件状态";
+  }
+  dc("more").onclick=()=>moreFilters(dc("extra").hidden);
   function query(offset){
     const model={q:dc("q").value.trim(),offset};
     for(const [key,id] of Object.entries(filters))model[key]=dc(id).value;
@@ -354,9 +420,18 @@
   }
   function summary(s){
     const settings=s.settings;
+    window.setupUI?.storage?.(s);
     dc("scanned").textContent="索引更新于 "+date(s.scanned_at);
+    dc("refresh").title=dc("scanned").textContent;
     dc("metrics").replaceChildren();
-    for(const [label,value] of [["已索引 · 缺失 "+s.missing+" 项",s.total.toLocaleString()+" 项"],
+    dc("metrics").classList.toggle("dc-inline",tab==="files");
+    if(tab==="files"){
+      const count=node("span","已索引 "+s.total.toLocaleString()+" 项"+(s.missing?" · 缺失 "+s.missing+" 项":""));
+      const used=node("span","实际占用 "+bytes(s.allocated_bytes));
+      used.title="共享文件只计一次。可在「空间与清理」查看明细及缓存上限。";
+      dc("metrics").append(count,used,node("span","缓存 "+bytes(s.cache_bytes)),
+        node("span","剩余 "+bytes(s.free_bytes)),node("span",dc("scanned").textContent));
+    }else for(const [label,value] of [["已索引 · 缺失 "+s.missing+" 项",s.total.toLocaleString()+" 项"],
         ["实际占用 · 共享文件计一次",bytes(s.allocated_bytes)],
         ["缓存 / 容量上限",bytes(s.cache_bytes)+" / "+(settings.cache_limit_bytes?bytes(settings.cache_limit_bytes):"不限")],
         ["工作台磁盘剩余",bytes(s.free_bytes)]]){
@@ -370,19 +445,42 @@
     dc("free").value=settings.min_free_bytes/GiB;
     dc("days").value=settings.idle_days;
   }
+  const filterKey=()=>JSON.stringify(query(0));
+  function updateControls(){
+    if(tab==="files")checks();
+    if(tab==="space")dc("space").inert=busy||!indexReady;
+  }
   function checks(){
+    moreFilters();
+    const stale=!page||!indexReady||pageKey!==filterKey();
+    const disabled=stale||busy;
+    dc("rows").inert=disabled;
+    for(const box of dc("rows").querySelectorAll("input"))box.disabled=disabled;
+    for(const id of ["select-matches","add-matches","select-clean"])dc(id).disabled=busy||!indexReady;
+    for(const id of ["preview","kernel","lock","unlock","clear-checked"])dc(id).disabled=disabled||!chosen.size;
+    for(const id of ["add-matches","clear-checked"])dc(id).hidden=!chosen.size;
+    if(!chosen.size)for(const id of ["kernel","unlock","preview","lock"])dc(id).hidden=true;
+    dc("all").disabled=disabled||!page.items.length;
+    dc("prev").disabled=disabled||!page.offset;
+    dc("next").disabled=disabled||page.offset+page.limit>=page.matched;
+    if(stale){
+      dc("count").textContent="跨页已选 "+chosen.size;
+      dc("select-matches").textContent="筛选并全选";
+      dc("help").textContent=busy?"":!indexReady?"请先更新索引。":"请点击「筛选」更新列表，或点击「筛选并全选」。";
+      return;
+    }
     const counts={cache:0,kernel:0,locked:0,protected:0,companion:0};
     for(const key of chosen)counts[dispositions.get(key)||"protected"]++;
     const hasFilter=Object.entries(query(0)).some(([key,value])=>key!=="offset"&&value);
     dc("count").textContent="匹配 "+page.matched+" 项 · 跨页已选 "+chosen.size;
     dc("select-matches").textContent=hasFilter?"筛选并全选":"跨页全选";
-    dc("add-matches").hidden=!chosen.size;
-    for(const id of ["preview","lock","unlock","clear-checked"])dc(id).disabled=!chosen.size;
-    dc("unlock").disabled=!counts.locked;
+    dc("lock").hidden=chosen.size===counts.locked;
+    dc("unlock").hidden=!counts.locked;
+    dc("unlock").disabled=busy||!counts.locked;
     dc("kernel").hidden=!counts.kernel;
     dc("kernel").textContent="回收按景核（"+counts.kernel+"）";
     dc("kernel").classList.toggle("primary",!!counts.kernel&&!counts.cache);
-    dc("preview").hidden=!!counts.kernel&&counts.kernel===chosen.size;
+    dc("preview").hidden=counts.kernel===chosen.size;
     dc("select-clean").hidden=!page.cleanup_counts.cache;
     dc("see-clean").hidden=!!page.cleanup_counts.cache||!hasFilter;
     dc("preview").classList.toggle("primary",!!counts.cache);
@@ -397,9 +495,9 @@
       else hint="没有可直接清理的文件。点击「预览清理」查看保护原因和处理办法。";
       if(chosen.size>500)hint+=" 每批最多复核 500 项。";
     }else if(page.matched)hint="表头勾选本页，按条件全选会覆盖所有页。";
-    dc("help").textContent=[totals,hint].filter(Boolean).join("。");
     const n=page.items.filter(i=>chosen.has(i.id)).length;
-    dc("all").disabled=!page.items.length;
+    const hidden=chosen.size-n;
+    dc("help").textContent=[hidden?"含本页以外的 "+hidden+" 项":"",totals,hint].filter(Boolean).join("。");
     dc("all").checked=n>0&&n===page.items.length;
     dc("all").indeterminate=n>0&&n<page.items.length;
   }
@@ -426,29 +524,54 @@
       if(current?.id===link.task_id)await window.productionUI.showRun(link.run_id);
     }catch(e){fail(e);}
   }
-  function renderPage(result){
+  function renderPage(result,key=pageKey){
     page=result;
+    pageKey=key;
     const f=page.facets;
-    choices("task","全部任务（含共享与回收站）",[...f.tasks].sort((a,b)=>Number(!!a.deleted)-Number(!!b.deleted))
+    choices("task","全部任务",[...f.tasks].sort((a,b)=>Number(!!a.deleted)-Number(!!b.deleted))
       .map(t=>({...t,name:t.name+" · "+t.id.slice(0,8)})));choices("kind","全部类别",f.kinds);
     choices("category","全部类型",f.categories);choices("instrument","全部仪器",f.instruments);
     choices("stage","全部阶段",f.stages);
+    dc("task").title=dc("task").value?dc("task").selectedOptions[0].textContent:"全部任务，含共享与回收站";
+    if(key!==filterKey()){reload();return;}
     dc("number").textContent=(Math.floor(page.offset/page.limit)+1)+" / "+Math.max(1,Math.ceil(page.matched/page.limit))+" 页";
     dc("pager").hidden=page.matched<=page.limit;
-    dc("prev").disabled=page.offset===0;dc("next").disabled=page.offset+page.limit>=page.matched;
     const body=dc("rows");body.replaceChildren();
     for(const f of page.items){
       dispositions.set(f.id,f.cleanup);
       const taskNames=f.task_names.join("、")||"未关联",stage=cell(f.stage,kinds[f.kind]),size=cell(bytes(f.size));
-      stage.append(node("small","任务 · "+taskNames,"dc-compact"));
+      if(f.task_names.length)stage.append(node("small","任务 · "+taskNames,"dc-compact"));
       const usage=node("small",f.use_count+" 次","dc-compact");usage.title="最近使用 · "+date(f.last_used);size.append(usage);
-      const protection=cell(states[f.status]+" · "+cleanupLabels[f.cleanup],f.cleanup_hint||f.reasons.join("、"));
+      const explanation=f.cleanup_hint||f.reasons.join("、");
+      const protection=cell(states[f.status]+" · "+cleanupLabels[f.cleanup],f.cleanup==="cache"?null:explanation);
+      if(f.cleanup==="cache")protection.title=explanation;
       for(const link of f.resume_links||[]){
         const action=btn(f.resume_links.length===1?"查看占用运行":"查看运行 "+link.run_id.slice(0,8),()=>inspectRun(link));
         action.className="link";action.title=link.label;action.setAttribute("aria-label","查看"+link.label);
         protection.insertBefore(action,protection.querySelector("small"));
       }
-      body.append(row(checkbox(f,chosen,checks),cell(f.name,[f.observation,f.path].filter(Boolean).join(" · "),"dc-path"),
+      const file=cell(f.name,null,"dc-path");
+      const path=btn([f.observation,f.path].filter(Boolean).join(" · "),()=>{
+        path.setAttribute("aria-expanded",String(path.getAttribute("aria-expanded")!=="true"));
+      });
+      path.className="dc-file-path";
+      path.setAttribute("aria-expanded","false");path.title="展开或收起路径 · "+f.path;
+      file.append(path);
+      const tid=current?.id,product=f.catalog_links?.[tid];
+      if(product){
+        const detail=btn("本任务输入详情",async()=>{
+          const active=beginProductRead();
+          detail.disabled=true;
+          try{
+            const record=await api("tasks/"+tid+"/products/"+product);
+            if(active()&&detail.isConnected&&page===result)showProduct(record);
+          }catch(e){if(active()&&detail.isConnected&&page===result)error(e);}
+          finally{detail.disabled=false;}
+        });
+        detail.className="link";detail.setAttribute("aria-label","查看本任务输入详情 "+f.name);
+        file.append(detail);
+      }
+      body.append(row(checkbox(f,chosen,checks),file,
         cell(f.instrument||"—",f.category),stage,taskNames,size,cell(date(f.last_used),f.use_count+" 次"),protection));
     }
     if(!page.items.length){
@@ -457,16 +580,24 @@
     checks();body.closest(".dc-table").scrollTop=0;
   }
   async function load(ticket,refresh=false,offset=0){
+    if(!active(ticket))return;
     if(refresh||!indexReady){
+      indexReady=false;
       await post("refresh");
-      if(ticket!==generation)return;
+      if(!active(ticket))return;
       indexReady=true;chosen.clear();dispositions.clear();dc("groups").replaceChildren();
     }
+    if(pendingLoad)return;
+    const key=filterKey();
+    const currentPage=()=>active(ticket)&&!pendingLoad&&(tab!=="files"||key===filterKey());
     let result=await post("page",query(offset));
-    if(offset&&!result.items.length)result=await post("page",query(0));
-    if(ticket!==generation)return;
+    if(!currentPage())return;
+    if(offset&&!result.items.length){
+      result=await post("page",query(0));
+      if(!currentPage())return;
+    }
     summary(result.summary);
-    if(tab==="files")renderPage(result);
+    if(tab==="files")renderPage(result,key);
     else if(tab==="space"){
       const [list,history]=await Promise.all([post("recommendations"),api("data/history")]);
       if(ticket!==generation)return;
@@ -475,14 +606,20 @@
     }
   }
   function reload(offset=0,refresh=false){
+    if(busy){
+      // 只合并读取请求。清理、锁定等操作不能自动重放。
+      pendingLoad={offset,refresh:refresh||pendingLoad?.refresh};
+      return;
+    }
     action(refresh||!indexReady?"正在更新本地索引…":"正在读取索引…",t=>load(t,refresh,offset));
   }
   dc("refresh").onclick=()=>reload(0,true);
   dc("filter").onsubmit=e=>{e.preventDefault();reload();};
-  dc("q").oninput=()=>{dc("select-matches").textContent="筛选并全选";};
+  dc("q").oninput=checks;
   for(const id of Object.values(filters))dc(id).onchange=()=>reload();
-  dc("clear").onclick=()=>{dc("filter").reset();reload();};
+  dc("clear").onclick=()=>{dc("filter").reset();moreFilters(false);reload();};
   dc("all").onchange=()=>{
+    if(dc("all").disabled)return;
     const checked=dc("all").checked;
     for(const f of page.items) {
       if(!checked)chosen.delete(f.id);
@@ -494,18 +631,20 @@
   let scrollToTrash=false;
   dc("open-trash").onclick=()=>{scrollToTrash=true;show("space");};
   function seeClean(){
-    dc("filter").reset();dc("cleanup").value="cache";
+    dc("filter").reset();moreFilters(false);dc("cleanup").value="cache";
     chosen.clear();reload();
   }
   dc("see-clean").onclick=seeClean;
   dc("filter-clean").onclick=()=>{dc("dialog").close();seeClean();};
   for(const mode of ["select-matches","add-matches","select-clean"])dc(mode).onclick=()=>action("正在跨页核对筛选条件…",async ticket=>{
+    const key=filterKey();
     const result=await post("page",{...query(0),include_ids:true});
-    if(ticket!==generation)return;
+    if(!active(ticket)||pendingLoad)return;
+    if(key!==filterKey())return "筛选已更改，未改变勾选。";
     const matches=mode==="select-clean"?result.matches.filter(([,type])=>type==="cache"):result.matches;
     if(matches.length&&mode!=="add-matches")chosen.clear();
     for(const [key,type] of matches){chosen.add(key);dispositions.set(key,type);}
-    summary(result.summary);renderPage(result);
+    summary(result.summary);renderPage(result,key);
     return matches.length?"已跨页选中 "+matches.length+" 项，合计勾选 "+chosen.size+" 项":"没有符合条件的项目，已保留原勾选";
   });
   async function syncChosen(ticket){
@@ -602,10 +741,11 @@
   });
   function records(history){
     dc("log").replaceChildren(history.length ? table(["时间","清理或回收","跳过","释放空间","操作"],history.map(record=>{
-      const td=cell();td.append(btn(record.trashed_count?"还原 / 永久清除":"查看记录",()=>action("正在读取记录…",async ticket=>{
+      const pending=record.operation==="kernel"&&record.status==="running";
+      const td=cell();td.append(btn(pending?"核对并还原":record.trashed_count?"还原 / 永久清除":"查看记录",()=>action("正在读取记录…",async ticket=>{
         const data=await api("data/history/"+record.id);if(ticket===generation)dialog(data,false);
       })));
-      const text=record.status==="running"?"上次操作未结束":record.operation==="kernel"?
+      const text=pending?"按景核操作中断":record.status==="running"?"上次操作未结束":record.operation==="kernel"?
         "回收站 "+record.trashed_count+" · 已还原 "+record.restored_count+" · 已清除 "+record.removed_count:record.removed_count;
       return row(date(record.created_at),text,record.skipped_count,bytes(record.released_bytes),td);
     })):node("p","尚无清理记录","muted"));
@@ -613,15 +753,22 @@
   const limit=500;
   async function previewBatch(ids,kernel=false,fromFiles=true){
     const batch=ids.slice(0,limit);
-    if(!batch.length)return;
+    if(!batch.length||fromFiles&&(tab!=="files"||pageKey!==filterKey())||!fromFiles&&tab!=="space")return;
     return action("正在核对文件、来源和任务依赖…",async ticket=>{
       const plan=await post(kernel?"kernel-preview":"preview",{ids:batch});
-      if(ticket===generation)dialog(plan,true,{batch,rest:ids.slice(batch.length),fromFiles});
+      if(!active(ticket)||pendingLoad)return;
+      if(fromFiles&&pageKey!==filterKey())return "筛选已更改，请重新预览。";
+      dialog(plan,true,{batch,rest:ids.slice(batch.length),fromFiles});
     });
   }
   function dialog(data,preview,context={}){
+    const ticket=generation;
+    if(!active(ticket))return;
     const box=dc("dialog"),kernel=data.operation==="kernel",count=data.eligible_count||0;
     const {batch=[],rest=[],fromFiles=false}=context;
+    const valid=()=>active(ticket)&&box.open&&(!preview||!fromFiles||pageKey===filterKey());
+    box.oncancel=null;
+    for(const button of box.querySelectorAll("button"))button.disabled=false;
     const remaining=rest.filter(id=>chosen.has(id));
     const inTrash=kernel&&!preview&&(data.trashed_count||data.status==="running");
     const reasonCounts=new Map();
@@ -630,26 +777,29 @@
       (kernel?"本地按景核回收记录":"清理记录")+" · "+date(data.created_at);
     dc("impact").textContent=preview?
       (kernel?"可移入回收站 ":"可清理 ")+count+" 项 · 受保护或跳过 "+data.protected_count+" 项 · "+
-        (kernel?"涉及空间 ":"预计释放 ")+bytes(data.estimated_bytes):
+        (kernel?"磁盘占用 ":"预计释放 ")+bytes(data.estimated_bytes):
       (kernel?"回收站 "+data.trashed_count+" 项 · 已还原 "+data.restored_count+" 项 · ":"")+
         "清理 "+data.removed_count+" 项 · 跳过 "+data.skipped_count+" 项 · 释放 "+bytes(data.released_bytes);
     const guidance=[];
+    if(kernel&&!preview&&data.status==="running")
+      dc("impact").textContent="待核实 "+data.items.filter(i=>i.status==="pending").length+" 项 · "+dc("impact").textContent;
     if(remaining.length)guidance.push("本批复核 "+batch.length+" 项，另有 "+remaining.length+" 项需分批核对。");
     if(preview&&!count){
       guidance.push("本批无需执行清理。");
       const common=[...reasonCounts].sort((a,b)=>b[1]-a[1])[0];
       if(common)guidance.push(common[1]+" 项 · "+common[0]);
     }
-    if(kernel&&preview&&count)guidance.push("原路径将不可用，可能影响使用同一目录的其他软件。请核对下列路径，确保没有其他程序使用这些文件。移入同盘回收站不会释放空间。");
-    if(inTrash)guidance.push(data.status==="running"?"上次移动中断。请先还原并重新核对。":
-      "文件仍占用磁盘。需要腾出空间时，请核对本批文件后永久清除。也可稍后在「空间与清理」的回收站中处理。");
-    if(!preview&&fromFiles&&data.items.some(i=>i.status==="skipped"&&chosen.has(i.id)))
-      guidance.push("已保留跳过项的勾选，关闭后可继续处理。");
+    if(kernel&&preview&&count)guidance.push("文件大小按内容字节数计算，磁盘按块分配，两者可能不同。移入同盘回收站不会释放空间，核对后还需永久清除。原路径将不可用，请确认其他软件未在使用这些文件。");
+    if(inTrash)guidance.push(data.status==="running"?"上次操作中断。请检查磁盘和原路径，再还原本批文件。同名文件不会被覆盖。":
+      data.last_action==="restore"?"有文件尚未还原。请按下表提示检查原目录，处理后可重新还原。原目录中的同名文件不会被覆盖。":
+      data.last_action==="purge"?"本批仍有文件留在回收站。请先查看下表中的原因，再决定还原或继续清除。":
+      "文件仍占用磁盘。可还原到原目录，或稍后在「空间与清理」的回收站中处理。");
     dc("explain").textContent=guidance.join(" ");
     const labels={removed:"已清理",skipped:"已跳过",partial:"部分清理",pending:"待核实",trashed:"在回收站",restored:"已还原"};
     dc("targets").replaceChildren(table(["文件与配套记录","涉及任务",kernel?"文件大小":"空间","处理结果"],data.items.map(i=>
       row(cell(i.path,i.related_paths?.join("、"),"dc-path"),i.task_ids?.map(k=>page?.facets.tasks.find(t=>t.id===k)?.name||k).join("、")||"无",
-          bytes(kernel?i.size:preview?i.estimated_bytes:i.released_bytes),cell(preview?(i.eligible?(kernel?"可回收":"可清理"):"保留"):labels[i.status],i.reason))
+          kernel&&preview&&i.eligible?cell(bytes(i.size),"占用 "+bytes(i.estimated_bytes)):
+            bytes(kernel?i.size:preview?i.estimated_bytes:i.released_bytes),cell(preview?(i.eligible?(kernel?"可回收":"可清理"):"保留"):labels[i.status],i.reason))
     )).firstChild);
     dc("targets").scrollTop=0;
     dc("dialog-note").textContent=preview&&count?
@@ -659,32 +809,26 @@
     dc("confirm").textContent=kernel?"确认移入回收站":"确认清理";
     dc("cancel").hidden=!preview;
     dc("repreview").hidden=true;
-    dc("repreview").onclick=()=>{box.close();previewBatch([...batch,...remaining],kernel,fromFiles);};
+    dc("repreview").onclick=()=>{if(valid()){box.close();previewBatch([...batch,...remaining],kernel,fromFiles);}};
     dc("filter-clean").hidden=!preview||!!count||!fromFiles;
     dc("next-batch").hidden=!remaining.length||(preview&&!!count);
     dc("next-batch").textContent="预览下一批（余 "+remaining.length+" 项）";
-    dc("next-batch").onclick=()=>{box.close();previewBatch(remaining,kernel);};
+    dc("next-batch").onclick=()=>{if(valid()&&!busy){box.close();previewBatch(remaining,kernel);}};
     dc("restore-kernels").hidden=!inTrash;
     dc("purge-kernels").hidden=!inTrash||data.status==="running";
-    const perform=async(name,payload)=>{
-      const ticket=generation;
+    const perform=async(button,name,payload)=>{
+      if(!valid()||button.disabled||button.hidden||busy)return;
       const controls=[...box.querySelectorAll("button:not(:disabled)")];
       controls.forEach(b=>b.disabled=true);
       box.oncancel=e=>e.preventDefault();
       dc("dialog-note").textContent="正在复核文件和任务依赖…";
+      let report;
       try{
-        const report=await post(name,{...payload,confirm:true});
-        if(ticket!==generation)return;
-        if(fromFiles)for(const item of report.items){
-          if(item.status==="removed"||item.status==="trashed")chosen.delete(item.id);
-        }
-        dc("groups").replaceChildren();
-        await syncChosen(ticket);
-        if(ticket!==generation)return;
-        if(box.open)dialog(report,false,context);
-        reload(0);
-        status(kernel?dc("impact").textContent:"已清理 "+report.removed_count+" 项 · 释放 "+bytes(report.released_bytes));
+        report=await post(name,{...payload,confirm:true});
       }catch(e){
+        if(!valid())return;
+        box.oncancel=null;
+        for(const b of controls)if(b!==dc("confirm"))b.disabled=false;
         dc("dialog-note").textContent=e.message;
         if(preview){
           dc("confirm").hidden=true;
@@ -692,17 +836,49 @@
           dc("dialog-note").textContent+=" 请先核对记录，重新预览后再确认。";
         }
         fail(e);
+        return;
       }
-      finally{
-        controls.forEach(b=>{if(b!==dc("confirm"))b.disabled=false;});
-        box.oncancel=null;
+      if(!active(ticket))return;
+      if(fromFiles)for(const item of report.items){
+        if(item.status==="removed"||item.status==="trashed")chosen.delete(item.id);
       }
+      dc("groups").replaceChildren();
+      // 已执行的回执先落到界面。即使刷新列表失败，也不能退回可重复确认的预览。
+      if(box.open)dialog(report,false,context);
+      status(kernel?dc("impact").textContent:"已清理 "+report.removed_count+" 项 · 释放 "+bytes(report.released_bytes));
+      const actions=["next-batch","restore-kernels","purge-kernels"].map(dc);
+      actions.forEach(b=>b.disabled=true);
+      await action("正在更新清理后的列表…",async()=>{
+        try{
+          if(report.refresh_warning)throw Error(report.refresh_warning);
+          await syncChosen(ticket);
+          await load(ticket);
+          // A PNG in this batch may also remove a selected sidecar from a later batch.
+          if(active(ticket)&&box.open&&fromFiles&&rest.some(id=>!chosen.has(id)))dialog(report,false,context);
+          if(active(ticket)&&box.open&&fromFiles&&report.items.some(i=>i.status==="skipped"&&chosen.has(i.id)))
+            dc("explain").textContent+=" 已保留跳过项的勾选，关闭后可继续处理。";
+        }catch(e){
+          if(!active(ticket))return;
+          indexReady=false;
+          const message="操作已完成，列表刷新失败。请更新索引后重新勾选。"+e.message;
+          if(box.open){
+            dc("dialog-note").textContent=message;
+            dc("dialog-note").append(" ",btn("更新索引",()=>{
+              if(!valid()||busy)return;
+              box.close();reload(0,true);
+            }));
+          }
+          throw new Error(message);
+        }finally{
+          if(active(ticket))actions.forEach(b=>b.disabled=!indexReady);
+        }
+      });
     };
-    dc("confirm").onclick=()=>perform(kernel?"kernel-move":"execute",{token:data.token});
-    dc("restore-kernels").onclick=()=>perform("kernel-restore",{id:data.id});
+    dc("confirm").onclick=()=>perform(dc("confirm"),kernel?"kernel-move":"execute",{token:data.token});
+    dc("restore-kernels").onclick=()=>perform(dc("restore-kernels"),"kernel-restore",{id:data.id});
     dc("purge-kernels").onclick=()=>{
-      if(confirm("永久清除本批回收站中的 "+data.trashed_count+" 个按景核？清除后无法还原，后续可能需要重新下载。"))
-        perform("kernel-purge",{id:data.id});
+      if(valid()&&confirm("永久清除本批回收站中的 "+data.trashed_count+" 个按景核？清除后无法还原，后续可能需要重新下载。"))
+        perform(dc("purge-kernels"),"kernel-purge",{id:data.id});
     };
     if(!box.open)box.showModal();
   }
@@ -716,15 +892,25 @@
     previewBatch(ids.sort((a,b)=>weight(a)-weight(b)));
   };
   const directoryPath=()=>`tasks/${owner}/searches/directory`;
+  const inDirectory=ticket=>active(ticket)&&tab==="directory";
+  let stoppingDirectory=null;
+  function lockDirectory(value){
+    for(const b of dc("directory-list").querySelectorAll("button"))b.disabled=value;
+  }
+  function hidePause(){
+    const pause=dc("directory-pause");
+    pause.hidden=true;pause.disabled=false;
+    delete pause.dataset.request;delete pause.dataset.source;
+  }
   const dirName=id=>id==="shadowcam"?"ShadowCam":"LROC NAC";
   const period=([a,b])=>a==="0001-01-01"&&b==="9999-12-31"?"全部日期":
     (a==="0001-01-01"?"最早":a)+" 至 "+(b==="9999-12-31"?"同步时":b);
   function renderDirectory(items){
-    const list=dc("directory-list");
+    const list=dc("directory-list"),ticket=generation;
     list.replaceChildren();
     for(const item of items){
       const block=node("div","","dc-block"),actions=node("div","","dc-line");
-      const update=action=>()=>syncDirectory(item,action);
+      const update=action=>()=>inDirectory(ticket)&&syncDirectory(item,action);
       block.append(node("h3",dirName(item.source)+" · "+item.count.toLocaleString()+" 条产品 · "+bytes(item.bytes)),
         node("p",item.ranges.length?"已核对观测日期 · "+item.ranges.map(period).join("，"):"尚未建立目录"),
         node("p","最近同步 · "+date(item.updated)+"　最新观测 · "+(item.latest||"暂无记录"),"muted"));
@@ -741,31 +927,56 @@
       list.append(block);
     }
   }
-  async function pollDirectory(ticket){
-    if(ticket!==generation)return;
-    const progress=await api(`tasks/${owner}/searches/progress`);
-    if(ticket!==generation)return;
-    const active=progress.running&&progress.directory_job;
+  function nextDirectoryPoll(ticket,posting,delay=900,retry=false){
+    timer=setTimeout(()=>pollDirectory(ticket,posting,retry).catch(e=>{if(inDirectory(ticket))error(e);}),delay);
+  }
+  async function pollDirectory(ticket,posting=false,retry=false){
+    if(!inDirectory(ticket))return;
+    let progress;
+    try{progress=await api(`tasks/${owner}/searches/progress`);}
+    catch(e){
+      if(!inDirectory(ticket))return;
+      note("暂时无法读取目录进度，正在重试。"+e.message,true);
+      nextDirectoryPoll(ticket,posting,900,true);
+      return;
+    }
+    if(!inDirectory(ticket))return;
     const pause=dc("directory-pause");
-    pause.hidden=!active;
-    for(const b of dc("directory-list").querySelectorAll("button"))b.disabled=!!active;
-    if(active){
+    if(progress.running&&progress.directory_job){
+      pause.hidden=false;
       pause.dataset.request=progress.request_id;
+      pause.dataset.source=progress.source||"";
+      pause.disabled=stoppingDirectory===progress.request_id;
+      lockDirectory(true);
       const detail=progress.stage==="index"?"正在建立空间索引 · "+progress.processed+" / "+progress.total:
-        "正在同步元数据 · 第 "+progress.requests+" 批 · "+progress.received+" / "+(progress.total??"未知");
-      note(dirName(progress.source)+" · "+detail);
-      timer=setTimeout(()=>pollDirectory(ticket).catch(e=>{if(ticket===generation)error(e);}),900);
-    }else if(pause.dataset.request){
-      delete pause.dataset.request;
-      await loadDirectory(ticket);
+        (progress.time_batches?"响应较慢，已按日期分批同步":"正在同步元数据")+" · 第 "+progress.requests+" 批 · "+
+          "已获取 "+progress.received+(progress.total==null?"":" / "+progress.total)+" 条";
+      note(pause.disabled?"正在暂停，等待本批返回…":progress.source?dirName(progress.source)+" · "+detail:"正在连接影像目录…");
+      nextDirectoryPoll(ticket,posting);
+      return;
+    }
+    // 同步请求尚在等待回执时，空闲快照不能提前解锁另一批次。
+    const {request,source}=pause.dataset;
+    hidePause();
+    if(posting){
+      if(request||retry)note("正在核对目录状态…");
+      nextDirectoryPoll(ticket,posting);
+    }else if(request){
+      // 重访后原请求的回执已失效，须从最新目录确认断点。
+      note();
+      await loadDirectory(ticket,request===stoppingDirectory?source:null);
+    }else{
+      if(retry)note();
+      lockDirectory(false);
     }
   }
-  async function loadDirectory(ticket){
+  async function loadDirectory(ticket,pausedSource=null){
     const items=await api(directoryPath());
-    if(ticket!==generation)return;
+    if(!inDirectory(ticket))return;
     renderDirectory(items);
-    const pause=dc("directory-pause");
-    pause.disabled=false;pause.hidden=true;delete pause.dataset.request;
+    lockDirectory(true);
+    if(pausedSource&&items.some(item=>item.source===pausedSource&&item.pending))
+      note("已暂停，可点击“继续同步”恢复。");
     await pollDirectory(ticket);
   }
   async function syncDirectory(item,action){
@@ -775,58 +986,101 @@
     const ticket=++generation;
     clearTimeout(timer);
     note("正在连接 SER 目录…");
-    for(const b of dc("directory-list").querySelectorAll("button"))b.disabled=true;
-    timer=setTimeout(()=>pollDirectory(ticket).catch(e=>{if(ticket===generation)error(e);}),350);
+    lockDirectory(true);
+    nextDirectoryPoll(ticket,true,350);
+    let pausedSource=null;
     try{
-      const items=await api(directoryPath(),"POST",{source:item.source,action});
-      if(ticket!==generation)return;
-      renderDirectory(items);
+      await api(directoryPath(),"POST",{source:item.source,action});
+      if(!inDirectory(ticket))return;
       note(dirName(item.source)+" 目录同步完成。可返回在线检索，使用新目录查询。");
     }catch(e){
-      if(ticket!==generation)return;
-      note(e.message.includes("已停止")?"已暂停，可点击“继续同步”恢复。":e.message,!e.message.includes("已停止"));
+      if(!inDirectory(ticket))return;
+      if(e.message.includes("已停止"))pausedSource=item.source;
+      note(pausedSource?"已暂停。":e.message,!pausedSource);
     }finally{
-      if(ticket===generation){
-        clearTimeout(timer);
-        await loadDirectory(++generation).catch(error);
+      if(inDirectory(ticket)){
+        clearTimeout(timer);hidePause();
+        const next=++generation;
+        await loadDirectory(next,pausedSource).catch(e=>{if(inDirectory(next))error(e);});
       }
     }
   }
   dc("directory-pause").onclick=async()=>{
-    const b=dc("directory-pause");
-    b.disabled=true;
-    try{await api(`tasks/${owner}/searches/progress`,"POST",{stop:b.dataset.request});}
-    catch(e){b.disabled=false;error(e);}
+    const b=dc("directory-pause"),ticket=generation,request=b.dataset.request;
+    if(!inDirectory(ticket)||!request||b.hidden||b.disabled)return;
+    stoppingDirectory=request;b.disabled=true;note("正在暂停，等待本批返回…");
+    try{await api(`tasks/${owner}/searches/progress`,"POST",{stop:request});}
+    catch(e){
+      if(stoppingDirectory===request)stoppingDirectory=null;
+      if(inDirectory(ticket)&&b.dataset.request===request){b.disabled=false;error(e);}
+    }
   };
+  let returnOrder=null;
+  dc("return-order").onclick=()=>{
+    const item=returnOrder;
+    returnOrder=null;
+    dc("return-order").hidden=true;
+    if(item?.task===current?.id)window.computeUI.showOrder(item.id,item.run);
+  };
+  function close(){
+    generation++;
+    clearTimeout(timer);busy=false;pendingLoad=null;
+    dc("refresh").disabled=false;
+    const box=dc("dialog");
+    if(box.open)box.close();
+    box.oncancel=null;
+    dc("confirm").disabled=true;
+  }
   function show(next){
-    tab=next;const ticket=++generation;
-    clearTimeout(timer);busy=false;note();
+    close();
+    if(next!=="space"||returnOrder?.task!==current?.id)returnOrder=null;
+    dc("return-order").hidden=!returnOrder;
+    tab=next;const ticket=generation;
+    note();
     for(const b of document.querySelectorAll("[data-dc]"))b.setAttribute("aria-pressed",String(b.dataset.dc===next));
     for(const id of ["aux","files","space","directory"])dc(id).hidden=tab!==id;
-    dc("storage").hidden=dc("scanned").hidden=dc("refresh").hidden=tab==="aux"||tab==="directory";
+    dc("storage").hidden=dc("refresh").hidden=tab==="aux"||tab==="directory";
+    dc("scanned").hidden=tab!=="space";
     $("data-center").scrollTop=0;
     if(tab==="directory"){
-      loadDirectory(ticket).catch(e=>{if(ticket===generation)error(e);});return;
+      dc("directory-list").replaceChildren();hidePause();
+      loadDirectory(ticket).catch(e=>{if(inDirectory(ticket))error(e);});return;
     }
     if(tab!=="aux"){reload();return;}
     resetPlan();jobBusy(false);
-    api("data/sources").then(data=>{if(generation===ticket)renderSources(data);}).catch(error);
-    poll(ticket).catch(error);
+    const onError=e=>{if(active(ticket))error(e);};
+    const before=sourceVersion,version=++jobVersion;
+    api("data/sources").then(data=>{if(active(ticket)&&before===sourceVersion)renderSources(data);})
+      .catch(e=>{if(before===sourceVersion)onError(e);});
+    poll(ticket,version).catch(e=>{if(version===jobVersion)onError(e);});
   }
   for(const button of document.querySelectorAll("[data-dc]"))button.onclick=()=>show(button.dataset.dc);
-  window.dataCenter={openDirectory(){
+  window.dataCenter={close,openSpace(job){
+    returnOrder={task:job.task_id,id:job.id,run:job.run_id};
+    tab="space";window.workbenchView.show("data-center");
+  },openDirectory(){
     tab="directory";window.workbenchView.show("data-center");
   },openCatalog(){
     openInputs("local","camera");
+  },openProductionKernels(){
+    // A blocked production plan is a new local check, never consent to networking.
+    aux("online").checked=false;
+    openInputs("production","spice");
   },openPipeline(){
     openInputs("pipeline","camera");
   },open(){
     if(owner!==current.id){
       owner=current.id;chosen.clear();advice.clear();leftovers.clear();aux("online").checked=false;
+      page=null;pageKey="";dispositions.clear();
+      dc("filter").reset();moreFilters(false);
+      for(const id of ["rows","advice","leftovers","log","groups"])dc(id).replaceChildren();
+      dc("all").indeterminate=dc("all").checked=false;
+      dc("pager").hidden=true;
       if(entryTask!==owner){
         aux("input").value="local";aux("stage").value=lastStage="camera";
       }
     }
+    returnSource=entryTask===owner?aux("input").value:null;
     entryTask=null;indexReady=false;show(tab);
   }};
 })();

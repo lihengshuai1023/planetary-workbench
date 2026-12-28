@@ -156,9 +156,32 @@ class SceneRateTests(unittest.TestCase):
             self.assertEqual(meta["coverage"],100)
             self.assertIsNone(meta.get("scene_rate"))
             self.assertIn("足迹",meta["scene_rate_info"]["reason"])
+            self.assertFalse(meta["scene_rate_info"]["retryable"])
+            self.assertTrue(meta["scene_rate_info"]["requires_source"])
         outside=sample("full",self.outline,cg.Grid(area(.04,.06),5))
         self.assertNotIn("coverage",outside)
         self.assertAlmostEqual(outside["scene_rate"],50,delta=.1)
+
+    @unittest.skipUnless(PREFIX, "需要科研 GDAL")
+    def test_retry_skips_crop_and_rechecks_replacement_on_analysis(self):
+        self.build()
+        self.svc.catalog.import_path(self.tid,str(self.root/"clip.tif"))
+        self.svc.searches.select(self.tid,self.sid,dict(ids=[self.row["id"]],selected=True))
+        self.assertEqual(self.run_one()["known"],1)
+        with patch.object(ec,"local_rasters",side_effect=AssertionError("不应重新读取裁片")) as scan:
+            for scope in ("retry_selected","retry"):
+                job=self.run_one(scope=scope,ids=[])
+                self.assertEqual(job["total"],0)
+                self.assertIn("没有可重试",job["stage"])
+            scan.assert_not_called()
+        # 同景新登记的完整投影应触发新分析，不能沿用局部裁片的结论。
+        import os
+        latest=(self.root/"clip.tif").stat().st_mtime+10
+        os.utime(self.root/"full.tif",(latest,latest))
+        self.svc.catalog.import_path(self.tid,str(self.root/"full.tif"))
+        job=self.run_one()
+        self.assertEqual((job["cached"],job["known"],job["scene_known"]),(0,1,1))
+        self.assertAlmostEqual(ec.read(self.svc.searches,self.tid,self.grid.key)[self.scene]["scene_rate"],50,delta=.1)
 
     @unittest.skipUnless(PREFIX, "需要科研 GDAL")
     def test_mock_range_overview_and_budget(self):

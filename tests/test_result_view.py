@@ -2,18 +2,106 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
 from planetary_workbench.domain import ValidationError
 from planetary_workbench.production_grid import polar_projection,projection
-from planetary_workbench.result_view import compatible
+from planetary_workbench.result_view import compatible, comparison_grid
 from test_production_rasters import prepare,run_gdal,AVAILABLE,PREFIX,wait_for
 
 SCIENCE=Path(__file__).resolve().parents[1]/"planetary_workbench"
 
 
+@unittest.skipUnless(shutil.which("node"), "需要 Node 检查成果交接与异步响应")
+class ResultHandoffTest(unittest.TestCase):
+    def test_layer_change_review_and_delivery(self):
+        subprocess.run(["node", str(Path(__file__).with_name("result_handoff.cjs"))],
+                       check=True, timeout=15)
+
+
 class ComparisonTest(unittest.TestCase):
+    def test_product_titles_identify_single_rasters_only(self):
+        from planetary_workbench.result_index import _description
+        def item(kind, label, role="product"):
+            return _description({"images": [], "grids": {}}, dict(id=kind, kind=kind, label=label),
+                                {"result": {}}, dict(role=role, sha256="1"*64, size=1, name="test.tif"))
+        dem="DEM 与交会误差栅格"
+        self.assertEqual(item("dem",dem)["title"],"DEM · 立体高程")
+        self.assertEqual(item("dem",dem)["step_title"],dem)
+        self.assertEqual(item("dem",dem,"error")["title"],"交会误差")
+        self.assertEqual(item("mosaic","正射镶嵌与重叠统计")["title"],"DOM · 正射镶嵌")
+        self.assertEqual(item("dem","融合 DEM")["title"],"融合 DEM")
+
+    def test_mosaic_probe_multiple_bands_and_missing_evidence(self):
+        from planetary_workbench.result_view import mosaic_probe
+        snap=dict(images=[dict(name=f"scene-{i+1}.tif") for i in range(16)],options=dict(blend="mean"))
+        raw=[dict(role="product",value=0),dict(role="count",value=2)]
+        self.assertIsNone(mosaic_probe(snap,raw))
+        bits=[dict(role="contributors",band=2,value=1),dict(role="contributors",band=1,value=16384)]
+        self.assertEqual([(v["index"],v["weight"]) for v in mosaic_probe(snap,bits+raw)["inputs"]],[(15,.5),(16,.5)])
+        for items in (bits[:1],bits+[dict(role="contributors",band=2,value=2)]):
+            with self.assertRaises(ValidationError):
+                mosaic_probe(snap,items+raw)
+        snap["options"]["blend"]="first"
+        with self.assertRaises(ValidationError):
+            mosaic_probe(snap,raw+bits)
+        bits[1]["value"]=0
+        self.assertEqual(mosaic_probe(snap,raw+bits)["inputs"][0]["index"],16)
+
+    def test_only_consistent_lunar_frames_are_transformed(self):
+        def sample(frame):
+            _,p,w=frame[:3]
+            return dict(grid=dict(proj=p,wkt=w,radius_m=1737400),layer=dict(type="elevation",unit="m"))
+        a=sample(projection(dict(west=179.98,east=-179.98,south=-.1,north=.1)))
+        b=sample(polar_projection("south"))
+        self.assertEqual(comparison_grid(a,b),dict(numeric=True,alignment="projected_linear"))
+        b["layer"]["unit"]="km"
+        self.assertEqual(comparison_grid(a,b),dict(numeric=False,alignment="projected_nearest"))
+        b["grid"]["wkt"]=a["grid"]["wkt"]
+        with self.assertRaises(ValidationError):
+            comparison_grid(a,b)
+        with self.assertRaises(ValidationError):
+            comparison_grid(b,b)
+
+    def test_decimal_grid_edges_at_polar_distances(self):
+        import numpy as np
+        from planetary_workbench.result_alignment import aligned
+        def grid(left,w,h,step):
+            return dict(grid=dict(width=w,height=h,resolution_m=step,mask={},
+                                  extent=[left,0,left+w*step,h*step]))
+        def area(g,w):
+            return np.ones((w[3],w[2]),bool)
+        def read(entry,w):
+            return np.full((w[3],w[2]),17.),area(None,w)
+        for a,b,method,expected in [
+            (grid(300000,4,1,.1),grid(300000.1,3,1,.1),"bilinear",[False,True,True,True]),
+            (grid(2500000,1,1,.2),grid(2499999.9,3,2,.1),"average",[True])]:
+            req=dict(entry=a,peer=b,alignment=method)
+            z,valid,_=aligned(req,(0,0,len(expected),1),read,area)
+            self.assertEqual(valid.tolist(),[expected])
+            np.testing.assert_allclose(z[valid],17.)
+        def corner(entry,w):
+            z,valid=read(entry,w)
+            valid[-1,-1]=False
+            return z,valid
+        a,b=grid(0,1,1,100.0001),grid(0,2,2,100.)
+        b["grid"]["extent"][3]=a["grid"]["extent"][3]
+        req=dict(entry=a,peer=b,alignment="average")
+        _,valid,_=aligned(req,(0,0,1,1),corner,area)
+        self.assertFalse(valid[0,0])
+
+    def test_alignment_rejects_wrong_frame_and_keeps_counts_discrete(self):
+        g=dict(width=3,height=3,proj="moon",radius_m=1737400,resolution_m=2,mask={},extent=[0,0,6,6])
+        a=dict(grid=g,layer=dict(type="count",unit="n",role="count",kind="dem"))
+        b=dict(a,grid=dict(g,resolution_m=1,width=6,height=6))
+        self.assertEqual(comparison_grid(a,b),dict(alignment="nearest",numeric=False))
+        for change in ({"proj":"other"},{"radius_m":1737401}):
+            with self.assertRaises(ValidationError):
+                comparison_grid(a,dict(b,grid=dict(b["grid"],**change)))
+
     def test_prohibit_pronouncing_different_sensors_or_display_comparable(self):
         def a(t="image",u="radiance",s="nac"):
             return dict(layer=dict(type=t,unit=u,sensor=s,kind="ortho",role="product"))
@@ -167,6 +255,193 @@ print("done")
 
 @unittest.skipUnless(PREFIX and AVAILABLE,"需要 GDAL 科研环境与区域依赖")
 class RasterViewerTest(unittest.TestCase):
+    def test_point_errors_above_the_limit_are_recounted_from_the_same_cloud(self):
+        code=FIXTURE+r"""
+import result_worker as worker
+g=grid("zero",[-3,-3,3,3])
+g.update(center_lonlat=[0,0])
+assert g["name"]=="Moon_Equidistant_Cylindrical"
+z=np.ones((6,6),dtype="f4")
+ok=np.ones_like(z,bool)
+ok[2:4,2]=False
+main=entry(g,"dem",z,ok)
+counts=np.zeros_like(z)
+counts[2,2]=2;counts[3,2]=3;counts[4,2]=1
+direct=entry(g,"count",counts,z>0)
+path=Path("cloud.tif")
+ds=gdal.GetDriverByName("GTiff").Create(str(path),8,1,4,gdal.GDT_Float32)
+ds.SetMetadataItem("POINT_OFFSET","1737400 0 0")
+# Two clear exclusions, a mix, one rounded boundary, a return in
+# valid terrain, an empty XYZ and one outside the region.
+for i,values in enumerate(([0]*8,[-.5]*6+[0,10],[.5,.5,-.5,-.5,-.5,-1.5,0,1],
+                            [.6,.8,.4,.5,.9,9,1,1])):
+    ds.GetRasterBand(i+1).WriteArray(np.asarray([values],"f4"))
+ds=None
+def request():
+    st=path.stat()
+    cloud=dict(path=str(path),attrs=[st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns])
+    return dict(action="screening",entry=main,direct=direct,cloud=cloud,inside=6,shape=[1,8],cutoff=.5)
+arg=request()
+r=worker.request(arg)
+assert (r["cells"],r["all_above"],r["points"],r["above"],r["near"])==(2,1,5,3,1),r
+assert abs(r["minimum"]-.4)<1e-6 and abs(r["maximum"]-.9)<1e-6
+def reject(options):
+    try:worker.request(options)
+    except ValueError:return
+    raise AssertionError("unchecked support accepted")
+reject(dict(arg,shape=[1,7]))
+reject(dict(arg,inside=5))
+reject(dict(arg,shape=[2049,2049]))
+reject(dict(arg,direct=entry(g,"no-data",counts,ok)))
+bad=counts.copy();bad[2,2]=1;bad[3,2]=4
+reject(dict(arg,direct=entry(g,"shift",bad,z>0)))
+with path.open("ab") as f:f.write(b"updated")
+reject(arg)
+print("checked")
+"""
+        doc=dict(science=str(SCIENCE),zero=projection(dict(west=-.1,east=.1,south=-.1,north=.1))[:3])
+        with tempfile.TemporaryDirectory() as wd:
+            self.assertIn("checked",run_gdal(Path(wd),PREFIX,code,json.dumps(doc)))
+
+    def test_height_maximum_uses_registered_cells_not_the_display_stretch(self):
+        code=FIXTURE+r"""
+import csv
+g=grid("south",[11000,18000,11514,18009])
+z=np.zeros((9,514),dtype="f4")
+z[2,25]=.5
+z[6,513]=15.25
+z[7,50]=22
+ok=(z!=0)&(z<20)
+data=entry(g,"absolute",z,ok)
+data["layer"].update(kind="height_check",role="absolute",type="metric",range=[.3,3.])
+info=rr.inspect(data)
+assert info["peak"]==dict(row=6,column=513,value=15.25),info
+assert info["range"]==[0.,15.25]
+assert rr._height_peak(entry(g,"empty",z,np.zeros_like(ok)),514,9) is None
+data["layer"]["role"]="product"
+assert "peak" not in rr.inspect(data)
+# A large, sparse product may use only a checked table and one cell.
+assert rr._height_peak(data,3000,3000) is None
+def table(row,col,value):
+    path=Path("sample.csv")
+    with path.open("w",encoding="utf-8-sig",newline="") as f:
+        writer=csv.writer(f)
+        writer.writerow([*rr.result_spots.IDENTITY,"source","product_status","product_height_m","product_dem_minus_lola_m"])
+        ref=["id",3,"source",1,3,1000,0,179,-89,80,23,22,5,"",.1]
+        writer.writerow([*ref,2,25,"stereo","valid",22.5,.5])
+        writer.writerow([*ref,3,27,"","edge","",""])
+        writer.writerow([*ref,row,col,"stereo","valid",22+value,value])
+    st=path.stat()
+    data["spot_table"]=dict(path=str(path),attrs=[st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns])
+table(6,513,-15.25)
+assert rr._height_peak(data,3000,3000)==info["peak"]
+Path("sample.csv").write_text("lost")
+assert rr._height_peak(data,3000,3000) is None
+for args in [(6,513,-15),(7,50,22),(3001,25,15)]:
+    table(*args)
+    assert rr._height_peak(data,3000,3000) is None
+print("height maximum")
+"""
+        doc=dict(science=str(SCIENCE),south=polar_projection("south")[:3])
+        with tempfile.TemporaryDirectory() as wd:
+            self.assertIn("height maximum",run_gdal(Path(wd),PREFIX,code,json.dumps(doc)))
+
+    def test_reprojected_swipe_probe_and_statistics(self):
+        code=FIXTURE+r"""
+g=grid("date",[-4,-4,4,4])
+f=grid("shift",[-6,-6,6,6])
+ok=np.ones((8,8),bool)
+a=entry(g,"date",np.full((8,8),7.),ok)
+z=np.full((12,12),9.)
+z[4,6]=18.
+b=entry(f,"offset",z,np.ones_like(z,bool))
+req=dict(entry=a,peer=b,alignment="projected_linear",numeric=True,mode="mapped")
+stats=rr.compare(req)
+assert stats["area"]==stats["common"]==stats["higher"]==64,stats
+peak=stats["peak"]
+probe=rr.probe(dict(req,point=peak["point"]))
+assert abs(probe["peer_point"][0]-peak["point"][0])>.2
+assert abs(peak["delta"]-probe["delta"])<1e-6 and peak["delta"]>7
+z,k=rr.get_grid(req,(0,0,8,8))
+assert k.all() and np.isclose(z[peak["row"],peak["column"]],probe["aligned_b"])
+assert rr.tile(dict(req,scale=1,tile=[0,0],palette="grey",range=[5.,20.])).startswith(b"\x89PNG")
+f["mask"]["coordinates"][0].append([[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]])
+s=rr.compare(req)
+assert s["area"]==60 and 0<s["common"]<60,s
+assert len(s["regions"])==16
+for field in ("area","common","lost","gained","neither"):
+    assert sum(row[field] for row in s["regions"])==s[field],s
+assert max(abs(r["peak"]["delta"]) for r in s["regions"] if r["common"])==abs(s["peak"]["delta"])
+assert np.isclose(sum(r["common"]*r.get("rmse",0)**2 for r in s["regions"]),s["common"]*s["rmse"]**2)
+gap=rr.probe(dict(req,point=[.5,.5]))
+assert not gap["in_common_area"] and not gap["peer_supported"] and gap["delta"] is None,gap
+req.update(alignment="projected_nearest",numeric=False)
+s=rr.compare(req)
+assert s["common"]==60 and "rmse" not in s,s
+g=grid("south",[-4,930000,4,930008])
+lon,lat=rr.geographic(g,0,930004)
+x,y=rr.transforms(doc["mid"][1])(float(lon),float(lat))
+f=grid("mid",[int(x)-10,int(y)-10,int(x)+10,int(y)+10])
+a=entry(g,"polar",np.full((8,8),3.),ok)
+b=entry(f,"cylinder",np.full((20,20),5.),np.ones((20,20),bool))
+s=rr.compare(dict(entry=a,peer=b,numeric=True,alignment="projected_linear"))
+assert s["common"]==64 and np.isclose(s["rmse"],2),s
+b=entry(f,"equal",np.full((20,20),3.),np.ones((20,20),bool))
+s=rr.compare(dict(entry=a,peer=b,numeric=True,alignment="projected_linear"))
+assert s["higher"]==s["lower"]==s["peak"]["delta"]==0,s
+print("transformed")
+"""
+        doc=dict(science=str(SCIENCE),south=polar_projection("south")[:3],
+                 date=projection(dict(west=179.98,east=-179.98,south=-.1,north=.1))[:3],
+                 shift=projection(dict(west=-180,east=-179.99998,south=-.1,north=.1))[:3],
+                 mid=projection(dict(west=-1,east=1,south=-59.9,north=-59.8))[:3])
+        with tempfile.TemporaryDirectory() as wd:
+            self.assertIn("transformed",run_gdal(Path(wd),PREFIX,code,json.dumps(doc)))
+
+    def test_cross_grid_statistics_map_probe_and_mask(self):
+        code=FIXTURE+r"""
+f=grid("south",[0,0,8,8])
+g=dict(f,width=4,height=4,resolution_m=2)
+r,c=np.indices((8,8))
+z=(r+2*c).astype(float)
+v=np.ones_like(z,bool)
+fine=entry(f,"fine",z,v)
+coarse=entry(g,"coarse",z.reshape(4,2,4,2).mean(axis=(1,3))+3,v[:4,:4])
+req=dict(entry=coarse,peer=fine,numeric=True,alignment="average",mode="difference")
+s=rr.compare(req)
+assert s["common"]==16 and s["bias"]==-3 and s["rmse"]==3,s
+req.update(entry=fine,peer=coarse,alignment="bilinear")
+s=rr.compare(req)
+assert s["common"]==36 and s["bias"]==3 and s["rmse"]==3,s
+for j in (0,2,5,7):
+    point=rr.coordinates(f,4,j)
+    p=rr.probe(dict(req,point=point))
+    assert p["delta"]==(3 if j in (2,5) else None),p
+d,ok=rr.get_grid(req,(1,1,4,3))
+assert ok.all() and (d==3).all()
+v[2,2]=False
+hole=entry(f,"hole",z,v)
+req.update(entry=coarse,peer=hole,alignment="average")
+assert rr.compare(req)["common"]==15
+# Non-integral scale, a shifted edge and a hole in the peer AOI. The mask
+# applies even when the stored data still contain numeric values.
+h=grid("south",[1,1,7,7])
+h.update(width=4,height=4,resolution_m=1.5)
+shifted=entry(h,"shift",np.ones((4,4))*9,v[:4,:4]|True)
+req.update(entry=shifted,peer=fine)
+d,ok=rr.get_grid(req,(0,0,4,4))
+assert ok.all() and abs(d[0,0]+5)<1.e-7,(d,ok)
+part=rr.get_grid(req,(1,1,3,3))[0]
+assert np.allclose(part,d[1:,1:])
+f["mask"]["coordinates"][0].append([[2,2],[6,2],[6,6],[2,6],[2,2]])
+s=rr.compare(req)
+assert s["area"]==12 and s["common"]==0,s
+print("aligned")
+"""
+        with tempfile.TemporaryDirectory() as wd:
+            doc=dict(science=str(SCIENCE),south=polar_projection("south")[:3])
+            self.assertIn("aligned",run_gdal(Path(wd),PREFIX,code,json.dumps(doc)))
+
     def test_geometry_uncertainty_and_validity(self):
         doc=dict(science=str(SCIENCE),north=polar_projection("north")[:3],south=polar_projection("south")[:3],
                  equator=projection(dict(west=179.98,east=-179.98,south=-.1,north=.1))[:3])
@@ -207,6 +482,21 @@ class RasterViewerTest(unittest.TestCase):
             self.assertFalse(p["inside"])
             self.assertIsNone(p["values"][0]["value"])
             self.assertEqual(p["column"],grid["width"]//2)
+            spot=[grid["extent"][0]+4.5*30,0]
+            hit=call("probe",**fields,point=spot)
+            self.assertEqual(hit["mosaic"]["available"],2)
+            self.assertEqual([q["index"] for q in hit["mosaic"]["inputs"]],[1])
+            layer=next(a for a in view["layers"] if a["role"]=="contributors")
+            src=fields|dict(layer=layer["id"])
+            self.assertEqual(set(call("inspect",**src)["bits"]),{"1","2"})
+            self.assertEqual(call("probe",**src,point=spot)["mosaic"],hit["mosaic"])
+            found=call("flag_seek",**src,flag_mask=2,reverse=False)
+            self.assertLess(found["column"],3)
+            self.assertEqual(found["value"],2)
+            self.assertTrue(call("tile",**(tile|src),flag_mask=1,flag_overlay=True,
+                                 mode="values").startswith(b"\x89PNG"))
+            with self.assertRaises(ValidationError):
+                call("flag_seek",**src,flag_mask=4,reverse=False)
             peer=dict(run=s["id"],**fields)
             result=call("compare",**fields,peer=peer)
             self.assertEqual(result["area"],s["completed"][0]["result"]["raster"]["area_pixels"])

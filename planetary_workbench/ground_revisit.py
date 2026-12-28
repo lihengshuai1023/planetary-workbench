@@ -110,8 +110,10 @@ def candidates(sources, opts, proposed, rejected):
 def measure(req):
     # Reproduce the original held-out observations using the same frozen
     # parameters. Never densify them or move a held observation into fitting.
-    original = grad.measure(req)
-    holdout = [r for r in original["points"] if r["purpose"]!="fit"]
+    # Keep the original proposal counts for the audit. Only the dense pass
+    # contributes fit observations and rejection counts to this decision.
+    original = grad.measure(req, holdout_only=True)
+    holdout = original["points"]
     opts = req["options"]
     sources = [core.raster(r, req["run"], "ortho") for r in req["views"]]
     surface = core.Height(core.raster(req["terrain"],req["run"],"reference"), sources[0].GetSpatialRef())

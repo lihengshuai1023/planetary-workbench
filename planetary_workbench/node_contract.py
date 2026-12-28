@@ -4,13 +4,19 @@ import re
 
 from .node_stream import require, hash_file, stamp
 
-PROTOCOL = 1
+# v4 adds verified upload prefixes only for newly approved, opt-in jobs.
+# Both sides always enforce limits on the expanded catalogue.
+PROTOCOL = 4
+MOSAICS = {"mosaic":"declared_ortho","dom":"reference_dem","stereo_dom":"stereo_dem"}
 KERNELS = {"mosaic": ("mosaic", "production_raster.py", "正射影像镶嵌"),
+           "dom": ("mosaic", "production_raster.py", "参考地形正射后的最终镶嵌"),
+           "stereo_dom": ("mosaic", "production_raster.py", "立体正射后的最终镶嵌"),
            "dom_fusion": ("dom_fusion", "dom_render.py", "DOM 分源择优及显示融合"),
            "terrain_fusion": ("dem", "terrain_raster.py", "已质检地形融合")}
 REVIEW = ("product", "quality", "sigma", "angle", "accepted", "risks")
 SERIES = ("shadowcam-radiance", "nac-iof", "nac-radiance")
-CODE = ("node_stream", "node_contract", "compute_node", "node_validate",
+CODE = ("node_stream", "node_contract", "compute_node", "node_validate", "node_retry",
+        "command_jobs", "dom_fusion", "terrain_fusion",
         "production_raster", "coverage_metrics", "terrain_raster", "terrain_merge",
         "terrain_model", "terrain_weighting", "dom_render", "dom_model", "dom_transition", "dom_profiles", "dom_seam_tone", "dom_pairs", "dom_review", "rework_raster")
 TIFF = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
@@ -58,10 +64,16 @@ def safe_request(mode, req):
             and len(grid["wkt"]) < 65536 and len(grid["extent"]) == 4
             and grid["mask"].get("type") == "MultiPolygon", "月球格网、研究区或坐标基准不符合节点要求")
     common={"kind","run_id","grid"}
+    if "support_goal" in req:
+        goal=req["support_goal"]
+        require(isinstance(goal,dict) and set(goal)=={"repeat","basis"}
+                and type(goal["repeat"]) is int and 2<=goal["repeat"]<=8
+                and goal["basis"] in (("pairs","disjoint") if mode=="terrain_fusion" else ("observations",)))
+        common.add("support_goal")
     names=[]
-    if mode=="mosaic":
+    if mode in MOSAICS:
         require(set(req)==common|{"sources","surface","blend","unit"}
-                and req["blend"] in ("first","mean") and req["surface"]=="declared_ortho"
+                and req["blend"] in ("first","mean") and req["surface"]==MOSAICS[mode]
                 and trusted_id(req["unit"]) and isinstance(req["sources"],list) and 1<=len(req["sources"])<=240)
         names.extend(req["sources"])
     else:
@@ -83,6 +95,7 @@ def safe_request(mode, req):
                     names.append(s["files"]["illumination"])
         else:
             from .terrain_fusion import settings
+            require(not opts.get("point_fusion"),"逐点联合需要本机点表，不能作为纯栅格任务下发")
             fields=common|{"groups","options","reference"}
             if opts.get("weighting"):
                 fields.add("nac_prior")
@@ -109,19 +122,23 @@ def safe_request(mode, req):
 def limit(mode, req):
     """Allow for TIFF compression overhead, weight bands, QA and small sidecars."""
     pixels=req["grid"]["width"]*req["grid"]["height"]
+    if mode in MOSAICS:
+        mode="mosaic"
     bands={"mosaic":2, "dom_fusion":20+3*int(bool(req.get("options",{}).get("source_review")))+int(bool(req.get("options",{}).get("sun_guided")))+3*int(bool(req.get("options",{}).get("transition")))+2*int(bool(req.get("options",{}).get("halo_guard")))+int(bool(req.get("options",{}).get("seam_tone")))+5*int(bool(req.get("options",{}).get("seam_pairs")))+len(req.get("scenes",()))*3,
            "terrain_fusion":17+len(req.get("groups",()))+(5 if req.get("options",{}).get("weighting") else 0)}[mode]
+    if mode == "mosaic":
+        bands += (len(req.get("sources",req.get("images",())))+14)//15
     return min(64*1024**3, 64*1024**2+pixels*6*bands)
 
 
 def record_name(mode):
-    return "validated.json" if mode=="mosaic" else "result.json"
+    return "validated.json" if mode in MOSAICS else "result.json"
 
 
 def expected(mode, req, preview):
     """Both ends compute the name and role table without consulting result paths."""
-    if mode=="mosaic":
-        outputs={"product":"product.tif","count":"count.tif"}
+    if mode in MOSAICS:
+        outputs={"product":"product.tif","count":"count.tif","contributors":"contributors.tif"}
     elif mode=="dom_fusion":
         outputs=dict(product="display.tif",baseline="before-blend.tif",source="source.tif",
                      count="count.tif",observations="usable-observations.tif",eligible="usable-source.tif",
@@ -171,12 +188,12 @@ def expected(mode, req, preview):
 
 
 def results(mode, req, record):
-    stats=record if mode=="mosaic" else record["raster"]
+    stats=record if mode in MOSAICS else record["raster"]
     require(isinstance(stats,dict) and type(stats["valid_pixels"]) is int
             and (stats["width"],stats["height"])==(req["grid"]["width"],req["grid"]["height"])
             and 0<=stats["valid_pixels"]<=stats["area_pixels"]<=stats["width"]*stats["height"])
     allowed=expected(mode,req,bool(stats.get("preview")))
-    if mode!="mosaic":
+    if mode not in MOSAICS:
         items=record["files"]
         require(isinstance(items,list) and len(items)==len(allowed)
                 and {role:name for name,role in items}==allowed, "回传的图层、文件名或用途不完整")

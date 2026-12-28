@@ -114,8 +114,9 @@ print("ok")""",json.dumps(data))
         data=dict(run="1"*32,hash="2"*64,step="merged",window=[5,7,10,6],voids=False,avoid=True)
         ref=dict(token="a"*64,window=[4,6,11,7])
         sr.settings(dict(data,diagnosis=dict(ref,gap=1)))
+        sr.settings(dict(data,diagnosis=dict(ref,gap=1,terrain=True)))
         sr.settings(dict(data,diagnosis=dict(ref,reason="cross")))
-        for invalid in (dict(reason="over"),dict(reason="untested"),dict(reason="unverified"),
+        for invalid in (dict(reason="over"),dict(reason="untested"),dict(reason="unverified"),dict(gap=1,terrain=1),
                         dict(reason=[]),dict(gap=0),dict(gap=True),dict(gap=1,reason="weak"),
                         dict(reason="weak",window=[2,3,8,8]),dict(reason="seam",path="raw")):
             with self.assertRaises(ValidationError):
@@ -167,15 +168,29 @@ print("ok")""",json.dumps(data))
                         source="test",sample_m=2),bits,None,dict(texture=bits,signal=bits))
             src=dict(run=run["id"],step=final["completed"][-1]["id"],hash=doc["hash"],
                      voids=False,window=[2,2,6,4],avoid=True)
+            from test_production import nac
+            from unittest.mock import patch
+            from planetary_workbench.selection_apply import saved
+            original=nac(Path(wd)/"M117027072RE.IMG",product="M117027072RE")
+            service.catalog.import_path(tid,str(original))
             def recommend(**mods):
                 return service.smart.run(tid,sid,dict(repair=dict(src,**mods)))
             local=recommend()
             self.assertEqual(local["grid"]["repair"]["original_pixels"],24)
+            self.assertEqual(local["plans"][0]["repair_outlook"]["covered"],24)
+            self.assertEqual(local["plans"][0]["groups"][0]["gain_pixels"],24)
             self.assertEqual(local["grid"]["key"],grid.key)
             self.assertLess(local["grid"]["cells"],grid.n//4)
             self.assertEqual(local["plans"][0]["coverage"],100)
             self.assertEqual(local["plans"][0]["count"],1)
             self.assertEqual(local["plans"][0]["items"][0]["scene"],"M117027072R")
+            with patch.object(service.downloads,"_discover",side_effect=AssertionError("本地不得联网")):
+                plan=service.smart.apply(tid,sid,dict(token=local["token"],strategy="local"))
+                self.assertIsNone(plan["manifest_id"])
+                self.assertEqual(len(plan["input_ids"]),1)
+                restored=saved(service,tid,refresh=True)
+            self.assertEqual(restored["snapshot"]["repair_outlook"]["local"],24)
+            self.assertEqual(restored["groups"][0]["gain_pixels"],24)
             self.assertEqual(recommend(window=[3,16,6,3])["plans"][0]["items"][0]["scene"],"M117027073R")
             self.assertEqual(service.smart.run(tid,sid,{})["plans"][0]["count"],2)
             self.assertEqual(task,service.store.get_task(tid))

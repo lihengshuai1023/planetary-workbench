@@ -36,7 +36,10 @@ class AspLibrary(CommandFixture):
         self.tool("point2dem")
         self.tool("lronacjitreg")
         items = self.get()["items"]
-        self.assertEqual({i["engine"] for i in items}, {"ASP", "ISIS", "custom", "workflow"})
+        self.assertEqual({i["engine"] for i in items}, {"ASP", "ISIS", "GDAL", "custom", "workflow"})
+        raster = [i for i in items if i["engine"] == "GDAL"]
+        self.assertEqual({i["name"] for i in raster}, {"gdal_translate", "gdalwarp"})
+        self.assertTrue(all(not i["runnable"] and i["reason"] for i in raster))
         self.assertEqual(len({i["name"] for i in items}), len(items))
         self.assertIn("stereo_tri", asp_library.detail(self.prefix, "parallel_stereo")["reason"])
         self.assertTrue(asp_library.detail(self.prefix, "point2dem")["runnable"])

@@ -7,6 +7,10 @@ from pathlib import Path
 
 @unittest.skipUnless(shutil.which("node"), "需 Node 运行前端逻辑")
 class Graph(unittest.TestCase):
+    def test_editor_handoff(self):
+        subprocess.run(["node", str(Path(__file__).with_name("pipeline_handoff.cjs"))],
+                       check=True, timeout=15)
+
     def test_reconnect_and_stages(self):
         js = """
 const assert=require('node:assert/strict');
@@ -57,6 +61,26 @@ const defs=[{runnable:true,parameters:[{...file,name:"IMAGES",multiple:true}]},
 assert.equal(wires(0,1,[y,m],defs)[0].b.kind,"run");
 assert.equal(model([y,m],defs,2).rows[1].errors[0].key,"CSV_DIR");
 assert.equal(wires(0,1,[{...y,name:"crop"},m],defs).length,0);
+// 半径模型在两景之间时，序号、汇总候选和批量估算需与服务端一致。
+const spice={name:"spiceinit",params:{},bindings:{FROM:{kind:"each"},MODEL:{kind:"input",index:1}}};
+const camera={name:"spiceinit",runnable:true,parameters:[file,{...file,name:"MODEL",persistent:true}]};
+const stereo={name:"stereo",runnable:true,parameters:["LEFT","RIGHT"].map(name=>({...file,name}))};
+const pair=window.newPipelineStep(stereo,1,[spice],[camera]);
+assert.deepEqual([pair.bindings.LEFT.index,pair.bindings.RIGHT.index],[0,2]);
+const plan=model([spice,pair],[camera,stereo],3);
+assert.equal(plan.calls,3);
+assert.deepEqual(plan.rows.flatMap(row=>row.errors),[]);
+pair.bindings.RIGHT.index=1;
+assert.match(model([spice,pair],[camera,stereo],3).rows[1].errors[0].text,/半径模型/);
+const bundle={name:"bundle_adjust",runnable:true,parameters:[{...file,name:"IMAGES",multiple:true,min_items:2}]};
+const gather=window.newPipelineStep(bundle,1,[spice],[camera]);
+assert.match(model([spice,gather],[camera,bundle],2).rows[1].errors[0].text,/至少需要 2 景/);
+const adjusted=window.newPipelineStep(stereo,2,[spice,gather],[camera,bundle]);
+assert.equal(adjusted.bindings.RIGHT.index,2);
+assert.deepEqual(wires(-1,0,[spice],[camera]).filter(w=>w.key==="MODEL").map(w=>w.b.kind),["input"]);
+assert.equal(wires(0,1,[spice,spice],[camera,camera]).some(w=>w.key==="MODEL"),false);
+spice.bindings.MODEL={kind:"each"};
+assert.match(model([spice],[camera],3).rows[0].errors[0].text,/原始输入序号/);
 """
         subprocess.run(["node", "-e", js], check=True, timeout=15,
                        cwd=Path(__file__).resolve().parents[1] / "planetary_workbench/web")

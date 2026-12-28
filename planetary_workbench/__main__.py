@@ -38,7 +38,7 @@ def parser():
     modes.add_argument("--headless", action="store_true", help="仅运行本地后台服务")
     modes.add_argument("--browser", action="store_true", help="在本机默认浏览器中打开工作台")
     modes.add_argument("--diagnose", action="store_true", help="输出只读基础配置报告（JSON）后退出")
-    modes.add_argument("--smoke-test", action="store_true", help="临时数据库中的桌面自动验收，集成模式最长 90 秒")
+    modes.add_argument("--smoke-test", action="store_true", help="临时库桌面验收，常规集成最长 90 秒，外部区域首次同步最长 15 分钟")
     p.add_argument("--data-dir", type=Path, default=data_root(), help="指定工作台数据库、配置和科研环境目录")
     p.add_argument("--tool-bin", action="append", default=[], help="额外的 ISIS/ASP 可执行文件目录，可重复")
     p.add_argument("--port", type=int, default=0, help="本地接口端口；默认系统分配")

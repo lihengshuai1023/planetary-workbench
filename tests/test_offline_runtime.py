@@ -98,6 +98,16 @@ class OfflineRuntimeTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.target.exists())
 
+    def test_old_or_damaged_prefix_needs_new_plan_without_overwriting(self):
+        self.target.mkdir(parents=True)
+        marker=self.target/offline.MARKER
+        for digest in ("0"*64,self.sha):
+            marker.write_text(digest)
+            with self.assertRaisesRegex(ValidationError,"重新生成"):
+                self.install()
+            self.assertEqual(marker.read_text(),digest)
+        self.run.assert_not_called()
+
     def test_preflight_blocks_stale_missing_space_or_unsupported_target(self):
         with self.assertRaisesRegex(ValidationError, "版本已变化"):
             offline.install_bundle(self.bundle, self.target, "old")

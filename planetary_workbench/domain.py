@@ -24,6 +24,10 @@ class ConflictError(ValueError):
     pass
 
 
+class ProductionBusyError(ConflictError):
+    """The production slot was occupied before any run was created."""
+
+
 def validate_task(payload):
     if not isinstance(payload, dict):
         raise ValidationError("任务必须是对象")

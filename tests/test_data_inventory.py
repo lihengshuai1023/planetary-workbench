@@ -262,6 +262,26 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.inventory.page(stage="下载中")["items"][0]["path"], str(part))
         self.assertEqual(self.inventory.page(category="EDR")["items"][0]["path"], str(target))
 
+    def test_accelerated_download_retained_pieces_are_counted_and_protected(self):
+        store = TransferStore(self.root)
+        store.initialize()
+        folder = self.home / "lro/.lunar-job-f.part.pieces"
+        image = write(folder / "image", b"partial image")
+        write(folder / "other.dat", b"unknown")
+        (folder / "image.aria2").symlink_to(image)
+        with store.connection() as db:
+            db.execute("INSERT INTO download_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("job", self.b, "s", "m", str(self.home), "hash", "paused", None, "download", 1, "", "", None))
+            db.execute("INSERT INTO download_files VALUES(?,?,?,?)", ("job", 0, "f",
+                       json.dumps({"relative_path": "lro/M123456789RE.IMG", "status": "paused"})))
+        self.assertTrue(self.inventory.refresh()["complete"])
+        rows = self.inventory.page(stage="保留断点")["items"]
+        self.assertEqual([(r["path"], r["protected"]) for r in rows], [(str(image), True)])
+        moved = folder.rename(self.home / "external")
+        folder.symlink_to(moved, target_is_directory=True)
+        self.inventory.refresh()
+        self.assertEqual(self.inventory.page(stage="保留断点")["matched"], 0)
+
     def test_tile_cache_hit_records_usage_without_network(self):
         folder = self.root / "cache/lunar-tiles"
         write(folder / "wac/0/0/0.png", b"tile")

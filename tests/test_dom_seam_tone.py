@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from test_production_rasters import run_gdal
+from planetary_workbench import dom_fusion
 
 PREFIX = os.environ.get("PLANETARY_TEST_GDAL_PREFIX")
 SCIENCE = Path(__file__).resolve().parents[1] / "planetary_workbench"
@@ -99,6 +100,27 @@ for h,w in [(1,64),(42,1),(8,13),(33,17),(97,103)]:
         assert set(actual)==set(expected),(w,h,rounded,list(set(actual)^set(expected))[:2])
         for key,(g,e) in expected.items():
             assert actual[key][0]==g and abs(actual[key][1]-e)<1.e-6,(key,actual[key],g,e)
+# A broad, nearly flat crest at and just either side of the strict limit.
+# One side alone changes the prominence. Check both possible limiting
+# sides, including when it switches sides after the change.
+for k in (1,5,24,48):
+    z=np.repeat(np.array([[102.,102.,91.],[91.,102.,102.],[91.,102.,100.]],"f4"),k,axis=1)
+    src=np.ones_like(z,"u1")
+    for level in (np.nextafter(np.float32(100),np.float32(99)),100.,np.nextafter(np.float32(100),np.float32(101))):
+        d=np.zeros_like(z)
+        d[0,:k]=d[1,-k:]=level-102.
+        for rounded in (False,True):
+            hits=[p.tolist() for p,_,width,step,_,_,_ in st.peaks(z,d,src,k,rounded,(2.,2.)) if width==k and step==1]
+            assert hits==([[k,4*k]] if level<100 and not rounded else []),(level,rounded,hits)
+    # The old limiting side now exceeds the other side. Reduction uses the
+    # former, not whichever happens to be limiting after the adjustment.
+    z[2,:k]=98.
+    d=np.zeros_like(z)
+    d[2,-k:]=-3.
+    hits=[(p.tolist(),side.tolist(),e.tolist(),g.tolist())
+          for p,side,width,step,_,e,g in st.peaks(z,d,src,k,False,(1.4,1.85),True) if width==k and step==1]
+    assert hits==[([7*k],[k],[(2.-1.85)+1.],[True])],hits
+
 # Distant short runs on an axis must not double-count a shared inspection.
 active = np.zeros((385,333),"u1")
 active[:,::47] = 1
@@ -140,6 +162,117 @@ assert np.max(abs(d))<=3.20001 and not d[:,:34].any() and not d[:,62:].any()
 assert not np.any(q & (st.FLAGS["new_peak"]|st.FLAGS["increased"]))
 """
 
+PEAK_GUARD = r"""
+sensor=np.array([0,1,2,2])
+engine=st.engine(dict(protect_peaks=True))
+assert engine.HALO==EXPECTED_HALO and engine.PARAMETERS["halo_px"]==engine.HALO
+assert st.engine({}).PARAMETERS==st.PARAMETERS and st.engine({}).FLAGS==st.FLAGS
+for h,w,seed in ((20,48,1),(40,32,0)):
+    y,x=np.indices((h,w))
+    src=1+(x>=w//3)+(x>=2*w//3)
+    z=(90.+np.where(src==1,3,12)+np.random.default_rng(seed).normal(size=(h,w))*2.2).astype("f4")
+    guard=np.zeros_like(x)
+    light=np.ones_like(x)
+    old,qa=st.apply(z,src,guard,sensor,light)
+    assert (qa&st.FLAGS["existing_peak"]).any()
+    new,checked=st.apply(z,src,guard,sensor,light,protect_peaks=True)
+    limited=(checked&st.PEAK_LIMITED)!=0
+    assert limited.any() and not (checked&st.AUDIT_FLAGS).any()
+    assert np.all(np.abs(new[limited])<1) and np.all(np.abs(new)<=np.abs(old))
+    assert np.all(np.abs(np.rint((z+new)[limited])-np.rint(z[limited]))<=1)
+    assert not list(st.peaks(z,new,src,48,True,(2.,2.)))
+    assert not list(st.peaks(z,new,src,48,False,(2.,2.)))
+    assert np.array_equal(old,st.apply(z,src,guard,sensor,light,protect_peaks=False)[0])
+
+# No influence through a diagonal gap, missing illumination or one camera.
+for h,w in ((1,1),(1,2),(2,1),(2,2),(1,80),(14,1)):
+    y,x=np.indices((h,w))
+    src=1+(x+y)%2
+    z=(110.+4*src).astype("f4")
+    for cameras,light in ((sensor,np.zeros_like(x)),(np.array([0,1,1]),np.ones_like(x))):
+        d,q=st.apply(z,src,np.zeros_like(src),cameras,light,protect_peaks=True)
+        assert not d.any() and not q.any()
+
+# A narrow strip crosses multiple core boundaries. Holes decouple the two
+# distant seams, so one core can be copied from the parent unchanged.
+shape=(20,1656)
+valid=np.zeros(shape,bool)
+label=np.zeros(shape,"u4")
+values=np.zeros(shape,"f4")
+illumination=np.zeros_like(label)
+guard=np.zeros_like(label)
+for offset in (0,800,1608):
+    y,x=np.indices((20,48))
+    src=1+(x>=16)+(x>=32)
+    values[:,offset:offset+48]=90.+np.where(src==1,3,12)+np.random.default_rng(1).normal(size=src.shape)*2.2
+    label[:,offset:offset+48]=src
+    valid[:,offset:offset+48]=True
+    illumination[:,offset:offset+48]=1
+old,q=st.apply(values,label,guard,sensor,illumination,protect_peaks=True)
+guard[1:8,15:18]=1
+whole=st.apply(values,label,guard,sensor,illumination,protect_peaks=True)
+assert not np.array_equal(old,whole[0])
+grid=dict(width=shape[1],height=shape[0])
+tile=(old.copy(),q.copy())
+affected=(0,0,18+engine.HALO,20)
+copied=changed=0
+for win,outer,core in dp.profile_tiles(grid,812,engine.HALO,affected):
+    if not overlaps(win,affected):
+        copied+=1
+        continue
+    changed+=1
+    l,t,w,h=outer
+    get=lambda a:a[t:t+h,l:l+w]
+    sample=st.apply(get(values),get(label),get(guard),sensor,get(illumination),protect_peaks=True)
+    for layer,out in enumerate(tile):
+        a,b,c,d=win
+        out[b:b+d,a:a+c]=sample[layer][core]
+assert copied and changed
+for i in (0,1):
+    np.testing.assert_array_equal(whole[i],tile[i])
+    assert not tile[i][~valid].any()
+"""
+
+ROUND_TRIP = r"""
+from types import SimpleNamespace
+from osgeo import gdal, osr
+import dom_transition as dt
+import dom_render
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+from planetary_workbench import node_validate
+gdal.UseExceptions()
+srs=osr.SpatialReference()
+srs.SetGeogCS("Moon","Moon","Moon",1737400.,0.)
+srs.SetPS(-90.,0.,1.,0.,0.)
+grid=dict(width=48,height=20,wkt=srs.ExportToWkt(),extent=[0,0,48,20],resolution_m=1.)
+req=dict(run_id="test",grid=grid,options=dict(parent_id="parent",transition=True,
+         sun_guided=True,seam_tone=True,protect_peaks=True))
+y,x=np.indices((20,48))
+src=1+(x>=16)+(x>=32)
+z=(90.+np.where(src==1,3,12)+np.random.default_rng(1).normal(size=src.shape)*2.2).astype("f4")
+inputs=[SimpleNamespace(meta=dict(sensor=sensor),illumination=True,stretch=lambda z:z/255.,
+        read=lambda win:(z,np.ones_like(src,bool),np.zeros_like(src),None),
+        light=lambda win:np.ones_like(src,"u1")) for sensor in ("nac","shadowcam","shadowcam")]
+files=[]
+for stem,role,data in (("before-transition","unadjusted",z),("before-blend","baseline",z),
+        ("source","source",src),("risk","risk",np.zeros_like(src)),
+        ("selected-illumination","illumination",np.ones_like(src))):
+    name=stem+".tif"
+    layer=tr.layer(name,grid,role,"test",gdal.GDT_Float32 if data is z else gdal.GDT_UInt32)
+    tr.write(layer,0,0,data,np.ones_like(src,bool))
+    files.append((name,role))
+    layer=None
+stats=dt.produce(req,inputs,files,dom_render.FLAGS,16)
+counts=stats["profile_filter"]["counts"]
+assert counts["peak_limited"] and not counts["existing_peak"]
+layers={role:tr.aligned(name,grid) for name,role in files}
+node_validate.check_transition(req,layers,dict(transition=stats),inputs)
+assert np.array_equal(layers["unadjusted"].ReadAsArray(),z)
+assert np.array_equal(layers["source"].ReadAsArray(),src)
+assert np.array_equal(layers["product"].ReadAsArray(),z+layers["tone_shift"].ReadAsArray())
+"""
+
 
 @unittest.skipUnless(PREFIX, "需要可用的 GDAL 科研环境")
 class SeamToneTest(unittest.TestCase):
@@ -155,3 +288,11 @@ class SeamToneTest(unittest.TestCase):
 
     def test_unlit_unknown_nodata_and_single_instrument(self):
         self.verify(PROTECTION)
+
+    def test_protected_existing_peaks_and_reused_tiles(self):
+        opts=dict(blend="adaptive",transition=True,seam_tone=True,protect_peaks=True)
+        self.assertEqual(dom_fusion.display_halo(opts),dom_fusion.TRANSITION_HALO+dom_fusion.PROTECTED_HALO)
+        self.verify(f"EXPECTED_HALO={dom_fusion.PROTECTED_HALO}\n"+PEAK_GUARD)
+
+    def test_protection_geotiffs_and_independent_node_replay(self):
+        self.verify(ROUND_TRIP)

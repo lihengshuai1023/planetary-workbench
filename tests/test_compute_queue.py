@@ -1,5 +1,7 @@
 """Opt-in queue runs only in fresh temporary workbench stores."""
 import tempfile
+import sqlite3
+from types import SimpleNamespace
 from pathlib import Path
 import time
 import unittest
@@ -20,6 +22,174 @@ SPEC=dict(cpu=2,ram_mib=2048,scratch_mib=4096,gpu=False)
 
 
 class Resources(unittest.TestCase):
+    def test_stereo_outline_matches_form(self):
+        from planetary_workbench.compute_engine import outline
+        opts=dict(matching="asp_bm",bundle=True,
+                  trial=dict(methods=["asp_bm","asp_mgm"],zone="center",width_m=256))
+        plan=dict(options=opts,images=[dict(product_id="A"),dict(product_id="B")])
+        text=outline("production",plan)
+        for label in ("仅试匹配","区内中心","256 米","BM · 块匹配","MGM · 多方向匹配","自动双景相对平差"):
+            self.assertIn(label,text)
+        self.assertNotIn("asp_",text)
+        del opts["trial"]
+        opts["control_network"]=dict(version="abcd1234xyz")
+        self.assertIn("控制网平差 · abcd1234",outline("production",plan))
+
+    def test_slot_probe_honors_shared_work_and_leaves_no_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            self.assertFalse(compute_worker.production_slot_busy(root,False))
+            self.assertFalse((root/"production").exists())
+            (root/"production").mkdir()
+            with locked(root/"production"/"production.lock",shared=True):
+                self.assertFalse(compute_worker.production_slot_busy(root,True))
+                self.assertTrue(compute_worker.production_slot_busy(root,False))
+            self.assertFalse(compute_worker.production_slot_busy(root,False))
+
+    def test_device_mapping_uses_physical_uuid_and_rejects_driver_failures(self):
+        import ctypes
+        from planetary_workbench.cuda_visible import visible
+        class Driver:
+            def cuInit(self,flags):
+                return 0
+            def cuDeviceGetCount(self,out):
+                out._obj.value=1
+                return 0
+            def cuDeviceGet(self,out,index):
+                out._obj.value=index
+                return 0
+            def cuDeviceGetUuid_v2(self,buf,device):
+                ctypes.memmove(buf,bytes(range(16)),16)
+                return 0
+        uuid="GPU-00010203-0405-0607-0809-0a0b0c0d0e0f"
+        self.assertEqual(visible(Driver()),[uuid])
+        driver=Driver()
+        driver.cuDeviceGetUuid_v2=lambda *_:1
+        with self.assertRaises(RuntimeError):
+            visible(driver)
+        self.addCleanup(res._visible_uuids.cache_clear)
+        with patch.object(res.subprocess,"run",return_value=SimpleNamespace(stdout='["'+uuid+'"]')) as run:
+            self.assertEqual(res._visible_uuids(0,"2","PCI_BUS_ID"),[uuid])
+            self.assertEqual(run.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"],"2")
+            self.assertEqual(run.call_args.kwargs["env"]["CUDA_DEVICE_ORDER"],"PCI_BUS_ID")
+            run.return_value.stdout='["duplicate","duplicate"]'
+            self.assertEqual(res._visible_uuids(1,"1,2",None),[])
+
+    def test_visible_cards_dynamic_assignment_and_manual_pin(self):
+        uuids=["GPU-"+c*36 for c in "abc"]
+        rows="\n".join(f"{i}, {u}, 8000, {7000+i}, {load}, CUDA {i}"
+                       for i,(u,load) in enumerate(zip(uuids,(5,70,15))))
+        self.addCleanup(res._gpus.cache_clear)
+        with patch.object(res.Path,"is_file",return_value=True),patch.object(res,"_visible_uuids") as visible,patch.object(res.subprocess,"run",
+                return_value=SimpleNamespace(stdout=rows)):
+            self.assertEqual(res._gpus(0,"-1"),[])
+            visible.return_value=[uuids[0]]
+            self.assertEqual(len(res._gpus(0,"1,-1,2")),1)
+            self.assertEqual(res._gpus(0,"1")[0]["index"],"0")
+            visible.return_value=[]
+            self.assertEqual(res._gpus(0,"2"),[])
+            self.assertEqual(res._gpus(0,"GPU-aaa")[0]["index"],"0")
+            visible.return_value=[uuids[1],uuids[2]]
+            cards=res._gpus(1,"1,GPU-ccc")
+        self.assertEqual([r["index"] for r in cards],["1","2"])
+        host=dict(HOST,gpus=cards)
+        config=dict(res.defaults(host),parallel=2,cpu=4,adaptive=True)
+        spec=dict(SPEC,gpu=True)
+        self.assertEqual(res.gpu_choice(spec,host,config,[])[0]["index"],"2")
+        claimed=dict(resources=spec,gpu_index="2",gpu_uuid=uuids[2])
+        res.card_status(host,config,[claimed])
+        self.assertEqual([c["wait"] for c in host["gpus"]],["","等待显卡释放"])
+        self.assertNotIn("wait",cards[0])
+        self.assertEqual(res.gpu_choice(spec,host,config,[claimed])[0]["index"],"1")
+        pin=res.reservation(dict(spec,gpu_index="2"),spec)
+        self.assertTrue(res.device(pin,True,host,config,[claimed])["gpu"])
+        self.assertIn("等待显卡",res.gpu_wait(pin,host,config,[claimed]))
+        self.assertIn("不可见",res.gpu_wait(dict(spec,gpu_index="0"),host,config,[]))
+        for value in ("-1","2,3",None,False):
+            with self.assertRaises(ValidationError):
+                res.reservation(dict(spec,gpu_index=value),spec)
+
+    def test_old_node_approvals_never_dispatch_even_if_already_queued(self):
+        db=sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory=sqlite3.Row
+        cq.schema(db)
+        dispatcher=compute_worker.Dispatcher(SimpleNamespace(svc=None,write=lambda:db))
+        for resume,expected in ((False,"held"),(True,"interrupted")):
+            info=dict(engine="production",token=str(resume),minimum=SPEC,shared=True)
+            job=cq.create(db,"tmp",info,{},SPEC,1)
+            cq.save(db,job,status="ready",remote=dict(protocol=3),resume=resume)
+            self.assertIsNone(dispatcher.admit(HOST))
+            item=cq.public(cq.entry(db,job["id"]))
+            self.assertEqual(item["status"],expected)
+            self.assertTrue(item["node_review"])
+            self.assertIn("重新检查",item["message"])
+
+    def test_queue_gpu_claims_and_history_admission_offline(self):
+        db=sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory=sqlite3.Row
+        cq.schema(db)
+        dispatcher=compute_worker.Dispatcher(SimpleNamespace(svc=None,write=lambda:db))
+        spec=dict(SPEC,gpu=True)
+        host=dict(HOST,gpus=[dict(HOST["gpu"],index=str(i),load=i,selector=str(i)) for i in (2,1)])
+        config=dict(res.defaults(host),parallel=2,cpu=4,adaptive=True)
+        db.execute("INSERT INTO compute_limits VALUES(1,?)",(cq.pack(config),))
+        plan=dict(engine="ASP",name="simple",sources=[dict(attrs=[1,1,1024])])
+        info=dict(engine="command",profile=res.profile("command",plan),minimum=spec,shared=True)
+        for i in range(2):
+            job=cq.create(db,"tmp",dict(info,token=str(i)),{},spec,1)
+            cq.save(db,job,status="ready")
+        first,second=[dispatcher.admit(host) for _ in range(2)]
+        self.assertEqual([cq.public(j)["gpu_index"] for j in (first,second)],["1","2"])
+        self.assertEqual(res.command_environment(dict(compute=second["allocation"]),{})["CUDA_VISIBLE_DEVICES"],"2")
+        with patch.object(compute_worker.engine,"inspect",return_value=("succeeded","ok",1,{})),\
+             patch.object(compute_worker.time,"time",return_value=first["started_epoch"]+12):
+            dispatcher.inspect(first)
+        self.assertEqual(cq.history(db,info,spec)["elapsed_s"],12)
+        self.assertIsNone(cq.history(db,info,SPEC))
+        self.assertIsNone(cq.history(db,dict(info,profile="other"),spec))
+        for d in (dict(attempts=2),dict(remote={"id":"remote"}),dict(resume=True)):
+            cq.save(db,first,status="succeeded",elapsed_s=12,**(dict(attempts=1,resume=False,remote=None)|d))
+            self.assertIsNone(cq.history(db,info,spec))
+        cq.save(db,first,status="succeeded",elapsed_s=12,resume=False,peak_mib=4500)
+        for i in (4,8):
+            job=cq.create(db,"tmp",dict(info,token=str(i)),{},spec,1)
+            cq.save(db,job,status="succeeded",attempts=1,elapsed_s=i,peak_mib=1000*i,allocation=first["allocation"])
+        estimate=cq.history(db,info,spec)
+        self.assertEqual((estimate["elapsed_s"],estimate["peak_mib"]),(8,8000))
+        self.assertIn("历史内存峰值",res.assessment(spec,info,host,config,[second],estimate)[1])
+        self.assertFalse(res.assessment(spec,info,host,config,[],estimate)[1])
+        second["allocation"]["predicted_peak_mib"]=estimate["peak_mib"]
+        self.assertIn("内存",res.assessment(spec,info,host,config,[second])[1])
+        self.assertFalse(res.assessment(spec,info,host,dict(config,adaptive=False),[second])[1])
+
+    def test_dynamic_load_avoids_busy_cores_and_keeps_limits(self):
+        settings=res.configure(dict(res.defaults(HOST),cpu=4,parallel=2,adaptive=True),HOST)
+        host=HOST|dict(core_load={1:95,2:98,5:3,6:10})
+        self.assertEqual(res.allocate(SPEC,host,settings,[]),("",[5,6]))
+        active=[dict(resources=SPEC,cores=[5,6],rss_mib=1024)]
+        self.assertIn("动态调度",res.allocate(SPEC,host,settings,active)[0])
+        quiet=HOST|dict(core_load={1:20,2:10,5:99,6:99})
+        self.assertEqual(res.allocate(SPEC,quiet,settings,active),("",[2,1]))
+        self.assertIn("磁盘",res.allocate(SPEC,quiet|dict(free_mib=1536),settings,active)[0])
+        self.assertEqual(res.allocate(SPEC,HOST,settings,active),("",[1,2]))
+        self.assertEqual(res.allocate(SPEC,host,settings|dict(adaptive=False),active),("",[1,2]))
+        with self.assertRaises(ValidationError):
+            res.configure(settings|dict(adaptive=1),HOST)
+
+    def test_load_sampling_rejects_old_or_partial_counters(self):
+        sampler=res.CpuSampler()
+        def sample(t,user,idle):
+            data=f"cpu 1 2 3 4\ncpu1 {user} 0 0 {idle} 0 0 0 0 {user} 0\ncpu2 x\n"
+            with patch.object(res,"_read",return_value=data),patch.object(res.time,"monotonic",return_value=t):
+                return sampler.sample([1,2])
+        self.assertEqual(sample(0,100,100),{})
+        self.assertEqual(sample(1,190,110),{1:90})
+        self.assertEqual(sample(2,190,210),{1:36})
+        self.assertEqual(sample(15,195,305),{})
+        self.assertEqual(sample(16,0,0),{})
+
     def test_gpu_reservation_ignores_reused_calls_only(self):
         cached=[dict(engine="custom",params={"DEVICE":dev},yolo={},reuse={"run":"old"})
                 for dev in ("cuda:0","auto")]
@@ -76,6 +246,91 @@ class Resources(unittest.TestCase):
                 res.configure(dict(config,**opts),HOST)
 
 
+class QueueControls(unittest.TestCase):
+    """Real transactions, simulated hardware and no dispatcher."""
+    def setUp(self):
+        root=tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        svc=WorkbenchService(Path(root.name)/"state")
+        self.q=svc.compute
+        self.task=svc.store.create_task(dict(name="当前任务"))
+        self.tid=self.task["id"]
+        self.other=svc.store.create_task(dict(name="另一任务"))["id"]
+        # 实际探测每次返回新字典。队列会在字典上补充各显卡的实时等待原因。
+        capacity=patch.object(res,"capacity",side_effect=lambda *_: dict(HOST))
+        capacity.start()
+        self.addCleanup(capacity.stop)
+        dispatcher=patch.object(self.q,"ensure")
+        self.ensure=dispatcher.start()
+        self.addCleanup(dispatcher.stop)
+
+    def test_finished_trial_without_hits_requires_different_settings(self):
+        info=dict(engine="production",token="tested",steps=4,trial=True,minimum=SPEC,revision=self.task["revision"])
+        with self.q.write() as db:
+            job=cq.create(db,self.tid,info,{},SPEC,1)
+            cq.save(db,job,status="failed",run_id="a"*32,completed=4)
+            self.assertTrue(cq.public(job)["trial_finished"])
+        with self.assertRaisesRegex(ConflictError,"窗口"):
+            self.q.update(self.tid,dict(id=job["id"],action="retry"))
+        self.ensure.assert_not_called()
+        # An execution failure before all methods finish must remain resumable.
+        with self.q.write() as db:cq.save(db,job,completed=2)
+        self.assertFalse(cq.public(job).get("trial_finished"))
+        self.q.update(self.tid,dict(id=job["id"],action="retry"))
+        self.ensure.assert_called_once()
+
+    def test_global_settings_reject_stale_editor_without_losing_new_limit(self):
+        first=self.q.request(self.tid,"limits",{})["config"]
+        second=self.q.request(self.other,"limits",{})["config"]
+        self.ensure.assert_not_called()
+        self.assertEqual(first,second)
+        updated=self.q.request(self.tid,"configure",dict(first,cpu=3,expected=first))
+        self.assertNotIn("expected",updated)
+        self.assertEqual(updated["cpu"],3)
+        for stale in (second,None,{}):
+            with self.assertRaises(ConflictError):
+                self.q.request(self.other,"configure",dict(second,ram_mib=6144,expected=stale))
+        self.ensure.assert_called_once()
+        fresh=self.q.request(self.other,"limits",{})["config"]
+        self.assertEqual(fresh,updated)
+        self.q.request(self.other,"configure",dict(fresh,ram_mib=6144,expected=fresh))
+        self.assertEqual(self.q.status(self.tid)["config"],dict(updated,ram_mib=6144))
+        with self.assertRaises(ValidationError):
+            self.q.request(self.tid,"configure",dict(fresh,cpu=0,expected=fresh))
+        # The existing unguarded API remains usable by older clients.
+        self.assertEqual(self.q.configure(self.tid,first),first)
+
+    def test_batch_validates_entire_confirmed_set_and_excludes_new_arrivals(self):
+        def add(task,token,state,**extra):
+            info=dict(engine="command",token=token,minimum=SPEC,revision=self.task["revision"])
+            with self.q.write() as db:
+                job=cq.create(db,task,info,{},SPEC,1)
+                cq.save(db,job,status=state,**extra)
+                return job["id"]
+
+        def states():
+            return {job["id"]:job["status"] for job in self.q.status(self.tid)["items"]}
+
+        west=add(self.tid,"west","ready")
+        east=add(self.tid,"east","ready")
+        confirmed=dict(action="hold",ids=[west,east])
+        other=add(self.other,"south","ready")
+        late=add(self.tid,"late","ready")
+        review=add(self.tid,"review","held",manual_review=True)
+        with self.assertRaises(ValidationError):
+            self.q.batch(self.tid,dict(action="hold",ids=[west,other]))
+        self.q.update(self.tid,dict(id=east,action="hold"))
+        with self.assertRaises(ConflictError):
+            self.q.batch(self.tid,confirmed)
+        self.assertEqual(states()[west],"ready")
+        self.q.batch(self.tid,dict(action="hold",ids=[west]))
+        with self.assertRaises(ConflictError):
+            self.q.batch(self.tid,dict(action="start",ids=[west,east,review]))
+        self.assertEqual(states(),{west:"held",east:"held",late:"ready",review:"held"})
+        self.q.batch(self.tid,dict(action="start",ids=[west,east]))
+        self.assertEqual(states(),{west:"ready",east:"ready",late:"ready",review:"held"})
+
+
 class QueueBase(unittest.TestCase):
     def add(self,kind,payload,level=1):
         data=dict(engine=kind,payload=payload)
@@ -113,6 +368,30 @@ class RasterQueue(QueueBase):
     def payload(self,method="mean"):
         opts=dict(mode="mosaic",image_ids=self.ids,blend=method,resolution_m=30,confirm_ortho=True)
         return dict(options=opts,hash=self.svc.production.plan(self.tid,opts)["hash"])
+
+    def test_busy_direct_run_preserves_queue_until_slot_released(self):
+        from planetary_workbench.domain import ProductionBusyError
+        payload=self.payload()
+        folder=self.svc.production._task_folder(self.tid,True)
+        loop=compute_worker.Dispatcher(self.q)
+        with locked(folder.parent/"production.lock"):
+            with self.assertRaises(ProductionBusyError):
+                self.svc.production.start(self.tid,payload)
+            self.assertEqual(list(folder.iterdir()),[])
+            job=self.add("production",payload)
+            with patch.object(self.q,"ensure"):
+                self.update(job,"start")
+            for _ in range(2):
+                self.assertIsNone(loop.admit(HOST))
+            with self.q.store.connection() as db:
+                row=cq.entry(db,job["id"])
+            self.assertEqual((row["status"],row["attempts"],row.get("run_id")),("ready",0,None))
+            self.assertIn("自动调度",row["message"])
+        self.assertEqual(loop.admit(HOST)["status"],"starting")
+        with patch.object(self.svc.production,"plan",side_effect=BlockingIOError):
+            with self.assertRaises(ConflictError) as exc:
+                self.svc.production.start(self.tid,payload)
+            self.assertNotIsInstance(exc.exception,ProductionBusyError)
 
     def test_hold_duplicate_priority_guard_and_version(self):
         payload=self.payload()
@@ -190,7 +469,7 @@ class RasterQueue(QueueBase):
         job1=self.add("production",self.payload(),0)
         job2=self.add("production",self.payload("first"),2)
         loop=compute_worker.Dispatcher(self.q)
-        with patch.object(res,"capacity",return_value=HOST),patch.object(self.q,"ensure"):
+        with patch.object(res,"capacity",side_effect=lambda *_: dict(HOST)),patch.object(self.q,"ensure"):
             self.q.configure(self.tid,config)
             self.update(job1,"start")
             self.update(job2,"start")
@@ -282,6 +561,17 @@ class RasterQueue(QueueBase):
         self.assertFalse(loop.tick())
         result=self.wait_status(job,"interrupted")
         self.assertIsNone(result["run_id"])
+        with patch.object(res,"capacity",return_value=dict(HOST,free_mib=1)) as host:
+            blocked=self.q.status(self.tid)["items"][0]
+            self.assertIn("磁盘不足",blocked["recovery"]["wait"])
+            self.assertTrue(blocked["recovery"]["check_disk"])
+            self.assertEqual(blocked["recovery"]["disk_deficit_mib"],blocked["resources"]["scratch_mib"]+2047)
+            # status adds a per-request GPU summary. Keep the common host snapshot unchanged.
+            host.return_value=dict(HOST)
+            ready=self.q.status(self.tid)["items"][0]
+            self.assertEqual(ready["status"],"interrupted")
+            self.assertFalse(ready["recovery"]["check_disk"])
+            self.assertFalse(ready["recovery"]["wait"])
 
 
 @unittest.skipIf(CommandJobs.disabled_reason(),"command isolation unavailable")
@@ -313,6 +603,8 @@ class PipelineQueue(QueueBase):
         paused=self.wait_status(job,"paused","failed","succeeded")
         self.assertEqual(paused["status"],"paused",paused)
         self.assertEqual(paused["completed"],1)
+        steps=self.q.detail(self.tid,dict(id=job["id"]))["saved_steps"]
+        self.assertEqual([s["label"] for s in steps],f.jobs.history(self.tid)[0]["step_names"][:1])
         f.tool.with_name("ready").touch()
         self.update(job,"retry")
         end=self.wait_status(job,"succeeded","failed","interrupted")

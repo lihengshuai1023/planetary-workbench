@@ -79,7 +79,9 @@
       request=new AbortController();
       note.textContent="正在读取原始正射快览…";
       try{
-        const res=await fetch(`/api/tasks/${run.task_id}/production/${run.id}/${scene.value}/preview.png`,
+        const src=items.find(i=>i.id===scene.value);
+        if(!src)throw Error("所选原图已变化");
+        const res=await fetch(`/api/tasks/${run.task_id}/production/${src.run||run.id}/${src.step||src.id}/preview.png`,
           {headers:{Authorization:"Bearer "+sessionStorage.getItem("workbench-token")},signal:request.signal});
         if(!res.ok)throw Error();
         const blob=await res.blob();
@@ -126,12 +128,49 @@
         note:bad?"已失效":series(im.sensor+"-"+s.result.unit)+" · "+fmt(s.result.raster.coverage_percent)+"%"};
     });
   }
-  function build(run,root,initial={}){
-    const items=itemsFor(run);
+  function restore(snapshot,parent,matches){
+    const o=snapshot.options;
+    if(parent.id!==snapshot.upstream.id||parent.hash!==snapshot.upstream.hash)
+      throw Error("原正射版本已变化，请从需要的正射运行重新选择。");
+    const available=new Set(itemsFor(parent).filter(i=>!i.disabled).map(i=>i.id));
+    const other=(o.ortho_runs||[]).map(ref=>{
+      const entry=matches.find(r=>r.id===ref.id&&r.hash===ref.hash);
+      if(!entry)throw Error("追加的正射组已缺失或变化，请从最终正射重新选择。");
+      for(const item of entry.items)available.add(entry.id+":"+item.step);
+      return entry;
+    });
+    const missing=o.ortho_ids.filter(k=>!available.has(k));
+    if(missing.length)throw Error("原方案有 "+missing.length+" 景正射缺失或失效。请先复核来源，原接缝规则已保留。");
+    const rules=[...(o.rules||[]),...(snapshot.rework?.edits||[])];
+    return {other,initial:{...o,rules}};
+  }
+
+  function orderedItems(items,prior){
+    if(!prior)return items;
+    const order=new Map(prior.map((id,index)=>[id,index]));
+    return items.slice().sort((a,b)=>(order.get(a.id)??prior.length)-(order.get(b.id)??prior.length));
+  }
+  function build(run,root,initial={},other=[]){
+    const all=itemsFor(run);
+    const previous=initial.ortho_ids||all.filter(i=>!i.disabled).map(i=>i.id);
+    if(other.length){
+      root.append(node("p","已列出同一版地形、同一输出格网的最终正射。可勾选其他组，每次最多 64 景，同一条带请只选一份。","prod-note"));
+      for(const r of other)for(const i of r.items)all.push({...i,run:r.id,id:r.id+":"+i.step,
+        note:series(i.sensor+"-"+i.unit)+" · 追加组 "+r.id.slice(0,8)+" · 相机 "+r.camera.slice(0,8)});
+    }
+    const items=orderedItems(all,initial.ortho_ids);
     const ids=list(root,items);
-    if(initial.ortho_ids){
-      for(const input of root.querySelectorAll(".dt-list input:enabled"))input.checked=initial.ortho_ids.includes(input.value);
+    if(initial.ortho_ids||other.length){
+      for(const input of root.querySelectorAll(".dt-list input:enabled"))input.checked=previous.includes(input.value);
       root.querySelector(".dt-list input")?.dispatchEvent(new Event("input",{bubbles:true}));
+    }
+    function groups(){
+      const keys=ids();
+      if(keys.length>64)throw Error("本次已选 "+keys.length+" 景，请缩减至 64 景以内。");
+      if(!keys.some(k=>!k.includes(":")))throw Error("请至少保留当前运行的一景，或从需要的原组打开融合。");
+      const links=other.filter(r=>keys.some(k=>k.startsWith(r.id+":"))).map(({id,hash})=>({id,hash}));
+      if(links.length>31)throw Error("已追加 "+links.length+" 组正射，每次最多追加 31 组。");
+      return links.length?{ortho_runs:links}:{};
     }
     const line=node("div",undefined,"tf-grid df-options");
     const blend=field(line,"blend","显示产品",[["multiscale","多尺度融合"],["adaptive","局部匀光与接缝精修"],["best","只选单景"]],initial.blend||"multiscale");
@@ -169,7 +208,8 @@
     const detail=node("p",undefined,"prod-note");
     detail.id="df-transition-note";transition.setAttribute("aria-describedby",detail.id);root.append(detail);
     const halo=field(root,"tone-method","过渡方法",[["classic","邻域亮度均衡"],["halo_guard","亮度均衡后抑制明暗带"],
-      ["seam_tone","接缝引导 · 保护细节和明暗边界"]],initial.seam_tone?"seam_tone":initial.halo_guard?"halo_guard":"classic");
+      ["seam_tone","接缝引导 · 保护细节和明暗边界"],["protect_peaks","接缝引导 · 加强原有峰谷保护"]],
+      initial.protect_peaks?"protect_peaks":initial.seam_tone?"seam_tone":initial.halo_guard?"halo_guard":"classic");
     const explain=node("p",undefined,"prod-note");
     explain.id="df-halo-note";halo.setAttribute("aria-describedby",explain.id);root.append(explain);
     function options(){
@@ -189,10 +229,11 @@
         "至少勾选两景正射，才能复核接缝。";
       transition.disabled=hint.hidden||!both;
       halo.parentElement.hidden=halo.disabled=explain.hidden=transition.disabled||!transition.checked;
-      const direct=halo.value==="seam_tone",guided=solar.checked&&!solar.disabled;
+      const direct=["seam_tone","protect_peaks"].includes(halo.value),guided=solar.checked&&!solar.disabled;
       explain.hidden=halo.disabled||halo.value==="classic";
       explain.textContent=direct?
         "从过渡前图直接计算，沿同一主景传播。检查明暗带及 8 位显示效果。"+
+        (halo.value==="protect_peaks"?"原有峰谷增强超过 2 级时，局部改变量限制在 1 级以内。部分接缝可能更明显。":"")+
         (guided?"只在两侧光照类别明确且相同的接缝起步。":"未使用逐景光照，需人工核查阴影边缘。"):
         guided?
         "只从跳变减小的接缝向同一景内过渡，避开明暗交界。保留初版改变量，标记仍需复核的峰谷。部分接缝可能更明显。":
@@ -204,14 +245,15 @@
     for(const control of [blend,transition,solar,halo])control.addEventListener("change",options);
     options();
     const manual=drawRules(root,run,items,ids,initial.rules);
-    return {...manual,ids,changed:()=>{manual.changed();options();},read:()=>({mode:"dom_fusion",parent_id:run.id,ortho_ids:ids(),
+    return {...manual,ids,changed:()=>{manual.changed();options();},read:()=>({mode:"dom_fusion",parent_id:run.id,ortho_ids:ids(),...groups(),
       ...(qualityCheck.checked?{source_review:true}:{}),
       ...(solar.checked&&!solar.disabled?{sun_guided:true}:{}),
       ...(edge.checked&&!edge.disabled?{guard_edges:true}:{}),
       ...(pairCheck.checked&&!pairCheck.disabled?{seam_pairs:true}:{}),
       ...(transition.checked&&!transition.disabled?{transition:true}:{}),
       ...(!halo.disabled&&halo.value==="halo_guard"?{halo_guard:true}:{}),
-      ...(!halo.disabled&&halo.value==="seam_tone"?{seam_tone:true}:{}),
+      ...(!halo.disabled&&["seam_tone","protect_peaks"].includes(halo.value)?{seam_tone:true}:{}),
+      ...(!halo.disabled&&halo.value==="protect_peaks"?{protect_peaks:true}:{}),
       blend:blend.value,balance:balance.checked,fallback:fallback.checked,max_shift_px:shift.valueAsNumber,
       favour_texture:texture.valueAsNumber,feather_px:radius.valueAsNumber,seam_cost:seam.valueAsNumber,rules:manual.read()})};
   }
@@ -224,14 +266,31 @@
       show.disabled=true;
       try{
         const parent=await api(`tasks/${run.task_id}/production/${run.snapshot.upstream.id}`);
+        const o=run.snapshot.options;
+        const matches=o.ortho_runs?await api(`tasks/${run.task_id}/production/${parent.id}/ortho-sources`):[];
+        const {initial,other}=restore(run.snapshot,parent,matches);
         if(current?.id===run.task_id&&show.isConnected)open(parent,"调整接缝 · 新建版本","另存新版本",
-          (r,fields)=>build(r,fields,run.snapshot.options));
+          (r,fields)=>build(r,fields,initial,other));
       }catch(err){if(show.isConnected)root.append(node("span",err.message,"error"));}
       finally{show.disabled=false;}
     },"df-open");
     show.className="primary";
     show.disabled=busy||(!previous&&!itemsFor(run).some(a=>!a.disabled));
     root.prepend(show);
+    if(run.snapshot.options.mode==="final_ortho"){
+      const join=button("跨组融合正射",async()=>{
+        join.disabled=true;
+        try{
+          const groups=await api(`tasks/${run.task_id}/production/${run.id}/ortho-sources`);
+          if(!join.isConnected||current?.id!==run.task_id)return;
+          if(!groups.length)throw Error("没有其他同版正射。请从同一融合 DEM 选择其他相机组，并使用相同的地形层和输出格距重新正射。");
+          open(run,"跨组 DOM · 选择同一地形上的正射","开始融合",(r,fields)=>build(r,fields,{},groups));
+        }catch(err){if(join.isConnected)feedback.textContent=err.message;}
+        finally{join.disabled=show.disabled;}
+      },"df-join");
+      const feedback=node("span",undefined,"prod-note");
+      feedback.setAttribute("role","status");join.disabled=show.disabled;show.after(join,feedback);
+    }
     root.hidden=false;
   }
   function report(body,d,run,step,invalid){
@@ -303,7 +362,10 @@
         const row=node("div");row.id="df-halo-summary";
         const compare=(k)=>fmt(v[k+"_initial"]||0)+" → "+fmt(v[k+"_hits"]||0)+"（共 "+fmt(v[k+"_tests"]||0)+" 次）";
         if(t.version===3){
-          row.append(node("strong","接缝引导 · "+(profile.guided?"已用逐景光照":"无光照图，请复核阴影边缘")),
+          row.append(node("strong","接缝引导 · "+(profile.guided?"已用逐景光照":"无光照图，请复核阴影边缘")));
+          if(t.parameters.protect_peaks)row.append(node("p","已加强原有峰谷保护，收紧 "+fmt(c.peak_limited)+
+            " 格的亮度调整。请核对下方残余峰谷和接缝跳变。"));
+          row.append(
             node("p","四个方向逐格检查 1–"+t.parameters.review_px+" 格宽的剖面。新增峰谷超过 2 级 "+fmt(c.new_peak)+
               " 格，取整后 "+fmt(c.round_turn)+" 格，原有峰谷增强超过 2 级 "+fmt(c.existing_peak)+" 格。"),
             node("p","已局部回退 "+fmt(c.rollback)+" 格 · 相邻约束待核对 "+fmt(c.conflict)+" 格 · 换景边待复查 "+fmt(c.seam_check)+" 格。"+
@@ -361,5 +423,5 @@
       node("p","source.tif 记录主来源。weights.tif 依序保存每景低、中、高频权重，sources.csv 给出影像编号。registration.csv 保存相对位移与留出标记。"));
     body.append(more);
   }
-  window.domFusionUI={actions,report};
+  window.domFusionUI={actions,report,restore,orderedItems};
 })();

@@ -12,7 +12,7 @@ from pathlib import Path
 from . import effective_coverage as ec
 from .domain import ConflictError, ValidationError
 from .filechecks import inspect_reference
-from .online_search import DATASETS, numeric, scene_rows
+from .online_search import DATASETS, check_selection, numeric, require_selection, scene_rows
 from .production_grid import make_grid, RADIUS
 from .search_spatial import preview_outline, raw_outline, validate_outline
 
@@ -20,6 +20,12 @@ RANGES = {"min_overlap": 100, "min_effective": 100, "max_sun":180, "min_coverage
           "max_ratio": 1000, "max_incidence": 180, "max_days": 100000}
 MAX_RESULTS = 100
 GEO = "+proj=longlat +R=1737400 +no_defs"
+SOURCE_FLAGS = {
+    "dqi_uncalibratable": "无法定标", "dqi_missing_data": "影像数据缺失",
+    "dqi_missing_spice": "缺少定位或姿态辅助数据", "dqi_corruption_detected": "检测到数据损坏",
+    "dqi_fpa_out_of_bounds": "探测器参数超出范围", "status_corrupt": "数据损坏",
+    "status_lost_on_ground": "地面接收数据丢失", "status_lost_on_spacecraft": "星上数据丢失",
+}
 
 
 def dependencies():
@@ -68,6 +74,11 @@ def unit_vector(lon, lat):
     return [math.cos(x)*math.cos(y), math.sin(x)*math.cos(y), math.sin(y)]
 
 
+def source_issue(item):
+    reasons = "、".join(SOURCE_FLAGS[key] for key in item["flags"])
+    return f'{item["product"]} 已排除，数据源提示{reasons}'
+
+
 def compact(row, local=False):
     product = str(row.get("product_id") or "")
     obs = identity(product)
@@ -97,9 +108,7 @@ def compact(row, local=False):
     observer = [v*distance for v in sub] if sub and distance and RADIUS < distance < 10*RADIUS else None
     res = numeric(data, "resolution_m")
     incidence = numeric(data, "incidence_deg")
-    flags = [key for key in ("dqi_uncalibratable", "dqi_missing_data", "dqi_missing_spice",
-                            "dqi_corruption_detected", "dqi_fpa_out_of_bounds",
-                            "status_corrupt", "status_lost_on_ground", "status_lost_on_spacecraft")
+    flags = [key for key in SOURCE_FLAGS
              if str(data.get(key)).lower() in ("true","1","t")]
     return dict(id=row["id"], product=product, scene=obs, sensor="ShadowCam" if obs.endswith("S") else "LROC NAC",
                 observed_at=data.get("observed_at") if utc(data.get("observed_at")) is not None else None,
@@ -124,6 +133,21 @@ def search_rows(service, task_id, search_id, selected):
         yield from scene_rows(doc["items"])
 
 
+def checked_local_ids(service, task_id, expected, references=None):
+    """本地勾选按影像 ID 比较，输入顺序不影响范围。"""
+    if (not isinstance(expected, list) or any(not isinstance(k, str) or not 1 <= len(k) <= 64 for k in expected)
+            or len(set(expected)) != len(expected)):
+        raise ValidationError("请核对本地勾选的影像")
+    if references is None:
+        references = service.catalog.references(task_id)
+    dem = (service.store.get_task(task_id).get("reference_dem") or {}).get("product_id")
+    ids = [r["id"] for r in references if r["selected"] and r["id"] != dem
+           and Path(r["path"]).suffix.lower() in (".img", ".cub")]
+    if set(ids) != set(expected):
+        raise ConflictError("本地勾选已变化，请核对影像后再试")
+    return ids
+
+
 def records(service, task_id, source, search_id, selected=False, requested=None):
     """本地只对有同一产品族、相机和相容拍摄时间的记录补字段。"""
     if source not in ("online","local") or type(selected) is not bool:
@@ -134,8 +158,15 @@ def records(service, task_id, source, search_id, selected=False, requested=None)
                 yield compact(row)
         return
     local = []
-    for product in service.catalog.list(task_id):
-        if (selected and not product["selected"]) or (requested is not None and product["id"] not in requested):
+    products = service.catalog.list(task_id, ids=requested)
+    if requested is not None:
+        # 本次输入与目录勾选独立，严格核对任务归属。保留传入的顺序，空集合不扩为全目录。
+        indexed = {p["id"]:p for p in products}
+        if set(requested) != indexed.keys():
+            raise ValidationError("本次输入已变化或不属于当前任务，请回到影像处理重新选择")
+        products = [indexed[key] for key in dict.fromkeys(requested)]
+    for product in products:
+        if selected and not product["selected"]:
             continue
         if Path(product["path"]).suffix.lower() not in (".img",".cub"):
             continue
@@ -147,18 +178,26 @@ def records(service, task_id, source, search_id, selected=False, requested=None)
             meta = service.catalog.detail(task_id, product["id"])["metadata"]
         item = compact({**meta, "id":product["id"]}, True)
         if item:
-            local.append(item)
+            # 裁片沿用原始 ProductId 和时刻。不能将原幅足迹、覆盖或视向补给裁片。
+            # 用户提供的本地几何仍然保留。无变换声明时，CUB 与地图使用相同的标准景名判断。
+            supplement = True
+            if Path(product["path"]).suffix.lower() == ".cub":
+                item["windowed"]=bool(meta.get("label_metadata", {}).get("alpha_window"))
+                supplement = not item["windowed"] and bool(local_scene({
+                    "path": product["path"], "product_id": item["product"], "conflicts": False,
+                    "target": meta.get("target"), "instrument": meta.get("instrument")}))
+            local.append((item, supplement))
         else:
             yield None
     by_scene = {}
-    if search_id is not None and local:
-        keys = {r["scene"] for r in local}
+    keys = {item["scene"] for item, supplement in local if supplement}
+    if search_id is not None and keys:
         for row in search_rows(service, task_id, search_id, False):
             if identity(row["product_id"]) in keys:
                 remote = compact(row)
                 by_scene[remote["scene"]] = remote
-    for item in local:
-        remote = by_scene.get(item["scene"])
+    for item, supplement in local:
+        remote = by_scene.get(item["scene"]) if supplement else None
         if remote:
             a, b = utc(item["observed_at"]), utc(remote["observed_at"])
             if a is None or b is None or abs(a-b) <= 2:
@@ -172,8 +211,15 @@ def records(service, task_id, source, search_id, selected=False, requested=None)
 
 
 def _filters(payload, region):
-    if not isinstance(payload, dict) or set(payload)-{"source","search_id","selected","filters","order","effective_status"}:
+    if not isinstance(payload, dict) or set(payload)-{"source","search_id","selected","filters","order","effective_status","input_ids"}:
         raise ValidationError("像对筛选参数无效")
+    if "input_ids" in payload:
+        from .production_plan import MAX_BATCH_IMAGES
+        ids=payload["input_ids"]
+        if (payload.get("source")!="local" or payload.get("selected",False) is not False
+                or not isinstance(ids,list) or len(ids)>MAX_BATCH_IMAGES
+                or any(not isinstance(k,str) or not 1<=len(k)<=64 for k in ids)):
+            raise ValidationError("本次输入仅可指定本地影像，不能同时按目录勾选筛选")
     if payload.get("order","score") not in ("score","effective_asc","effective_desc","coverage_asc","coverage_desc"):
         raise ValidationError("不支持的像对排序方式")
     ec.validate_filter(None,payload.get("effective_status","all"))
@@ -257,6 +303,14 @@ def _angle(np, left, right):
 
 def _value(n):
     return round(float(n), 5) if math.isfinite(n) else None
+
+
+def _within_limit(key, values, limit):
+    # 含等号的边界允许算术尾差，例如 2.1 / 0.7 和 45.1 - 45。
+    # 不按界面显示精度舍入。时间差的容差小于 1 微秒。
+    if key.startswith("min_"):
+        return values >= limit - 1e-9
+    return values <= limit + (1e-12 if key == "max_days" else 1e-9)
 
 
 def _public(item):
@@ -360,7 +414,26 @@ def supplement_outlines(searches, task_id, search_id, pending, limit):
                         return
 
 
-def _candidates(np, tree, clips, sensor, observations, times, result, progress):
+def _pair_counts(sensor, observations, times):
+    """按仪器、观测号和时刻统计互斥的排除数，空间索引外的组合也与双景解释一致。"""
+    by_sensor, by_obs, by_time, both = Counter(), Counter(), Counter(), Counter()
+    mixed = repeated = 0
+    for i, (s, obs, stamp) in enumerate(zip(sensor, observations, times, strict=True)):
+        mixed += i - by_sensor[s]
+        repeated += by_obs[s, obs]
+        if math.isfinite(stamp):
+            # 同号且同时只记一次。未知时刻之间不能推断为同一次观测。
+            repeated += by_time[s, stamp] - both[s, obs, stamp]
+            by_time[s, stamp] += 1
+            both[s, obs, stamp] += 1
+        by_sensor[s] += 1
+        by_obs[s, obs] += 1
+    n = len(sensor)
+    return Counter(different_sensors=mixed, same_observation=repeated,
+                   no_common_area=n*(n-1)//2 - mixed - repeated)
+
+
+def _candidates(np, tree, clips, sensor, observations, times, result, progress, counts=None):
     """空间索引仍可能命中整批候选，限制每次构造的 GEOS 交集数量。"""
     for i, geom in enumerate(clips):
         if i % 16 == 0:
@@ -368,40 +441,62 @@ def _candidates(np, tree, clips, sensor, observations, times, result, progress):
         js = tree.query(geom)
         js = js[(js>i) & (sensor[js]==sensor[i]) & (observations[js]!=observations[i])]
         js = js[~(np.isfinite(times[i]) & (times[js]==times[i]))]
+        if counts is not None:
+            # 余数为未命中空间索引的组合，命中项继续按实际筛选结果统计。
+            counts["no_common_area"] -= len(js)
         for start in range(0,len(js),512):
             progress(completed=i, matched=result["matched"])
             yield i, geom, js[start:start+512]
 
 
-def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=None, masks=None, include=None, uncertain=None):
+def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=None, masks=None, include=None, uncertain=None,
+             prepared=None, subset=None):
     """全量候选建空间索引，分块向量化求交和评分，只保留排序最前面的建议。"""
     task = service.store.get_task(task_id)
     region = task.get("region")
     if isinstance(payload,dict) and payload.get("source")=="online" and isinstance(payload.get("search_id"),str):
         _,doc,_=service.searches._record(task_id,payload["search_id"])
         region=ec.study(doc,task)
+        if "expected_area_key" in payload:
+            payload = payload.copy()
+            if payload.pop("expected_area_key") != ec.area_key(doc,task):
+                raise ConflictError("研究区已变化，请重新核对检索范围再筛选像对")
     limits = _filters(payload,region)
     order=payload.get("order","score")
     status=payload.get("effective_status","all")
     effective_key=ec.active_key(service.searches,task_id,region)
     np, sh, _, _, _ = dependencies()
-    skipped, candidates = Counter(), []
+    skipped, candidates, source_issues = Counter(), [], []
+    pair_inputs = []
+    missing_window = 0
     total = 0
-    for item in records(service,task_id,payload.get("source"),payload.get("search_id"),payload.get("selected",False)):
+    source = prepared if prepared is not None else records(
+        service,task_id,payload.get("source"),payload.get("search_id"),payload.get("selected",False),payload.get("input_ids"))
+    for item in source:
         total += 1
         if total%250==0:
             progress(stage="整理观测元数据",read=total)
+        if total<=2 and item and payload["source"]=="local":
+            pair_inputs.append(item)
         if not item:
             skipped["无法识别、文件变化或元数据冲突"]+=1
         elif include is not None and item["scene"] not in include:
             skipped["不符合选片条件"]+=1
         elif item["flags"]:
-            skipped["来源标记缺失或损坏"]+=1
+            skipped["数据源标记异常"]+=1
+            if total <= 2:
+                source_issues.append(source_issue(item))
         elif not item["footprint"]:
             skipped["缺少足迹"]+=1
+            missing_window+=bool(item.get("windowed"))
         else:
             candidates.append(item)
-    forward, inverse, study = _system(region,candidates)
+    if subset is not None:
+        # 智能选片传入与有效区同一月球投影的分块并集，完整足迹仍用于计算两景重叠率。
+        from pyproj import Transformer
+        forward, inverse, study = subset.forward, Transformer.from_crs(subset.proj,GEO,always_xy=True), subset.area
+    else:
+        forward, inverse, study = _system(region,candidates)
     entries, shapes, clips = [], [], []
     positions={}
     def priority(item):
@@ -440,10 +535,19 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
                 matched=0, compared=0, filters=limits, items=[], matched_ids=[], verification_ids=[], footprints={}, limit=MAX_RESULTS,
                 order=order, effective_status=status, effective_known=0, effective_unknown=0,
                 effective_key=effective_key)
+    if total <= 2 and source_issues:
+        result["source_issues"] = source_issues
+    if missing_window:
+        result["missing_window_footprints"]=missing_window
+    if total==len(pair_inputs)==2 and skipped.get("缺少足迹",0) and n+skipped["缺少足迹"]==2:
+        left,right=pair_inputs
+        ta,tb=(utc(r["observed_at"]) for r in pair_inputs)
+        result["distinct_observations"]=(left["sensor"]==right["sensor"] and
+            left["scene"][:-1]!=right["scene"][:-1] and (ta is None or tb is None or ta!=tb))
     if masks is None:
         masks=ec.read(service.searches,task_id,effective_key,masks=True,
                       ids=positions.keys(),mask_fields=("mask",))
-    mask_info=[masks.get(item["scene"],{}) for item in entries]
+    mask_info=[{} if item.get("windowed") else masks.get(item["scene"],{}) for item in entries]
     def pair_mask(i,j):
         x,y=mask_info[i],mask_info[j]
         a,b=x.get("meta",{}),y.get("meta",{})
@@ -462,6 +566,24 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
     times=np.array([utc(i["observed_at"]) for i in entries],dtype=float)
     sensor=np.array([i["sensor"] for i in entries])
     observations=np.array([i["scene"][:-1] for i in entries])
+    # 仅一对时显示实测值。多景手动配对随筛选累计各项排除数，既不重算，
+    # 也不保存全部组合。选片器的待核验组合有自己的处理流程。
+    explain = n == 2
+    counts = (_pair_counts(sensor, observations, times)
+              if n>2 and visitor is None and uncertain is None else None)
+    missing_counts = Counter()
+
+    def restrict(ok, key, values, passed):
+        if counts is not None:
+            failed = ok & ~passed
+            count = np.count_nonzero(failed)
+            if count:
+                counts[key] += count
+                missing_counts[key] += np.count_nonzero(failed & ~np.isfinite(values))
+        ok &= passed
+        if explain and not ok[0] and "exclusion" not in result:
+            result["exclusion"] = {"key": key, "value": _value(values[0])}
+
     res, incidence=values("resolution"),values("incidence")
     observers, suns=vectors("observer"),vectors("sun")
     shapes=np.asarray(shapes,dtype=object)
@@ -469,14 +591,14 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
     areas=sh.area(shapes)
     tree=sh.STRtree(clips)
     heap=[]
-    for i,geom,js in _candidates(np,tree,clips,sensor,observations,times,result,progress):
+    for i,geom,js in _candidates(np,tree,clips,sensor,observations,times,result,progress,counts):
         days=np.abs(times[i]-times[js])/86400
         ratio=np.maximum(res[i],res[js])/np.minimum(res[i],res[js])
         delta=np.abs(incidence[i]-incidence[js])
         ok=np.ones(js.size,bool)
         for key,arr in (("max_ratio",ratio),("max_days",days),("max_incidence",delta)):
             if key in limits:
-                ok &= (arr<=limits[key]) | (~np.isfinite(arr) if uncertain else False)
+                restrict(ok, key, arr, _within_limit(key,arr,limits[key]) | (~np.isfinite(arr) if uncertain else False))
         js,days,ratio,delta=(a[ok] for a in (js,days,ratio,delta))
         if not js.size:
             continue
@@ -484,6 +606,8 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
         common=sh.intersection(geom,clips[js])
         surface=sh.area(common)
         nonempty=surface>0
+        if counts is not None:
+            counts["no_common_area"] += len(js)-np.count_nonzero(nonempty)
         if not nonempty.any():
             continue
         js,days,ratio,delta,surface,common=(a[nonempty] for a in (js,days,ratio,delta,surface,common))
@@ -499,29 +623,30 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
         below=(np.sum(a*ground,axis=1)<=0)|(np.sum(b*ground,axis=1)<=0)
         angle[below]=np.nan
         sun=_angle(np,np.broadcast_to(suns[i],b.shape),suns[js])
-        ok=overlap+1e-9>=limits.get("min_overlap",0)
+        ok=np.ones(js.size,bool)
+        restrict(ok, "min_overlap", overlap, _within_limit("min_overlap",overlap,limits.get("min_overlap",0)))
         if limits.get("min_coverage",0):
-            ok &= coverage+1e-9>=limits["min_coverage"]
+            restrict(ok, "min_coverage", coverage, _within_limit("min_coverage",coverage,limits["min_coverage"]))
         if uncertain:
             missing=~np.isfinite(angle) | ~np.isfinite(ratio)
             for k,arr in (("max_days",days),("max_incidence",delta),("max_sun",sun)):
                 if k in limits:
                     missing |= ~np.isfinite(arr)
+            # 选片器单独处理待核验的组合。不能把信息不足归因于下一项数值门槛。
+            if explain and missing[0]:
+                explain = False
             could_pass = ok & missing
-            for k,arr,sign in (("min_angle",angle,-1),("max_angle",angle,1),("max_sun",sun,1)):
+            for k,arr in (("min_angle",angle),("max_angle",angle),("max_sun",sun)):
                 if k in limits:
-                    could_pass &= ~np.isfinite(arr) | (sign*arr <= sign*limits[k])
+                    could_pass &= ~np.isfinite(arr) | _within_limit(k,arr,limits[k])
             for pos in np.flatnonzero(could_pass):
                 j=int(js[pos])
                 if "min_effective" not in limits or ec.matches(pair_mask(i,j),limits["min_effective"],status):
                     uncertain(entries[i],entries[j])
             ok &= ~missing
-        if "min_angle" in limits:
-            ok &= angle>=limits["min_angle"]
-        if "max_angle" in limits:
-            ok &= angle<=limits["max_angle"]
-        if "max_sun" in limits:
-            ok &= sun<=limits["max_sun"]
+        for key,arr in (("min_angle",angle),("max_angle",angle),("max_sun",sun)):
+            if key in limits:
+                restrict(ok, key, arr, _within_limit(key,arr,limits[key]))
         # 可解释的初筛分值。缺失信息不给对应分项，不能以两幅出射角之差冒充交会角。
         geometry=np.clip(np.minimum(angle/10,(90-angle)/30),0,1)
         lighting=np.where(np.isfinite(sun),sun,delta)
@@ -540,6 +665,13 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
                 details[pos]=meta
                 result["effective_known" if "coverage" in meta else "effective_unknown"]+=1
                 if not ec.matches(meta,limits.get("min_effective"),status):
+                    if explain or counts is not None:
+                        key = "effective_status" if ec.matches(meta,limits.get("min_effective"),"all") else "min_effective"
+                        if explain:
+                            result["exclusion"] = {"key": key, "value": meta.get("coverage")}
+                        else:
+                            counts[key] += 1
+                            missing_counts[key] += int(meta.get("coverage") is None)
                     ok[pos]=False
             eligible=np.flatnonzero(ok)
         else:
@@ -557,6 +689,8 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
                 if math.isfinite(times[j]) and times[j]<times[i]:
                     left,right=right,left
                 visitor(left,right,float(quality[pos]),_value(angle[pos]),_value(ratio[pos]))
+            # 选片接收全部几何候选，随后按最新掩膜复核，无需再构造前 100 对的列表。
+            continue
         if order=="score":
             eligible=eligible[np.lexsort((js[eligible],-quality[eligible]))[:MAX_RESULTS]]
         for pos in eligible:
@@ -594,6 +728,19 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
                 heapq.heappush(heap,(rank,item))
             else:
                 heapq.heapreplace(heap,(rank,item))
+    if counts is not None and any(counts.values()):
+        result["exclusions"] = [
+            {"key": key, "count": int(count), "missing": int(missing_counts[key])}
+            for key, count in counts.most_common() if count
+        ]
+    if explain and not result["matched"] and "exclusion" not in result:
+        if sensor[0] != sensor[1]:
+            key = "different_sensors"
+        elif observations[0] == observations[1] or times[0] == times[1]:
+            key = "same_observation"
+        else:
+            key = "no_common_area"
+        result["exclusion"] = {"key": key}
     result["items"]=[entry for _,entry in sorted(heap,reverse=True)]
     result["matched_ids"]=[entries[i]["id"] for i in np.flatnonzero(matched_scenes)]
     result["verification_ids"]=[entries[i]["id"] for i in np.flatnonzero(geometric_scenes)]
@@ -617,21 +764,26 @@ class PairReview:
         self.last_preview = None
         self.last_verification = None
 
-    def verification(self, task_id, search_id, token, grid_key, selected):
+    def verification(self, task_id, search_id, token, grid_key, selected, index=None):
         with self.lock:
             last = self.last_verification
             if self.active or not last or last[:4] != (task_id, search_id, token, grid_key):
                 raise ConflictError("像对筛选或研究区已变化，请重新筛选")
             _, _, _, _, revision, selection, ids = last
+            items = self.last_preview[2]["items"]
+            if index is not None:
+                if type(index) is not int or not 0 <= index < len(items):
+                    raise ValidationError("请选择当前列表中的像对")
+                ids = [items[index][side]["id"] for side in ("left","right")]
+            visible = {item[side]["id"] for item in items for side in ("left","right")}
         if (self.service.store.get_task(task_id)["revision"] != revision
                 or selection is not None and selection != selected):
             raise ConflictError("任务或勾选范围已变化，请重新筛选像对")
         if not ids:
             raise ValidationError("没有通过几何筛选的像对，请放宽条件")
-        return ids
+        return ids, visible
 
-    def coverage(self, task_id, body):
-        from .pair_coverage import estimate
+    def preview(self, task_id, body, *, search_id=None):
         if not isinstance(body, dict) or set(body) != {"token", "indices", "mask"}:
             raise ValidationError("请选择要查看的像对")
         with self.lock:
@@ -639,8 +791,16 @@ class PairReview:
             if self.active or not last or last[:2] != (task_id, body["token"]):
                 raise ConflictError("像对结果已更新，请重新筛选")
             _, _, result, outlines = last
+            if search_id is not None and (result["source"]!="online" or not self.last_selection
+                    or self.last_selection[4]!=search_id):
+                raise ConflictError("组合不属于本次在线检索，请重新筛选")
         if self.service.store.get_task(task_id)["revision"] != result["revision"]:
             raise ConflictError("任务已更改，请重新筛选像对")
+        return result, outlines
+
+    def coverage(self, task_id, body):
+        from .pair_coverage import estimate
+        result, outlines = self.preview(task_id, body)
         return estimate(self.service, task_id, result, body["indices"], body["mask"], outlines)
 
     def mark(self, task_id, body):
@@ -678,7 +838,7 @@ class PairReview:
         with self.lock:
             if self.active:
                 raise ConflictError("已有像对筛选正在运行，请稍后再试")
-            self.active = dict(task_id=task_id, id=uuid.uuid4().hex, running=True, stage="读取候选")
+            active = self.active = dict(task_id=task_id, id=uuid.uuid4().hex, running=True, stage="读取候选")
 
         def progress(**info):
             with self.lock:
@@ -687,30 +847,74 @@ class PairReview:
                 self.active.update(info)
 
         try:
-            selection = None
+            selection = expected_key = local_ids = None
+            options = {}
             if (isinstance(body,dict) and body.get("source")=="online" and body.get("selected") is True
                     and isinstance(body.get("search_id"),str)):
-                selection = self.service.searches._record(task_id,body["search_id"])[2]
-            result = evaluate(self.service,task_id,body,progress)
+                _, document, selection = self.service.searches._record(task_id,body["search_id"])
+                if "selection_key" in body:
+                    body = body.copy()
+                    expected_key = body.pop("selection_key")
+                    if not isinstance(expected_key, str):
+                        raise ValidationError("请核对已勾选影像后再筛选像对")
+                    # 从已核对的快照读取，避免另一个窗口在筛选中途改变候选。
+                    require_selection(document,selection,expected_key)
+                    options["prepared"] = (compact(row) for row in self.service.searches._selected(document,selection))
+            if (isinstance(body,dict) and body.get("source")=="local" and body.get("selected") is True
+                    and "selected_ids" in body):
+                body = body.copy()
+                local_ids = checked_local_ids(self.service,task_id,body.pop("selected_ids"))
+                options["prepared"] = records(self.service,task_id,"local",body.get("search_id"),requested=local_ids)
+            result = evaluate(self.service,task_id,body,progress,**options)
             progress()
-            if self.service.store.get_task(task_id)["revision"] != result["revision"]:
-                raise ConflictError("筛选期间任务已变更，请重新筛选")
             token = uuid.uuid4().hex
             ids = result.pop("matched_ids")
             verify = result.pop("verification_ids", [])
             if result["source"]=="online" and result.get("effective_key"):
                 result["verification_count"]=len(verify)
-                result["pending_counts"]=ec.pending_counts(self.service.searches,task_id,result["effective_key"],verify)
-            if result["source"] == "local":
-                result["selected_ids"] = [row["id"] for row in self.service.catalog.references(task_id)
-                                          if row["selected"]]
+                states={side["scene"]:dict(status="pending",ready=[]) for p in result["items"] for side in (p["left"],p["right"])}
+                result["verification_states"]=states
+                result["pending_counts"]=ec.pending_counts(self.service.searches,task_id,result["effective_key"],verify,states)
+                # 列表只为实际显示的像对附上两种成像依据。几何评分和全候选筛选不变。
+                extra=ec.read(self.service.searches,task_id,result["effective_key"],masks=True,
+                              ids=states.keys(),mask_fields=("signal","texture"))
+                for pair in result["items"]:
+                    meta=pair["effective"]
+                    if "coverage" not in meta:
+                        continue
+                    a,b=(extra.get(pair[k]["scene"],{}) for k in ("left","right"))
+                    cells=a.get("meta",{}).get("grid_cells")
+                    if not cells or cells!=b.get("meta",{}).get("grid_cells"):
+                        continue
+                    for plane in ("signal","texture"):
+                        if a.get(plane) is not None and b.get(plane) is not None:
+                            meta[plane]=100*(a[plane]&b[plane]).bit_count()/cells
+            if "input_ids" in body:
+                result["input_ids"]=list(dict.fromkeys(body["input_ids"]))
+                result["selected_ids"]=[]
+            elif result["source"] == "local":
+                refs = self.service.catalog.references(task_id)
+                if local_ids is not None:
+                    checked_local_ids(self.service,task_id,local_ids,refs)
+                result["selected_ids"] = [row["id"] for row in refs if row["selected"]]
+            if expected_key is not None:
+                with self.service.searches.connection() as db:
+                    check_selection(db,task_id,document,expected_key)
             with self.lock:
+                # 汇总成像依据也可能耗时。停止与发布只能有一方成功，不能丢掉旧预览。
+                if active.get("stopping"):
+                    raise ValidationError("已停止本次筛选，原勾选保持不变")
+                if self.service.store.get_task(task_id)["revision"] != result["revision"]:
+                    raise ConflictError("筛选期间任务已变更，请重新筛选")
                 self.last_verification = ((task_id,body.get("search_id"),token,result["effective_key"],
                                            result["revision"],selection,verify) if result.get("verification_count") else None)
                 self.last_preview = (task_id, token, result, {})
-                self.last_selection = (task_id,token,result["revision"],result["source"],body.get("search_id"),ids)
+                self.last_selection = None if "input_ids" in body else (
+                    task_id,token,result["revision"],result["source"],body.get("search_id"),ids)
+                self.active = None
             return {**result, "search_id":body.get("search_id"), "selected":body.get("selected",False),
                     "selection_token":token, "matched_scenes":len(ids)}
         finally:
             with self.lock:
-                self.active = None
+                if self.active is active:
+                    self.active = None

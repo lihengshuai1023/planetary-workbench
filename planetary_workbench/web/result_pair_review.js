@@ -5,7 +5,7 @@ window.resultPairReview=(()=>{
   function button(text,fn){
     const b=node("button",text);b.type="button";b.onclick=fn;return b;
   }
-  function card(s,tools,response,repair){
+  function card(s,tools,response,repair,review){
     const {call,base,fmt,valid}=tools;
     const snap=s.run.snapshot;
     if(s.comparing||s.layer.step!=="merged"||s.layer.role!=="product"||
@@ -21,20 +21,43 @@ window.resultPairReview=(()=>{
     const win=local?area.window.slice():[u,v,Math.min(64,s.grid.width-u),Math.min(64,s.grid.height-v)];
     const query=s.query,book=s.book,layer=s.layer;
     const wrap=node("details",undefined,"rv-pair-review");
+    const current=()=>valid(s)&&wrap.isConnected&&query===s.query&&s.book===book&&layer===s.layer&&!s.comparing;
     wrap.id="rv-pair-review";
     wrap.append(node("summary","逐对复核 · "+snap.groups.length+" 对"));
     const delta=value(response,"difference");
     if(Number.isFinite(delta))wrap.append(node("p","NAC − ShadowCam 高差 "+quantity(delta," m")));
     const candidate=value(response,"candidate");
-    if(Number.isFinite(candidate))wrap.append(node("p","候选高程 "+quantity(candidate," m")+"，未写入正式 DEM。","prod-gap"));
+    if(Number.isFinite(candidate)){
+      const decision=value(response,"decision"),source=value(response,"source");
+      const sensor=decision===4?"nac":decision===5?"shadowcam":null;
+      const title=sensor==="nac"?"NAC":sensor==="shadowcam"?"ShadowCam":"未知来源";
+      const accepted=source===6||source===7;
+      wrap.append(node("p",title+" 候选高程 "+quantity(candidate," m")+
+        (accepted?"，已人工采纳至最终地形，未计入纯立体。":"，尚未采纳。"),"prod-gap"));
+      if(review&&sensor){
+        const b=button(accepted?"撤回本格采纳":"复核并采纳本格",()=>{
+          if(current()&&!s.starting)review([column,row,1,1],title+" · 本格",false,
+            {conflict:true,sensor,action:accepted?"revoke":"accept",point:[x,y]});
+        });
+        b.id="rv-review-cell";wrap.append(b);
+      }
+    }
     wrap.append(node("p","按原格逐对取样。贡献指纯立体融合权重，共享影像的像对存在相关性。高差和射线差不能证明哪一对出错。","muted"));
+    if(snap.rework){
+      wrap.append(node("p","逐对量测保存在原融合版。从本版重匹配可保留依据未变的修改，其他修改会列入复核。","muted"));
+      if(repair)wrap.append(button("在本版预演重匹配",()=>{
+        if(current()&&!s.starting)repair(win,local?"当前框选":"所在网格块",true,{point:[x,y],row,column});
+      }));
+      const link=s.originLink?.(win,[x,y]);
+      if(link)wrap.append(link);
+      return wrap;
+    }
     const rows=node("div"),bar=node("div",undefined,"button-row");
     const limit=4;
     let first=0,serial=0,loaded=false;
     const prev=button("上一页",()=>show(first-limit)),next=button("下一页",()=>show(first+limit)),count=node("span");
     if(snap.groups.length>limit){bar.append(prev,count,next);wrap.append(bar);}
     wrap.append(rows);
-    const current=()=>valid(s)&&wrap.isConnected&&query===s.query&&s.book===book&&layer===s.layer&&!s.comparing;
     async function show(offset){
       if(!current()||offset<0||offset>=snap.groups.length)return;
       loaded=false;first=offset;const ticket=++serial;
@@ -48,6 +71,9 @@ window.resultPairReview=(()=>{
         const name=g.sensor==="nac"?"NAC":g.sensor==="shadowcam"?"ShadowCam":"仪器待核";
         item.append(node("strong","第 "+g.number+" 对 · "+name),
           node("p",g.indices.map(j=>snap.images[j].product_id).join(" ＋ "),"muted"),body);
+        const control=s.controlLink?.(win,g,[x,y]),origin=s.groupLink?.(g);
+        if(control)item.append(control);
+        if(origin)item.append(origin);
         rows.append(item);
         try{
           if(!a)throw Error("未找到同网格的单对 DEM，请核查上游结果。");
@@ -61,11 +87,15 @@ window.resultPairReview=(()=>{
           const weight=Number.isInteger(band)?value(response,"weights",band):null;
           const flags=data.values.find(k=>k.role==="risks");
           body.className="";
-          body.textContent=Number.isFinite(z)?"筛后 "+quantity(z," m",3)+
+          const shifted=result?.cloud&&fit?.move_m;
+          const projected=shifted?value(response,"cloud_heights",band):null;
+          body.textContent=shifted?
+            (Number.isFinite(projected)?"配准后 "+quantity(projected," m",3)+" · "+quantity(value(response,"cloud_counts",band))+" 个落点":"点云平移后本格无有效高程"):
+            Number.isFinite(z)?"筛后 "+quantity(z," m",3)+
             (Number.isFinite(correction)?" · 改正 "+quantity(correction," m",3)+" → "+quantity(z+correction," m",3):" · 改正量待核实"):"该对在本格缺测";
-          item.append(node("p","筛后落点 "+quantity(value(data,"accepted"))+" · 纯立体贡献 "+
+          item.append(node("p",(shifted?"原格筛后落点 ":"筛后落点 ")+quantity(value(data,"accepted"))+" · 纯立体贡献 "+
             (Number.isFinite(weight)?quantity(100*weight,"%"):"待核实")));
-          item.append(node("p","交会角 "+quantity(value(data,"angle"),"°")+" · 射线差 "+quantity(value(data,"mean-ray")," m",3)+
+          item.append(node("p",(shifted?"原格交会角 ":"交会角 ")+quantity(value(data,"angle"),"°")+" · 射线差 "+quantity(value(data,"mean-ray")," m",3)+
             " · 左右差 "+quantity(value(data,"mean-lr")," px"),"muted"));
           if(flags?.value)item.append(node("p",flags.flags?.join("、")||"风险码 "+flags.value,"prod-gap"));
           if(repair){
@@ -188,7 +218,10 @@ window.resultPairReview=(()=>{
         choose.disabled=selected||(["nac","shadowcam"].includes(data.region)&&g.sensor!==data.region);
         choose.setAttribute("aria-pressed",String(selected));choose.dataset.pick=g.id;
         if(choose.disabled&&!selected)choose.textContent="不同传感器 · 供对照";
-        row.append(choose);list.append(row);
+        row.append(choose);
+        const control=s.controlLink?.(win,g);
+        if(control)row.append(control);
+        list.append(row);
       }
     }
     async function refresh(){

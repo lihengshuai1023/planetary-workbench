@@ -92,13 +92,13 @@ def coarse_selection(req):
 
 
 def registered(path,role,grid):
-    if role!="weights":
+    if role not in ("weights","cloud_heights","cloud_counts","cloud_origins"):
         return tr.aligned(path,grid)
     ds=gdal.OpenEx(str(path),gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
     from osgeo import osr
     expected=osr.SpatialReference()
     expected.ImportFromWkt(grid["wkt"])
-    if (not ds or not 1<=ds.RasterCount<=192 or
+    if (not ds or not 1<=ds.RasterCount<=256 or
             (ds.RasterXSize,ds.RasterYSize)!=(grid["width"],grid["height"]) or
             not np.allclose(ds.GetGeoTransform(),geo.geotransform(grid),atol=1.e-7,rtol=0.) or
             not ds.GetSpatialRef() or not ds.GetSpatialRef().IsSame(expected) and
@@ -155,7 +155,21 @@ def _record_edit(report,core,affected,role,before,after,old,new):
             report[group][name]+=int(np.count_nonzero(inside&mask))
 
 
-def audit(req,files):
+def _source_identity(registry):
+    """Bind the original layers to a single read-only review request."""
+    def signature(name):
+        path=Path(name).absolute()
+        st=path.stat()
+        return (path,st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+    return {role:signature(path) for role,path in registry.items() if str(path).endswith(".tif")}
+
+
+def _check_sources(registry,identity):
+    if identity is not None and identity!=_source_identity(registry):
+        raise ValueError("返工期间原始图层已变化，请重新核对父版本")
+
+
+def audit(req,files,*,original=None,identity=None):
     """Per-window hashes cover all roles and bands, including masks.
 
     Pixel presence changes are reported only for the product, never inferred
@@ -176,7 +190,15 @@ def audit(req,files):
         else:
             from dom_model import polygon_mask
         result["seam_edit"]=seam
-    before={k:registered(old[k],k,g) for k in names}
+    # Reuse only handles checked on this grid before editing. New layers are
+    # always reopened. Inspect all input/output pixels, masks and bands below.
+    _check_sources(old,identity)
+    before={}
+    if original and identity is not None:
+        for key,ds in original.items():
+            if key in names and ds.RasterCount==1 and ds.GetFileList()==[str(old[key])]:
+                before[key]=ds
+    before.update({k:registered(old[k],k,g) for k in names if k not in before})
     after={k:registered(name,k,g) for k,name in names.items()}
     with open("tile-audit.csv","w",newline="",encoding="utf8") as f:
         rows=csv.writer(f)
@@ -237,8 +259,72 @@ def audit(req,files):
                 raise ValueError("圈内原主景数量与预演不一致，请重新核对父版和边界")
     if result["verified"]!=r["blocks"]:
         raise ValueError("未核验全部返工块")
+    _check_sources(old,identity)
     files.append(["tile-audit.csv","tile_audit"])
     return result
+
+
+def _fill_tile(arrays,original,win,expanded,core,area,op,g,reference,conflict):
+    """Use precisely the same frozen pure-stereo support in preview and execution."""
+    height,source,fill=(arrays[k] for k in ("product","source","fill"))
+    action=op["action"]
+    z=tm.read(original["stereo"],expanded)
+    select=subset(expanded,op["window"])
+    blocked=(original["risks"].ReadAsArray(*expanded)&(1|2|4|128))!=0
+    target=select[core]&area[core]
+    candidate=target&~np.isfinite(z[core])
+    protected=candidate&(blocked[core]|(fill==4))
+    if action=="clear":
+        apply=candidate&np.isin(fill,[1,2])
+        height[apply]=geo.NODATA
+        source[apply]=0
+        fill[apply]=0
+    elif action=="interpolate":
+        # Valid original boundary measurements may support the fit from outside.
+        local=tm.interpolate(z,area,blocked|(~select&~np.isfinite(z)),op["diameter_m"],
+                             g["resolution_m"],conflict)[core]
+        apply=candidate&np.isfinite(local)&~protected
+        height[apply]=local[apply]
+        source[apply]=4
+        fill[apply]=1
+    elif action=="lola":
+        local=tm.read(reference,win)
+        apply=candidate&~protected&np.isfinite(local)
+        if (np.abs(local[apply])>25000).any():
+            raise ValueError("LOLA 高程超出 ±25 km，请核对单位和基准")
+        height[apply]=local[apply]
+        source[apply]=5
+        fill[apply]=2
+    else:
+        raise ValueError("无法识别局部补缺方法")
+    return target,candidate,protected
+
+
+def preview_fill(req):
+    """Read only tiles intersecting the edit. No derived product is materialised."""
+    if __package__:
+        from .result_raster import area_for
+    else:
+        from result_raster import area_for
+    g,op=req["grid"],req["operation"]
+    layers={k:tr.aligned(req["layers"][k],g) for k in ("product","source","fill","stereo","risks")}
+    reference=geo.align(req["reference"],g,"lola") if op["action"]=="lola" else None
+    counts=dict.fromkeys(("area","void","protected","previous_fill","gained","lost","changed","retagged"),0)
+    for win,expanded,core in tr.tiles(g,edge=req["edge"],margin=req["halo"]):
+        if not overlaps(win,op["window"]):
+            continue
+        area=area_for(g,expanded)
+        before,valid=geo.pixels(layers["product"],win)
+        prior=layers["fill"].ReadAsArray(*win)
+        arrays=dict(product=before.copy(),source=layers["source"].ReadAsArray(*win),fill=prior.copy())
+        target,void,protected=_fill_tile(arrays,layers,win,expanded,core,area,op,g,reference,req["conflict_m"])
+        after=arrays["product"]
+        present=np.isfinite(after)&(np.abs(after)<1e29)
+        for key,mask in dict(area=target,void=void,protected=protected,previous_fill=np.isin(prior,[1,2]),
+                             gained=~valid&present,lost=valid&~present,changed=valid&present&(after!=before),
+                             retagged=valid&present&(prior!=arrays["fill"])).items():
+            counts[key]+=int((target&mask).sum())
+    return counts
 
 
 def repair_heights(req):
@@ -246,76 +332,106 @@ def repair_heights(req):
     r=req["rework"]
     op=req["options"]["rework"]
     registry=r["files"]
+    identity=_source_identity(registry)
     # These evidence layers are scientific results of the original stereo
     # run. Keep the generating run id, bands, metadata, and values intact.
     files=[]
     for role,path in registry.items():
         if role in ("product","source","fill","tile_audit"):
             continue
-        if not path.endswith(".tif"):
+        if not path.endswith(".tif") and not (role=="joint_points" and Path(path).name=="joint-points.csv"):
             raise ValueError("额外的 DEM 依据不可识别，请从完整方案返工")
         name=Path(path).name
         shutil.copyfile(path,name)
         files.append([name,role])
-    original={k:tr.aligned(registry[k],g) for k in ("product","source","fill","stereo","support","risks")}
     action=r["action"]
-    limit=op.get("diameter_m",0.)
+    reviewed="reviewed" in r["statistics"]
+    manual=action in ("accept","revoke")
+    if manual or reviewed:
+        if __package__:
+            from . import terrain_review as review
+        else:
+            import terrain_review as review
+        totals=dict.fromkeys(review.SOURCE,0)
+        if manual:
+            if (op["action"]!=action or op["window"]!=r["window"] or not r.get("conflict_edit") or
+                    r["conflict_edit"]["sensor"]!=op["sensor"] or r["conflict_edit"]["action"]!=action):
+                raise ValueError("冲突复核与已确认的方案不同，请重新预演")
+            original=review.open_layers(registry,g)
+            changed=0
+    if not manual:
+        original={k:tr.aligned(registry[k],g) for k in ("product","source","fill","stereo","support","risks")}
+    _check_sources(registry,identity)
     reference=geo.align(req["reference"],g,"lola") if action=="lola" else None
     mask=geo.area_mask(g)
     names={"product":"final-DEM.tif","source":"final-source.tif","fill":"fill-mask.tif"}
     out={k:tr.layer(name,g,"dem" if k=="product" else k,req["run_id"],
                     gdal.GDT_Float32 if k=="product" else gdal.GDT_UInt32,"m" if k=="product" else None)
          for k,name in names.items()}
+    if manual or reviewed:
+        out["fill"].SetMetadataItem("MANUAL_REVIEW","4")
+        out["source"].SetMetadataItem("REVIEWED_SOURCES","6=NAC,7=ShadowCam")
+        out["product"].SetMetadataItem("REVIEW_PROVENANCE","final-source.tif")
     counts=dict(interpolation=0,lola=0)
     for win,expanded,core in tr.tiles(g,edge=r["edge"],margin=r["halo"]):
         x,y,w,h=win
         arrays={k:original[k].ReadAsArray(*win) for k in names}
         if overlaps(win,r["affected"]):
             height,source,fill=[arrays[k] for k in names]
-            z=tm.read(original["stereo"],expanded)
             area=mask.ReadAsArray(*expanded)>0
-            select=subset(expanded,r["window"])
-            blocked=(original["risks"].ReadAsArray(*expanded)&(1|2|4|128))!=0
-            candidate=select[core]&area[core]&~np.isfinite(z[core])
-            if action=="clear":
-                height[candidate]=geo.NODATA
-                source[candidate]=0
-                fill[candidate]=0
-            elif action=="interpolate":
-                # Mark only out-of-selection voids as barriers. Valid original
-                # boundary measurements may still support the fit from outside.
-                local=tm.interpolate(z,area,blocked|(~select&~np.isfinite(z)),limit,
-                                     g["resolution_m"],req["options"]["conflict_m"])[core]
-                apply=candidate&np.isfinite(local)&~blocked[core]
-                height[apply]=local[apply]
-                source[apply]=4
-                fill[apply]=1
-            elif action=="lola":
-                local=tm.read(reference,win)
-                apply=candidate&~blocked[core]&np.isfinite(local)
-                if (np.abs(local[apply])>25000).any():
-                    raise ValueError("LOLA 高程超出 ±25 km，请核对单位和基准")
-                height[apply]=local[apply]
-                source[apply]=5
-                fill[apply]=2
+            if manual:
+                select=subset(expanded,r["window"])
+                use,values,*_=review.selected(original,win,area[core]&select[core],op)
+                changed+=int(use.sum())
+                height[use]=values[use] if action=="accept" else geo.NODATA
+                source[use]=review.SOURCE[op["sensor"]] if action=="accept" else 0
+                fill[use]=review.REVIEWED if action=="accept" else 0
             else:
-                raise ValueError("无法识别局部补缺方法")
+                _fill_tile(arrays,original,win,expanded,core,area,op,g,reference,req["options"]["conflict_m"])
         for k,values in arrays.items():
             out[k].GetRasterBand(1).WriteArray(values,x,y)
         counts["interpolation"]+=int((arrays["fill"]==1).sum())
         counts["lola"]+=int((arrays["fill"]==2).sum())
+        if manual or reviewed:
+            for sensor,code in review.SOURCE.items():
+                totals[sensor]+=int((arrays["source"]==code).sum())
+            if not np.array_equal(arrays["fill"]==review.REVIEWED,np.isin(arrays["source"],list(review.SOURCE.values()))):
+                raise ValueError("人工复核标记与来源不符")
     for k,name in names.items():
         out.pop(k).FlushCache()
         files.append([name,k])
     stats=tr.stats_for(names["product"],g,mask,allow_empty=True)
     report=dict(r["statistics"],fill=counts)
-    if stats["valid_pixels"]!=report["stereo"]["valid_pixels"]+sum(counts.values()):
+    if manual or reviewed:
+        expected=dict.fromkeys(review.SOURCE,0)
+        expected.update(report.get("reviewed",{}))
+        if manual:
+            expected[op["sensor"]]+=changed if action=="accept" else -changed
+            if not changed or changed!=r["conflict_edit"]["change"]:
+                raise ValueError("冲突复核格数与预演不同，未保留修改")
+        if totals!=expected:
+            raise ValueError("人工复核来源与父版记录不符")
+        report.update(reviewed=totals,source_codes=dict(report["source_codes"],reviewed_nac=6,reviewed_shadowcam=7))
+    if stats["valid_pixels"]!=report["stereo"]["valid_pixels"]+sum(counts.values())+sum(report.get("reviewed",{}).values()):
         raise ValueError("立体、补缺和实际覆盖率不一致，请核对父版本")
     if stats["valid_pixels"] and (pic:=geo.preview(tr.aligned(names["product"],g))):
         files.append(["preview.png","preview"])
         stats["preview"]=pic
-    change=audit(req,files)
-    return dict(files=files,raster=stats,fusion=report,unit="m",height_reference="sphere_1737400",rework=change)
+    change=audit(req,files,original=original,identity=identity)
+    if "fill_preview" in r and any(change[k]!=r["fill_preview"][k] for k in ("gained","lost","changed")):
+        raise ValueError("实际高程增减或改值格数与预演不一致，已停止提交。请核对原始支撑、边界和参考地形")
+    if manual:
+        if ((change["gained"],change["lost"],change["changed"])!=
+                ((changed,0,0) if action=="accept" else (0,changed,0)) or
+                change["changed_layers"]!=dict.fromkeys(names,changed)):
+            raise ValueError("冲突采纳或撤回影响了其他格或证据层，未保留结果")
+        change["conflict_edit"]=r["conflict_edit"]
+    result=dict(files=files,raster=stats,fusion=report,unit="m",height_reference="sphere_1737400",rework=change)
+    if r.get("rematch_edits"):
+        # Both versioned evidence maps are copied unchanged. Later fill
+        # actions do not constitute a new measurement or a new review.
+        result["rematch_edits"]=r["rematch_edits"]
+    return result
 
 
 if __name__=="__main__":

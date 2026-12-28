@@ -1,7 +1,6 @@
 """独立命令作业。按服务端参数表复核输入，所有产物先在隔离目录生成。"""
 
 import ctypes
-import fcntl
 import hashlib
 import os
 import platform
@@ -15,19 +14,20 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import asp_library, command_custom, yolo_crater
-from .archive_files import attrs
+from .archive_files import attrs, directory as checked_directory, regular_stat
 from .auditstate import atomic_json, fingerprint
-from .camera_diagnostic import isolated_environment
+from .camera_diagnostic import isis_scratch, isolated_environment
 from .catalog import EXTENSIONS
 from .command_library import split_output
 from .domain import ConflictError, ValidationError
 from .filechecks import inspect_reference
-from .production import ACTIVE, digest, directory, document, locked
+from .production import ACTIVE, digest, directory, document, locked, worker_locks
 from .production_plan import RESERVE
-from .run_scratch import workspace
+from .run_scratch import storage_hint, workspace
 from .store import now
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -146,13 +146,70 @@ def _verify_references(plan):
         raise ValidationError(f"{source['reference']} 引用文件已变化，请重新检查后再运行")
 
 
-def _importable(path):
+def _custom_tiff(stream, header, poll):
+    """只读首个影像目录和条带/瓦片索引，检查容器越界，不解码像元。"""
+    if len(header) < 16 or header[:2] not in (b"II", b"MM"):
+        return False
+    endian = "<" if header[:2] == b"II" else ">"
+    version = struct.unpack_from(endian+"H", header, 2)[0]
+    if version == 42:
+        width, count_type, offset_type = 4, "H", "I"
+    elif version == 43 and struct.unpack_from(endian+"HH", header, 4) == (8, 0):
+        width, count_type, offset_type = 8, "Q", "Q"
+    else:
+        return False
+    fd = stream.fileno()
+    size = os.fstat(fd).st_size
+    count_size = struct.calcsize(endian+count_type)
+    offset = struct.unpack_from(endian+offset_type, header, width)[0]
+    if not 2*width <= offset <= size-count_size:
+        return False
+    count = struct.unpack(endian+count_type, os.pread(fd, count_size, offset))[0]
+    start, row_size = offset+count_size, 4+2*width
+    if not 1 <= count <= 65536 or start+count*row_size+width > size:
+        return False
+    tags = {}
+    records = os.pread(fd, count*row_size, start)
+    for pos in range(0, len(records), row_size):
+        tag, kind, n, value = struct.unpack_from(endian+"HH"+2*offset_type, records, pos)
+        if tag not in (256, 257, 273, 279, 324, 325):
+            continue
+        if not n or kind not in (3, 4, 16) or tag in tags:
+            return False
+        dtype = struct.Struct(endian+{3:"H", 4:"I", 16:"Q"}[kind])
+        location = start+pos+row_size-width if n*dtype.size <= width else value
+        if location+n*dtype.size > size:
+            return False
+        tags[tag] = (n, dtype, location)
+
+    def values(tag):
+        n, dtype, location = tags[tag]
+        for i in range(0, n, 4096):
+            poll()
+            buf = os.pread(fd, min(n-i,4096)*dtype.size, location+i*dtype.size)
+            for value, in dtype.iter_unpack(buf):
+                yield value
+
+    for tag in (256, 257):
+        if tag not in tags or tags[tag][0] != 1 or not next(values(tag)):
+            return False
+    offsets, counts = (324, 325) if 324 in tags else (273, 279)
+    if offsets not in tags or counts not in tags or tags[offsets][0] != tags[counts][0]:
+        return False
+    # 稀疏 GeoTIFF 可以把未写入块的偏移和长度都设为零。
+    return all((not at and not length) or (at >= 2*width and length and at+length <= size)
+               for at, length in zip(values(offsets), values(counts), strict=True))
+
+
+def _importable(path, *, custom=False, poll=lambda: None):
     # 报表参数也允许用户指定文件名，不能仅凭 ".cub" 就将文本当作影像。
     suffix = path.suffix.lower()
     if suffix not in EXTENSIONS:
         return False
     with path.open("rb") as stream:
         header = stream.read(4096)
+        if custom and suffix in (".tif", ".tiff"):
+            return _custom_tiff(stream, header, poll)
     if suffix == ".cub":
         return b"isiscube" in header.lower()
     if suffix in (".tif", ".tiff"):
@@ -193,6 +250,48 @@ def _view(run, state):
         **state, "log": tail, "log_path": str(log),
         "cancelling": state["status"] in ACTIVE and (run / "request.json").exists(),
     }
+
+
+def _review_outputs(run, state):
+    """历史页只核对本次运行目录中的文件属性。登记、复用时仍须校验摘要。"""
+    files = state.get("outputs")
+    if state["status"] != "succeeded" or not isinstance(files, list) or not files:
+        return
+    folder = run / "results"
+    try:
+        with checked_directory(folder) as fd:
+            for item in files:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if (not isinstance(name, str) or not BASENAME.fullmatch(name)
+                        or item.get("path") != str(folder / name)):
+                    item["issue"] = "成果路径不符"
+                    continue
+                try:
+                    info = regular_stat(fd, name)
+                    if info is None:
+                        item["issue"] = "文件缺失"
+                    elif attrs(info) != item.get("attrs"):
+                        item["issue"] = "文件已变化"
+                except (OSError, ValidationError):
+                    item["issue"] = "无法核对文件"
+    except (OSError, ValidationError):
+        state["directory_issue"] = "成果目录缺失或不可访问，请核对原位置"
+
+
+def _require_isis_outputs(names, outputs):
+    # 每项请求应有独立成果。先保留精确命中，再按最长前缀核对自动后缀与分片。
+    actual = {item["name"].lower() for item in outputs}
+    available = actual.difference(name.lower() for name in names)
+    for name in sorted(names, key=lambda n: len(Path(n).stem), reverse=True):
+        if name.lower() in actual:
+            continue
+        stem = Path(name).stem.lower()
+        match = next((n for n in available if n.startswith((stem + ".", stem + "_", stem + "-"))), None)
+        if match is None:
+            raise ValidationError("命令没有生成请求的输出 " + name)
+        available.remove(match)
 
 
 class CommandJobs:
@@ -303,7 +402,8 @@ class CommandJobs:
         from . import command_library
 
         task = flow.task if flow else self.store.get_task(task_id)
-        if not isinstance(body, dict) or set(body) != {"name", "params"} or not isinstance(body["params"], dict):
+        if (not isinstance(body, dict) or set(body)-{"expected_revision"} != {"name", "params"}
+                or not isinstance(body["params"], dict)):
             raise ValidationError("请指定命令和参数")
         name = body["name"]
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name):
@@ -313,9 +413,13 @@ class CommandJobs:
             raise ValidationError(reason)
         env = flow.env if flow else self.service.environment()
         custom = command_custom.recognizes(name)
+        if "expected_revision" in body and (flow or not name.startswith("custom_")):
+            raise ValidationError("仅自定义程序支持核对定义版本")
         prefix = env.get("selected_prefix")
         if custom:
             definition = flow.definitions[name] if flow else command_custom.detail(self.store, prefix, name)
+            if "expected_revision" in body and body["expected_revision"] != fingerprint(definition["spec"]):
+                raise ConflictError("自定义程序已更新，请刷新命令库后核对参数再预览")
             prefix = definition["prefix"]
         else:
             if not prefix:
@@ -514,6 +618,8 @@ class CommandJobs:
                 }
                 if "crater" in plan:
                     state["argvs"] = plan["crater"]["argvs"]
+                if plan["engine"] == "custom" and plan["name"].startswith("custom_"):
+                    state["command_schema"] = plan["schema"]
                 if plan["engine"] == "pipeline":
                     from .pipeline_worker import initial_state
                     state.update(initial_state(plan), plan_hash=token, attempts=1, completed_steps=0)
@@ -546,14 +652,28 @@ class CommandJobs:
             threading.Thread(target=proc.wait, daemon=True).start()
         return _view(run, state)
 
-    def history(self, task_id):
+    def history(self, task_id, *, include_logs=True, issues=None):
         self.store.get_task(task_id)
         if not (self.store.data_dir / "commands" / task_id).exists():
             return []
         result = []
+        skipped = 0
         for run in self._folder(task_id).iterdir():
             if RUN_ID.fullmatch(run.name) and not run.is_symlink() and (run / "state.json").is_file():
-                result.append(_view(run, _state(run)))
+                try:
+                    state = _state(run)
+                    if issues is not None and not all(isinstance(state[key], str) and state[key]
+                                                      for key in ("created_at", "name", "status")):
+                        raise ValidationError("命令记录不完整")
+                    if issues is not None and include_logs:
+                        _review_outputs(run, state)
+                    result.append(_view(run, state) if include_logs else state)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    if issues is None:  # 仅界面列表允许跳过，业务调用仍需完整记录。
+                        raise
+                    skipped += 1
+        if skipped:
+            issues.append(f"有 {skipped} 条命令与流程记录无法读取，已跳过")
         return sorted(result, key=lambda x: x["created_at"], reverse=True)
 
     def cancel(self, task_id, run_id, *, pause=False):
@@ -571,7 +691,10 @@ class CommandJobs:
         run = self._run(task_id, run_id)
         if _state(run)["status"] != "succeeded":
             raise ValidationError("本次命令没有已发布的结果")
-        return directory(run, "results")
+        try:
+            return directory(run, "results")
+        except KeyError as exc:
+            raise ValidationError("成果目录缺失，请核对原位置") from exc
 
     def table(self, task_id, run_id, name):
         if not BASENAME.fullmatch(name) or not name.lower().endswith(".csv"):
@@ -607,13 +730,20 @@ class CommandJobs:
         output = next((o for o in state["outputs"] if o["name"] == body["name"]), None)
         if state["status"] != "succeeded" or not output or not output["importable"] or not BASENAME.fullmatch(output["name"]):
             raise ValidationError("仅支持登记成功命令生成的影像")
-        path = directory(run, "results") / output["name"]
+        try:
+            path = directory(run, "results") / output["name"]
+        except KeyError as exc:
+            raise ValidationError("成果目录缺失，请核对原位置") from exc
         if (str(path) != output["path"] or path.resolve() != path or not path.is_file()
                 or attrs(path.stat()) != output["attrs"] or digest(path) != output["sha256"]):
             raise ValidationError("命令结果已变化或缺失，请核对文件")
+        if state.get("engine") == "custom" and not _importable(path, custom=True):
+            raise ValidationError("自定义程序生成的影像不完整，无法登记，请核对原始成果")
         stats = self.catalog.import_references(task_id, {path: output["attrs"]})
         if stats["errors"]:
             raise ValidationError("，".join(stats["errors"]))
+        if not stats["linked"] and not stats["updated"]:
+            return {"message": "已在当前任务的本地输入中，保留原勾选 · " + path.name}
         return {"message": "已登记到当前任务的本地输入 · " + path.name}
 
 
@@ -629,6 +759,7 @@ class Worker:
         self.stop = False
         self.last_poll = 0.0
         self.step_label = ""
+        self._scratch = ExitStack()
 
     def save(self, **changes):
         if self.step_label and "message" in changes and changes.get("status") != "succeeded":
@@ -707,7 +838,11 @@ class Worker:
             if _binary(plan["prefix"],tool)[1]!=signature:
                 raise ValidationError(tool+" 在预览后发生变化")
         self.save(message="正在执行 " + plan["name"])
-        self.invoke(plan["argv"], env)
+        if plan.get("engine") == "ISIS":
+            with isis_scratch(env, self.work) as safe_env:
+                self.invoke(plan["argv"], safe_env)
+        else:
+            self.invoke(plan["argv"], env)
 
     def run_crater(self, plan, env):
         from . import matchcrater
@@ -807,22 +942,20 @@ class Worker:
                 os.fsync(stream.fileno())
             outputs.append({
                 "name": target.name, "path": str(results / target.name), "attrs": attrs(info),
-                "size": info.st_size, "sha256": checksum, "importable": _importable(target),
+                "size": info.st_size, "sha256": checksum, "importable": _importable(target, custom=custom, poll=self.poll),
             })
-        for name in plan["outputs"]:
-            if asp or custom or plan.get("engine") == "GDAL":
+        if asp or custom or plan.get("engine") == "GDAL":
+            for name in plan["outputs"]:
                 output = next((o for o in outputs if o["name"]==name),None)
                 if not output and plan["name"]=="ipmatch":
                     raise ValidationError("未生成匹配文件 " + name + "，请检查影像重叠、特征点数量及匹配阈值")
+                if custom and output and not output["importable"] and Path(name).suffix.lower() in (".tif", ".tiff"):
+                    raise ValidationError("自定义程序生成的 TIFF 目录或数据块不完整，请检查输出 · " + name)
                 if not output or (Path(name).suffix.lower() in EXTENSIONS and not output["importable"]):
                     label = "自定义程序" if custom else plan["engine"]
                     raise ValidationError(f"未生成有效的 {label} 成果 " + name)
-                continue
-            # ISIS 中部分转换命令会追加扩展名，explode 等会按波段或分片生成多个文件。
-            stem = Path(name).stem.lower()
-            if not any(o["name"].lower() == name.lower() or o["name"].lower().startswith(
-                    (stem + ".", stem + "_", stem + "-")) for o in outputs):
-                raise ValidationError("命令没有生成请求的输出 " + name)
+        else:
+            _require_isis_outputs(plan["outputs"], outputs)
         if "yolo" in plan:
             for record in self.state["detections"]:
                 record["image_sha256"] = originals[record["local"]][1]
@@ -852,7 +985,18 @@ class Worker:
             if results.exists() or results.is_symlink():
                 raise ValidationError("同名结果目录已存在，未覆盖")
             publish.rename(results)
-            self.save(status="succeeded", outputs=outputs, message=message, finished_at=now())
+            self.complete(outputs, message)
+
+    def complete(self, outputs, message):
+        # The result directory is committed. Release the input copies and
+        # workspace lease before exposing success to the history/queue.
+        try:
+            self._scratch.close()
+        except OSError:
+            # Cleanup cannot undo the rename. Do not advertise a failed
+            # command that could then be run again over committed results.
+            message += " · 成果已保存，临时文件未能全部清理，请检查作业目录"
+        self.save(status="succeeded", outputs=outputs, message=message, finished_at=now())
 
     def run_command(self):
         try:
@@ -865,7 +1009,8 @@ class Worker:
                 raise ValidationError("预览和实际命令记录不一致")
             self.poll(True)
             self.save(status="running", started_at=now(), message="正在准备输入副本")
-            with workspace(self.run) as (work, self.scratch_lease):
+            with self._scratch:
+                work, self.scratch_lease = self._scratch.enter_context(workspace(self.run))
                 if plan["engine"] == "pipeline":
                     from .pipeline_worker import run_pipeline
                     run_pipeline(self, plan, Path(work))
@@ -881,9 +1026,12 @@ class Worker:
             self.save(status="paused" if pause else "cancelled",
                       message="已暂停，继续时核对已完成步骤" if pause else "命令已取消，未发布结果", finished_at=now())
         except Exception as exc:
-            message = str(exc)[:1500] or type(exc).__name__
-            print(message, flush=True)
+            message = storage_hint(exc) or str(exc)[:1500] or type(exc).__name__
             self.save(status="failed", message=message, finished_at=now())
+            try:
+                print(message, flush=True)
+            except OSError:
+                pass  # 日志不可写时保留已登记的失败状态。
 
 
 def main():
@@ -891,11 +1039,11 @@ def main():
     if run.resolve() != run or not RUN_ID.fullmatch(run.name):
         raise ValidationError("命令作业目录无效")
     shared=document(run/"state.json").get("compute",{}).get("shared")
-    for fd, target in zip(map(int, sys.argv[2:4]), (run.parents[1] / "slot.lock", run / "worker.lock")):
-        if not os.path.samestat(os.fstat(fd), target.stat()):
-            raise ValidationError("缺少命令作业锁")
-        mode=fcntl.LOCK_SH if shared and fd==int(sys.argv[2]) else fcntl.LOCK_EX
-        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    with worker_locks(run, run.parents[1] / "slot.lock", sys.argv[2:4], shared=shared):
+        _run_locked(run, sys.argv[4])
+
+
+def _run_locked(run, token):
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for kind, limit in ((resource.RLIMIT_AS, 12 * 1024**3), (resource.RLIMIT_FSIZE, 24 * 1024**3)):
@@ -903,7 +1051,7 @@ def main():
         if soft == resource.RLIM_INFINITY or soft > limit:
             resource.setrlimit(kind, (limit, hard))
     os.nice(5)
-    worker = Worker(run, sys.argv[4])
+    worker = Worker(run, token)
 
     def shutdown(*_):
         worker.stop = True

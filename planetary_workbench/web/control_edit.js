@@ -10,6 +10,7 @@
       <span class="spacer"></span><button id="cme-undo">撤销</button><button id="cme-redo">重做</button><button id="cme-close">关闭</button>
     </header>
     <div id="cme-scroll">
+      <div class="cn-row cme-tools" id="cme-batch" hidden></div>
       <div class="cn-row cme-tools">
         <label>点用途<select id="cme-purpose"><option value="fit">拟合</option><option value="tune">调参留出</option><option value="check">最终检查留出</option></select></label>
         <label>地面依据<select id="cme-kind"><option value="tie">普通同名点</option><option value="horizontal">外部平面</option><option value="height">外部高程</option><option value="xyz">外部三维</option></select></label>
@@ -44,7 +45,7 @@
     </footer>`;
   document.body.append(dialog);
   let session=null;
-  const changed=()=>!!session&&JSON.stringify(session.draft)!==session.initial;
+  const changed=()=>!!session&&(session.coordinates.size>0||JSON.stringify(session.draft)!==session.initial);
   const alive=s=>session===s&&dialog.open;
   const find=(s,index)=>s.draft.measures.find(m=>m.index===index);
   const original=(s,index)=>s.track.measures.find(m=>m.index===index);
@@ -68,11 +69,14 @@
   }
   function buttons(s){
     el("review").disabled=s.pending||!changed();
-    el("save").disabled=s.pending||!s.preview;
+    el("save").disabled=s.pending||!s.preview||s.coordinates.size>0;
     el("undo").disabled=s.pending||!s.undo.length;
     el("redo").disabled=s.pending||!s.redo.length;
     el("close").disabled=s.pending;
     el("scroll").inert=s.pending;
+    const rows=s.draft.measures,count=rows.filter(m=>m.active).length;
+    el("note").textContent=`启用 ${count} / ${rows.length} 景 · `+(s.track.locked?"须先解锁另存":s.draft.purpose==="fit"?"保留原版本":"整点隔离，不参与拟合")+(s.track.spatial_role?" · 已按空间格固定用途":"");
+    if(s.coordinates.size)el("note").textContent+=" · "+s.coordinates.size+" 景坐标待应用";
   }
   const surveyFields=[...el("ground").querySelectorAll("input")];
   const visible=(kind,key)=>["id","source"].includes(key)||kind==="xyz"||
@@ -109,7 +113,6 @@
     el("purpose").title=s.track.spatial_role?"自动留出用途已按空间格固定":"";
     const rows=s.draft.measures;
     const count=rows.filter(m=>m.active).length;
-    el("note").textContent=`启用 ${count} / ${rows.length} 景 · `+(s.track.locked?"须先解锁另存":s.draft.purpose==="fit"?"保留原版本":"整点隔离，不参与拟合")+(s.track.spatial_role?" · 已按空间格固定用途":"");
     el("tracks").replaceChildren(...rows.map(m=>{
       const b=node("button",`${m.index+1} · ${m.active?"已量测":"已停用"}${m.locked?" · 锁定":""}`);
       b.type="button";b.title=s.network.images[m.index].name;
@@ -127,6 +130,8 @@
         const input=p.field(key);
         input.value=m?(["sample","line"].includes(key)?fmt(m[key]):m[key]):"";
         input.dataset.saved=input.value;input.disabled=!!freeze||(!m&&!["sample","line"].includes(key));
+        const typed=s.coordinates.get(p.i)?.[key];
+        if(typed!==undefined)input.value=typed;
       }
       p.field("active").disabled=!m||freeze;p.field("active").checked=!!m?.active;
       p.field("locked").disabled=!m||s.track.locked;p.field("locked").checked=!!m?.locked;
@@ -212,16 +217,22 @@
     if(other){other.i=before;other.center=null;other.field("scene").value=before;locate(s,other);}
     locate(s,p);refresh(s);
   }
-  function setXY(s,p,x,y){
+  function setXY(s,p,x,y,apply=false){
+    if(!alive(s)||s.pending)return;
     const info=s.network.images[p.i];
     if(locked(s,p.i))return msg("该量测已锁定，请先解锁另存。",true);
+    if(!apply&&s.coordinates.has(p.i))return msg("请先应用输入的坐标，或在坐标框按 Esc 撤回输入。",true);
     if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||x>info.width-1||y<0||y>info.height-1)
       return msg(`列须在 0–${info.width-1}，行须在 0–${info.height-1}。请核对第 ${p.i+1} 景。`,true);
+    s.coordinates.delete(p.i);
+    const prior=find(s,p.i);
+    if(prior&&x===prior.sample&&y===prior.line){msg();refresh(s);return true;}
     edit(s,()=>{
       const m=find(s,p.i);
       if(m)Object.assign(m,{sample:x,line:y});
       else s.draft.measures.push({index:p.i,sample:x,line:y,sigma_x:1,sigma_y:1,rho:0,active:true,locked:false});
     });
+    return true;
   }
 
   function pane(s,i){
@@ -254,13 +265,27 @@
     field("overview").onclick=()=>p.full?locate(s,p):read(s,p,null);
     const apply=()=>{
       const value=k=>field(k).value===field(k).dataset.saved&&find(s,p.i)?find(s,p.i)[k]:field(k).valueAsNumber;
-      setXY(s,p,value("sample"),value("line"));
-      if(find(s,p.i))locate(s,p);
+      if(setXY(s,p,value("sample"),value("line"),true))locate(s,p);
     };
     field("confirm").onclick=apply;
     for(const name of ["sample","line"]){
-      field(name).onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();apply();}};
-      field(name).oninput=()=>{s.preview=null;buttons(s);msg("按回车或点击「应用坐标」确认输入。");};
+      field(name).onkeydown=e=>{
+        if(e.key==="Enter"){e.preventDefault();apply();}
+        if(e.key==="Escape"&&s.coordinates.delete(p.i)){
+          e.preventDefault();e.stopPropagation();msg();refresh(s);
+        }
+      };
+      field(name).oninput=()=>{
+        // An unapplied input belongs to this scene, even if the panes swap.
+        const raw={};
+        for(const k of ["sample","line"]){
+          const input=field(k);
+          if(input.value!==input.dataset.saved||input.validity.badInput)raw[k]=input.value;
+        }
+        if(Object.keys(raw).length)s.coordinates.set(p.i,raw);else s.coordinates.delete(p.i);
+        s.preview=null;buttons(s);
+        msg(s.coordinates.size?"按回车或点击「应用坐标」确认输入，Esc 撤回本景输入。":"");
+      };
     }
     for(const name of ["active","locked","sigma_x","sigma_y","rho"]){
       const input=field(name);
@@ -305,6 +330,13 @@
   async function submit(save){
     const s=session;
     if(s.pending||!changed()||(save&&!s.preview))return;
+    if(s.coordinates.size){
+      const i=s.coordinates.keys().next().value;
+      const p=s.panes.find(q=>q.i===i)||s.panes[1];
+      if(p.i!==i)swap(s,p,i);
+      p.field(Object.keys(s.coordinates.get(i))[0]).focus();
+      return msg("请先应用第 "+(i+1)+" 景的列、行坐标，或按 Esc 撤回输入。",true);
+    }
     if(s.draft.ground&&surveyFields.some(input=>!input.reportValidity()))return msg("请填写完整地控资料及有效的标准差。",true);
     for(const p of s.panes){
       if(["sample","line"].some(k=>p.field(k).value!==p.field(k).dataset.saved))
@@ -336,13 +368,34 @@
     if(session?.pending)return;
     if(!changed()||confirm("放弃未另存的量测修改？"))close();
   }
+  function reviewBatch(s,pair){
+    const bar=el("batch"),review=pair.review;
+    bar.replaceChildren();bar.hidden=!review;
+    if(!review)return;
+    const {position,total,navigate,peer,rejected,length}=review;
+    const label=`复核 ${position+1} / ${total} · 第 ${pair.left+1} 景 · ${rejected?"已剔除":"已采用"} · ${fmt(length)} px`;
+    bar.append(node("strong",label));
+    if(total>1){
+      for(const delta of [-1,1]){
+        const target=position+delta,button=node("button",delta===1?"下一条":"上一条");
+        button.disabled=target<0||target>=total;
+        button.onclick=()=>{
+          if(!alive(s)||s.pending||changed()&&!confirm("放弃未另存的量测修改并切换到另一条？"))return;
+          close();navigate(target);
+        };
+        bar.append(button);
+      }
+    }
+    if(peer==null)bar.append(node("span","右窗无同组直接量测依据，仅供浏览。","muted"));
+  }
   function open(network,track,pair,call,overview,saved){
     close();
     const draft={track_id:track.track_id,new:!track.measures.length,purpose:track.purpose,locked:track.locked,
       ground:clone(track.ground??null),measures:track.measures.map(m=>Object.fromEntries(fields.map(k=>[k,m[k]]))),links:clone(track.links)};
     const s=session={network,track,draft,call,overview,saved,initial:JSON.stringify(draft),
-      abort:new AbortController(),undo:[],redo:[],preview:null,pending:false};
+      abort:new AbortController(),undo:[],redo:[],preview:null,pending:false,coordinates:new Map()};
     el("title").textContent=draft.new?"新增同名点":"原图量测";
+    reviewBatch(s,pair);
     el("code").textContent=draft.track_id;
     const g=track.evidence;
     el("evidence").hidden=!g;el("evidence").open=false;
@@ -365,7 +418,7 @@
       body.append(node("p","保留首次自动量测的证据。后续人工修改请重新核对相机与检验范围。","muted"));
     }
     const ids=draft.measures.map(m=>m.index);
-    const indices=ids.length&&!([pair.left,pair.right].every(i=>ids.includes(i)))?ids.slice(0,2):[pair.left,pair.right];
+    const indices=!pair.proposal&&!pair.review&&ids.length&&!([pair.left,pair.right].every(i=>ids.includes(i)))?ids.slice(0,2):[pair.left,pair.right];
     if(indices.length===1)indices.push(indices[0]===0?1:0);
     s.panes=indices.map(i=>pane(s,i));el("panes").replaceChildren(...s.panes.map(p=>p.box));
     s.observer=new ResizeObserver(()=>{if(alive(s))for(const p of s.panes)draw(p,s);});
@@ -374,7 +427,15 @@
     msg();dialog.showModal();refresh(s);
     if(draft.new&&pair.center){
       s.panes[0].center=pair.center;
-      msg("已定位到所选位置。请在两景中独立量测同一地物，再建立连接。");
+      if(pair.peerCenter)s.panes[1].center=pair.peerCenter;
+      msg((pair.peerCenter?"右窗仅按直接拟合点插值估位，未新增量测。":"已定位到所选位置。")+
+        "请在两景中独立量测同一地物，再建立连接。");
+    }
+    if(pair.proposal){
+      const xy=pair.proposal.native;
+      s.panes.forEach((p,i)=>{p.center=xy[i];});
+      msg("隔离提名仅用于定位，未写入量测。原像列、行（0 基） "+xy.map(v=>v.map(fmt).join(", ")).join(" ↔ ")+
+          "。已有量测优先居中，须人工核对对应地物。");
     }
     for(const p of s.panes)locate(s,p);
   }

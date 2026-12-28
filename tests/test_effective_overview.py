@@ -46,6 +46,12 @@ class EffectiveOverviewTests(unittest.TestCase):
         self.save(self.b, self.grid.inside ^ self.half)
         report = self.view()
         self.assertEqual((report["total"], report["known"]), (2, 2))
+        self.assertGreaterEqual(report["partition_estimate"]["count"], 1)
+        self.assertGreater(report["partition_estimate"]["memory_mb"], 0)
+        with patch("planetary_workbench.effective_partitions.plan_grid", side_effect=ValidationError("预算不足")):
+            limited = self.view()
+        self.assertEqual(limited["partition_estimate"]["error"], "预算不足")
+        self.assertEqual(limited["coverage"], report["coverage"])
         self.assertEqual((report["coverage"], report["overlap"]), (100, 0))
         self.assertEqual(report["layers"]["valid"], cg.overlay(self.grid, self.grid.inside, ec.PALETTE["valid"]))
         self.assertEqual(self.view("page", ids=self.ids[::-1])["items"][0]["id"], self.ids[-1])

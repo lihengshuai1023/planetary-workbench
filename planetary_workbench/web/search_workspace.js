@@ -8,9 +8,10 @@
   const panes = ["query","filter","analysis","download","detail"];
   const active = () => !!(visible() && onlineSession && onlinePage?.id === onlineSession);
   const selected = () => onlinePage?.selected_count || 0;
+  const checkedScenes = new WeakMap();
   let pane = "query", previous = "query", scene = null, pickOffset = 0;
   let request = 0, explicitScope = false, running = null, analysisPage = null;
-  let layers = [], opacity = .86, priorMap = null;
+  let layers = [], opacity = .86, priorMap = null, footprintOpacity = null;
   const options = new Map();
   const pct = n => !Number.isFinite(n) ? "—" : n>0 && n<.01 ? "<0.01%" :
     n<100 && n>99.99 ? ">99.99%" : n.toLocaleString("zh-CN",{maximumFractionDigits:2})+"%";
@@ -51,8 +52,8 @@
     editor.setSearch([]);
     window.workbenchView?.syncLayers();
     try{
-      const items=[];
-      let offset=summary.available===0?null:0;
+      const items=[],centers=[];
+      let offset=summary.available||summary.centers?0:null;
       while(offset!==null){
         const batch=await api(base+"/footprints?offset="+offset+"&key="+encodeURIComponent(entry.key));
         if(!live())return;
@@ -60,12 +61,14 @@
            batch.next_offset!==null&&(!Number.isInteger(batch.next_offset)||batch.next_offset<=offset))
           throw Error("当前勾选已变化，请刷新后重试");
         items.push(...batch.items);
-        entry.loaded=items.length;
+        centers.push(...(batch.centers||[]));
+        entry.loaded=items.length+centers.length;
         offset=batch.next_offset;
         if(offset!==null)legend();
       }
-      if(items.length!==summary.available)throw Error("足迹数量已变化，请刷新检索或重试");
-      editor.setSearch(items);
+      if(items.length!==summary.available||centers.length!==(summary.centers??0))
+        throw Error("足迹或中心数量已变化，请刷新检索或重试");
+      editor.setSearch(items,centers);
       entry.items=items;
     }catch(error){
       if(!live())return;
@@ -80,7 +83,7 @@
     if(!editor.searchLayer.getVisible()||!selected())return;
     const summary=onlinePage.footprint_summary,info=summary?distribution:null;
     if(info?.loading){
-      box.append(node("span","加载足迹 "+info.loaded+" / "+(summary.available??selected())));
+      box.append(node("span","加载勾选位置 "+info.loaded+" / "+(summary.available+(summary.centers||0))));
       return;
     }
     if(info?.error){
@@ -89,7 +92,7 @@
     }
     const n=editor.searchProducts?.length||0,missing=selected()-n;
     const data=editor.searchDistribution,estimated=editor.estimatedCount||0;
-    const centers=editor.searchCenters?.length||0;
+    const centers=editor.searchCenters?.length||0,total=summary?.center_total??centers;
     if(!n)box.append(node("span","已勾选 "+selected()+" 景，足迹待核验"));
     else if(data&&!data.shapes.length)box.append(node("span","当前投影无足迹，请点击「定位勾选」"));
     else if(data&&!data.detail){
@@ -105,12 +108,20 @@
       if(estimated)box.append(key("估算足迹 "+estimated+" 景（虚线）",MoonMap.estimateColor,true));
     }
     if(centers){
-      const center=action("",()=>$("fit-selected").click());
-      center.append(key("定位 "+centers+" 景目录中心（非足迹）","#ffbe48"));
-      center.title="中心可能在研究区外，不计入覆盖率";
+      const scope=total>centers?"前 "+centers+" / 共 "+total:centers;
+      const center=action("",()=>{
+        try{
+          editor.fitCenters();
+          $("pole-detail").hidden=["global","seam"].includes(editor.viewKey);
+          legend();
+          status("已定位 "+scope+" 景目录中心 · 足迹待核验，中心点不计入覆盖率");
+        }catch(error){fail(error);}
+      });
+      center.append(key("定位 "+scope+" 景目录中心（非足迹）","#ffbe48"));
+      center.title=(total>centers?"按来源顺序限量显示。":"")+"中心可能在研究区外，不计入覆盖率";
       box.append(center);
     }
-    if(n&&missing>centers)box.append(node("span",(missing-centers)+" 景无足迹"));
+    if((centers||n)&&missing>total)box.append(node("span",(missing-total)+" 景无位置"));
     if(missing){
       if(onlinePage.region_snapshot||onlinePage.spatial_review?.checked_at){
         const filter=action("只看相交影像",()=>{
@@ -129,6 +140,17 @@
   function legend(){
     const box = $("sq-legend");
     box.replaceChildren();
+    // 多景足迹叠加会盖住有效像元。仅在显示分析图层时淡化足迹。
+    if(editor?.searchLayer){
+      const showing=visible()&&opacity>0&&layers.some(id=>options.get(id))&&editor.analysisGroup.getVisible();
+      if(showing&&footprintOpacity===null){
+        footprintOpacity=editor.searchLayer.getOpacity();
+        editor.searchLayer.setOpacity(footprintOpacity*.16);
+      }else if(!showing&&footprintOpacity!==null){
+        editor.searchLayer.setOpacity(footprintOpacity);
+        footprintOpacity=null;
+      }
+    }
     if(visible() && editor){
       if(editor.layer?.getVisible() && $("has-region").checked)box.append(key("研究区","#629bff",true));
       footprintLegend(box);
@@ -174,7 +196,7 @@
     layers = Object.keys(data.layers).filter(id=>names[id]);
     if(!layers.length)return;
     editor.setAnalysis(data.grid,Object.fromEntries(layers.map(id=>[id,data.layers[id]])));
-    if(onlinePage.effective_current===false){
+    if(pane==="detail"&&onlinePage.effective_current===false){
       root.append(later("分析使用检索时的研究区快照。点击「定位」可查看当时的范围。"));
     }
     const group = node("div","","sq-map-controls");
@@ -202,11 +224,12 @@
   function renderPane(next){
     if(next!=="analysis")window.partitionUI?.hide();
     pane = next;
+    fitColumns();
     for(const id of panes)$("sq-"+id).hidden = id!==pane;
     for(const b of tabs)b.setAttribute("aria-pressed",String(b.dataset.sqTab===(pane==="detail"?previous:pane)));
     inspector.scrollTop = 0;
   }
-  function open(next){
+  function open(next,options={}){
     if(!visible())return;
     window.workbenchView?.restoreSplit();
     if(scene || !$("preview-close").hidden){
@@ -217,7 +240,9 @@
     clearMap();
     renderPane(next);
     if(next==="analysis"){
-      if(!explicitScope && !running)scope.value=selected()?"selected":"page";
+      if(options.selected&&!running&&selected()){
+        scope.value="selected";explicitScope=true;analysisPage=null;
+      }else if(!explicitScope && !running)scope.value=selected()?"selected":"page";
       overview();
     }
     if(next==="download")picks();
@@ -263,12 +288,14 @@
     $("sq-about").hidden = false;
     badge("sq-job","");
     renderPane("query");
-    for(const id of ["sq-scene","sq-picks","sq-results"])$(id).replaceChildren();
+    for(const id of ["sq-scene","sq-picks"])$(id).replaceChildren();
+    clearOverview();
     clearMap();
   }
   function view(isOnline){
     ++request;
     if(!isOnline){
+      if($("workspace").dataset.view==="manifest-panel")cart(downloadCart?.file_count||0);
       window.partitionUI?.hide();
       if(distribution?.loading)distribution=null;
       columnsOpen(false);
@@ -281,8 +308,19 @@
       else if(pane==="download")picks();
     }
   }
+  function updatePageScope(){
+    const count=analysisPage?.length??onlinePage?.items.length??0;
+    scope.options[1].textContent=(analysisPage?"本次分析":"当前页")+"（"+count+" 景）";
+  }
   function controls(){
     const p = onlinePage, n = selected(), here = p?.items || [];
+    $("sq-filter").classList.toggle("empty-search",!p?.total_loaded);
+    $("sq-filter-query").hidden=!!p?.total_loaded;
+    $("sq-filter-query").disabled=onlineBusy;
+    $("sq-filter-query").textContent=p?"调整检索条件":"去检索影像";
+    const recovery=$("sq-overview").querySelector(".sq-recover");
+    if(recovery)recovery.disabled=onlineBusy;
+    if($("sq-check-pair"))$("sq-check-pair").disabled=onlineBusy||n!==2;
     badge("sq-count",n);
     const outside=p?.outside_selection?.length||0;
     $("sq-selected").textContent = "已勾选 "+n+" 景"+(outside?" · 筛选外 "+outside:"");
@@ -293,47 +331,135 @@
     check.indeterminate = checked>0 && checked<here.length;
     $("sq-conditions").disabled = $("online-conditions").disabled;
     $("sq-clear").disabled = $("online-clear-all").disabled;
-    $("sq-save").disabled = $("batch-open").disabled;
+    $("sq-clear").textContent = $("online-clear-all").textContent;
+    $("sq-clear").title = $("online-clear-all").title;
     $("sq-query-next").hidden = !p?.total_loaded;
     $("sq-review").hidden = !p?.items.some(item=>item.footprint_status==="polar_preview_unverified");
     $("sq-review").disabled = $("online-review").disabled;
     $("sq-scene-known").disabled = $("sq-known").disabled = !p?.total_loaded || onlineBusy;
     if(!p && visible())$("fit-selected").hidden = true;
-    scope.options[1].textContent="当前页（"+here.length+" 景）";
+    updatePageScope();
     scope.options[2].textContent="全部候选（"+(p?.total_loaded||0)+" 景）";
-    const analysis=$("online-effective-status").value;
-    const conflict=analysis==="scene_unknown"&&$("online-scene-rate").value!==""?"要查看整景成像率未知的影像，请清空整景成像率门槛。":
-      analysis==="unknown"&&$("online-effective").value!==""?"要查看研究区覆盖未知的影像，请清空研究区有效覆盖门槛。":"";
-    const thresholds=resultThresholds.filter(([,id])=>$(id).value!=="").map(([,id,label])=>label+" "+$(id).value+"%");
+    const filters=p?.filters||{},analysis=filters.effective_status||"all";
+    const conflict=!p?.unknownReturn&&onlineThresholdConflict(filters);
+    const thresholds=resultThresholds.filter(([key])=>filters[key]!=null).map(([key,,label])=>label+" "+filters[key]+"%");
     const conditions=[...thresholds];
-    if($("online-filter").value)conditions.push("编号含 "+$("online-filter").value);
-    if($("online-relation").value!=="all")conditions.push($("online-relation").selectedOptions[0].textContent);
-    if(analysis!=="all")conditions.push($("online-effective-status").selectedOptions[0].textContent);
-    if(Object.keys(onlineConditions).length)conditions.push("高级条件 "+Object.keys(onlineConditions).length+" 项");
+    const labelOf=(id,value)=>Array.from($(id).options).find(o=>o.value===value)?.textContent;
+    if(filters.q)conditions.push("编号含 "+filters.q);
+    if(filters.relation&&filters.relation!=="all")conditions.push(labelOf("online-relation",filters.relation));
+    if(analysis!=="all")conditions.push(labelOf("online-effective-status",analysis));
+    const advanced=Object.keys(filters.conditions||{}).length;
+    if(advanced)conditions.push("高级条件 "+advanced+" 项");
     const excluded=p?.excluded_by_threshold;
-    $("sq-filter-info").textContent = p ? [
-      "匹配 "+p.matched+" / "+p.total_loaded+" 景 · 筛选保留原勾选",
-      conditions.join(" · "), conflict,
-      thresholds.length&&excluded?"其余条件匹配后，指标未知 "+excluded.unknown+" 景，未达门槛 "+excluded.below+" 景。未知不按 0% 计。":"",
+    $("sq-order-note").hidden=!p?.rank_note;
+    $("sq-order-note").textContent=p?.rank_note||"";
+    $("sq-filter-info").textContent = !p?.total_loaded?emptySearchNote():[
+      p.unknownReturn?"临时查看 "+p.matched+" 景。以下门槛至少一项未知，同一景只列一次。":
+        "匹配 "+p.matched+" / "+p.total_loaded+" 景 · 筛选保留原勾选",
+      conditions.join(" · "),
+      !p.unknownReturn&&!conflict&&thresholds.length&&excluded?"其余条件匹配后，指标未知 "+excluded.unknown+" 景，未达门槛 "+excluded.below+" 景。未知不按 0% 计。":"",
       outside?"仍有 "+outside+" 景勾选在筛选外，点击「已勾选」核对。":""
-    ].filter(Boolean).join(" · ") : "请先检索影像或打开历史检索。";
+    ].filter(Boolean).join(" · ");
     $("sq-page").textContent = p?.matched?(Math.floor(p.offset/50)+1)+" / "+Math.ceil(p.matched/50):"—";
-    const count = Object.keys(onlineConditions).length+[$("online-filter").value,...resultThresholds.map(([,id])=>$(id).value),
-      $("online-relation").value!=="all",analysis!=="all"].filter(Boolean).length;
-    badge("sq-filter-count",count);
+    const singlePage=!p||(!p.offset&&!p.has_more&&p.matched<=50);
+    for(const id of ["online-prev","online-next","sq-page"])$(id).hidden=singlePage;
+    badge("sq-filter-count",conditions.length+Math.max(0,advanced-1));
     cart(downloadCart?.file_count||0);
     for(const b of document.querySelectorAll("#sq-detail [data-mark],#sq-picks [data-mark]"))b.disabled=onlineBusy;
     const run = $("sq-run-one");
     if(run)run.disabled = onlineBusy || !!running;
   }
-  function cart(count){
-    const outside=onlinePage?.outside_selection?.length||0;
-    $("sq-pick-count").textContent = "勾选 "+selected()+" 景 · 已选文件 "+count+" 个"+
-      (outside?" · 含筛选外 "+outside+" 景，保存时一并纳入":"");
-    $("sq-save").disabled = $("batch-open").disabled;
+  function emptySearchNote(){
+    return onlinePage?"本次检索没有找到影像。试试放宽编号、日期或范围。":"还没有检索记录。请先检索影像或打开历史检索。";
   }
+  // 表格仅持有当前页。跨页时复用已勾选列表返回的完整编号，不能仅凭数量判定一致。
+  function checkedIds(page){
+    if(!page?.selected_count)return [];
+    if(checkedScenes.has(page))return checkedScenes.get(page);
+    const ids=page.items.filter(item=>item.selected).map(item=>item.id).concat(page.outside_selection||[]);
+    if(ids.length!==page.selected_count)return null;
+    checkedScenes.set(page,ids);
+    return ids;
+  }
+  const checkingScenes=new WeakSet();
+  const staleSelection=page=>checkedScenes.get(page)===null;
+  function refreshSelectionButton(page){
+    const button=action("刷新勾选",async()=>{
+      if(onlineBusy||page!==onlinePage)return;
+      button.disabled=true;
+      try{await loadOnlinePage();}
+      catch(error){fail(error);}
+      finally{button.disabled=false;}
+    });
+    return button;
+  }
+  async function readCheckedIds(page){
+    if(checkingScenes.has(page))return;
+    checkingScenes.add(page);
+    try{
+      const data=await api(onlineBase()+"/selection?offset=0");
+      if(page!==onlinePage||page.id!==onlineSession)return;
+      // null 表示已确认列表过期；在刷新前不能把同数的另一批景号存进旧页。
+      checkedScenes.set(page,data.selection_key===page.selection_key&&data.selected_ids.length===page.selected_count?
+        data.selected_ids:null);
+      cart(downloadCart?.file_count||0);
+    }catch{
+      // 编号未读全时保留跨页提示，不能把总数相等当成同一批影像。
+    }finally{checkingScenes.delete(page);}
+  }
+  function cart(count){
+    const p=onlinePage, n=selected(), outside=p?.outside_selection?.length||0;
+    const saved=downloadManifest?.task_id===current?.id&&downloadManifest?.search_id===onlineSession?downloadManifest:null;
+    const ordinary=saved&&!saved.smart_selection&&!saved.series&&!saved.manual_pairs&&!saved.independent;
+    const difference=saved?manifestDifference(saved):"";
+    const sameCart=ordinary&&!difference;
+    window.workbenchView?.manifestLayout?.(sameCart?saved.id:null,count);
+    const ids=ordinary?checkedIds(p):null;
+    const stale=staleSelection(p);
+    if(ordinary&&!ids&&!stale&&$("workspace").dataset.view==="manifest-panel")readCheckedIds(p);
+    const note=ordinary?(stale?"勾选已变化，请刷新后核对清单。":checkedScopeNote(saved,ids)):"";
+    $("manifest-scope-note").hidden=!note;
+    $("manifest-scope-note").textContent=note;
+    if(ordinary&&stale)$("manifest-scope-note").append(" ",refreshSelectionButton(p));
+    const warning=difference?difference+"。":saved?smartScopeNote(saved):"";
+    $("sq-scope-note").textContent=warning+(stale?"":note);
+    $("sq-scope-note").hidden=!$("sq-scope-note").textContent;
+    const pending=count&&!sameCart;
+    const shortcut=$("cart-shortcut"),recover=$("sq-prepare");
+    shortcut.hidden=!pending;
+    shortcut.classList.toggle("primary",!!pending&&!n&&(!saved||!!difference));
+    $("sq-pick-count").hidden=!n&&!pending;
+    $("sq-pick-count").textContent = "勾选 "+n+" 景"+
+      (outside?"（含筛选外 "+outside+" 景）":"")+(pending?" · 待选 "+count+" 个文件":"");
+    $("sq-save").hidden=$("sq-picked-heading").hidden=!n;
+    $("sq-save").disabled = stale||$("batch-open").disabled;
+    $("sq-save").textContent=sameCart&&!note?"更换产品或另存清单":"保存至下载清单";
+    const prepareFirst=!!n&&(!saved||!!note||!!difference);
+    $("sq-save").classList.toggle("primary",prepareFirst);
+    $("download-receipt-open").classList.toggle("primary",!prepareFirst&&!difference);
+    $("sq-save-hint").textContent=n?
+      (sameCart&&!note?"当前勾选与清单景号一致。可直接核对已保存文件。":
+       count?"保存时合并待选文件。取消影像勾选不会移除待选文件。":"先核对产品和标签，保存清单后再确认下载。"):
+      pending?"取消影像勾选不会移除待选文件。核对文件后可直接保存清单。":
+      saved?"":!p?.total_loaded?emptySearchNote():!p.matched?"当前筛选没有匹配的影像，且尚未勾选。":
+      "还没有勾选影像。请在结果表左侧勾选要下载的影像。";
+    $("sq-save-hint").hidden=stale||!$("sq-save-hint").textContent;
+    recover.hidden=!!(n||count||saved);
+    recover.disabled=onlineBusy;
+    recover.textContent=!p?.total_loaded?(p?"调整检索条件":"去检索影像"):!p.matched?"调整筛选条件":
+      p.items.length===1?"勾选当前这 1 景":"去列表勾选";
+  }
+  $("sq-filter-query").onclick=()=>$("online-empty-action").click();
+  $("sq-prepare").onclick=()=>{
+    if(onlineBusy||selected())return;
+    if(!onlinePage?.total_loaded){$("online-empty-action").click();return;}
+    if(onlinePage.items.length===1){$("online-select-page").click();return;}
+    open("filter");
+    if(onlinePage.matched)$("online-results").querySelector('input[type="checkbox"]')?.focus();
+  };
   function page(p){
     if(!active())return;
+    fitColumns();
     loadFootprints(p);
     legend();
     if(pane==="analysis" && !running){
@@ -385,7 +511,8 @@
     return b;
   }
   async function picks(offset=pickOffset){
-    const ticket = ++request, root = $("sq-picks");
+    const ticket = ++request, root = $("sq-picks"),page=onlinePage;
+    cart(downloadCart?.file_count||0);
     $("sq-paging").hidden = true;
     const hiddenIds=onlinePage?.outside_selection||[];
     $("sq-outside-control").hidden=!hiddenIds.length;
@@ -393,16 +520,28 @@
     const onlyOutside=$("sq-outside").checked;
     const total=onlyOutside?hiddenIds.length:selected();
     if(!active()||!selected()){
-      root.replaceChildren(node("p","勾选表格中的影像，或通过智能选片生成候选清单。","sq-hint"));
+      root.replaceChildren();
       pickOffset = 0;
       return;
     }
+    const changed=()=>{
+      checkedScenes.set(page,null);
+      cart(downloadCart?.file_count||0);
+      root.replaceChildren(later("勾选已变化，请刷新后核对影像。"),refreshSelectionButton(page));
+    };
+    if(staleSelection(page))return changed();
     root.textContent = "正在读取勾选影像…";
     try{
       const data = onlyOutside?
         await api(onlineBase()+"/selection-review","POST",hiddenIds.slice(offset,offset+50)):
         await api(onlineBase()+"/selection?offset="+offset);
-      if(ticket!==request)return;
+      if(ticket!==request||page!==onlinePage)return;
+      if(data.selection_key!==page.selection_key||(!onlyOutside&&data.selected_ids?.length!==page.selected_count))
+        return changed();
+      if(!onlyOutside){
+        checkedScenes.set(page,data.selected_ids);
+        cart(downloadCart?.file_count||0);
+      }
       if(!data.items.length && offset)return picks(0);
       pickOffset = offset;
       root.replaceChildren();
@@ -411,7 +550,9 @@
         const row = node("div","","sq-pick-row");
         const link = action(title(item),()=>locate({...item,selected:true}),"sq-pick-link");
         link.title = footprintBounds(item)?"定位外接范围":item.footprint?"定位并查看影像":"查看分析详情";
-        link.append(node("small",[outside.has(item.id)?"筛选外":"",(item.observed_at||"观测日期未知").slice(0,10),footprintLabel(item)].filter(Boolean).join(" · ")));
+        const utc=observationUTC(item.observed_at);
+        if(utc)link.title+=" · "+utc;
+        link.append(node("small",[outside.has(item.id)?"筛选外":"",utc?utc.slice(0,10):"观测日期未知",footprintLabel(item)].filter(Boolean).join(" · ")));
         row.append(link,mark(item,false,"取消勾选"));
         root.append(row);
       }
@@ -420,14 +561,19 @@
       $("sq-prev").disabled = !offset;
       $("sq-next").disabled = !more;
       $("sq-slice").textContent = offset+1+" – "+(offset+data.items.length)+" / "+total;
-    }catch(error){if(ticket===request)root.textContent=error.message;}
+    }catch(error){
+      if(ticket!==request||page!==onlinePage)return;
+      if(error.status===409)return changed();
+      root.textContent=error.message;
+    }
   }
 
   function stats(pairs){
     const box = node("div","","sq-metrics");
-    for(const [name,value] of pairs){
+    for(const [name,value,detail] of pairs){
       const metric = node("div");
       metric.append(node("span",name),node("strong",pct(value)));
+      if(detail)metric.append(node("small",detail));
       box.append(metric);
     }
     return box;
@@ -457,9 +603,14 @@
     renderPane("detail");
     const root = $("sq-scene"), geo = item.region_relation?.coverage_percent;
     root.replaceChildren(node("h2",title(item)));
-    const info = [item.instrument,item.observed_at?.replace("T"," ").slice(0,19),
+    const utc=observationUTC(item.observed_at);
+    const info = [item.instrument,utc&&utc.replace("T"," ").slice(0,19)+" UTC",
       item.resolution_m!=null?Number(item.resolution_m.toPrecision(5))+" m/px":""].filter(Boolean);
-    if(info.length)root.append(later(info.join(" · ")));
+    if(info.length){
+      const summary=later(info.join(" · "));
+      if(utc)summary.title=utc;
+      root.append(summary);
+    }
     footprintEvidence(item,root);
     detailActions(item,root);
     if(footprintBounds(item))return;
@@ -495,6 +646,9 @@
       if(running)section.append(later("分析进行中，可在「有效区分析」查看进度。"));
     }catch(error){if(ticket===request)section.textContent=error.message;}
   }
+  function clearOverview(){
+    for(const id of ["sq-overview","sq-coverage-layers","sq-entries"])$(id).replaceChildren();
+  }
   function displayOverview(root,data){
     const {known,total,failed,unknown,pending,partial=0,coverage,overlap} = data;
     const card = node("div","","sq-overview");
@@ -506,21 +660,33 @@
     const status=$("ef-status");
     status.hidden = !!known && known===total && !partial && !failed && !running && !status.classList.contains("ef-error") &&
       status.dataset.paused!=="true" && status.dataset.retained!=="true";
-    const counts = ["研究区完整 "+known+" / "+total+" 景",partial&&partial+" 部分完成",pending&&pending+" 未分析",unknown&&unknown+" 待核验",failed&&failed+" 失败"];
+    const counts = ["研究区完整核验 "+known+" / "+total+" 景",partial&&partial+" 部分完成",pending&&pending+" 未分析",unknown&&unknown+" 待核验",failed&&failed+" 失败"];
     card.append(node("strong",counts.filter(Boolean).join(" · ")));
-    if(total>pending)card.append(later("整景有效成像率已知 "+sceneKnown+" / "+total+" 景"));
     if(known||partial){
-      card.append(stats([[known<total?"已查有效覆盖下限":"合并有效覆盖",coverage],["重复覆盖",overlap]]));
-      if(known<total)card.append(later("仅统计已有结果。"+(total-known)+" 景未完整核验，未知部分未计入覆盖。"));
-      if(partial)card.append(later("仅统计已分析分区，当前百分比为全区覆盖下限。清除选块后继续分析，可补齐未查分区。"));
-      card.append(later("占研究区面积 · "+Number(data.grid.sample_m.toPrecision(4))+" m 网格估算。重复覆盖指至少两景有效，不代表可构成立体像对。"));
+      card.append(stats([[known<total?"已查有效覆盖下限":"合并有效覆盖",coverage,"至少一景有效"],
+        [known<total?"重复覆盖下限":"重复覆盖",overlap,"至少两景有效"]]));
+      if(known<total)card.append(later("两项只计已查区域，"+(total-known)+" 景未完整核验。"+(partial?"清除选块可补齐未查分区。":"")));
+      const pair=scope.value==="selected"&&total===2&&selected()===2;
+      const guide=action(pair?"重叠就能成图吗？":"有重复覆盖就能立体成图吗？",window.pairConditions.guide,"pc-guide");
+      guide.setAttribute("aria-haspopup","dialog");
+      const row=node("div","","sq-row");
+      row.append(guide);
+      if(pair){
+        const review=node("button","检查这两景");
+        review.type="button";review.id="sq-check-pair";review.disabled=onlineBusy;
+        review.title="按当前像对条件比较勾选的两景，不改变列表勾选";
+        review.setAttribute("aria-haspopup","dialog");
+        row.append(review);
+      }
+      card.append(row,later("均占研究区面积 · "+Number(data.grid.sample_m.toPrecision(4))+" m 网格估算"));
     }else if(pending){
-      card.append(later("尚无研究区覆盖结果。点击「分析有效区」开始，完成后地图会显示有效区域。"));
+      card.append(later(pending>50?"只需一组影像时，可用「智能选片」分批核验。":"尚无覆盖结果。分析后地图将显示有效区域。"));
     }else if(failed||unknown){
       card.append(later("研究区有效覆盖率待核验。可查看下方单景原因，或展开「数据来源与重试」。"));
     }
+    card.append(later("整景有效成像率已知 "+sceneKnown+" / "+total+" 景"));
     root.replaceChildren(card);
-    if(known||partial)mapControls(root,data);
+    if(known||partial)mapControls($("sq-coverage-layers"),data);
     if(!data.items.length)return;
     const list = node("div","","sq-list");
     list.append(node("h3","逐景研究区覆盖"),node("span","点击查看整景成像率和有效区域","muted"));
@@ -534,23 +700,46 @@
       link.title=[item.meta.reason||item.meta.source,"整景有效成像率 "+rate.label+rate.value].filter(Boolean).join(" · ");
       list.append(link);
     }
-    root.append(list);
+    $("sq-entries").append(list);
   }
   async function overview(){
-    const root = $("sq-results"), kind = scope.value, ticket=++request;
+    const root = $("sq-overview"), kind = scope.value, ticket=++request;
+    clearOverview();
     $("sq-after").hidden = true;
     $("sq-about").hidden = false;
     $("ef-status").hidden = false;
     clearMap();
     const pageIds = onlinePage?.items.map(item=>item.id)||[];
     const ids = kind==="page" ? (analysisPage||pageIds) : [];
+    updatePageScope();
     let note = "";
-    if(!active())note="请先检索影像或打开历史检索。";
+    if(!active()||!onlinePage.total_loaded)note=emptySearchNote();
     else if(!onlinePage.effective_key)note="缺少研究区。请保存研究区后再分析。";
-    else if(kind==="selected" && !selected())note="请先勾选影像，或改为分析当前页。";
+    else if(kind==="selected" && !selected())note="请先勾选影像，或切换分析范围。";
     else if(kind==="page" && !ids.length)note="当前页没有候选影像，请调整筛选条件。";
+    $("sq-analysis").classList.toggle("empty-search",!onlinePage?.total_loaded&&!running);
+    $("sq-analysis").classList.toggle("empty-scope",!!note&&!running);
     window.partitionUI?.scope(kind,ids,note);
-    if(note){root.replaceChildren(later(note));return;}
+    if(note){
+      root.replaceChildren(later(note));
+      if(!running){
+        let label,fn;
+        if(!onlinePage?.total_loaded){
+          label=onlinePage?"调整检索条件":"去检索影像";fn=()=>$("online-empty-action").click();
+        }else if(!onlinePage.effective_key){
+          label=$("has-region").checked?"去当前区检索":"设置研究区";fn=()=>$("ef-current-region").click();
+        }else if(kind==="selected"&&pageIds.length){
+          label="切换到当前页（"+pageIds.length+" 景）";
+          fn=()=>{scope.value="page";scope.dispatchEvent(new Event("change",{bubbles:true}));};
+        }else{
+          label="调整筛选条件";fn=()=>open("filter");
+        }
+        const button=action(label,fn,"sq-recover primary");
+        button.disabled=onlineBusy;
+        root.append(button);
+      }
+      return;
+    }
     root.textContent="读取本地分析结果…";
     try{
       const data=await api(onlineBase()+"/effective-view","POST",{overview:true,scope:kind,ids});
@@ -567,19 +756,29 @@
     if(pane==="analysis" && active())overview();
   });
   function started(data,kind,ids){
+    $("sq-analysis").classList.remove("empty-search","empty-scope");
     running = {job:data.id,kind,ids};
+    if(["all","page","selected"].includes(kind)){
+      scope.value=kind;
+      analysisPage=kind==="page"&&ids.length?ids:null;
+      updatePageScope();
+    }
+    if(kind==="page"&&onlinePage?.unknownReturn&&pane==="filter"&&visible()){
+      explicitScope=true;
+      renderPane("analysis");
+    }
     $("ef-status").hidden = false;
     $("sq-after").hidden = true;
     if(pane==="analysis" && visible()){
       ++request;
       clearMap();
-      $("sq-results").replaceChildren();
+      clearOverview();
     }
   }
   function progress(info){
     if(info.running || info.error || info.stopped || info.retained || info.fallback)$("ef-status").hidden = false;
     if(info.running){
-      running ||= {job:info.id,kind:info.scope,ids:[]};
+      if(running?.job!==info.id)started(info,info.scope,info.page_ids||[]);
       badge("sq-job",info.total?info.completed+"/"+info.total:"分析中");
     }
     const run = $("sq-run-one");
@@ -597,25 +796,93 @@
     }
     if(document.querySelector("dialog[open]") && pane!=="analysis")return;
     if(kind==="retry_selected")scope.value="selected";
-    if(kind!=="retry"&&kind!=="retry_selected"&&kind!=="pairs")scope.value = kind;
+    if(kind==="retry")scope.value="all";
+    if(["all","page","selected"].includes(kind))scope.value = kind;
     explicitScope = true;
     analysisPage = kind==="page" && ids.length ? ids : null;
     open("analysis");
   }
 
-  // Keep column visibility through refreshes, paging and sorting.
+  // Only automatic mode follows the workspace. A manual choice stays put on page, sort and tab changes.
   const columnButton = $("sq-columns"), menu = $("sq-column-options");
   const table = $("online-table");
-  const columns = {3:"观测时间",4:"分辨率",5:"入射 / 出射",6:"几何覆盖",7:"文件大小",8:"研究区有效覆盖",9:"整景有效成像率",10:"操作"};
+  const columns = {3:"观测时间",4:"分辨率",5:"入射 / 出射角",6:"关系 / 几何覆盖",7:"文件大小",8:"研究区有效覆盖",9:"整景有效成像率",10:"操作"};
+  const presets={auto:"自动",coverage:"看覆盖",angles:"看角度",all:"全部"};
+  const columnSettings=new Map(),choices=node("div","","sq-column-views"),note=node("small","","muted");
+  let widthInRem=Infinity,viewMode="auto";
+  function showColumn(index,sorted){
+    if(viewMode==="all")return true;
+    if(viewMode==="angles")return [3,4,5,6,10].includes(index);
+    if(viewMode==="coverage")return [4,6,8,9,10].includes(index);
+    if(index===sorted)return true;
+    if(widthInRem<66&&(sorted===5||sorted===7)&&(index===3||index===9))return false;
+    if(index===5)return widthInRem>=100;
+    if(index===7)return widthInRem>=86||(pane==="download"&&widthInRem>=66);
+    return true;
+  }
+  function fitColumns(){
+    const hidden=[],sorted=(table.querySelector("th[aria-sort]")?.cellIndex??-1)+1;
+    for(const [index,check] of columnSettings){
+      if(viewMode!=="custom")check.checked=showColumn(index,sorted);
+      table.classList.toggle("sq-hide-"+index,!check.checked);
+      if(!check.checked)hidden.push(columns[index]);
+    }
+    table.dataset.columns=viewMode;
+    table.classList.toggle("sq-dense",widthInRem<96&&hidden.length===0);
+    for(const choice of choices.children)choice.setAttribute("aria-pressed",String(choice.dataset.view===viewMode));
+    const sortHidden=sorted&&columnSettings.get(sorted)?.checked===false;
+    note.textContent=sortHidden?"仍按隐藏列排序 · "+$("online-order").selectedOptions[0].textContent:
+      ({auto:"随窗口和当前步骤调整，可单独勾选列。",coverage:"几何看足迹，研究区和整景分别计算有效占比。",
+        angles:"这是单景角度。两景的交会角请到「立体像对」查看。",all:"小窗口分行显示数值。横向滚动仍可看到编号。",custom:"自定义显示 · 选「自动」可恢复。"}[viewMode]);
+    columnButton.title=(presets[viewMode]||"自定义")+(hidden.length?" · 已隐藏 "+hidden.join("、"):"")+(sortHidden?" · "+note.textContent:"");
+    columnButton.classList.toggle("has-hidden",viewMode!=="auto");
+    columnButton.classList.toggle("sort-hidden",!!sortHidden);
+    if(!menu.hidden)positionColumns();
+  }
+  for(const [key,label] of Object.entries(presets)){
+    const choice=action(label,()=>{
+      viewMode=key;fitColumns();columnsOpen(false);columnButton.focus();
+    });
+    choice.dataset.view=key;
+    choices.append(choice);
+  }
+  menu.append(choices,note);
   for(const [index,label] of Object.entries(columns)){
     const check=node("input"), wrap=node("label","","check");
     check.type="checkbox";check.dataset.column=index;check.checked=true;
-    check.onchange=()=>table.classList.toggle("sq-hide-"+index,!check.checked);
+    columnSettings.set(Number(index),check);
+    check.onchange=()=>{viewMode="custom";fitColumns();};
     wrap.append(check,label);menu.append(wrap);
   }
+  if(window.ResizeObserver){
+    new ResizeObserver(([entry])=>{
+      if(!entry.contentRect.width)return;
+      widthInRem=entry.contentRect.width/parseFloat(getComputedStyle(document.documentElement).fontSize);
+      fitColumns();
+    }).observe($("online-search-panel"));
+    const first=table.querySelector("th"),scroller=table.closest(".table-wrap");
+    const layout=new ResizeObserver(()=>{
+      if(first.offsetWidth)table.style.setProperty("--sq-check",first.offsetWidth+"px");
+      scroller.classList.toggle("sq-horizontal",scroller.scrollWidth>scroller.clientWidth);
+    });
+    for(const part of [first,table,scroller])layout.observe(part);
+  }
+  // Short split views have too little room below the toolbar for all the choices.
+  if(menu.showPopover)menu.setAttribute("popover","manual");
+  function positionColumns(){
+    if(!menu.showPopover||menu.hidden)return;
+    const box=columnButton.getBoundingClientRect(),below=innerHeight-box.bottom-8;
+    const up=below<menu.scrollHeight+4&&box.top>below;
+    menu.style.maxHeight=Math.max(100,up?box.top-12:below-4)+"px";
+    menu.style.left=Math.max(8,Math.min(innerWidth-menu.offsetWidth-8,box.left-(menu.offsetWidth-box.width)/2))+"px";
+    menu.style.top=(up?box.top-menu.offsetHeight-4:box.bottom+4)+"px";
+  }
+  window.addEventListener("resize",positionColumns);
   function columnsOpen(on){
+    if(!on&&!menu.hidden)menu.hidePopover?.();
     menu.hidden=!on;
     columnButton.setAttribute("aria-expanded",String(on));
+    if(on){menu.showPopover?.();positionColumns();}
   }
   columnButton.onclick=()=>columnsOpen(menu.hidden);
   for(const type of ["click","focusin"])document.addEventListener(type,event=>{

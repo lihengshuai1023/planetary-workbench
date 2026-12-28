@@ -6,11 +6,11 @@ import math
 import time
 
 from . import polar_coverage
-from .meridian_regions import polar_lonlat_bounds, projected_geometry, polygons
+from .meridian_regions import geographic_rectangle, polar_lonlat_bounds, projected_geometry, polygons
 from .store import now
 
 METHOD = 'stored_moon_lonlat_linear_rings_v1'
-NOTICE = '仅比较已保存经纬平面的直线环，不代表球面、真实地形覆盖、有效像元或立体适用性。'
+NOTICE = '按保存的经纬直边求交，按月球球面积估算几何覆盖。未检查地形、有效像元或立体适用性。'
 FILTERS = ('all', 'intersects', 'touches', 'disjoint', 'not_checked', 'footprint_pending', 'footprint_estimated')
 
 
@@ -70,7 +70,7 @@ def raw_outline(raw):
 
 def preview_outline(item, *, estimates=True):
     """在显示时恢复旧记录或未复核的极区足迹，不推断相交关系或修改检索快照。"""
-    status = item.get("footprint_audit", {}).get("status")
+    status = (item.get("footprint_audit") or {}).get("status")
     if status == "pending" or (status == "estimated" and not estimates):
         return None
     if item.get("footprint"):
@@ -171,7 +171,7 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
         elif geometry:
             # 经纬矩形可能止于极点，或明确指定大于半周的经度跨度。
             # 不能先用不允许触极、跨缝的平面源轮廓规则否决它。
-            polar_sector = (region.get("kind") == "rectangle"
+            polar_sector = (geographic_rectangle(region)
                             and (region["bounds"]["south"] >= 60 or region["bounds"]["north"] <= -60))
             target = shape(geometry) if wrapped or polar_sector else bounded_shape(geometry, shape)[0]
             if target.bounds[1] >= 60 or target.bounds[3] <= -60:
@@ -182,9 +182,11 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
                 if wrapped:
                     method = "moon_unwrapped_lonlat_linear_spherical_area_v1"
                     notice = "按连续东经平面直边求交并估算月球球面积，未检查地形与有效像元。"
-                    linear_area = _linear_area(target)
-                    if not linear_area or linear_area < 0:
-                        raise ValueError("跨缝区域面积不可用")
+                # 普通与跨缝区域采用相同的经纬直边积分。相交判定仍沿用各自的经度表示。
+                linear_area = _linear_area(target)
+                if not 0 < linear_area < math.inf:
+                    linear_area = None
+                    raise ValueError("研究区面积不可用")
         else:
             reason = '检索记录没有保存研究区，未使用当前任务区域代替'
     except ImportError:
@@ -200,9 +202,9 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
         output = dict(item)
         relation = {'status': 'not_checked', 'method': method, 'region_geometry_sha256': digest,
                     'detail': reason}
-        audit = item.get("footprint_audit", {})
+        audit = item.get("footprint_audit") or {}
         if audit.get("status") == "pending":
-            relation["detail"] = audit["reason"]
+            relation["detail"] = audit.get("reason") or "足迹待核验"
         elif target is not None and reason is None:
             try:
                 if clock() - started > max_seconds:
@@ -228,12 +230,13 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
                         raise ValueError('轮廓拓扑无效')
                     status = ('disjoint' if not prepared.intersects(source) else
                               'touches' if target.touches(source) else 'intersects')
-                    if linear_area:
-                        area = _linear_area(target.intersection(source)) if status=='intersects' else 0.
-                        if area < 0 or area > linear_area*(1+1e-8):
-                            raise ValueError("跨缝相交面积超出可靠数值范围")
-                        relation.update(overlap_m2=min(area,linear_area),coverage_percent=min(100,100*area/linear_area))
-                    relation['status'] = status
+                    area = 0.
+                    if status=='intersects':
+                        area = linear_area if source.covers(target) else _linear_area(target.intersection(source))
+                        if not 0 < area <= linear_area*(1+1e-8):
+                            raise ValueError("相交面积超出可靠数值范围")
+                    relation.update(status=status,overlap_m2=min(area,linear_area),
+                                    coverage_percent=100. if area>=linear_area else 100*area/linear_area)
                     output.update(footprint=outline, footprint_status='source_outline_unverified')
             except (ValueError, TypeError) as exc:
                 relation['detail'] = str(exc)[:250]
@@ -256,9 +259,9 @@ def review(items, region, *, max_vertices=100000, max_seconds=3, clock=time.mono
 
 def matches(item, kind):
     if kind.startswith("footprint_"):
-        audit = item.get("footprint_audit")
-        if not audit:
-            return kind == "footprint_pending" and not preview_outline(item)
-        return audit["status"] == kind.removeprefix("footprint_")
-    status = item.get('region_relation', {}).get('status', 'not_checked')
+        if kind == "footprint_pending":
+            return not preview_outline(item)
+        audit = item.get("footprint_audit") or {}
+        return audit.get("status") == "estimated" and bool(preview_outline(item))
+    status = (item.get('region_relation') or {}).get('status', 'not_checked')
     return kind == 'all' or (kind == 'intersects' and status in ('intersects', 'touches')) or kind == status

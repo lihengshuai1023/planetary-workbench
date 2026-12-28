@@ -25,6 +25,19 @@ def _full_longitude_grid(crs,gt,width):
     return gt[0]<=easting-half+1e-7 and gt[0]+width*gt[1]>=easting+half-1e-7
 
 
+def interpolation_warning(coverage, header):
+    """提示贴边时的邻域缺失风险。采样余量不是有效覆盖率，也不是生产门槛。"""
+    margin = coverage.get("minimum_sampled_margin_pixels")
+    if coverage.get("status") != "boundary_samples_inside" or margin is None or margin >= 2-1e-7:
+        return ""
+    # 全球栅格的东西两侧相连，列号跳变不能作为缺少余量的依据。
+    from pyproj import CRS
+    if _full_longitude_grid(CRS.from_wkt(header["wkt"]), header["geotransform"], header["width"]):
+        return ""
+    return (f"研究区边界采样点距参考 DEM 边缘最近约 {max(0, margin):.2f} 格。"
+            "正射插值需要周边高程，边缘可能缺值。可改用范围更大的 DEM，或缩小研究区。")
+
+
 def boundary_coverage(region,header,max_samples=20000):
     result={'status':'not_checked','sample_count':0,'minimum_sampled_margin_pixels':None,
             'sample_tolerance_pixels':.05,'maximum_segment_degrees':1.0,'max_samples':max_samples,
@@ -49,8 +62,8 @@ def boundary_coverage(region,header,max_samples=20000):
             max_step=MOON_CRS['radius_m']*math.radians(max_step)
             result['maximum_segment_m']=max_step
             del result['maximum_segment_degrees']
-        # 整周栅格仅用行坐标控制加密，逐点照常检查列范围。
-        all_longitudes=(polar or polar_box or region.get("wraps")) and _full_longitude_grid(crs,gt,width)
+        # 栅格接缝也可能在 0°，与研究区的经度接缝无关。整周时仍逐点检查列范围。
+        all_longitudes=_full_longitude_grid(crs,gt,width)
 
         def project(point):
             nonlocal minimum

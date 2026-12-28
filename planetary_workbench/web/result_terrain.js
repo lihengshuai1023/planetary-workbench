@@ -150,7 +150,7 @@
           let rgb=[209,216,226];
           if(paint==="fill"&&fill>=0){
             const a=v[A+9+fill],b=v[B+9+fill],c=v[C+9+fill];
-            rgb=a!==b||a!==c?[255,255,255]:a===0?[57,163,193]:a===1?[255,191,79]:a===2?[211,129,249]:[121,127,138];
+            rgb=a!==b||a!==c?[255,255,255]:a===0?[57,163,193]:a===1?[255,191,79]:a===2?[211,129,249]:a===4?[246,103,62]:[121,127,138];
           }
           for(let i=0;i<3;i++)colors[j+i]=rgb[i]*light;
         }
@@ -250,6 +250,8 @@
     const watch=new ResizeObserver(queue);watch.observe(root);
     shade();queue();
     return {
+      angles(){return [yaw,pitch];},
+      orient(a){[yaw,pitch]=a;queue();},
       reset,mark(p){marker=p;overlay();},reading(p){value=p;overlay();},
       style(a,c){amp=a;paint=c;shade();queue();},
       close(){
@@ -260,10 +262,25 @@
   }
 
 
+  function centreWindow(grid,extent){
+    const r=grid.resolution_m,[xmin,ymin,xmax,ymax]=grid.extent;
+    const crop=(lo,hi,origin,end)=>{
+      if(hi<=origin||lo>=end)return null;
+      const first=Math.max(0,Math.floor((lo-origin)/r));
+      const last=Math.min(Math.round((end-origin)/r),Math.ceil((hi-origin)/r));
+      const count=Math.min(1024,last-first),start=Math.floor((first+last-count)/2);
+      return count>=2?[origin+start*r,origin+(start+count)*r]:null;
+    };
+    const x=crop(extent[0],extent[2],xmin,xmax),y=crop(extent[1],extent[3],ymin,ymax);
+    return x&&y?[x[0],y[0],x[1],y[1]]:null;
+  }
   function install(s,tools){
     const {el,call,base,valid,notify,fmt,press,sidebar}=tools;
     const tasks={},stage=el("stage");
     let model=null,contour=null,interval=null,shown=false;
+    let timer=0,loaded="",pendingWindow="";
+    const follow=el("follow-mesh");
+    follow.checked=false;
     const has=id=>el(id).getAttribute("aria-pressed")==="true";
     const opened=()=>valid(s)&&s.layer?.type==="elevation"&&shown;
     const range=()=>s.map.getView().calculateExtent(s.map.getSize());
@@ -298,12 +315,15 @@
       tasks[id]?.abort();tasks[id]=null;
       press(el(id),false);el(id).removeAttribute("aria-busy");
       if(id==="contours")clearContour();
-      else if(model||!el("surface").hidden){
-        model?.close();model=null;layout(false);
+      else{
+        clearTimeout(timer);loaded=pendingWindow="";
+        if(model||!el("surface").hidden){model?.close();model=null;layout(false);}
+        if(s.meshWindow){s.meshWindow=null;if(valid(s))tools.features(s);}
       }
     }
     function reset(){
       shown=false;
+      follow.checked=false;
       off("mesh");off("contours");
       el("topography").hidden=true;press(el("terrain"),false);
       el("paint").value="height";el("amplitude").value="1";
@@ -326,11 +346,12 @@
     }
     function setScene(data){
       const g=s.grid,r=g.resolution_m;
+      const angles=follow.checked&&model?.angles();
       model?.close();model=null;
       el("mesh-details").textContent=`${fmt(data.triangles_n)} 个三角面 · ${data.spacing===1?"原格":"简化内区，保留空洞边界"}`;
       el("paint").options[2].disabled=!data.channels.includes("fill");
       if(el("paint").selectedOptions[0]?.disabled)el("paint").value="height";
-      layout(true);
+      if(el("surface").hidden)layout(true);
       model=scene(data,el,pt=>{
         if(!opened())return;
         if(!pt){notify("该处没有可选地形。请点击三维地表，或在二维图上核查缺测。");return;}
@@ -338,11 +359,14 @@
         if(!ol.extent.containsCoordinate(range(),xy))s.map.getView().setCenter(xy);
         tools.pick(s,xy);
       });
+      if(angles)model.orient(angles);
+      s.meshWindow=data.window;
+      tools.features(s);
       const style=()=>{
         if(!model)return;
         const mode=el("paint").value;
         model.style(+el("amplitude").value,mode);
-        el("tints").textContent=mode==="fill"?"青色为实测融合，黄色为局部插值，紫色为 LOLA，混合边界为白色。":
+        el("tints").textContent=mode==="fill"?"青色为纯立体，黄色为局部插值，紫色为 LOLA，橙红为人工采纳，混合边界为白色。":
           mode==="neutral"?"明暗为模拟阴影，仅供判读。":`蓝低褐高 · ${data.sample_range.map(v=>fmt(v,1)).join(" 至 ")} m · 2%–98% 拉伸`;
       };
       el("amplitude").onchange=el("paint").onchange=style;
@@ -373,12 +397,51 @@
       }
       contour=new ol.layer.Vector({source:vector,zIndex:6,declutter:true,style:f=>styles.get(f.get("key"))});
       s.map.addLayer(contour);
-      el("isolines").textContent=`间距 ${fmt(interval)} m · ${fmt(data.lines.length)} 段`+(data.fill?" · 粉虚线涉及补缺":"")+
+      el("isolines").textContent=`间距 ${fmt(interval)} m · ${fmt(data.lines.length)} 段`+(data.fill?" · 粉虚线涉及补缺或人工采纳":"")+
         (data.lines.length?"":"。请缩小等高距或选择起伏明显的区域。");
     }
+    function moved(){
+      clearTimeout(timer);
+      if(!opened()||!follow.checked||!has("mesh")||stage.classList.contains("wide"))return;
+      const bounds=centreWindow(s.grid,range()),key=bounds?.join(",")||"";
+      if(tasks.mesh&&pendingWindow===key&&key)return;
+      if(tasks.mesh){
+        tasks.mesh.abort();tasks.mesh=null;pendingWindow="";
+        el("mesh").removeAttribute("aria-busy");
+      }
+      if(!bounds){
+        notify("当前视窗内不足 2 × 2 格，三维未更新。请移入成果范围或缩小地图。",true);
+        return;
+      }
+      if(loaded!==key)timer=setTimeout(()=>{
+        if(opened()&&follow.checked&&has("mesh")&&!stage.classList.contains("wide"))load("mesh",bounds);
+      },350);
+    }
+    follow.onchange=()=>{
+      clearTimeout(timer);
+      if(!opened())return;
+      if(follow.checked)load("mesh",range());
+      else if(tasks.mesh){
+        tasks.mesh.abort();tasks.mesh=null;pendingWindow="";
+        el("mesh").removeAttribute("aria-busy");press(el("mesh"),!!model);
+        notify("已停止跟随二维视窗。");
+      }
+    };
     async function load(id,box){
       if(!opened())return;
+      if(id==="mesh"){
+        clearTimeout(timer);
+        if(follow.checked)box=centreWindow(s.grid,box);
+        if(!box)return notify("当前视窗内不足 2 × 2 格，三维未更新。请移入成果范围或缩小地图。",true);
+        pendingWindow=box.join(",");
+      }
       const data={...base(s.book,s.layer,s.band),bounds:normalize(box)};
+      // The reader rounds outwards. Keep exact pixel-edge requests inside
+      // their cells even at fractional spacing and large projected origins.
+      if(id==="mesh"&&follow.checked){
+        const eps=s.grid.resolution_m*1e-6;
+        data.bounds=data.bounds.map((v,i)=>v+(i<2?eps:-eps));
+      }
       if(id==="contours"){
         if(!el("interval").reportValidity()||!el("interval").valueAsNumber)return notify("请输入 0.01 至 10000 米的等高距。",true);
         data.interval=el("interval").valueAsNumber;
@@ -391,10 +454,13 @@
       try{
         const out=await call(s,id,data,s.book,task.signal);
         if(!fresh())return;
-        if(id==="mesh")setScene(out);else isolines(out);
+        if(id==="mesh"){setScene(out);loaded=pendingWindow;}else isolines(out);
         notify(model?"拖动旋转，按住 Shift 拖动平移，滚轮缩放。点击地表回查原值。夸张只影响显示。":"等高线来自当前窗口，等高距为 "+fmt(data.interval)+" m。");
       }catch(e){
         if(!fresh())return;
+        if(id==="mesh"&&model&&follow.checked){
+          notify(e.message+"。仍显示上次的三维范围，见二维图上的黄色虚线框。",true);return;
+        }
         off(id);notify(e.message,true);
       }finally{
         if(fresh()){tasks[id]=null;el(id).removeAttribute("aria-busy");}
@@ -422,7 +488,7 @@
       const box=range();
       for(const id of selected)load(id,box);
     };
-    return {attach,mark,reset,close,reading(p){model?.reading(p);}};
+    return {attach,mark,reset,close,moved,reading(p){model?.reading(p);}};
   }
-  window.resultTerrain={install};
+  window.resultTerrain={install,centreWindow};
 })();

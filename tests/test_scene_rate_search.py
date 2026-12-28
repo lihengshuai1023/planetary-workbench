@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from planetary_workbench import online_search
-from planetary_workbench.domain import ValidationError
+from planetary_workbench.domain import ConflictError, ValidationError
 from planetary_workbench.server import Handler
 from planetary_workbench.store import TaskStore
 
@@ -53,6 +53,93 @@ class SceneRateSearchTests(unittest.TestCase):
 
     def page(self, sid, **options):
         return self.search.page(self.tid, sid, **options)
+
+    def test_picker_rechecks_exact_matches_and_selection_when_coverage_changes(self):
+        for sid in self.sids:
+            with self.subTest(indexed=sid==self.sids[1]):
+                page = self.page(sid)
+                ids = [row["id"] for row in page["items"]]
+                def select(index, value):
+                    self.search.select(self.tid, sid, dict(ids=[ids[index]], selected=value))
+                def coverage(index, value):
+                    with self.search.connection() as db:
+                        db.execute("UPDATE effective_masks SET metadata=? WHERE region=? AND scene=?",
+                                   (json.dumps(dict(coverage=value)), page["effective_key"], product(index)[:-1]))
+                filters = dict(min_effective=100)
+                def preview():
+                    return self.search.select_matching(self.tid, sid, dict(operation="count", filters=filters, include_keys=True))
+                def commit(snapshot, operation="replace"):
+                    return self.search.select_matching(self.tid, sid, dict(operation=operation, filters=filters,
+                        expected_matched=snapshot["matched"], expected_matched_key=snapshot["matched_key"],
+                        expected_selection_key=snapshot["selection_key"]))
+                select(7, True)
+                before = preview()
+                self.assertEqual(before["selection_key"], self.page(sid)["selection_key"])
+                self.assertEqual(before["matched"], 3)
+                coverage(4, 100)
+                with self.assertRaisesRegex(ConflictError, "匹配数量"):
+                    commit(before, "add")
+                coverage(3, 99)
+                self.assertEqual(preview()["matched"], before["matched"])
+                with self.assertRaisesRegex(ConflictError, "匹配影像"):
+                    commit(before)
+                self.assertEqual(self.search.selection(self.tid, sid)["selected_ids"], [ids[7]])
+                reviewed = preview()
+                select(7, False)
+                select(8, True)
+                with self.assertRaisesRegex(ConflictError, "勾选"):
+                    commit(reviewed)
+                self.assertEqual(self.search.selection(self.tid, sid)["selected_ids"], [ids[8]])
+                self.assertEqual(commit(preview())["selected_count"], 3)
+                self.assertEqual(set(self.search.selection(self.tid, sid)["selected_ids"]), {ids[0],ids[1],ids[4]})
+                subset = self.search.selection(self.tid, sid, subset=[ids[1]])
+                self.assertEqual(subset["selection_key"], self.page(sid)["selection_key"])
+                self.assertEqual(subset["selected_ids"], [ids[1]])
+                coverage(3, 100)
+                coverage(4, 98)
+
+    def test_purpose_order_before_paging_with_explanations_and_no_side_effect(self):
+        key=self.page(self.sids[0])["effective_key"]
+        with self.search.connection() as db:
+            for index,values in [(50,dict(coverage=82,texture=79)), (51,dict(coverage=94,native_check=True)),
+                                  (52,dict(coverage=1,texture=0)), (53,dict(coverage=100,signal=99))]:
+                db.execute("UPDATE effective_masks SET metadata=? WHERE region=? AND scene=?",
+                           (json.dumps(values),key,product(index)[:-1]))
+        for sid in self.sids:
+            for mode,index in [("dom",53),("dem",50),("local",51)]:
+                page=self.page(sid,order=mode)
+                self.assertEqual(page["items"][0]["product_id"],product(index))
+                self.assertTrue(page["items"][0]["rank_reason"])
+                self.assertEqual((page["selected_count"],page["matched"]),(0,55))
+            self.assertEqual(self.page(sid,order="dem",offset=50)["items"][-1]["product_id"],product(52))
+            self.assertNotIn("rank_note",self.page(sid))
+
+    def test_threshold_unknown_pages_use_same_population_without_selection_changes(self):
+        with patch.object(online_search, "fetch", side_effect=AssertionError("只读本地检索")):
+            for sid in self.sids:
+                page = self.page(sid)
+                chosen = [page["items"][i]["id"] for i in (0, 3, 4)]
+                self.search.select(self.tid, sid, dict(ids=chosen, selected=True))
+                filters = dict(min_effective=70, min_scene_rate=90, conditions={"sensor":"lroc_nac"})
+                original = self.page(sid, **filters)
+                self.assertEqual(original["matched"], 0)
+                self.assertEqual(original["excluded_by_threshold"], dict(unknown=4, below=51))
+                view = dict(filters, threshold_view="unknown")
+                rows = self.page(sid, order="product_desc", **view)
+                self.assertEqual([r["product_id"] for r in rows["items"]], [product(i) for i in (54,2,1,0)])
+                self.assertEqual(rows["outside_selection"], sorted(chosen[1:]))
+                counted = self.search.select_matching(self.tid, sid, dict(operation="count", filters=view))
+                self.assertEqual(counted, dict(matched=4, matched_selected=1, selected_count=3))
+                # 所有几何值未知时，另两项也未知的条目不能重复列出。
+                more = dict(view, min_coverage=0, order="product_asc")
+                first, tail = (self.page(sid, offset=start, **more) for start in (0, 50))
+                self.assertEqual(first["matched"], 55)
+                self.assertEqual([r["product_id"] for r in first["items"] + tail["items"]],
+                                 [product(i) for i in range(55)])
+                self.assertEqual(self.page(sid, **filters), original)
+                for bad in (dict(threshold_view="unknown"), dict(threshold_view="other", min_coverage=0)):
+                    with self.assertRaises(ValidationError):
+                        self.page(sid, **bad)
 
     def test_global_sort_stable_ties_unknowns_last_and_independent_thresholds(self):
         for sid in self.sids:

@@ -454,6 +454,8 @@ def render(req,*,edge=None):
     raster=tr.stats_for("display.tif",grid,mask,False,allow_empty=True)
     eligible=tr.stats_for("usable-source.tif",grid,mask,False,allow_empty=True)
     eligible.update(source_count_histogram=hist.tolist())
+    if "support_goal" in req:
+        eligible["support_gap"]=geo.support_gap(req,mask,tr.aligned("usable-observations.tif",grid))
     if (eligible["valid_pixels"]!=hist[1:].sum() or raster["valid_pixels"]!=dominant.sum()
             or raster["valid_pixels"]!=eligible["valid_pixels"]+counts["fallback"]
             or raster["area_pixels"]!=int(hist.sum())):

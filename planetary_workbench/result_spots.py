@@ -10,8 +10,6 @@ import math
 import shutil
 import tempfile
 
-import numpy as np
-
 
 IDENTITY = ("id,orbit,product,version,channel,utc,quality,lon,lat,x,y,height,cell,solar,slope,"
             "pixel_row_0,pixel_col_0").split(",")
@@ -19,6 +17,7 @@ ROLES = ("product","stereo","nac","shadowcam")
 MISSING = {"outside","edge","missing_cell","missing_neighbour"}
 PURE = "stereo"
 EPS = 1.e-8
+MAX_ORBIT_DETAIL = 64
 
 
 def read_value(row,index):
@@ -38,6 +37,7 @@ class Accumulator:
 
     def __init__(self,stack,n):
         self.n=0
+        import numpy as np
         self.data=np.empty((2,min(n,65536)),"f8")
         self.disk=([stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)]
                    if n>self.data.shape[1] else None)
@@ -53,6 +53,7 @@ class Accumulator:
     def metrics(self,i):
         if not self.n:
             return None
+        import numpy as np
         if self.disk:
             f=self.disk[i]
             self.data[i,:self.n%self.data.shape[1]].tofile(f)
@@ -109,16 +110,34 @@ def location(row,x,y,d):
                 a=x,b=y,delta=d)
 
 
+class _Rms:
+    """Summary for the desktop process. Quantiles are computed by the map runtime."""
+    def __init__(self):
+        self.sums=[0.,0.]
+        self.n=0
+
+    def append(self,x,y):
+        self.n+=1
+        self.sums[0]+=x*x
+        self.sums[1]+=y*y
+
+    def metrics(self,i):
+        return dict(rmse=math.sqrt(self.sums[i]/self.n)) if self.n else None
+
+
 class Pair:
-    def __init__(self,stack,n,role):
+    def __init__(self,stack,n,role,*,brief=False):
         self.role=role
-        self.values=Accumulator(stack,n)
+        self.values=_Rms() if brief else Accumulator(stack,n)
         self.counts=[0,0,0,0]
         self.better=self.worse=0
         self.previous=None
         self.orbit=Bucket()
         self.n=self.q0=self.q1=0
         self.better_orbits=self.worse_orbits=0
+        # Only keep bounded detail for the map, never per observation.
+        self.rows=[] if role=="product" and not brief else None
+        self.total_a=self.total_b=0.
 
     def finish_orbit(self):
         orbit=self.orbit
@@ -129,6 +148,14 @@ class Pair:
             change=math.sqrt(orbit.q1/orbit.n)-math.sqrt(orbit.q0/orbit.n)
             self.better_orbits+=int(change<-EPS)
             self.worse_orbits+=int(change>EPS)
+            if self.rows is not None:
+                if self.n>MAX_ORBIT_DETAIL:
+                    self.rows=None  # never show a partial distribution
+                else:
+                    self.rows.append(dict(orbit=self.previous,common=orbit.n,
+                        bias_a=self.total_a/orbit.n,bias_b=self.total_b/orbit.n,
+                        rmse_a=math.sqrt(orbit.q0/orbit.n),rmse_b=math.sqrt(orbit.q1/orbit.n)))
+                    self.total_a=self.total_b=0.
         self.orbit=Bucket()
 
     def record(self,orbit,x,y):
@@ -139,6 +166,9 @@ class Pair:
             self.finish_orbit()
             self.previous=orbit
         self.orbit.record(x,y)
+        if self.rows is not None:
+            self.total_a+=x
+            self.total_b+=y
         self.values.append(x,y)
         d=abs(y)-abs(x)
         self.better+=int(d<-EPS)
@@ -147,29 +177,49 @@ class Pair:
     def report(self):
         self.finish_orbit()
         neither,lost,gained,common=self.counts
-        return dict(role=self.role,neither=neither,lost=lost,gained=gained,common=common,
+        result=dict(role=self.role,neither=neither,lost=lost,gained=gained,common=common,
                     better=self.better,worse=self.worse,orbits=self.n,
                     orbit_better=self.better_orbits,orbit_worse=self.worse_orbits,
                     orbit_rmse_a=math.sqrt(self.q0/self.n) if self.n else None,
                     orbit_rmse_b=math.sqrt(self.q1/self.n) if self.n else None,
                     a=self.values.metrics(0),b=self.values.metrics(1))
+        if self.rows and len(self.rows)>1:
+            result['orbit_rows']=sorted(self.rows,key=lambda row:(-row['common'],row['orbit']))
+        return result
 
 
 def schema(header):
-    if header[:len(IDENTITY)]!=IDENTITY or len(header)!=len(set(header)) or "source" not in header:
+    external=header[1:3]==["group_index","group"]
+    identity=[IDENTITY[0],"group_index","group",*IDENTITY[3:]] if external else IDENTITY
+    if header[:len(identity)]!=identity or len(header)!=len(set(header)) or "source" not in header:
         raise ValueError("逐光斑表缺少身份、格网或支撑信息")
     fields={}
     for role in ROLES:
         key=role+"_status"
         if key in header:
             i=header.index(key)
-            if header[i+1:i+3]!=[role+"_height_m",role+"_dem_minus_lola_m"]:
+            if header[i+1:i+3]!=[role+"_height_m",role+("_dem_minus_external_m" if external else "_dem_minus_lola_m")]:
                 raise ValueError("逐光斑高差字段不匹配")
             fields[role]=i
     return fields,header.index("source")
 
 
-def compare(task):
+def peak_cell(path):
+    """Original grid position of a maximum on the *primary* DEM only."""
+    best=None
+    with open(path,newline="",encoding="utf-8-sig") as f:
+        rows=csv.reader(f)
+        header=next(rows,[])
+        fields,_=schema(header)
+        index=fields["product"]
+        for row in rows:
+            value=read_value(row,index)
+            if value is not None and (best is None or abs(value)>best["value"]):
+                best=dict(row=int(row[15]),column=int(row[16]),value=abs(value))
+    return best
+
+
+def compare(task, *, brief=False):
     n=task["n"]
     if type(n) is not int or not 1<=n<=12_000_000:
         raise ValueError("光斑数量与当前支持的点表范围不符")
@@ -179,13 +229,22 @@ def compare(task):
         readers=[csv.reader(stack.enter_context(open(t["path"],newline="",encoding="utf-8-sig")))
                  for t in task["tables"]]
         headers=[next(r,[]) for r in readers]
+        if headers[0][1:3]!=headers[1][1:3]:
+            raise ValueError("两表参照来源不同，无法逐点比较")
         (a,sa),(b,sb)=map(schema,headers)
+        external=headers[0][1:3]==["group_index","group"]
+        only=task.get("comparison_only",False)
+        purpose=task.get("purpose")
+        if (task.get("external",external) is not external or type(only) is not bool
+                or purpose not in ("tune","check") or external and purpose!="check"
+                or only and purpose!="tune"):
+            raise ValueError("逐点表来源或用途与冻结分组不符，无法比较")
         roles=[k for k in ROLES if k in a and k in b]
         if not roles or roles[0]!="product":
             raise ValueError("两份逐光斑表都需要主产品的取样记录")
         if n>65536 and shutil.disk_usage(tempfile.gettempdir()).free<n*len(roles)*16+256*1024**2:
             raise ValueError("临时盘空间不足，无法精确计算同点高差分位数")
-        pairs=[(Pair(stack,n,k),a[k],b[k]) for k in roles]
+        pairs=[(Pair(stack,n,k,brief=brief),a[k],b[k]) for k in roles]
         count=0
         previous=None
         orbits=set()
@@ -216,7 +275,9 @@ def compare(task):
                         groups[source].record(x,y)
         if count!=n or len(orbits)!=task["orbits"]:
             raise ValueError("逐光斑表行数或轨道数与冻结时不同")
-        return dict(n=n,orbits=len(orbits),purpose=task["purpose"],diameter=task["diameter"],
+        return dict(n=n,orbits=len(orbits),purpose=purpose,diameter=task["diameter"],
+                    sampling_source=task.get("sampling_source"),
+                    external=external,comparison_only=only,
                     layers=[p.report() for p,_,_ in pairs],support={k:g.summary() for k,g in groups.items()},
                     cells=[dict(cell=k,**c.summary(),best=c.best,worst=c.worst) for k,c in sorted(cells.items())])
 

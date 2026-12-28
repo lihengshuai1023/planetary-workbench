@@ -58,13 +58,15 @@ def _point(row,side):
     return ((lon+180)%360-180,lat)
 
 
-def _records(raw,cameras,opts,*,replay=False,original_pixels=False):
+def _records(raw,cameras,opts,*,replay=False,original_pixels=False,submitted_fit=False):
     indices={cam["product_id"]:i for i,cam in enumerate(cameras)}
     if len(indices)!=len(cameras):
         raise ValidationError("这个版本的产品编号不唯一，不能按编号归属量测")
     group=opts["group"]
     with io.TextIOWrapper(io.BytesIO(raw),encoding="utf-8-sig",newline="") as source:
         for r in csv.DictReader(source):
+            if submitted_fit and (r["purpose"]!="fit" or r.get("fit_submitted")!="True" or r.get("rejected")!="False"):
+                continue
             labels = ("all",r["sensor"],r["zone"],r["sensor"]+"_"+r["zone"])
             if replay and r.get("envelope"):
                 labels += (r["envelope"],r["sensor"]+"_"+r["envelope"])

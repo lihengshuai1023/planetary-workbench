@@ -75,9 +75,9 @@ def geotransform(grid):
     return (grid["extent"][0], grid["resolution_m"], 0, grid["extent"][3], 0, -grid["resolution_m"])
 
 
-def make_tiff(name, grid, dtype=gdal.GDT_Float32):
+def make_tiff(name, grid, dtype=gdal.GDT_Float32, *, sparse=False):
     output = gdal.GetDriverByName("GTiff").Create(
-        name, grid["width"], grid["height"], 1, dtype, options=OPTIONS
+        name, grid["width"], grid["height"], 1, dtype, options=OPTIONS + (["SPARSE_OK=YES"] if sparse else [])
     )
     output.SetGeoTransform(geotransform(grid))
     output.SetProjection(grid["wkt"])
@@ -85,7 +85,7 @@ def make_tiff(name, grid, dtype=gdal.GDT_Float32):
     return output
 
 
-def area_mask(grid):
+def area_mask(grid,name="area.tif"):
     # 传入的坐标已投影，按像元中心栅格化，多部件和洞保留。
     driver = "MEM" if int(gdal.VersionInfo("VERSION_NUM")) >= 3110000 else "Memory"
     vector = ogr.GetDriverByName(driver).CreateDataSource("")
@@ -106,15 +106,43 @@ def area_mask(grid):
     feature = ogr.Feature(layer.GetLayerDefn())
     feature.SetGeometry(poly)
     layer.CreateFeature(feature)
-    mask = make_tiff("area.tif", grid, gdal.GDT_Byte)
+    mask = make_tiff(name, grid, gdal.GDT_Byte)
     if gdal.RasterizeLayer(mask, [1], layer, burn_values=[1]) != 0:
         raise ValueError("研究区栅格化失败")
     return mask
 
 
-def align(name, grid, work_name, resampling="bilinear"):
+def _aligned_warp(source, grid):
+    """同一投影下按实际格距确定插值核的缩放，避免 VRT 把裁去的缓冲区算成降采样。"""
+    actual = source.GetSpatialRef()
+    if not actual.IsProjected():
+        return None
+    target = osr.SpatialReference()
+    target.ImportFromWkt(grid["wkt"])
+    if not actual.IsSame(target):
+        # ASP 和工作台的月球基准名称不同。只认投影参数相同的已检查月球球体。
+        canonical = _projection_parameters(target)
+        if not canonical or _projection_parameters(actual) != canonical:
+            return None
+    x0, y0, x1, y1 = grid["extent"]
+    transform = source.GetGeoTransform()
+    # 四条边均与源像元边界重合时按格直接读取。只比较分辨率会误吞半格位移。
+    west, east = ((x - transform[0]) / transform[1] for x in (x0, x1))
+    north, south = ((y - transform[3]) / transform[5] for y in (y1, y0))
+    if (all(abs(v-round(v)) < 1e-7 for v in (west, east, north, south)) and
+            round(east)-round(west) == grid["width"] and round(south)-round(north) == grid["height"]):
+        return {"resampleAlg": "near"}
+    xscale = transform[1] * grid["width"] / (x1-x0)
+    yscale = -transform[5] * grid["height"] / (y1-y0)
+    return {"warpOptions": [f"XSCALE={xscale:.17g}", f"YSCALE={yscale:.17g}"]}
+
+
+def align(name, grid, work_name, resampling="bilinear", *, legacy=False):
     """Warp 对齐到明确的像元边界。以 VRT 分块读取，避免生成多份大文件。"""
     source = open_raster(name)
+    options = {"resampleAlg": resampling}
+    if not legacy and resampling == "bilinear":
+        options.update(_aligned_warp(source, grid) or {})
     warped = gdal.Warp(
         work_name + ".vrt",
         source,
@@ -125,7 +153,7 @@ def align(name, grid, work_name, resampling="bilinear"):
         outputBounds=grid["extent"],
         outputType=gdal.GDT_Float32,
         dstNodata=NODATA,
-        resampleAlg=resampling,
+        **options,
         errorThreshold=0.0,
         multithread=False,
         warpMemoryLimit=64,
@@ -140,6 +168,26 @@ def strips(ds):
     step = max(1, min(128, 1048576 // ds.RasterXSize))
     for y in range(0, ds.RasterYSize, step):
         yield (0, y, ds.RasterXSize, min(step, ds.RasterYSize - y))
+
+
+def support_gap(req, mask, counts):
+    """Count connected cells below the required multiplicity, including holes."""
+    goal=req["support_goal"]
+    # An observation mosaic and a stack of stereo pairs have different limits.
+    # Bound the counts by the frozen sources (old stand-alone requests lack them).
+    pairs=goal["basis"] in ("pairs","disjoint")
+    cap=256 if pairs else 240
+    sources=req.get("groups") if pairs else req.get("sources",req.get("inputs"))
+    if isinstance(sources,list):
+        cap=min(cap,len(sources))
+    gaps=runpy.run_path(str(Path(__file__).with_name("coverage_metrics.py")))["GapCounter"]()
+    for window in strips(mask):
+        values=counts.ReadAsArray(*window)
+        area=mask.ReadAsArray(*window)>0
+        if np.any(area & (~np.isfinite(values)|(values>cap)|(values<0)|(values!=np.floor(values)))):
+            raise ValueError(f"区内出现无效的支撑次数，本次应为 0–{cap} 的整数。请核对来源计数图")
+        gaps.feed(area & (values<goal["repeat"]))
+    return dict(goal,**gaps.report(req["grid"]["resolution_m"]))
 
 
 def summarize(ds, mask=None, height=False, cdr=None, quality=None):
@@ -230,6 +278,29 @@ def preview(dataset):
     return {"width": w, "height": h, "p02": float(lo), "p98": float(hi)}
 
 
+def contributor_bands(n):
+    # Bit 0 of band 1 is the first input of the frozen plan. Keep the high
+    # bit unused so 65535 is unambiguously NoData, even with 15 valid inputs.
+    return (n + 14) // 15
+
+
+def contributor_raster(req):
+    grid = req["grid"]
+    n = len(req["sources"])
+    out = gdal.GetDriverByName("GTiff").Create(
+        "contributors.tif", grid["width"], grid["height"], contributor_bands(n),
+        gdal.GDT_UInt16, options=[*OPTIONS, "INTERLEAVE=BAND"])
+    out.SetGeoTransform(geotransform(grid))
+    out.SetProjection(grid["wkt"])
+    out.SetMetadata(dict(WORKBENCH_PRODUCT="contributors", WORKBENCH_RUN=req["run_id"],
+                         INPUT_COUNT=str(n), BLEND=req["blend"], BIT_ENCODING="lsb15_v1"))
+    for b in range(out.RasterCount):
+        band = out.GetRasterBand(b + 1)
+        band.SetNoDataValue(65535)
+        band.SetDescription(f"Inputs {15*b+1}-{min(n, 15*b+15)}, LSB first")
+    return out
+
+
 class MosaicCache:
     """独立校验每块的浮点结果、覆盖次数和各输入贡献，进度文件只供界面显示。"""
 
@@ -245,7 +316,8 @@ class MosaicCache:
         grid = req["grid"]
         self.total = math.ceil(grid["width"] / BLOCK_SIZE) * math.ceil(grid["height"] / BLOCK_SIZE)
         self.header = struct.Struct(f"<{len(req['sources'])}I")
-        self.key = f"{key}:{gdal.VersionInfo()}:{np.__version__}".encode()
+        self.bands = contributor_bands(len(req["sources"]))
+        self.key = f"{key}:lsb15_v1:{gdal.VersionInfo()}:{np.__version__}".encode()
         self.reused = self.size = self.updated = 0
 
     def write(self, path, data):
@@ -259,9 +331,9 @@ class MosaicCache:
         path = self.root / f"{index:06d}.blk"
         x, y, w, h = window
         signature = self.key + struct.pack("<5I", index, x, y, w, h)
-        # 32 字节摘要、每景 UInt32 贡献数、Float32 像元值和 UInt8 重叠次数。
+        # 摘要、每景有值数、Float32 像元值、UInt8 覆盖次数和逐景实际贡献位图。
         offset = 32 + self.header.size
-        size = offset + w * h * 5
+        size = offset + w * h * (5 + 2*self.bands)
         raw = None
         if path.is_file() and not path.is_symlink() and path.stat().st_size == size:
             with path.open("rb") as stream:
@@ -269,11 +341,13 @@ class MosaicCache:
         if raw and len(raw) == size and hashlib.sha256(signature + raw[32:]).digest() == raw[:32]:
             inputs = self.header.unpack_from(raw, 32)
             values = np.frombuffer(raw, "<f4", w * h, offset).reshape(h, w)
-            counts = np.frombuffer(raw, "u1", w * h, size - w * h).reshape(h, w)
+            counts = np.frombuffer(raw, "u1", w * h, offset + 4*w*h).reshape(h, w)
+            bits = np.frombuffer(raw, "<u2", offset=offset + 5*w*h).reshape(self.bands, h, w)
             self.reused += 1
         else:
-            values, counts, inputs = compute()
-            payload = self.header.pack(*inputs) + values.astype("<f4", copy=False).tobytes() + counts.tobytes()
+            values, counts, inputs, bits = compute()
+            payload = (self.header.pack(*inputs) + values.astype("<f4", copy=False).tobytes()
+                       + counts.tobytes() + bits.astype("<u2", copy=False).tobytes())
             self.write(path, hashlib.sha256(signature + payload).digest() + payload)
         self.size += size
         completed = index + 1
@@ -289,7 +363,7 @@ class MosaicCache:
             self.updated = time.monotonic()
         if pause:
             raise SystemExit(77)
-        return values, counts, inputs
+        return values, counts, inputs, bits
 
 
 def blend_window(req, window, sources, terrain, mask):
@@ -302,26 +376,33 @@ def blend_window(req, window, sources, terrain, mask):
     total = np.zeros((h, w), dtype=np.float64)
     n = np.zeros((h, w), dtype=np.uint8)
     inputs = []
-    for ds in sources:
+    bits = (np.zeros((contributor_bands(len(sources)), h, w), dtype="u2")
+            if req["kind"] == "mosaic" else None)
+    for i, ds in enumerate(sources):
         values, valid = pixels(ds, window)
         # 供相机插值的地形副本保留研究区外的边界像元。
         if req["kind"] != "reference":
             valid &= valid_area
         inputs.append(int((valid & area).sum()))
         use = valid if req.get("blend") != "first" else valid & (n == 0)
+        if bits is not None:
+            bits[i // 15][use] |= 1 << (i % 15)
         total[use] += values[use]
         n[valid] += 1
     if req.get("blend") != "first":
         more = n > 1
         total[more] /= n[more]
     total[n == 0] = NODATA
-    return total.astype(np.float32), n, inputs
+    if bits is not None:
+        bits[:, n == 0] = 65535
+    return total.astype(np.float32), n, inputs, bits
 
 
 def render(req):
     grid, kind = req["grid"], req["kind"]
     mask = area_mask(grid)
-    sources = [align(path, grid, f"source{i}") for i, path in enumerate(req["sources"])]
+    sources = [align(path, grid, f"source{i}", legacy=req.get("legacy_alignment", False))
+               for i, path in enumerate(req["sources"])]
     if not sources:
         raise ValueError("未提供输入")
     terrain = align(req["terrain"], grid, "terrain", "near") if req.get("terrain") else None
@@ -346,6 +427,8 @@ def render(req):
     count = make_tiff("count.tif", grid, gdal.GDT_Byte) if kind == "mosaic" else None
     if count is not None:
         count.SetMetadata({"WORKBENCH_PRODUCT": "count", "WORKBENCH_RUN": req["run_id"]})
+        attribution = contributor_raster(req)
+        used = [0] * len(sources)
     contributors = [0] * len(sources)
     overlap = 0
     histogram = np.zeros(len(sources) + 1, dtype=np.int64)
@@ -353,11 +436,11 @@ def render(req):
     for index, window in enumerate(windows(out)):
         x, y = window[:2]
         if cache:
-            total, n, inputs = cache.block(
+            total, n, inputs, bits = cache.block(
                 index, window, lambda: blend_window(req, window, sources, terrain, mask)
             )
         else:
-            total, n, inputs = blend_window(req, window, sources, terrain, mask)
+            total, n, inputs, bits = blend_window(req, window, sources, terrain, mask)
         for i, size in enumerate(inputs):
             contributors[i] += size
         overlap += int((n > 1).sum())
@@ -365,9 +448,17 @@ def render(req):
         if count is not None:
             histogram += np.bincount(n.ravel(), minlength=len(histogram))
             count.GetRasterBand(1).WriteArray(n, x, y)
+            for b, packed in enumerate(bits, 1):
+                attribution.GetRasterBand(b).WriteArray(packed, x, y)
+            if req["blend"] == "first":
+                for i, size in enumerate(inputs):
+                    if size:
+                        used[i] += int(np.count_nonzero(bits[i // 15][n > 0] & (1 << (i % 15))))
     if count is not None:
         count.FlushCache()
         count = None
+        attribution.FlushCache()
+        attribution = None
     out.FlushCache()
     out = None
     result = open_raster("product.tif")
@@ -379,6 +470,10 @@ def render(req):
     if kind == "mosaic":
         histogram[0] = stats["missing_pixels"]
         stats["source_count_histogram"] = histogram.tolist()
+        stats["contributors"] = dict(encoding="lsb15_v1", bands=contributor_bands(len(sources)),
+                                     blend=req["blend"], used=used if req["blend"] == "first" else contributors)
+        if "support_goal" in req:
+            stats["support_gap"]=support_gap(req,mask,open_raster("count.tif"))
     if cache:
         stats.update(reused_tiles=cache.reused, tile_count=cache.total)
     if kind == "reference":
@@ -397,7 +492,7 @@ def render(req):
     return stats
 
 
-def point_cells(xyz, radii, grid, *, indices=False):
+def point_cells(xyz, radii, grid, *, indices=False, projected=False):
     """向量化与 production_grid 相同的月球投影，取各三维点所在的 DEM 像元。"""
     x, y, z = xyz
     radius = grid["radius_m"]
@@ -417,6 +512,8 @@ def point_cells(xyz, radii, grid, *, indices=False):
     cols = np.floor((east[keep] - x0) / grid["resolution_m"]).astype(np.int64)
     rows = np.floor((y1 - north[keep]) / grid["resolution_m"]).astype(np.int64)
     rc = np.minimum(rows, grid["height"] - 1), np.minimum(cols, grid["width"] - 1)
+    if projected:
+        return *rc,keep,east[keep],north[keep]
     return (*rc,keep) if indices else rc
 
 
@@ -498,8 +595,15 @@ def stitch(req):
     """逐块裁掉外扩邻域，块边界完全由原始网格决定，保持 NoData。"""
     grid = req["grid"]
     edge, step = grid["tiling"]["edge"], grid["resolution_m"]
-    expected = [[x, y, min(edge, grid["width"]-x), min(edge, grid["height"]-y)]
-                for y in range(0, grid["height"], edge) for x in range(0, grid["width"], edge)]
+    cols, rows = math.ceil(grid["width"]/edge), math.ceil(grid["height"]/edge)
+    ordered = grid["tiling"].get("active")
+    if ordered is not None and (not ordered or len(ordered)!=grid["tiling"]["count"]
+            or ordered!=sorted(set(ordered)) or min(ordered)<0 or max(ordered)>=cols*rows):
+        raise ValueError("有效分块编号重复、缺失或越界")
+    expected = []
+    for i in (ordered if ordered is not None else range(cols*rows)):
+        x,y = (i%cols)*edge,(i//cols)*edge
+        expected.append([x,y,min(edge,grid["width"]-x),min(edge,grid["height"]-y)])
     if [tile["window"] for tile in req["tiles"]] != expected:
         raise ValueError("分块不完整或顺序有误，无法合并")
     expected_srs=osr.SpatialReference()
@@ -507,7 +611,9 @@ def stitch(req):
     # ASP 与工作台对同一月球基准使用不同名称，比较规范化投影及参数。
     canonical=_projection_parameters(expected_srs)
     for index, target in enumerate(req["outputs"]):
-        out = make_tiff(target, grid)
+        # Empty cores stay NoData. Only the internal stitch raster is sparse,
+        # the delivered product still goes through normal mask/CRS validation.
+        out = make_tiff(target, grid, sparse=ordered is not None)
         for tile in req["tiles"]:
             name = tile["names"][index]
             x, y, w, h = tile["window"]

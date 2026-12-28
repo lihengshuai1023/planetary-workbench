@@ -95,12 +95,12 @@ def enqueue(app, tag, data):
         assert dom["blend"] == "multiscale"
         review = q.request(tid,"chain_check",dict(id=key, recipe=recipe))
         print("approved stages",review["labels"],"MB",review["recipe"]["estimated_mib"])
-        q.request(tid,"chain_save",dict(id=key, recipe=recipe, hash=review["hash"]))
+        approved=q.request(tid,"chain_save",dict(id=key, recipe=recipe, hash=review["hash"]))
         atomic_json(tag, dict(data, order=key))
     except Exception:
         q.update(tid,dict(id=key,action="remove"))
         raise
-    q.update(tid, dict(id=key, action="start"))
+    q.update(tid, dict(id=key, action="start",chain_approval=approved["chain_approval"]))
     print("started",key)
 
 
@@ -147,7 +147,7 @@ def replay(root, app, tag, args):
             app.results.close()
             app = WorkbenchService(root/"app")
             q = app.compute
-            q.update(tid, dict(id=key,action="retry"))
+            q.update(tid, dict(id=key,action="retry",chain_approval=queue.public(rec)["chain_approval"]))
             continue
         assert rec["status"] == "succeeded", rec["message"]
         native = app.production.detail(tid,rid)

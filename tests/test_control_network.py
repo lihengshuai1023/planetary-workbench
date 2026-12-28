@@ -33,6 +33,10 @@ class NetworkServiceTests(unittest.TestCase):
         inputs = {item["name"]:item["id"] for item in self.net.overview(self.tid)["inputs"]}
         return [inputs[name] for name in names]
 
+    def test_overview_reports_planning_limit(self):
+        from planetary_workbench import control_edges
+        self.assertEqual(self.net.overview(self.tid)["max_edges"],control_edges.MAX_EDGES)
+
     def wait(self, ident):
         end = time.monotonic()+60
         while time.monotonic()<end:
@@ -121,7 +125,10 @@ class NetworkServiceTests(unittest.TestCase):
         self.assertGreater(len(forward["matches"]),30)
         self.assertEqual([m[2:]+m[:2] for m in forward["matches"]],reverse["matches"])
         (self.root/"dark.cub").write_bytes(b"changed")
-        self.assertTrue(self.net.detail(*args,latest)["stale"])
+        historic = self.net.detail(*args,latest)
+        self.assertTrue(historic["stale"])
+        self.assertEqual([historic["images"][i]["name"] for i in historic["stale_images"]], ["dark.cub"])
+        self.assertEqual(self.net.review(*args,dict(version=latest))["stale_images"], historic["stale_images"])
         with self.assertRaises(ValidationError):
             frozen_pair(self.db,self.tid,binding,ids[:2])
         folder = self.db/"control"/self.tid/rid

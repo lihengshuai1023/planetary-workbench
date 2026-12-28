@@ -7,6 +7,7 @@ import math
 import sqlite3
 import zlib
 
+from .observation_time import in_date_range
 from . import search_batches, search_window
 from .domain import ValidationError
 from .store import now
@@ -90,10 +91,10 @@ def _span(c):
     return c["start_date"] or FIRST,c["end_date"] or LAST
 
 
-def _url(source,lo,hi):
+def _url(source,lo,hi,*,legacy=False):
     from .online_search import _first_url
     c = dict(source=source,start_date="" if lo==FIRST else lo,end_date="" if hi==LAST else hi,
-             bounds=None,text="",max_resolution=None,product_type="")
+             bounds=None,text="",max_resolution=None,product_type="",_legacy_mixed=legacy)
     return c,_first_url(c,False,True)
 
 
@@ -169,11 +170,17 @@ class Directory:
     def sync(self,lo,hi,report,reset=False):
         from .online_search import fetch,_unpack
         criteria,url = _url(self.source,lo,hi)
-        report(stage="fetch",source=self.source,received=0,requests=1,total=None)
+        report(stage="fetch",source=self.source,received=0,requests=1,total=None,time_batches=False)
         with closing(sqlite3.connect(self.part)) as work:
             work.execute("CREATE TABLE IF NOT EXISTS sync(url TEXT,lo TEXT,hi TEXT,n INTEGER,state TEXT,ready TEXT)")
-            saved = work.execute("SELECT url,state,ready FROM sync").fetchone()
-            if reset or (saved and saved[0]!=url and not (saved[1] or saved[2])):
+            saved = work.execute("SELECT url,state,ready,n FROM sync").fetchone()
+            if not reset and saved and saved[0]!=url and self.source=="lroc_nac" and (saved[1] or saved[2]):
+                # 升级前的目录断点按两种产品合计核对总数，只能按原条件续完这段。
+                previous,old_url=_url(self.source,lo,hi,legacy=True)
+                if saved[0]==old_url:
+                    criteria,url=previous,old_url
+            # 只记录了超时或空批时，没有待保留的产品，用户仍可改查较短日期。
+            if reset or (saved and saved[0]!=url and not (saved[3] or saved[2])):
                 work.execute("DROP TABLE IF EXISTS raw")
                 work.execute("DELETE FROM sync")
                 saved=None
@@ -185,13 +192,7 @@ class Directory:
             if saved and saved[2]:
                 summary=json.loads(saved[2])
             else:
-                initial=None
-                if not saved or not saved[1]:
-                    try:
-                        initial=fetch(url)
-                    except search_batches.ResponseTooLarge:
-                        pass
-                summary=search_batches.collect(work,criteria,initial,url,fetch,_unpack,report,checkpoint=True)
+                summary=search_batches.collect(work,criteria,None,url,fetch,_unpack,report,checkpoint=True)
                 if summary["truncated"]:
                     work.rollback()
                     raise ValidationError("目录未同步完整，已保留断点。"+summary["batch_issue"])
@@ -219,8 +220,15 @@ class Directory:
                 moment=search_batches._instant(raw.get("start_time"))
                 day=moment.date().isoformat() if moment else None
                 if (lo,hi)!=(FIRST,LAST) and (not day or not lo<=day<=hi):
-                    raise ValidationError("来源时间与请求区间不符，保留原目录。请重建目录核对。")
+                    # 旧版曾将超出日期的响应标为 ready。只废弃本次临时批次，
+                    # 保留正式目录和同步范围，让「继续同步」可以重查。
+                    with work:
+                        work.execute("DELETE FROM raw")
+                        work.execute("UPDATE sync SET n=0,state=NULL,ready=NULL")
+                    raise ValidationError("来源时间与请求区间不符，保留原目录。请继续同步以重新核对该时间段。")
                 key=raw["identifier"]
+                if self.source=="lroc_nac" and (raw.get("edr_cdr_indicator")=="CDR" or key.endswith(("LC","RC"))):
+                    continue
                 db.execute("DELETE FROM products WHERE product=?",(key,))
                 rid=db.execute("INSERT INTO products(product,day,resolution,kind,data) VALUES(?,?,?,?,?)",
                                (key,day,numeric(raw,"resolution"),raw.get("edr_cdr_indicator"),blob)).lastrowid
@@ -240,7 +248,7 @@ class Directory:
             report(stage="index",processed=summary["received"],total=summary["received"])
 
     def candidates(self,c,staging,report):
-        from .online_search import DATASETS,scene_key
+        from .online_search import DATASETS,nac_edr_text,scene_key
         lo,hi=_span(c)
         prefix=DATASETS[self.source][0]+":"
         window=search_window.Window(c["bounds"]) if c["bounds"] else None
@@ -250,18 +258,21 @@ class Directory:
             sql="""SELECT p.data FROM boxes b CROSS JOIN products p ON p.rid=b.rid
                    WHERE b.x0<=? AND b.x1>=? AND b.y0<=? AND b.y1>=? AND b.z0<=? AND b.z1>=?"""
             args.extend(_box(c["bounds"]))
-        if (lo,hi)!=(FIRST,LAST):
+        dated=bool(c["start_date"] or c["end_date"])
+        if dated:
             sql+=" AND p.day BETWEEN ? AND ?"
             args.extend((lo,hi))
         if c["max_resolution"] is not None:
             sql+=" AND p.resolution BETWEEN 0 AND ?"
             args.append(c["max_resolution"])
-        if c["product_type"]:
-            sql+=" AND p.kind=?"
-            args.append(c["product_type"])
-        if c["text"]:
+        text=c["text"]
+        if self.source=="lroc_nac":
+            # 旧目录仍可原地查询，先在 SQL 层排除定标副本，再解压和计算足迹。
+            sql+=" AND (p.kind='EDR' OR (p.kind IS NULL AND substr(p.product,-2) IN ('LE','RE')))"
+            text=nac_edr_text(text)
+        if text:
             sql+=" AND instr(lower(p.product),lower(?))>0"
-            args.append(c["text"])
+            args.append(text)
         kept=checked=0
         report(stage="lookup",source=self.source,processed=0,candidates=0)
         with closing(sqlite3.connect(self.path)) as db:
@@ -275,6 +286,9 @@ class Directory:
                     report(stage="lookup",processed=checked,candidates=kept)
                 data=zlib.decompress(blob)
                 raw=json.loads(data)
+                # 旧目录的 day 可能来自宽松解析，限期查询时重新核对原始时刻。
+                if dated and not in_date_range(raw.get("start_time"),lo,hi):
+                    continue
                 if window and window.intersects(raw) is False:
                     continue
                 key=prefix+raw["identifier"]
@@ -292,13 +306,17 @@ def plan(store,c):
     mode=c.get("directory_mode","online")
     if mode=="online" or (mode=="auto" and c["text"]):
         return None
+    if c["product_type"]=="CDR":
+        if mode=="offline":
+            raise ValidationError("本地 NAC 目录按 EDR 索引。请按景号检索，下载时选择 CDR。")
+        return None
     directories=[Directory(store,s) for s in sources(c)]
     missing=[d.missing(c) for d in directories]
     if any(missing):
         if mode=="offline":
             raise ValidationError("本地目录未覆盖所选数据源和日期，请缩小日期范围，或在数据管理 → 影像目录中补齐。")
         # 不将受限样本标记为完整时间段，也不因小范围低纬查询而同步整个任务期。
-        if not search_window.needs_local(c["bounds"]) or c["max_resolution"] or c["product_type"]:
+        if not search_window.needs_local(c["bounds"]) or c["max_resolution"]:
             return None
     return list(zip(directories,missing))
 

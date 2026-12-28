@@ -1,0 +1,139 @@
+"""处理草稿只保存在临时任务库，使用几个字节的模拟输入。"""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from planetary_workbench import production_draft as drafts
+from planetary_workbench.catalog import Catalog
+from planetary_workbench.domain import ConflictError, ValidationError
+from planetary_workbench.store import TaskStore
+
+
+class Drafts(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.store = TaskStore(self.root)
+        self.task = self.store.create_task({"name": "影像处理"})["id"]
+        self.image = self.root / "scene.img"
+        self.image.write_bytes(b"img")
+        ids = []
+        Catalog(self.store).import_path(self.task, str(self.image), imported_ids=ids)
+        self.image_id = ids[0]
+        values = dict.fromkeys(drafts._FIELDS, "")
+        values.update(mode="dem", blend="mean", zone="center", matching="asp_mgm", res="8")
+        values.update({"crop-mode": "manual", "batch-size": "12"})
+        self.form = dict(values=values, target=0, bundle=False, tiling=True, tile=512, binding=False,
+                         resEdited=True, trial=True, methods=["asp_mgm"], windows=["1,2,3,4"],
+                         order=[[self.image_id, 3, str(self.image.stat().st_mtime_ns)]], reference=None)
+        self.body = dict(form=self.form, version=0, revision=1)
+
+    def test_reopen_preserves_order_and_checks_files(self):
+        drafts.save(self.store, self.task, self.body)
+        reopened = TaskStore(self.root)
+        state = drafts.load(reopened, self.task)
+        self.assertEqual(state["form"], self.form)
+        self.assertEqual(state["invalid"], [])
+        self.assertEqual(self.store.get_task(self.task)["revision"], 1)
+        self.image.write_bytes(b"changed")
+        self.assertEqual(drafts.load(reopened, self.task)["invalid"], [self.image_id])
+        self.image.unlink()
+        self.assertEqual(drafts.load(reopened, self.task)["invalid"], [self.image_id])
+
+    def test_partial_and_completed_window_choices_survive_reopen(self):
+        form=self.form|{"values":self.form["values"]|{"zone":"many","crop-mode":"auto"}}
+        for version,zones in enumerate([[],["steep"],["steep","weak","center"]]):
+            data=form|dict(trial_zones=zones)
+            drafts.save(self.store,self.task,dict(self.body,version=version,form=data))
+            self.assertEqual(drafts.load(TaskStore(self.root),self.task)["form"],data)
+        for bad in ("flat",["area"],["x"],["dark","dark"],[{}]):
+            with self.assertRaises(ValidationError):
+                drafts.save(self.store,self.task,dict(self.body,version=3,form=form|dict(trial_zones=bad)))
+
+    def test_local_scope_is_persisted_without_accepting_geometry_or_paths(self):
+        scope=dict(grid_key="f"*64,options=dict(mode="grid",rows=3,cols=3),tile_ids=["R1C2"])
+        form=dict(self.form,partition_scope=scope)
+        drafts.save(self.store,self.task,self.body|dict(form=form))
+        self.assertEqual(drafts.load(TaskStore(self.root),self.task)["form"],form)
+        for change in (dict(tile_ids=["/tmp/file"]),dict(geometry={}),dict(tile_ids=[])):
+            with self.assertRaises(ValidationError):
+                drafts.save(self.store,self.task,dict(self.body,version=1,form=dict(form,partition_scope=scope|change)))
+
+    def test_grid_overrides_are_optional_independent_and_bounded(self):
+        for version, grid in enumerate(({"image": "7.5", "dem": "8"}, {"image": "", "dem": None})):
+            form = self.form | {"grid": grid}
+            drafts.save(self.store, self.task, dict(self.body, version=version, form=form))
+            self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], form)
+        for bad in (None, [], {"dem": "8"}, {"image": 2, "dem": "5"}, {"image": "x" * 65, "dem": None},
+                    {"image": "2", "dem": "5", "other": "ignored"}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, dict(self.body, version=2, form=self.form | {"grid": bad}))
+
+    def test_late_raster_failure_cannot_overwrite_restorable_draft(self):
+        drafts.save(self.store, self.task, self.body)
+        image = self.root / "bad.tif"
+        image.write_bytes(b"bad")
+        ids = []
+        Catalog(self.store).import_path(self.task, str(image), imported_ids=ids)
+        with self.store.connection() as db:
+            db.execute("UPDATE products SET metadata=json_set(metadata, '$.raster_failure.read_error',1) WHERE id=?",
+                       (ids[0],))
+        form = self.form | {"order": [[ids[0], 3, str(image.stat().st_mtime_ns)]],
+                            "values": self.form["values"] | {"mode": "mosaic"}, "windows": []}
+        with self.assertRaisesRegex(ConflictError, "异常"):
+            drafts.save(self.store, self.task, dict(self.body, version=1, form=form))
+        saved = drafts.load(TaskStore(self.root), self.task)
+        self.assertEqual(saved["version"], 1)
+        self.assertEqual(saved["form"], self.form)
+        self.assertEqual(saved["invalid"], [])
+
+    def test_follow_partition_is_saved_without_stale_edge(self):
+        form = dict(self.form, follow_partition=True, tile=None)
+        drafts.save(self.store, self.task, self.body | {"form": form})
+        self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], form)
+        for change in ({"tile":512}, {"follow_partition":1}, {"tiling":False}, {"fixed_tile":True}):
+            with self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, dict(self.body, version=1, form=form | change))
+        fixed=dict(self.form,fixed_tile=True,follow_partition=False)
+        drafts.save(self.store,self.task,dict(self.body,version=1,form=fixed))
+        self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], fixed)
+
+    def test_cross_task_and_concurrent_writes(self):
+        other = self.store.create_task({"name": "另一个任务"})["id"]
+        drafts.save(self.store, self.task, self.body)
+        self.assertIsNone(drafts.load(self.store, other)["form"])
+        with self.assertRaises(ConflictError):
+            drafts.save(self.store, other, self.body)
+        with self.assertRaises(ConflictError):
+            drafts.save(self.store, self.task, self.body)
+        drafts.save(self.store, self.task, dict(form=None, version=1, revision=1))
+        self.assertEqual(drafts.load(self.store, self.task), {"form": None, "version": 2})
+        with self.assertRaises(ConflictError):
+            drafts.save(self.store, self.task, self.body | {"version": 1})
+        self.assertTrue(self.image.exists())
+
+    def test_reregistered_sidecar_requires_review(self):
+        drafts.save(self.store, self.task, self.body)
+        self.image.with_suffix(".img.meta.json").write_text('{"mission":"LO"}')
+        Catalog(self.store).import_path(self.task, str(self.image))
+        self.assertEqual(drafts.load(self.store, self.task)["invalid"], [self.image_id])
+
+    def test_revision_changes_and_damaged_record(self):
+        drafts.save(self.store, self.task, self.body)
+        self.store.update_task(self.task, {"task": {"name": "新配置"}, "bounds": None, "revision": 1})
+        self.assertEqual(drafts.load(self.store, self.task)["revision"], 1)
+        with self.assertRaises(ConflictError):
+            drafts.save(self.store, self.task, self.body | {"version": 1})
+        with self.store.connection() as db:
+            db.execute("UPDATE production_drafts SET form='[]'")
+        self.assertTrue(drafts.load(self.store, self.task)["damaged"])
+        drafts.save(self.store, self.task, dict(form=None, version=1, revision=2))
+
+    def test_no_consents_paths_or_unbounded_payloads(self):
+        for change in ({"spice": True}, {"cal": True}, {"ortho": True}, {"path": "x"},
+                       {"order": self.form["order"] * 241}, {"tile": 129}, {"windows": ["a"*257]},
+                       {"order": [["bad"]]}, {"values": self.form["values"] | {"command": "x"}}):
+            with self.subTest(change=next(iter(change))), self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, self.body | {"form": self.form | change})

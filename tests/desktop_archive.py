@@ -58,7 +58,8 @@ def spawn(service, job_id, lock):
     threading.Thread(target=process.wait, daemon=True).start()
 
 
-def run_window(service, fixture, capture=None, *, script_name="desktop_archive.js", response=None, timeout=55):
+def run_window(service, fixture, capture=None, *, script_name="desktop_archive.js", response=None, timeout=55,
+               archive_request=fixture_request, checkpoint=None):
     import gi
 
     gi.require_version("Gtk", "3.0")
@@ -74,9 +75,12 @@ def run_window(service, fixture, capture=None, *, script_name="desktop_archive.j
     closing = False
     waiting = False
     deadline = time.monotonic() + timeout
+    # Two end-to-end paths keep the same window across two workflows. Allow
+    # one new interval only after the named assertion in the first has passed.
+    reached = False
 
     def evaluated(view, pending, _data):
-        nonlocal waiting, closing, launched
+        nonlocal waiting, closing, launched, deadline, reached
         waiting = False
         if closing:
             return
@@ -86,12 +90,19 @@ def run_window(service, fixture, capture=None, *, script_name="desktop_archive.j
                 launched = True
                 view.evaluate_javascript(script, -1, None, None, None, None, None)
                 return
+            now = time.monotonic()
+            if checkpoint and not reached and now <= deadline and state.get("checkpoint") == checkpoint:
+                reached = True
+                deadline = now + timeout
             if state.get("capture"):
                 waiting = True
                 capture(view, state["capture"], lambda: evaluated_capture(view))
                 return
             if state.get("done") or time.monotonic() > deadline:
                 result.update(state)
+                if checkpoint and (not reached or time.monotonic() > deadline):
+                    result["ok"] = False
+                    result["incomplete"] = "第二阶段超时" if reached else "未通过第一阶段"
                 closing = True
                 view.get_toplevel().close()
         except GLib.Error as exc:
@@ -136,7 +147,7 @@ def run_window(service, fixture, capture=None, *, script_name="desktop_archive.j
         with (
             patch.object(online_search, "fetch", side_effect=response if callable(response) else None,
                          return_value=(response, "test")),
-            patch.object(download_manifest, "request", side_effect=fixture_request),
+            patch.object(download_manifest, "request", side_effect=archive_request),
             patch.object(service.transfers, "_spawn", side_effect=lambda jid, fd: spawn(service, jid, fd)),
         ):
             desktop.run_desktop(server)
@@ -191,6 +202,6 @@ def main(capture=None):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["worker"]:
         del sys.argv[1]
-        with patch.object(download_manifest, "request", side_effect=fixture_request):
+        with patch.object(download_manifest, "request", side_effect=fixture_request), patch("planetary_workbench.aria_download.shutil.which", return_value=None):
             raise SystemExit(transfer_worker.main())
     main()

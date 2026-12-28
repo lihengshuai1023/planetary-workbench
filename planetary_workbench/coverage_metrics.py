@@ -13,7 +13,8 @@ class GapCounter:
         self.active = {}
         self.width = None
 
-    def feed(self, gap):
+    def feed(self, gap, track=None):
+        """Optionally report row runs, merged labels and live sizes to a sparse sampler."""
         if gap.ndim != 2 or self.width not in (None,gap.shape[1]):
             raise ValueError("请按行顺序提供同宽的缺口掩膜")
         self.width=gap.shape[1]
@@ -22,6 +23,8 @@ class GapCounter:
             if not row.any():
                 self.previous=[]
                 self.active={}
+                if track is not None:
+                    track([],{},self.active)
                 continue
             changes=np.flatnonzero(np.diff(row.astype(bool),prepend=False,append=False)).tolist()
             parents={k:k for k in self.active}
@@ -59,6 +62,8 @@ class GapCounter:
                 current.append((left,right,label))
             self.previous=[(a,b,root(k)) for a,b,k in current]
             self.active={k:sizes[k] for a,b,k in self.previous}
+            if track is not None:
+                track(self.previous,{k:root(k) for k in parents if parents[k]!=k},self.active)
 
     def report(self, step):
         return dict(missing_pixels=self.pixels,largest_gap_pixels=self.largest,
@@ -69,19 +74,21 @@ class GapCounter:
 def largest_components(mask, limit=5):
     """Four-connected sites for the small selection grid. Ties follow row order."""
     import heapq
-    if mask.ndim != 2 or mask.size > 1024**2 or not 1 <= limit <= 32:
+    from array import array
+    from .coverage_grid import MAX_SIDE
+    if mask.ndim != 2 or mask.size > MAX_SIDE**2 or not 1 <= limit <= 32:
         raise ValueError("请使用选片采样格网定位连续缺口")
     padded = np.pad(mask.astype(bool, copy=False), 1)
     stride = padded.shape[1]
-    pending = bytearray(padded.tobytes())
+    pending = bytearray(np.ascontiguousarray(padded,dtype=np.uint8))
     biggest = []
     count = 0
-    for start in np.flatnonzero(padded).tolist():
-        if not pending[start]:
-            continue
+    # 避免为 1536² 格生成数百万个 Python 整数。字节搜索按行顺序取下一个缺口。
+    start = -1
+    while (start := pending.find(b"\x01",start+1)) >= 0:
         count += 1
         pending[start] = 0
-        component = [start]
+        component = array("I",[start])
         for i in component:
             for j in (i-1, i+1, i-stride, i+stride):
                 if pending[j]:

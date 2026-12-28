@@ -16,8 +16,11 @@ def settings(raw):
     ids=raw.get("pair_ids")
     if (not isinstance(ids,list) or not 1<=len(ids)<=128 or
             not all(isinstance(s,str) and re.fullmatch("[0-9a-f]{16}",s) for s in ids) or len(set(ids))!=len(ids)):
-        raise ValidationError("请从同一次运行选择不同的已完成像对")
-    allowed=set(DEFAULTS)|{"parent_id","mode","pair_ids","target_version","weighting","weight_base","tune_run"}
+        raise ValidationError("请在本组选择 1–128 对不同的已完成像对，其他运行请在跨组融合中追加")
+    allowed=set(DEFAULTS)|{"parent_id","mode","pair_ids","target_version","weighting","weight_base","tune_run","additional_runs","point_fusion"}
+    if "additional_runs" in raw:
+        from .terrain_groups import validate
+        validate(raw)
     if set(raw)-allowed:
         raise ValidationError("融合参数中包含未支持的字段，请重新打开方案")
     result={**DEFAULTS,**raw}
@@ -35,8 +38,12 @@ def settings(raw):
             raise ValidationError(f"{label}请填 {lo}–{hi}"+(" 的整数" if integer else " 之间的数值"))
     if any(type(result[k]) is not bool for k in ("use_lola","fill_lola","local_review")):
         raise ValidationError("请确认参考地形及补缺方式")
-    if result["align"] not in ("report","vertical"):
-        raise ValidationError("请选择只检查偏移，或在证据充分时改正垂直偏差")
+    if type(result.get("point_fusion",False)) is not bool:
+        raise ValidationError("请确认是否使用逐点联合处理")
+    if result["align"] not in ("report","vertical","xyz"):
+        raise ValidationError("请选择报告偏移、高程改正或点云三轴平移")
+    if result["align"]=="xyz" and not result.get("point_fusion"):
+        raise ValidationError("水平改正需要先启用逐点联合处理，避免移动原 DEM 或插值点数")
     if result["fill_lola"] and not result["use_lola"]:
         raise ValidationError("补缺需要同时确认使用已核验的 LOLA 参考地形")
     if set(raw)&{"weighting","weight_base","tune_run"}:
@@ -46,7 +53,7 @@ def settings(raw):
 
 
 def lola(catalog,task):
-    from .lola_catalog import BASE
+    from .lola_catalog import candidate
     from .production import document
     ref=derived.resolve_reference(catalog,task)
     path=Path(ref["path"]).with_suffix(".lola.json")
@@ -55,25 +62,57 @@ def lola(catalog,task):
     r=document(path)
     prod=r.get("product",{}) if isinstance(r,dict) else {}
     if (not isinstance(r,dict) or r.get("format")!="workbench_lola_v1" or not isinstance(prod,dict) or
-            not str(prod.get("url","")).startswith(BASE) or not re.fullmatch(r"LDEM_[A-Z0-9_]+",str(prod.get("id","")))
+            not isinstance(prod.get("id"),str)
             or r.get("height_units")!="m" or r.get("height_reference")!="sphere_1737400" or
-            r.get("tiff_bytes")!=ref["size"] or not re.fullmatch("[a-f0-9]{64}",str(r.get("tiff_sha256","")))):
+            type(r.get("tiff_bytes")) is not int or r["tiff_bytes"]!=ref["size"] or
+            any(not isinstance(r.get(k),str) or not re.fullmatch("[a-f0-9]{64}",r[k])
+                for k in ("source_sha256","tiff_sha256"))):
         raise ValidationError("LOLA 来源、单位或核验记录不完整，请重新核对参考地形")
+    # 从离线目录重建官方产品信息，不能只认网址前缀。运行时仍须校验 TIFF 内容摘要。
+    row=candidate(task["region"],prod["id"])
+    if any(prod.get(k)!=row[k] for k in ("url","label_url","width","height","bytes","resolution_m")):
+        raise ValidationError("LOLA 产品编号与归档地址或栅格规格不一致，请重新核对参考地形")
     return dict(ref,lola_id=prod["id"],reference_sha256=r["tiff_sha256"],source=prod.get("url"))
 
 
+def raster_bytes(grid,pairs):
+    return grid["width"]*grid["height"]*(pairs*36+196)
+
+
+def point_bytes(grid,counts,inside=None):
+    # Two numeric tables (screened, finally contributing), rebinned points
+    # and temporary projected evidence. Bound by the original cloud sizes,
+    # not the usually much smaller number of DEM cells.
+    # Joint CSV rows use at most 256 bytes in the registered numeric format.
+    # Check the single-file cap independently of available disk space, using
+    # only direct returns inside each actual AOI for the final table.
+    n=sum(counts if inside is None else inside)
+    if n*256+4096>24*1024**3:
+        raise ValidationError(f"区内最多 {n:,} 个落点，逐点联合表可能超过单文件 24 GiB 上限。"
+                              "请减少像对、缩小生产分区，或关闭逐点联合处理。")
+    w,h=grid["width"],grid["height"]
+    verification=n*22+((w+383)//384)*((h+383)//384)*8192
+    return n*512+max(counts,default=0)*144+w*h*len(counts)*56+verification
+
+
 def prepare(catalog,task,report,opts,path,state,source,invalid):
+    if "additional_runs" in opts:
+        from .terrain_groups import prepare as multi
+        return multi(catalog,task,report,opts,path,state,source,invalid)
     from . import height_native, production_targets
     from .production import digest
     from .production_pairs import status
-    if not source.get("options",{}).get("pairs") or source["options"]["mode"]!="dem":
+    if (not source.get("options",{}).get("pairs") or source["options"]["mode"]!="dem"
+            or "trial" in source["options"]):
         raise ValidationError("请在多像对 DEM 运行中选择可用成果")
     rows={p["id"]:p for p in status(source,state,invalid)}
     if any(i not in rows or rows[i]["status"]!="succeeded" for i in opts["pair_ids"]):
         raise ValidationError("部分像对尚未完成或已失效，请重试该对或取消勾选")
     ordered=[rows[k] for k in opts["pair_ids"]]
     indices=sorted({i for p in ordered for i in p["indices"]})
-    images,solution=derived.select_images(catalog.store.data_dir,source,indices)
+    images,solution=derived.select_images(catalog.store.data_dir,source,indices,with_split=True)
+    # Keep the camera object compatible with previous weight baselines.
+    split=solution.pop("laser_split",None)
     reports={c["id"]:c for c in state["completed"]}
     records=[]
     files=[]
@@ -84,6 +123,9 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
                 or dem["parents"].get(stereo["id"])!=derived.fingerprint(stereo)):
             raise ValidationError("像对的高程基准或点云依赖不明确，请重新核验")
         item={k:p[k] for k in ("id","number","sensor","observations")}
+        if opts.get("point_fusion"):
+            item["cloud_pixels"]=stereo["result"]["cloud"]["area_pixels"]
+            item["inside_points"]=stereo["result"]["cloud"].get("inside_points",item["cloud_pixels"])
         item["indices"]=[indices.index(i) for i in p["indices"]]
         item["files"]={}
         for rec,roles in ((stereo,["product","direct_count","ray_error"]),(dem,["product","error"])):
@@ -115,7 +157,8 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     step=opts["cell_pixels"]
     while math.ceil(grid["width"]/step)*math.ceil(grid["height"]/step)>8192:
         step+=1
-    warnings=["先按传感器融合，再比较两来源。改正仅限通过空间留出的垂直偏差。水平偏移留待相机复核。",
+    warnings=["先按传感器融合，再比较两来源。"+("仅对点云尝试平移。水平超过半格、坡向不足或实测留出区未改善时不作水平改正。相机保持原版。"
+                if opts["align"]=="xyz" else "改正仅限通过空间留出的垂直偏差。水平偏移留待相机复核。"),
               "角度与模型高程标准差按改正相机分区估算，像点和位置误差采用本次假设。共景及共同系统误差可能相关，不代表独立精度。"]
     if step!=opts["cell_pixels"]:
         warnings.append(f"按范围调整相机采样至每 {step} 像元一格，区内每格选 1 个有效高程位置。")
@@ -123,13 +166,18 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
         warnings.append("LOLA 参考地形可能与相机或控制同源。用于配准或补缺后不能作为独立检核。")
     if opts["interpolate_m"] or opts["fill_lola"]:
         warnings.append("补缺只计完整率。差异冲突区保留待核查，不用补缺覆盖。")
-    estimate=n*(len(groups)*36+196)+sum(sorted([im["size"] for im in images],reverse=True)[:2])
+    estimate=raster_bytes(grid,len(groups))+sum(sorted([im["size"] for im in images],reverse=True)[:2])
     estimate+=max(16*r["result"]["cloud"]["area_pixels"] for r in records if r["kind"]=="stereo")
     scripts=("terrain_model.py","terrain_raster.py","terrain_fusion.py","terrain_merge.py","production_raster.py","coverage_metrics.py")
     data=dict(title=f"DEM 质检与融合 · {len(groups)} 对",grids=dict(output=grid),images=images,reference=ref,
               warnings=warnings,estimate=estimate,upstream=derived.freeze_parent(path,state,records,files),
               camera_solution=solution,groups=groups,cell_pixels=step,geometry=height_native.describe(report),
               algorithm={k:digest(Path(__file__).with_name(k)) for k in scripts})
+    if opts.get("point_fusion"):
+        data["algorithm"]["terrain_points.py"]=digest(Path(__file__).with_name("terrain_points.py"))
+        data["estimate"]+=point_bytes(grid,[g["cloud_pixels"] for g in groups],[g["inside_points"] for g in groups])
+        data["title"]+=" · 逐点联合"
+        warnings.append("只用筛后真实落点。输出按像对追溯的联合点表，保留中心无落点的空白。逐点表需要额外存储，仅本机运行。")
     if "weighting" in opts:
         if {g["sensor"] for g in groups}!={"nac","shadowcam"}:
             raise ValidationError("局部跨源调权需要同时勾选 NAC 和 ShadowCam 的同源像对。单源请用默认权重")
@@ -153,6 +201,11 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
                                 +"这些光斑已参与调参，以后只能作同点对照。")
                 if "rematch" in opts:
                     warnings.append("重匹配后继续使用先前拟合的先验，需重新验证。")
+    from .terrain_groups import check_splits
+    tuned=data.get("weight_source",{}).get("tune",{}).get("laser")
+    if preflight:=check_splits(dict(binding=solution["binding"],laser_split=split),tuned):
+        data["laser_preflight"]=preflight
+        warnings.insert(0,preflight["message"])
     if target:
         data["targets"]=target
     return data
@@ -194,7 +247,12 @@ def request(ctx,paths):
             ctx.input(im,name)
             inputs.append(dict(samples=im["samples"],lines=im["lines"],name=name,shift=shift))
         sources={k:paths[v] for k,v in group["files"].items()}
-        return dict(images=inputs,files=sources,cell_pixels=plan["cell_pixels"],group=group),"terrain_raster.py"
+        req=dict(images=inputs,files=sources,cell_pixels=plan["cell_pixels"],group=group)
+        if "source_run" in group:
+            from .terrain_groups import offset
+            native=plan["source_grids"][group["source_run"]]
+            req.update(native_grid=native,offset=offset(plan["grids"]["output"],native))
+        return req,"terrain_raster.py"
     reports={s["id"]:s for s in ctx.state["completed"]}
     items=[]
     for p,key in zip(plan["groups"],ctx.parents,strict=True):
@@ -204,6 +262,10 @@ def request(ctx,paths):
         items.append(dict(p,files=files,pixels=reports[key]["result"]["raster"]["valid_pixels"]))
     ref=plan["reference"]
     req=dict(groups=items,reference=str(check_source(ref)) if ref else None)
+    if plan.get("source_grids"):
+        from .terrain_groups import offset
+        req["group_scopes"]=[dict(run=key,grid=native,offset=offset(plan["grids"]["output"],native))
+                            for key,native in plan["source_grids"].items()]
     if "weighting" in ctx.opts:
         req["nac_prior"]=plan.get("weight_source",{}).get("prior",.5)
     return req,"terrain_raster.py"

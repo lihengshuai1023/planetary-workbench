@@ -25,7 +25,12 @@
     c("bundle").click();
     await until(()=>j("dialog").open&&j("history").options.length,"相机版本");
     if(j("history").value!==f.solution)change(j("history"),f.solution);
-    await until(()=>j("connectivity")&&(f.connectivity||j("support")&&j("purpose").value==="check"),"量测检查入口未打开");
+    await until(()=>j("connectivity")&&(f.connectivity||j("support")&&j("purpose")),"量测检查入口未打开");
+    // 有调参组时默认保留调参样本。这个测试明确查看终检组。
+    if(!f.connectivity){
+      change(j("purpose"),"check");
+      check(j("purpose").value==="check","测试样本缺少终检组");
+    }
     const orig=id=>$("cns-"+id);
     const g=id=>$("cng-"+id),graphReady=()=>g("dialog").open&&!g("body").hidden&&g("nodes").children.length===f.nscenes;
     function checkGraph(){

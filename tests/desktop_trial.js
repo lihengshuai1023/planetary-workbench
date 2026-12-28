@@ -17,6 +17,7 @@
     element.dispatchEvent(new Event("change",{bubbles:true}));
   }
   try{
+    window.confirm=message=>/用试验的输入和参数替换草稿/.test(message);
     await openTask(fixture.task);
     document.querySelector("[data-section=results-panel]").click();
     const top=()=>$("prod-compare").querySelector(".trial-top button");
@@ -25,7 +26,8 @@
     const custom=[...$("prod-compare").querySelectorAll("tbody tr")].find(row=>row.textContent.includes("SGBM"));
     (custom?.querySelector("button")||top()).click();
     await wait(()=>!$("production-panel").hidden&&$("prod-hint").textContent.includes("正式生产参数"),"采用参数");
-    assert($("prod-start").disabled&&!$("prod-trial").checked,"不得直接运行或保留试验模式");
+    assert($("prod-start").disabled&&$("prod-queue").disabled&&!$("prod-trial").checked&&
+      $("prod-pilot").hidden&&!$("prod-method-field").hidden,"不得直接运行、排队或保留试验模式");
     assert($("prod-chosen").children.length===2,"左右片丢失");
     if(custom){
       await wait(()=>$("prod-custom-id").value==="custom_sgbm","还原自定义程序");
@@ -55,6 +57,7 @@
     await wait(()=>!$("prod-start").disabled,"试验方案检查");
     assert($("prod-start").textContent==="开始试匹配","试验启动提示");
     assert($("prod-plan-body").textContent.includes("仅试匹配"),"试验范围未明示");
+    assert($("prod-plan-body").textContent.includes("低纹理")&&$("prod-plan-body").textContent.includes("目标宽"),"检查方案未说明试验位置与宽度");
     $("prod-pilot").scrollIntoView({block:"center"});
     await snap("trial-plan");
     assert(document.documentElement.scrollWidth<=innerWidth+1,"全局横向滚动");

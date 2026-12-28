@@ -3,18 +3,26 @@
 (()=>{
   const el=key=>$("dem-"+key),dialog=el("dialog");
   let session=null, timer=null;
-  const active=s=>session===s&&dialog.open&&current?.id===s.task;
+  function active(s){
+    if(!s||session!==s||!dialog.open)return false;
+    if(current?.id===s.task&&taskTicket===s.ticket)return true;
+    dialog.close();return false;
+  }
   const url=(s,action="")=>"tasks/"+s.task+"/reference-dem"+action;
   const name=path=>path.split("/").pop();
+  const sameCheck=(a,b)=>a&&b&&a.id===b.id&&a.path===b.path&&a.checked_at===b.checked_at&&a.file_version===b.file_version;
   function note(text="",error=false){
     el("status").textContent=text;
     el("status").classList.toggle("error",error);
+    if(text&&error)el("status").scrollIntoView({block:"nearest"});
   }
   function controls(s){
     const waiting=s.busy||!!s.job;
     for(const id of ["local-tab","lola-tab","edit","save","check","path","history","directory","accept","download","query"])
       el(id).disabled=waiting;
     for(const button of dialog.querySelectorAll("[data-folder], input[type=radio]"))button.disabled=waiting;
+    const buffered=el("coverage").querySelector("button");
+    if(buffered)buffered.disabled=waiting||dirty;
     el("close").disabled=s.saving;
     el("save").hidden=!dirty;
     el("query").disabled=waiting||!current.region||dirty;
@@ -47,9 +55,23 @@
         const x=Number(Math.abs(grid[1]).toPrecision(7)),y=Number(Math.abs(grid[5]).toPrecision(7));
         spacing=(x===y?x:x+" × "+y)+(unit==="degree"?" 度/像元":" 米/像元");
       }
+      const values=[...new Set([item.band?.unit,item.pixel_values].map(v=>String(v||"").trim()).filter(Boolean))].join(" / ");
+      const reference=item.height_reference;
       el("properties").textContent=[item.crs_name,spacing,`${item.width} × ${item.height} 像元`,item.band?.type,
-        humanBytes(item.size)].filter(Boolean).join(" · ");
+        values?"像元值单位 "+values:"像元值单位未标注",
+        reference&&reference!=="sphere_1737400"?"高程基准 "+reference:"",humanBytes(item.size)].filter(Boolean).join(" · ");
       el("coverage").textContent=item.blockers?.length?item.blockers.join("。"):item.coverage.detail;
+      if(s.valid&&item.edge_warning)el("coverage").append(node("br"),node("span",item.edge_warning,"prod-warning"));
+      if(s.valid&&!s.online&&item.buffer){
+        const button=node("button","导入并检查带缓冲的 DEM","link");
+        button.type="button";
+        button.title="同一次立体成图保留的外围高程，检查后可自行选择是否绑定。"+item.buffer.path;
+        button.onclick=()=>{
+          if(!active(s)||s.candidate!==item||dirty||s.busy)return;
+          return action(s,()=>inspectLocal(s,item));
+        };
+        el("coverage").append(" ",button);
+      }
       el("coverage").classList.toggle("error",!s.valid);
       el("confirm").hidden=!s.valid;
       el("replace").textContent=!s.valid?"请先解决上述问题。":item.bound?"当前任务已绑定此文件。":
@@ -60,13 +82,25 @@
   function localHistory(s,list,choice){
     const select=el("history");
     select.replaceChildren(new Option("选择已检查的栅格",""));
-    for(const item of list)select.add(new Option((item.bound?"已绑定 · ":"")+item.path,item.id));
+    for(const item of list){
+      const file=name(item.path),folder=item.path.slice(0,-file.length);
+      const label=file.length>36?file.slice(0,17)+"…"+file.slice(-16):file;
+      const run=folder.match(/\/production\/[^/]+\/([a-f0-9]{32})\/results\/dem\/$/);
+      const origin=run?"运行 "+run[1].slice(0,8):folder;
+      const option=new Option((item.bound?"已绑定 · ":"")+label+" · "+origin,item.id);
+      option.title=item.path;
+      select.add(option);
+    }
     select.value=choice?.id||"";
+    select.title=choice?.path||"";
     el("history-label").hidden=!list.length;
     select.onchange=()=>{
       if(!active(s))return;
       note();el("path").value="";
-      candidate(s,list.find(item=>item.id===select.value));
+      s.historyId=select.value;
+      const currentItem=list.find(item=>item.id===select.value);
+      select.title=currentItem?.path||"";
+      candidate(s,currentItem);
     };
     candidate(s,choice);
   }
@@ -108,50 +142,71 @@
     note();renderProducts(s,data);
   }
   function jobProgress(s,job){
+    clearTimeout(timer);
     s.job=job.running?job:null;
     el("job").hidden=!s.job;
+    // 等待期间无需滚过产品目录寻找停止按钮，结束后仍保留原选择。
+    if(s.product)el("products").hidden=!!s.job;
     if(s.job){
       const size=job.total?` · ${humanBytes(job.received)} / ${humanBytes(job.total)}`:"";
       el("stop").disabled=!!(job.stopping||job.finishing);
       el("stage").textContent=job.product_id+" · "+(job.stopping?"正在停止…":job.stage)+size;
       if(job.total){el("meter").max=job.total;el("meter").value=job.received;}
       else el("meter").removeAttribute("value");
-      clearTimeout(timer);
       timer=setTimeout(()=>poll(s),900);
     }else if(job.candidate){
       if(job.revision===current.revision&&!dirty){
-        note((job.reused?"已复用并检查":"已下载并检查")+" · "+job.path);
+        note((job.reused?"已复用并检查":"已下载并检查")+" · "+job.path+(job.cleanup_warning?"。"+job.cleanup_warning:""));
         candidate(s,job.candidate);
         el("candidate").scrollIntoView({block:"nearest"});
       }else note("研究区或任务已更改，请在「本地 GeoTIFF」中重新核对覆盖范围。",true);
-      loadCatalog({notifyProduction:false}).catch(fail);
+      loadCatalog({notifyProduction:false}).catch(err=>{if(active(s))fail(err);});
     }else note(job.error||job.stage||"已停止",!!job.error);
     controls(s);
   }
   async function poll(s){
-    if(!active(s))return;
+    if(!active(s)||!s.job)return;
+    const previous=s.job;
     try{
       const job=await api(url(s,"/download"));
-      if(active(s))jobProgress(s,job);
+      if(!active(s)||s.job!==previous)return;
+      if(job.id!==previous.id){
+        jobProgress(s,{error:"后台下载记录已切换，请重新打开在线 LOLA DEM 核对。"});
+        return;
+      }
+      note();jobProgress(s,job);
     }catch(error){
-      if(active(s)){note("更新地形进度失败，正在重试。"+error.message,true);timer=setTimeout(()=>poll(s),2500);}
+      if(active(s)&&s.job===previous){note("更新地形进度失败，正在重试。"+error.message,true);timer=setTimeout(()=>poll(s),2500);}
     }
   }
-  async function inspectLocal(s){
+  async function inspectLocal(s,source=null){
     candidate(s,null);note("正在检查单波段、月球坐标系与研究区覆盖…");
-    const item=await api(url(s,"/import"),"POST",{path:el("path").value.trim()});
-    if(current?.id===s.task)await loadCatalog();
+    const body=source?{path:source.path,buffer_token:source.buffer.token}:{path:el("path").value};
+    const item=await api(url(s,"/import"),"POST",body);
+    if(current?.id===s.task&&taskTicket===s.ticket)await loadCatalog();
     if(!active(s))return;
     const list=await api(url(s));
-    if(active(s)){note();localHistory(s,list,item);}
+    if(!active(s))return;
+    const checked=list.find(x=>x.id===item.id);
+    if(item.candidate&&!sameCheck(checked,item)){
+      localHistory(s,list,null);note("地形或检查记录已更改，请重新导入并检查。",true);
+    }else if(source&&(source.buffer.path!==item.path||source.buffer.version!==item.file_version)){
+      localHistory(s,list,null);note("带缓冲的 DEM 已变化，请重新检查原地形。",true);
+    }else{
+      if(source)el("path").value=item.path;
+      note(source?"已检查同一次运行的带缓冲 DEM。原绑定仍保留，确认高程基准后可绑定此文件。":"");
+      localHistory(s,list,checked||item);
+    }
   }
   function switchTo(s,online,requestedId){
+    if(!active(s)||s.busy||s.job)return;
     s.online=online;
     s.product=null;
     el("local").hidden=online;el("online").hidden=!online;
     el("local-tab").setAttribute("aria-pressed",String(!online));
     el("lola-tab").setAttribute("aria-pressed",String(online));
     el("products").hidden=el("job").hidden=true;
+    el("history-label").hidden=true;
     el("stop").disabled=false;
     candidate(s,null);
     return action(s,async()=>{
@@ -160,8 +215,12 @@
         if(!active(s))return;
         if(job.running)jobProgress(s,job);
         else if(job.candidate&&job.revision===current.revision&&!dirty){
-          candidate(s,job.candidate);
-          note("上次已下载 · "+job.path+"。可直接确认并绑定，或点击「按研究区检索」再次选取。");
+          const list=await api(url(s));
+          if(!active(s))return;
+          const item=list.find(x=>sameCheck(x,job.candidate));
+          if(item)candidate(s,item);
+          if(s.valid)note("上次已下载 · "+job.path+"。可直接确认并绑定，或点击「按研究区检索」再次选取。");
+          else note("上次下载的地形或检查记录已变更，请在「本地 GeoTIFF」中重新核对。",true);
         }
         else {
           await query(s);
@@ -170,14 +229,17 @@
       }else{
         const list=await api(url(s));
         if(!active(s))return;
-        const choice=list.find(item=>requestedId?item.id===requestedId:item.bound);
+        const path=el("path").value;
+        const selectedId=requestedId??s.historyId;
+        const choice=list.find(item=>selectedId!==undefined?item.id===selectedId:path?item.path===path:item.bound);
         if(requestedId&&!choice&&el("path").value)return inspectLocal(s);
         localHistory(s,list,choice);
+        if(selectedId&&!choice)note("上次选择的地形已不在检查记录中，请重新选择或导入。",true);
       }
     });
   }
   function open(online,product){
-    const s=session={task:current.id};
+    const s=session={task:current.id,ticket:taskTicket};
     el("path").value=product?.path||"";el("directory").value="";
     el("history-label").hidden=true;
     dialog.showModal();
@@ -202,20 +264,36 @@
     else{controls(s);note($("validation").textContent||"请先保存当前更改。",true);}
   };
   el("path").oninput=()=>{
-    el("history").value="";
+    if(!active(session))return;
+    session.historyId=undefined;
+    el("history").value="";el("history").title="";
     note();candidate(session,null);
   };
-  el("import").onsubmit=event=>{
+  el("directory").oninput=()=>{if(active(session)&&session.candidate){note();candidate(session,null);}};
+  el("import").onsubmit=async event=>{
     event.preventDefault();
-    const s=session;
-    return action(s,()=>inspectLocal(s));
+    const s=session,field=el("path"),hint=window.pathHint?.(field.value);
+    if(hint){note(hint,true);field.focus();return;}
+    await action(s,()=>inspectLocal(s));
+    if(active(s)&&el("status").classList.contains("error")&&/路径|权限|挂载/.test(el("status").textContent))field.focus();
   };
   el("download").onclick=()=>{
     const s=session;
     if(!s.product||dirty)return;
     action(s,async()=>{
+      candidate(s,null);
       note("正在核对 PDS 标签、可用空间和 GDAL 环境…");
-      const job=await api(url(s,"/download"),"POST",{revision:current.revision,product_id:s.product.id,directory:el("directory").value.trim()});
+      const request={revision:current.revision,product_id:s.product.id,directory:el("directory").value};
+      let job;
+      try{job=await api(url(s,"/download"),"POST",request);}
+      catch(error){
+        if(!active(s)||(error.status&&error.status<500&&error.status!==409))throw error;
+        // 回执可能在任务已启动后丢失。只接回仍在运行的同一选择，不重发下载。
+        job=await api(url(s,"/download")).catch(()=>null);
+        const folder=request.directory.replace(/\/+$/,"");
+        if(!job?.running||job.revision!==request.revision||job.product_id!==request.product_id||
+            (folder&&job.path!==folder+"/"+request.product_id+".tif"))throw error;
+      }
       if(active(s)){note();el("stop").disabled=false;jobProgress(s,job);}
     });
   };
@@ -227,24 +305,38 @@
       const job=await api(url(s,"/stop"),"POST",{id:s.job.id});
       if(active(s)&&s.job?.id===job.id)jobProgress(s,job);
     }
-    catch(error){if(active(s)){el("stop").disabled=false;note(error.message,true);}}
+    catch(error){if(active(s)&&s.job){el("stop").disabled=false;note(error.message,true);}}
   };
   el("accept").onchange=()=>controls(session);
   el("bind").onclick=()=>{
     const s=session;
-    if(!s.valid||!el("accept").checked||dirty||s.busy)return;
+    if(!active(s)||!s.valid||!el("accept").checked||dirty||s.busy)return;
+    const selected=s.candidate,revision=current.revision;
     action(s,async()=>{
       s.saving=true;controls(s);
       try{
         const items=await api(url(s));
-        const item=items.find(x=>x.id===s.candidate.id);
-        if(!item?.candidate||item.checked_at!==s.candidate.checked_at||item.coverage.status!=="boundary_samples_inside"){
+        if(!active(s))return;
+        const item=items.find(x=>x.id===selected.id);
+        if(dirty||current.revision!==revision||s.candidate!==selected||!item?.candidate||
+            !sameCheck(item,selected)||item.coverage.status!=="boundary_samples_inside"){
           candidate(s,null);throw Error("地形或检查记录已更改，请重新导入并检查。");
         }
-        referenceDemDraft={product_id:item.id,height_units:"m",height_reference:"sphere_1737400"};
-      edited();renderReferenceDem(item);
-        await saveTask();
-        if(dirty||current.reference_dem?.product_id!==item.id)throw Error($("validation").textContent||"尚未保存，请重新检查任务。");
+        const previous=referenceDemDraft,owner=current;
+        const draft={product_id:item.id,height_units:"m",height_reference:"sphere_1737400"};
+        referenceDemDraft=draft;
+        edited();renderReferenceDem(item);
+        let saved;
+        try{saved=await saveTask();}
+        finally{
+          // 绑定失败时仍可在此重试，但不能让通用保存绕开文件和范围复查。
+          if(!saved&&current===owner&&taskTicket===s.ticket&&referenceDemDraft===draft){
+            referenceDemDraft=previous;
+            edited();renderReferenceDem();
+          }
+        }
+        if(!active(s))return;
+        if(!saved||dirty||current.reference_dem?.product_id!==item.id)throw Error($("validation").textContent||"尚未保存，请重新检查任务。");
         dialog.close();
         status("参考 DEM 已绑定 · "+name(item.path)+" · 请重新检查处理方案");
       }finally{s.saving=false;}

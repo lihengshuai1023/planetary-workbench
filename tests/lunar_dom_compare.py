@@ -190,7 +190,7 @@ def compare(root,left,right):
     plan,stats,after=read_run(root,right)
     assert old["grids"]==plan["grids"] and old["scenes"]==plan["scenes"]
     assert old["upstream"]==plan["upstream"]
-    assert all(old["options"][k]==v for k,v in plan["options"].items() if k not in ('blend','transition','seam_pairs','guard_edges','halo_guard','seam_tone'))
+    assert all(old["options"][k]==v for k,v in plan["options"].items() if k not in ('blend','transition','seam_pairs','guard_edges','halo_guard','seam_tone','protect_peaks'))
     grid=plan["grids"]["output"]
     transition=plan["options"].get("transition")
     halo=plan["options"].get("halo_guard")
@@ -198,7 +198,7 @@ def compare(root,left,right):
     strict=halo and old["options"].get("transition") and not old["options"].get("halo_guard") and not old["options"].get("seam_tone")
     fresh=guided and old["options"].get("transition")
     if fresh:
-        exclude=("seam_tone","halo_guard")
+        exclude=("seam_tone","halo_guard","protect_peaks")
         assert {k:v for k,v in old["options"].items() if k not in exclude}=={k:v for k,v in plan["options"].items() if k not in exclude}
         assert set(after)==(set(before)-{"tone_initial"})|{"tone_review"}
         assert "initial" not in stats["transition"]["profile_filter"]

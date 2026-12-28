@@ -31,19 +31,66 @@ for(const other of ["E","F","G"]){
 const manual=importGroups(plan,cameras,[{left:2,right:3}]);
 assert.equal(manual.backup,1);assert.equal(manual.reasons.length,1);
 const {automatic,networkLinks}=win.window.pairBatchUI;
+{
+  const {batches,forBatch}=win.window.pairBatchUI;
+  const large={...plan,items:plan.items.map(i=>({...i,roles:i.scene==="G"?["桥接"]:[]})),
+    groups:[...groups,{key:"D+F",scenes:["D","F"]},{key:"F+E",scenes:["F","E"]}]};
+  const parts=batches(large,5,3);
+  assert.equal(parts.length,2);
+  assert.deepEqual([...parts[0].keys],["A","B","C","D","G"]);
+  assert.deepEqual([...parts[1].shared],["D","G"]);
+  assert.equal(forBatch(large,parts[0]).backups[0].below,78.5);
+  assert.equal(parts[1].groups[0].key,"D+F");
+  assert.throws(()=>batches(large,4,3),/超过容量/);
+}
 const scenes=["M117027072R","M117027073R","M117027074L"];
 const saved={options:{mode:"stereo"},pending:[],groups:[{key:"main",scenes:scenes.slice(0,2)}],
   backups:[{primary:"main",scenes:scenes.slice(1),below:71.25}],
   items:scenes.map((scene,id)=>({scene,local:{id:id+1,available:true}}))};
 const derived=scenes.map((scene,i)=>({sensor:"nac",group:0,product_id:scene+"E",image_id:30+i})).reverse();
 const auto=automatic(saved,derived);
+{
+  const {readyGroup}=win.window.pairBatchUI;
+  const primary=readyGroup({...saved,pending:[scenes[2]]});
+  assert.equal(primary.skipped,1);
+  assert.deepEqual(primary.group.items.map(i=>i.scene),scenes.slice(0,2));
+  assert.equal(primary.group.backups.length,0);
+  assert.equal(readyGroup(saved,derived.slice(1)).skipped,1);
+  assert.equal(readyGroup(saved,derived).skipped,0);
+  const pinned={...saved,items:saved.items.map(i=>({...i,roles:["锚定"]}))};
+  assert.equal(readyGroup(pinned,derived.slice(1)).group,undefined);
+  assert.equal(readyGroup({...saved,pending:[scenes[0]]}).group,undefined);
+  assert.equal(saved.backups.length,1);
+}
 assert.deepEqual(JSON.parse(JSON.stringify(auto.added)),[
   {left:30,right:31},{left:31,right:32,backup_for:0,backup_below:71.25}]);
 assert.deepEqual([...networkLinks(saved,[{id:2},{id:3},{id:1}])],["1-3","1-2"]);
+assert.deepEqual([...networkLinks({...saved,pending:[scenes[2]]},[{id:2},{id:3},{id:1}])],["1-3"]);
+assert.deepEqual([...networkLinks({...saved,historical:true},[{id:2},{id:1}])],[]);
 assert.equal(automatic({...saved,stale:true},derived).added.length,0);
 assert.equal(automatic({...saved,pending:[scenes[2]]},derived).added.length,0);
 assert.equal(automatic(saved,derived.slice(1)).added.length,0);
 assert.equal(automatic(saved,[...derived,{...derived[0],image_id:85}]).added.length,0);
 assert.equal(automatic(saved,[{...derived[0],product_id:"M117027074RE"},...derived.slice(1)]).added.length,0);
 assert.equal(automatic(saved,[{...derived[0],group:1},...derived.slice(1)]).added.length,0);
-console.log("主备映射、初始化后重关联、共景去重、缺输入及不同相机版本等校验通过");
+{
+  const {progress}=win.window.pairBatchUI;
+  const p={layout:saved,version:4,stereo:{pending:[scenes[2]]}};
+  assert.equal(progress(p,[])[0].missingSpare,1);
+  const primary={scenes:[...saved.groups[0].scenes].reverse(),id:"one",status:"succeeded"};
+  const b={...saved.backups[0],primary:primary.scenes,id:"two",status:"succeeded"};
+  const run={id:"r",current:true,status:"succeeded",group:{counts:{succeeded:2},selected_version:4,members:[primary,b]}};
+  const old={...run,id:"previous"};
+  const merge={id:"merge",status:"succeeded",current:true,adopted:[["previous","one"],["r","two"]]};
+  const g=progress(p,[merge,run,old]);
+  assert.equal(g.length,1);assert.equal(g[0].attempts,2);assert.equal(g[0].status,"partial");
+  assert.equal(g[0].differentBackups,false);
+  merge.adopted.push(["r","one"]);
+  assert.equal(progress(p,[merge,run])[0].status,"merged");
+  assert.equal(progress(p,[{...merge,status:"failed"},run])[0].status,"done");
+  assert.equal(progress({...p,blocks:[4]},[run])[0].status,"waiting");
+  assert.equal(progress({...p,version:5},[run])[0].status,"waiting");
+  assert.equal(progress({...p,stale:true},[run]).length,0);
+  assert.ok(progress(p,[{...run,group:{...run.group,members:[primary]}}])[0].differentBackups);
+}
+console.log("主备映射、共享输入、缺片、重算与部分合并等校验通过");

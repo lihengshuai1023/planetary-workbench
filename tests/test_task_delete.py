@@ -175,6 +175,234 @@ class TaskDeleteTests(TransferFixture):
         self.assertFalse(list(trap.iterdir()))
         self.assertEqual(self.output.read_bytes(), RAW)
 
+    def test_double_fault_keeps_recovery_record_until_after_restart(self):
+        # 文件已经移到隐藏目录。刷盘和立刻撤销同时失败，不能删除唯一取回入口。
+        rename = task_delete._rename
+        def block_undo(*args):
+            if self.output.exists():
+                return rename(*args)
+            raise OSError("模拟回滚失败")
+        with patch.object(task_delete, "_rename", side_effect=block_undo), \
+                patch.object(os, "fsync", side_effect=OSError("模拟目录同步失败")), \
+                self.assertRaisesRegex(ConflictError, "回收站"):
+            self.execute("downloads")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.label.read_bytes(), xml_for())
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        row, = reopened.history()
+        self.assertFalse(row["can_purge"])
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        with self.assertRaises(ConflictError):
+            reopened.purge(self.tid, request)
+        self.output.write_bytes(b"another file")
+        with self.assertRaisesRegex(ConflictError, "同名"):
+            reopened.restore(self.tid, request)
+        self.assertEqual(self.output.read_bytes(), b"another file")
+        self.output.unlink()
+        restored = reopened.restore(self.tid, request)
+        self.assertEqual(restored["restored_count"], 1)
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual(self.preview()["categories"][0]["count"], 2)
+
+    def test_sync_failure_after_rename_can_be_retried_both_ways(self):
+        with patch.object(os, "fsync", side_effect=OSError("模拟同步失败")), \
+                self.assertRaises(ValidationError):
+            self.execute("downloads")
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertFalse(self.delete.history())
+        self.assertEqual(self.preview()["categories"][0]["count"], 2)
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        with patch.object(os, "fsync", side_effect=OSError("模拟同步失败")), \
+                self.assertRaises(ValidationError):
+            self.delete.restore(self.tid, request)
+        self.assertFalse(self.output.exists())
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        self.assertEqual(reopened.restore(self.tid, request)["restored_count"], 2)
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual(self.label.read_bytes(), xml_for())
+        self.assertEqual(self.preview()["categories"][0]["count"], 2)
+
+    def test_restore_retry_still_refuses_replaced_file(self):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        with patch.object(os, "fsync", side_effect=OSError("模拟同步失败")), \
+                self.assertRaises(ValidationError):
+            self.delete.restore(self.tid, request)
+        saved = next((self.output.parent / task_files.TRASH).rglob(self.output.name))
+        replacement = self.root / "replacement"
+        replacement.write_bytes(RAW)
+        replacement.replace(saved)
+        with self.assertRaises(ConflictError):
+            self.delete.restore(self.tid, request)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.label.exists())
+        self.assertEqual(saved.read_bytes(), RAW)
+
+    def test_failed_restore_rollback_retains_verified_at_destination_signature(self):
+        request = dict(confirm=True, deleted_at=self.execute("downloads")["deleted_at"])
+        rename = task_delete._rename
+        def block_undo(*args):
+            if self.output.exists():
+                raise OSError("模拟撤销还原失败")
+            return rename(*args)
+        with patch.object(task_delete, "_rename", side_effect=block_undo), \
+                patch.object(os, "fsync", side_effect=OSError("模拟目录同步失败")), \
+                self.assertRaises(ConflictError):
+            self.delete.restore(self.tid, request)
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertFalse(self.label.exists())
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        self.assertFalse(reopened.history()[0]["can_purge"])
+        reopened.restore(self.tid, request)
+        self.assertEqual(self.label.read_bytes(), xml_for())
+        self.assertEqual(self.preview()["categories"][0]["count"], 2)
+
+    def test_partial_purge_after_unlink_reports_remaining_count_and_retries(self):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        with patch.object(os, "fsync", side_effect=OSError("模拟同步失败")), \
+                self.assertRaises(ValidationError):
+            self.delete.purge(self.tid, request)
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        pending, = reopened.history()
+        self.assertEqual((pending["moved_count"], pending["purged_count"]), (1, 1))
+        self.assertEqual((pending["moved_bytes"], pending["purged_bytes"]), (len(xml_for()), len(RAW)))
+        removed = reopened.purge(self.tid, request)
+        self.assertEqual((removed["purged_count"], removed["purged_bytes"]), (2, row["moved_bytes"]))
+        self.assertEqual(self.delete.restore(self.tid, request)["purged_count"], 2)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.label.exists())
+
+    def test_unlink_failure_after_isolation_can_restore_or_purge(self):
+        unlink = os.unlink
+        for action in ("restore", "purge"):
+            first = True
+            def blocked(name, **kwargs):
+                nonlocal first
+                if name == self.label.name and first:
+                    first = False
+                    raise OSError("模拟临时拒绝删除")
+                unlink(name, **kwargs)
+
+            row = self.execute("downloads")
+            request = dict(confirm=True, deleted_at=row["deleted_at"])
+            with patch.object(os, "unlink", side_effect=blocked), self.assertRaises(ValidationError):
+                self.delete.purge(self.tid, request)
+            self.assertFalse(first)
+            reopened = WorkbenchService(self.store.data_dir).task_delete
+            pending, = reopened.history()
+            self.assertEqual(pending["moved_count"], 1)
+            if action == "restore":
+                result = reopened.restore(self.tid, request)
+                self.assertEqual((result["restored_count"], result["purged_count"]), (1, 1))
+                self.assertEqual(self.label.read_bytes(), xml_for())
+            else:
+                self.assertEqual(reopened.purge(self.tid, request)["purged_count"], 1)
+                self.assertFalse(self.label.exists())
+
+    def test_failed_unlink_before_isolation_cannot_claim_ctime_change(self):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        saved = next((self.output.parent / task_files.TRASH).rglob(self.output.name))
+        def no_move(*args, **kwargs):
+            saved.chmod(0o640)
+            raise OSError("模拟未能隔离文件")
+
+        with patch.object(os, "rename", side_effect=no_move), self.assertRaises(ValidationError):
+            self.delete.purge(self.tid, request)
+        with self.assertRaises(ConflictError):
+            self.delete.restore(self.tid, request)
+        self.assertEqual(saved.read_bytes(), RAW)
+
+    def interrupted_cleanup(self, *, crash=False):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        unlink = os.unlink
+        def stop(name, **kwargs):
+            if name == self.output.name:
+                if crash:
+                    raise KeyboardInterrupt
+                raise OSError("模拟文件未能清除")
+            return unlink(name, **kwargs)
+        with patch.object(os, "unlink", side_effect=stop), \
+                patch.object(os, "link", side_effect=OSError("模拟撤销失败")), \
+                self.assertRaises(KeyboardInterrupt if crash else ValidationError):
+            self.delete.purge(self.tid, request)
+        target = next((self.output.parent / task_files.TRASH).rglob(self.output.name))
+        self.assertTrue(target.parent.name.startswith(".cleanup-"))
+        self.assertEqual(target.read_bytes(), RAW)
+        return request, target
+
+    def test_interrupted_cleanup_is_recoverable_only_and_never_counted_as_deleted(self):
+        request, target = self.interrupted_cleanup(crash=True)
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        with self.assertRaisesRegex(ConflictError, "还原"):
+            reopened.purge(self.tid, request)
+        self.assertFalse(reopened.history()[0]["can_purge"])
+        self.output.write_bytes(b"a new file")
+        with self.assertRaisesRegex(ConflictError, "同名"):
+            reopened.restore(self.tid, request)
+        self.assertEqual(self.output.read_bytes(), b"a new file")
+        self.output.unlink()
+        with patch.object(task_delete, "_move", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            reopened.restore(self.tid, request)
+        self.assertFalse(self.delete.history()[0]["can_purge"])
+        self.assertEqual(target.read_bytes(), RAW)
+        self.assertEqual(self.delete.restore(self.tid, request)["restored_count"], 2)
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual(self.label.read_bytes(), xml_for())
+
+    def test_double_unlink_failure_recovers_only_this_file_after_retry(self):
+        request, target = self.interrupted_cleanup()
+        extra = target.parent.parent / (".cleanup-" + "a" * 32) / "unrelated"
+        extra.parent.mkdir()
+        extra.write_bytes(b"unrelated")
+        with patch.object(os, "fsync", side_effect=OSError("模拟磁盘问题")), self.assertRaises(ValidationError):
+            self.delete.restore(self.tid, request)
+        self.assertEqual(target.read_bytes(), RAW)
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        result = reopened.restore(self.tid, request)
+        self.assertEqual((result["restored_count"], result["purged_count"]), (2, 0))
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual(extra.read_bytes(), b"unrelated")
+
+    def test_renamed_cleanup_rejects_replacement_and_symbolic_links(self):
+        request, target = self.interrupted_cleanup()
+        saved = self.root / "original"
+        target.rename(saved)
+        target.symlink_to(saved)
+        with self.assertRaises((ConflictError, ValidationError)):
+            self.delete.restore(self.tid, request)
+        target.unlink()
+        target.write_bytes(RAW)
+        with self.assertRaises(ConflictError):
+            self.delete.restore(self.tid, request)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.delete.history()[0]["purged_count"], 0)
+        self.assertEqual(target.read_bytes(), RAW)
+        self.assertEqual(saved.read_bytes(), RAW)
+
+    def test_second_window_retry_cannot_purge_while_restoring(self):
+        other = WorkbenchService(self.store.data_dir).task_delete
+        request = dict(confirm=True, deleted_at=self.execute("downloads")["deleted_at"])
+        move = task_delete._move
+        seen = []
+        def restore_entry(entry, batch, *, restore):
+            with self.assertRaises(ConflictError):
+                other.purge(self.tid, request)
+            with self.assertRaises(ConflictError):
+                other.restore(self.tid, request)
+            seen.append(entry["path"])
+            return move(entry, batch, restore=restore)
+        with patch.object(task_delete, "_move", side_effect=restore_entry):
+            self.delete.restore(self.tid, request)
+        with self.assertRaises(KeyError):
+            other.restore(self.tid, request)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual(self.label.read_bytes(), xml_for())
+
     def test_no_overwrite_when_restoring_and_only_original_batch_can_be_purged(self):
         row = self.execute("downloads")
         self.assertFalse(self.output.exists())
@@ -251,6 +479,69 @@ class TaskDeleteTests(TransferFixture):
         self.assertEqual(cleaned["purged_count"], 2)
         self.assertFalse(list((self.output.parent / task_files.TRASH).rglob(self.label.name)))
         self.assertEqual(self.output.read_bytes(), b"new download")
+
+    def test_restore_rejects_older_window_after_task_was_deleted_again(self):
+        first = self.execute()
+        old = dict(confirm=True, deleted_at=first["deleted_at"])
+        WorkbenchService(self.store.data_dir).task_delete.restore(self.tid, old)
+        self.store.update_task(self.tid, dict(revision=1, task={"name": "新版本"}, region=None))
+        latest = self.execute("downloads")
+        with self.assertRaises(ConflictError):
+            self.delete.restore(self.tid, old)
+        with self.assertRaises(ValidationError):
+            self.delete.restore(self.tid, dict(confirm=True, deleted_at=None))
+        self.assertEqual(self.delete.history(), [latest])
+        self.assertFalse(self.output.exists())
+        restored = self.delete.restore(self.tid, dict(confirm=True, deleted_at=latest["deleted_at"]))
+        self.assertEqual((restored["name"], restored["restored_count"]), ("新版本", 2))
+
+    def test_interrupted_restore_retains_verified_file_signatures(self):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        move = task_delete._move
+
+        def interrupt(entry, batch, *, restore):
+            if entry["path"] == str(self.label):
+                raise KeyboardInterrupt()
+            return move(entry, batch, restore=restore)
+
+        with patch.object(task_delete, "_move", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.delete.restore(self.tid, request)
+        self.assertTrue(self.output.exists())
+        self.assertFalse(self.label.exists())
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        self.assertEqual(reopened.restore(self.tid, request)["restored_count"], 1)
+        self.assertEqual(self.preview()["categories"][0]["count"], 2)
+        # A replacement is still protected even if its bytes are identical.
+        replacement = self.output.with_suffix(".copy")
+        replacement.write_bytes(RAW)
+        replacement.replace(self.output)
+        self.assertEqual(self.preview()["categories"][0]["protected_count"], 1)
+
+    def test_restore_can_resume_after_both_purge_and_restore_are_interrupted(self):
+        row = self.execute("downloads")
+        request = dict(confirm=True, deleted_at=row["deleted_at"])
+        purge = task_delete._purge_file
+
+        def interrupt(entry, batch):
+            if entry["path"] == str(self.label):
+                raise KeyboardInterrupt()
+            purge(entry, batch)
+
+        with patch.object(task_delete, "_purge_file", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.delete.purge(self.tid, request)
+        self.output.write_bytes(b"replacement")
+        with patch.object(task_delete, "_move", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.delete.restore(self.tid, request)
+        reopened = WorkbenchService(self.store.data_dir).task_delete
+        remaining, = reopened.history()
+        self.assertEqual((remaining["state"], remaining["moved_count"], remaining["purged_count"]), ("restoring", 1, 1))
+        self.assertFalse(remaining["can_purge"])
+        answer = reopened.restore(self.tid, request)
+        self.assertEqual((answer["restored_count"], answer["purged_count"]), (1, 1))
+        self.assertEqual(self.label.read_bytes(), xml_for())
+        self.assertEqual(self.output.read_bytes(), b"replacement")
+        self.assertEqual(reopened.history(), [])
 
     def test_refuse_to_purge_modified_trash_or_newly_referenced_files(self):
         row = self.execute("downloads")

@@ -5,15 +5,15 @@ from pathlib import Path
 import re
 
 from .domain import ValidationError
-from .labels import linked_xml
-from .pds4 import find_xml, Observation
+from .labels import indexed_xml
+from .pds4 import Observation
 from .production_inputs import reference, describe_camera, check_source
 from .stereo_pairs import identity, utc
 
 
-def _registered(service, task_id):
+def registered(store, task_id):
     # 只读取仍有活动任务引用的登记文件，不扫描用户其他目录。
-    with service.store.connection() as db:
+    with store.connection() as db:
         rows=db.execute("""SELECT p.id,p.path,p.size,p.mtime_ns,p.metadata_signature,
             json_extract(p.metadata,'$.product_id') AS product_id,
             json_extract(p.metadata,'$.label_metadata.fields.product_id') AS label_product,
@@ -56,7 +56,24 @@ def _digest(path, offset, expected, poll):
     return True
 
 
-def verify(service, item, row, mask, mode, poll):
+def matches_digest(ref, offset, expected, poll, cache):
+    """同一次核验只复用相同文件属性、字节范围和预期值的成功结果。"""
+    if not expected:
+        return False
+    path=check_source(ref)
+    key=(path,tuple(ref["attrs"]),offset,expected)
+    if cache is None or key not in cache:
+        if not _digest(path,offset,expected,poll):
+            return False
+        check_source(ref)
+        if cache is not None:
+            if len(cache)>=4096:
+                del cache[next(iter(cache))]
+            cache[key]=True
+    return True
+
+
+def verify(service, item, row, mask, mode, poll, *, digest_cache=None):
     if item["conflicts"] or str(item["target"] or "moon").lower()!="moon":
         raise ValidationError("标签存在冲突或目标天体不符")
     ref=reference(item)
@@ -69,6 +86,8 @@ def verify(service, item, row, mask, mode, poll):
             raise ValidationError("正射栅格不能作为立体或联合解算的原始相机")
         if mask.get("product_kind")=="geometry":
             raise ValidationError("球体粗投影只供估算足迹，正式正射需原片或已定标相机")
+        if mask.get("product_kind")=="asp_ortho":
+            raise ValidationError("外部 ASP 正射仅供估算覆盖和纹理，正式生产仍需核对原片与相机")
         if not mask.get("native_check") or mask.get("local_id")!=item["id"] or ref["attrs"]!=mask.get("local_attrs"):
             raise ValidationError("当前研究区尚未复核这份正射栅格的内嵌来源和覆盖范围")
         check_source(ref)
@@ -89,19 +108,19 @@ def verify(service, item, row, mask, mode, poll):
         raise ValidationError("行数不符，可能是裁切片，不能代替整景")
     if width and int(width)!=data["samples"] and not (scene.endswith("S") and data["samples"]==3072):
         raise ValidationError("列数不符，不能确认覆盖范围一致")
-    xml=find_xml(path,linked_xml(path,item["metadata_signature"]))
+    xml=indexed_xml(path,item["metadata_signature"])
     level=data["level"]
-    checked=_digest(path,data.get("pixel_offset",0),data.get("pixel_md5"),poll)
+    checked=matches_digest(ref,data.get("pixel_offset",0),data.get("pixel_md5"),poll,digest_cache)
     certified=False
     if xml:
-        label=Observation(xml).label(path)
+        label=Observation(xml).label(path,verified_link=True)
         fields=label["fields"]
         if identity(str(fields.get("product_id","")))!=scene or str(fields.get("target","")).upper()!="MOON":
             raise ValidationError("配套标签不是同一月球观测")
         if any(fields.get(k) not in (None,data[k]) for k in ("samples","lines")):
             raise ValidationError("配套标签的尺寸和影像不符")
         certified=(fields.get("level")=="CDR" and str(fields.get("instrument","")).upper()=="SHADOWCAM")
-        checked=_digest(path,0,label["pds4"].get("md5_checksum"),poll) or checked
+        checked=matches_digest(ref,0,label["pds4"].get("md5_checksum"),poll,digest_cache) or checked
     state="preprocess"
     priority={"edr":1,"cdr":2,"calibrated":3}[level]
     if level=="calibrated" and data["sensor"]=="shadowcam" and not certified:
@@ -124,11 +143,11 @@ def verify(service, item, row, mask, mode, poll):
                 product_id=data["product_id"],label_sha256=data["label_sha256"],checksum_verified=checked)
 
 
-def reconcile(service,task_id,rows,records,mode,poll=lambda:None,*,preferred=None):
+def reconcile(service,task_id,rows,records,mode,poll=lambda:None,*,preferred=None,digest_cache=None):
     candidates=defaultdict(list)
     rejects=defaultdict(list)
     local_masks={v["meta"]["local_id"]:s for s,v in records.items() if v.get("meta",{}).get("local_id")}
-    for item in _registered(service,task_id):
+    for item in registered(service.store,task_id):
         path=Path(item["path"])
         if path.suffix.lower() not in (".img",".cub",".tif",".tiff"):
             continue
@@ -149,7 +168,8 @@ def reconcile(service,task_id,rows,records,mode,poll=lambda:None,*,preferred=Non
         for scene in sorted((keys-{None}) & rows.keys()):
             poll()
             try:
-                result=verify(service,item,rows[scene],records.get(scene,{}).get("meta",{}),mode,poll)
+                result=verify(service,item,rows[scene],records.get(scene,{}).get("meta",{}),mode,poll,
+                              digest_cache=digest_cache)
                 candidates[scene].append(result)
             except (ValidationError,OSError,ValueError,TypeError,KeyError,OverflowError,RuntimeError) as exc:
                 poll()  # 取消分析的请求不能被当成本地文件验证失败。

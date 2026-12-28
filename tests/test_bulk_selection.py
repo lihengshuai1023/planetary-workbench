@@ -39,6 +39,24 @@ class BulkSelectionTests(unittest.TestCase):
         self.assertEqual(mark("remove", min_resolution=1.505)["selected_count"], 50)
         self.assertEqual(mark("remove")["selected_count"], 0)
 
+    def test_confirmed_scope_rejects_member_changes_and_new_matches(self):
+        portal = Portal(shadowcam_rows())
+        with patch.object(online_search, "fetch", side_effect=portal):
+            sid = self.online.search(self.tid, dict(source="shadowcam", text="M", use_region=False))["id"]
+        first, second = [row["id"] for row in self.online.page(self.tid, sid)["items"][:2]]
+        self.online.select(self.tid, sid, dict(ids=[first], selected=True))
+        key = self.online.page(self.tid, sid)["selection_key"]
+        clear = dict(operation="remove", filters={}, expected_selection_key=key)
+        self.online.select(self.tid, sid, dict(ids=[first], selected=False))
+        self.online.select(self.tid, sid, dict(ids=[second], selected=True))
+        with self.assertRaises(ConflictError):
+            self.online.select_matching(self.tid, sid, clear)
+        with self.assertRaises(ConflictError):
+            self.online.select_matching(self.tid, sid, dict(operation="add", filters={}, expected_matched=1))
+        self.assertEqual(self.online.selection(self.tid, sid)["selected_ids"], [second])
+        clear["expected_selection_key"] = self.online.page(self.tid, sid)["selection_key"]
+        self.assertEqual(self.online.select_matching(self.tid, sid, clear)["selected_count"], 0)
+
     @unittest.skipUnless(AVAILABLE, "需要几何依赖")
     def test_scene_filter_inclusive_ranges_and_dates(self):
         sid = search(self.service, self.tid)["id"]

@@ -1,10 +1,28 @@
 """仅读取本地 TIFF 或已收到的稀疏分块。科研解释器下运行，不自行访问远程文件。"""
 import json
 import math
+import re
 import sys
 
 import numpy as np
 from osgeo import gdal
+
+
+def projection_source(ds):
+    """Read embedded provenance only. Never open or return paths recorded by mapproject."""
+    product, kind, run = (ds.GetMetadataItem(k) for k in ("SOURCE_PRODUCT_ID", "WORKBENCH_PRODUCT", "WORKBENCH_RUN"))
+    if any(v is not None for v in (product, kind, run)):
+        # asp_ortho is an internal analysis-only classification, never a trusted file tag.
+        return (None, None, None) if kind == "asp_ortho" else (product, kind, run)
+    if (ds.GetMetadataItem("CAMERA_MODEL_TYPE") or "").lower() != "csm":
+        return None, None, None
+    def basename(key):
+        return (ds.GetMetadataItem(key) or "").replace("\\", "/").rsplit("/", 1)[-1].upper()
+    image = re.fullmatch(r"(M[0-9]{9,10}[LRS][EC])\.CUB", basename("INPUT_IMAGE_FILE"))
+    if (not image or basename("CAMERA_FILE") != image[1]+".JSON"
+            or not basename("DEM_FILE").endswith((".TIF", ".TIFF", ".CUB"))):
+        return None, None, None
+    return image[1], "asp_ortho", None
 
 
 def level_info(b):
@@ -24,7 +42,7 @@ def run():
         for path in req["identify"]:
             try:
                 ds = gdal.OpenEx(path, flags, allowed_drivers=["GTiff"])
-                result.append([ds.GetMetadataItem(k) for k in ("SOURCE_PRODUCT_ID", "WORKBENCH_PRODUCT", "WORKBENCH_RUN")])
+                result.append(projection_source(ds))
                 ds = None
             except (RuntimeError, OSError, AttributeError):
                 result.append([None,None,None])
@@ -46,12 +64,13 @@ def run():
                     "moon" in srs.ExportToWkt().lower() and abs(srs.GetLinearUnits()-1)<1e-9 and
                     max(abs(a-1737400) for a in (srs.GetSemiMajor(), srs.GetSemiMinor()))<1e-5)
         transform = ds.GetGeoTransform(can_return_null=True)
+        product, kind, run_id = projection_source(ds)
         metadata = dict(levels=[level_info(v) for v in bands],
                         proj=srs.ExportToProj4() if moon else None, transform=transform,
                         dtype=gdal.GetDataTypeName(b.DataType), has_nodata=b.GetNoDataValue() is not None,
-                        mask=b.GetMaskFlags(), product=ds.GetMetadataItem("WORKBENCH_PRODUCT"),
-                        unit=ds.GetMetadataItem("PIXEL_VALUES"), identity=ds.GetMetadataItem("SOURCE_PRODUCT_ID"),
-                        run=ds.GetMetadataItem("WORKBENCH_RUN"), surface=ds.GetMetadataItem("SURFACE"),
+                        mask=b.GetMaskFlags(), product=kind,
+                        unit=ds.GetMetadataItem("PIXEL_VALUES"), identity=product,
+                        run=run_id, surface=ds.GetMetadataItem("SURFACE"),
                         layout=ds.GetMetadataItem("LAYOUT","IMAGE_STRUCTURE"))
         print(json.dumps(metadata, allow_nan=False))
         return

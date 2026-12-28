@@ -3,6 +3,7 @@
 Only emit filenames created by this worker. All positions are Moon body-fixed
 metres, pixel centres are zero based. Do not use a map grid as a camera.
 """
+from contextlib import nullcontext
 import hashlib
 import math
 import os
@@ -14,6 +15,7 @@ import subprocess
 import time
 
 from .archive_files import attrs
+from .camera_diagnostic import _direct_path, isis_scratch, probe_workspace
 from .dependencies import child_environment
 from .domain import ValidationError
 from .labels import parse_label
@@ -89,6 +91,36 @@ def surface(value, data):
     return dict(label=str(p),path=str(p),name=p.name,kind="radius_cube",attrs=attrs(p.stat()),size=p.stat().st_size)
 
 
+LOLA128 = "ldem_128ppd_Mar2011_clon180_radius_pad.cub"
+
+
+def local_lola(data):
+    """Recognise the local global radius grid, never a user-entered path or a height TIFF."""
+    try:
+        terrain=surface("$base/dems/"+LOLA128,data)
+        path=Path(terrain["path"])
+        with path.open("rb") as f:
+            entries=parse_label(f)[0]
+        def value(key,*groups):
+            return _value(entries,key,("ISISCUBE",*groups))
+        # This is the padded ISIS global grid. In particular a signed height
+        # file in metres is unsafe even if its map projection is identical.
+        if (value("PRODUCTID","ARCHIVE")=="LDEM_128" and value("INSTRUMENTID","ARCHIVE")=="LOLA"
+                and value("PROJECTIONNAME","MAPPING")=="SimpleCylindrical"
+                and value("SAMPLES","CORE","DIMENSIONS")=="46082"
+                and value("LINES","CORE","DIMENSIONS")=="23042"
+                and value("BANDS","CORE","DIMENSIONS")=="1"
+                and value("TYPE","CORE","PIXELS")=="SignedWord"
+                and float(value("BASE","CORE","PIXELS"))==1737400.
+                and float(value("MULTIPLIER","CORE","PIXELS"))==.5
+                and terrain["size"]>=46082*23042*2
+                and attrs(path.stat())==terrain["attrs"]):
+            return terrain
+    except (OSError,ValueError,TypeError,ValidationError):
+        pass
+    raise ValidationError("本机 LOLA 全球地形缺失或格式不符。请核对 ISISDATA 中的 LDEM_128 半径文件，或改回相机原有形状面")
+
+
 def private_copy(source, dest, poll):
     """Write a fresh inode. Check the content as it is copied, not after UPDATE."""
     path=check_source(source)
@@ -129,12 +161,12 @@ class Runtime:
                 or any(attrs(Path(f["path"]).stat())!=f["attrs"] for f in self.config["files"])):
             raise ValidationError("科学工具版本已变化，请重新检查运行方案")
 
-    def run(self,args,tag,*,cwd=None,stdin=None,timeout=600,limit=1024**2):
+    def run(self,args,tag,*,cwd=None,stdin=None,timeout=600,limit=1024**2,pass_fds=()):
         self.poll()
         folder=cwd or self.work
         out,err=folder/(tag+".log"),folder/(tag+".err")
-        with out.open("wb") as stdout,err.open("wb") as stderr:
-            job=subprocess.Popen(args,cwd=folder,env=self.env,start_new_session=True,stdout=stdout,stderr=stderr,
+        with out.open("wb") as stdout,err.open("wb") as stderr,isis_scratch(self.env,self.work) as env:
+            job=subprocess.Popen(args,cwd=folder,env=env,pass_fds=pass_fds,start_new_session=True,stdout=stdout,stderr=stderr,
                                  stdin=stdin if stdin is not None else subprocess.DEVNULL)
             start=time.monotonic()
             try:
@@ -199,14 +231,19 @@ class Runtime:
                 raise ValidationError("改正相机需 3 个有限的月固平移分量")
             args=["translated",*map(str,translation)]
         cwd=self.work if read_only else path.parent
-        name=str(path.resolve()) if read_only else path.name
+        name=str(path.absolute()) if read_only else path.name
         with (cwd/(tag+".in")).open("w+b") as f:
             for p in points:
                 if len(p)!=(3 if mode in ("xyz","checked_xyz") else 2) or not all(map(math.isfinite,p)):
                     raise ValidationError("相机量测缺少必要坐标")
                 f.write((" ".join(map(str,p))+(" 0" if len(p)==2 else "")+"\n").encode())
             f.seek(0)
-            out=self.run([str(self.bridge),name,*args],tag,cwd=cwd,stdin=f,limit=64*1024**2)
+            # ISIS reopens camera tables by name. Pin one short read-only alias
+            # per batch when the absolute name cannot be used literally.
+            source=(probe_workspace(Path(name),{},None) if read_only and not _direct_path(name)
+                    else nullcontext((None,name,())))
+            with source as (_,cube,fds):
+                out=self.run([str(self.bridge),str(cube),*args],tag,cwd=cwd,stdin=f,limit=64*1024**2,pass_fds=fds)
         rows=[]
         for line in out.splitlines():
             if line=="-":

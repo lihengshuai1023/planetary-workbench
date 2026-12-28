@@ -2,12 +2,13 @@
 
 import csv
 import io
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from planetary_workbench import online_search, search_spatial
-from planetary_workbench.domain import ValidationError
+from planetary_workbench import effective_coverage, online_search, search_spatial
+from planetary_workbench.domain import ConflictError, ValidationError
 from planetary_workbench.store import TaskStore
 
 
@@ -31,6 +32,157 @@ class ResultOrderTests(unittest.TestCase):
 
     def choose(self, *products):
         return self.search.select(self.task, self.sid, {"ids": [self.ids[p] for p in products], "selected": True})
+
+    def snapshots(self, rows):
+        nac = ([dict(dataset="luna_lroc_pds_nac_edrcdr",data=rows,total_count=len(rows))],"fixture")
+        empty = ([dict(dataset="luna_shadowcam_pds",data=[],total_count=0)],"fixture")
+        with patch.object(online_search,"fetch",side_effect=[nac,empty,nac]):
+            pages = [self.search.search(self.task,dict(source=source,text="M",use_region=False))
+                     for source in ("lroc_nac","combined")]
+        self.assertNotIn("storage",pages[0])
+        self.assertEqual(pages[1]["storage"],"scenes")
+        return [page["id"] for page in pages]
+
+    def test_export_refuses_a_different_selection_with_same_count(self):
+        products=["M000000001RE","M000000002RE"]
+        for self.sid in self.snapshots([dict(identifier=p) for p in products]):
+            ids=[row["id"] for row in self.page()["items"]]
+            self.search.select(self.task,self.sid,dict(ids=ids[:1],selected=True))
+            key=self.page(q="not-in-view")["selection_key"]
+            self.assertEqual(self.search.export(self.task,self.sid,expected_key=key),self.search.export(self.task,self.sid))
+            self.search.select(self.task,self.sid,dict(ids=ids[:1],selected=False))
+            self.search.select(self.task,self.sid,dict(ids=ids[1:],selected=True))
+            self.assertEqual(self.page()["selected_count"],1)
+            with self.assertRaisesRegex(ConflictError,"勾选已变化"):
+                self.search.export(self.task,self.sid,expected_key=key)
+
+    def test_cross_page_select_all_checks_members_even_when_reanalysis_keeps_the_count(self):
+        rows=[dict(identifier=f"M{i:09d}RE") for i in range(52)]
+        for self.sid in self.snapshots(rows):
+            ids=[row["id"] for offset in (0,50) for row in self.page(offset=offset)["items"]]
+            def recompute(skip):
+                masks={effective_coverage.scene_id(key):dict(status="estimated",coverage=99)
+                       for key in ids if key!=skip}
+                return patch.object(effective_coverage,"read",return_value=masks)
+            filters=dict(min_effective=95)
+            with recompute(ids[-1]):
+                first=self.page(**filters)
+                last=self.page(**filters,offset=50,order="product_desc")
+                self.assertEqual(first["matched"],51)
+                self.assertEqual(first["matched_key"],last["matched_key"])
+                unknown=self.page(**filters,threshold_view="unknown")
+                self.assertEqual(unknown["matched_key"],online_search.fingerprint(ids[-1:]))
+            request=dict(operation="add",filters=filters,expected_matched=first["matched"],
+                         expected_selection_key=first["selection_key"],expected_matched_key=first["matched_key"])
+            with recompute(ids[-2]):
+                with self.assertRaisesRegex(ConflictError,"匹配影像"):
+                    self.search.select_matching(self.task,self.sid,request)
+                self.assertEqual(self.page()["selected_count"],0)
+                request["expected_matched_key"]=self.page(**filters)["matched_key"]
+                self.search.select_matching(self.task,self.sid,request)
+                self.assertEqual(set(self.search.selection(self.task,self.sid)["selected_ids"]),set(ids)-{ids[-2]})
+
+    def test_utc_order_and_filter_keep_source_timestamps_in_both_formats_and_csv(self):
+        raw = ["2010-01-01T23:00:00.000002Z", "2010-01-02T00:00:00.000001+01:00",
+               "2010-01-01 23:00:00.000003", "2010-01-01T23:15:00-0330", "invalid", None]
+        rows = [dict(identifier=f"M{i:09d}RE", start_time=v) for i,v in enumerate(raw)]
+        for self.sid in self.snapshots(rows):
+            ordered = self.page(order="observed_asc",conditions=dict(start="2010-01-01",end="2010-01-01"))
+            self.assertEqual([r["observed_at"] for r in ordered["items"]], [raw[1],raw[0],raw[2]])
+            ids = [r["id"] for r in self.page()["items"]]
+            self.search.select(self.task,self.sid,dict(ids=ids,selected=True))
+            selected = self.search.selection(self.task,self.sid)
+            self.assertEqual([r["observed_at"] for r in selected["items"]],raw)
+            exported = csv.DictReader(io.StringIO(self.search.export(self.task,self.sid)))
+            self.assertEqual([r["observed_at"] for r in exported],raw[:-1]+[""])
+
+    def test_sort_ties_missing_dates_and_batch_selection_across_snapshot_formats(self):
+        rows = [dict(identifier=f"M{i:09d}RE",resolution=1,emission_angle=0,
+                     start_time="2026-01-02T00:20:00+01:00") for i in range(57)]
+        rows[1]["start_time"] = "0001-01-01T00:00:00+01:00"
+        del rows[55]["start_time"]
+        rows.append(dict(rows[0],identifier="M000000000RC"))
+        good = [r["identifier"] for i,r in enumerate(rows[:57]) if i not in (1,55)]
+        filters = dict(relation="footprint_pending",conditions=dict(
+            sensor="lroc_nac", start="2026-01-01",end="2026-01-01",min_emission=0,max_resolution=1))
+        for self.sid in self.snapshots(rows):
+            self.assertEqual(self.page(q="RE|M")["matched"],0)
+            tail = self.page(order="observed_desc",offset=50)
+            self.assertEqual([r["product_id"] for r in tail["items"][-2:]],["M000000001RE","M000000055RE"])
+            for order in ("observed_asc","dom","dem","local"):
+                first,second = [self.page(order=order,offset=start,**filters) for start in (0,50)]
+                self.assertEqual((first["matched"],first["has_more"],second["has_more"]), (55,True,False))
+                self.assertEqual([r["product_id"] for r in first["items"]+second["items"]],good)
+            result=self.search.select_matching(self.task,self.sid,dict(operation="add",filters=filters))
+            self.assertEqual((result["matched"],result["selected_count"]), (55,55))
+            self.assertEqual([v.split(":")[-1] for v in self.search.selection(self.task,self.sid)["selected_ids"]],good)
+
+    def test_indexed_legacy_edr_cdr_selection_matches_preview_check_export_and_deselect(self):
+        rows = [dict(identifier=f"M{i:09d}R{level}") for i in range(3) for level in "EC"]
+        self.sid = self.snapshots(rows)[1]
+        other = self.store.create_task({"name":"其他任务"})["id"]
+        raw = ["luna_lroc_pds_nac_edrcdr:"+rows[i]["identifier"] for i in (1,0,3)]
+        with self.search.connection() as db:
+            db.execute("UPDATE searches SET selection=? WHERE id=?", (json.dumps(raw),self.sid))
+        page = self.page(order="selected_desc")
+        selected = [r["id"] for r in page["items"] if r["selected"]]
+        self.assertEqual((page["selected_count"],len(selected),page["outside_selection"]),(2,2,[]))
+        review = self.search.selection(self.task,self.sid)
+        self.assertEqual((review["selected_ids"],review["selection_key"]), (selected,page["selection_key"]))
+        _,document,_ = self.search._record(self.task,self.sid)
+        with self.search.connection() as db:
+            self.assertEqual(online_search.check_selection(db,self.task,document,page["selection_key"]),set(selected))
+        self.assertEqual([r["id"] for r in self.search._selected(document,set(raw))],selected)
+        csv_rows = csv.DictReader(io.StringIO(self.search.export(self.task,self.sid).lstrip("\ufeff")))
+        self.assertEqual([r["product_id"] for r in csv_rows],["M000000000RE","M000000001RE"])
+        filters = dict(q="M000000000RC")
+        count = self.search.select_matching(self.task,self.sid,dict(operation="count",filters=filters,include_keys=True))
+        self.assertEqual((count["selection_key"],count["matched_selected"]), (page["selection_key"],1))
+        with self.assertRaises(KeyError):
+            self.search.select_matching(other,self.sid,dict(operation="remove",filters=filters))
+        changed = self.search.select_matching(self.task,self.sid,dict(operation="remove",filters=filters,
+                                               expected_selection_key=count["selection_key"]))
+        self.assertEqual(changed["selected_count"],1)
+        self.assertEqual(self.search.select(self.task,self.sid,dict(ids=raw[-1:],selected=False))["selected_count"],0)
+
+    def test_recheck_legacy_index_with_a_previously_checked_cdr_and_missing_columns(self):
+        rows = [dict(identifier="M000000000R"+level) for level in "EC"]
+        self.sid = self.snapshots(rows)[1]
+        with self.search.connection() as db:
+            members = json.loads(db.execute("SELECT data FROM search_scenes WHERE search_id=?",(self.sid,)).fetchone()[0])
+            for row in members:
+                row.pop("region_relation",None)
+                row.pop("emission_deg",None)
+                row["footprint_audit"]=dict(status="pending")
+                if row["product_id"].endswith("C"):
+                    row["region_relation"]=dict(status="intersects")
+                    cdr=row["id"]
+            db.execute("UPDATE search_scenes SET data=?,canonical=? WHERE search_id=?",(json.dumps(members),cdr,self.sid))
+            db.execute("UPDATE searches SET selection=? WHERE id=?",(json.dumps([cdr]),self.sid))
+        checked = self.search.review_region(self.task,self.sid)
+        self.assertTrue(checked["items"][0]["selected"])
+        self.assertEqual(checked["items"][0]["region_relation"]["status"],"not_checked")
+        self.assertEqual(self.page(relation="not_checked")["matched"],1)
+
+    def test_local_rank_rejects_conflicting_ids_and_preserves_valid_same_scene(self):
+        def product(i):
+            return f"M{i:09d}RE"
+        def local(i,label,**changes):
+            return dict(id=str(i),product_id=product(i),label_product=label,path="probe.img",
+                        target="moon",conflicts=0) | changes
+        registered = [local(1,product(2)), local(3,"unknown"),local(4,product(4),conflicts=1),
+                      local(5,product(5),target="Mars"),local(6,product(6)[:-1]+"C")]
+        estimates = {product(i)[:-1]:dict(coverage=20,native_check=True,local_id=str(i)) for i in (4,5,6)}
+        estimates[product(0)[:-1]]=dict(coverage=99.99999,texture=.0001)
+        for self.sid in self.snapshots([dict(identifier=product(i)) for i in range(7)]):
+            with patch("planetary_workbench.selection_local.registered",return_value=registered), \
+                    patch.object(effective_coverage,"read",return_value=estimates):
+                ranked = self.page(order="local")["items"]
+                self.assertEqual([(r["product_id"],r["rank_reason"]) for r in ranked[:2]],
+                                 [(product(6),"已在本地复核"),(product(3),"同景登记待复核")])
+                self.assertTrue(all(r["rank_reason"]=="未匹配登记" for r in ranked[2:]))
+                self.assertEqual(self.page(order="dom")["items"][0]["rank_reason"],"有效覆盖 >99.99%")
+                self.assertEqual(self.page(order="dem")["items"][0]["rank_reason"],"纹理覆盖 <0.01%")
 
     def test_local_product_filter_and_global_sort_before_paging(self):
         self.load([

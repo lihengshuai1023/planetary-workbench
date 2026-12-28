@@ -112,6 +112,36 @@ class FrozenSource(unittest.TestCase):
         self.assertEqual([s["pixel"] for s in self.reader.call_args.args[1]["sources"]],[[3,1],[10,4]])
         self.assertEqual(self.book.verify.call_count,2)
 
+    def freeze(self):
+        self.state["plan_sha256"]=fingerprint(self.plan)
+        (self.run/"plan.json").write_text(json.dumps(self.plan))
+
+    def test_old_plan_rebinds_sensors_from_the_verified_run_only(self):
+        del self.plan["guided"]["sensors"]
+        self.freeze()
+        self.assertEqual([f["sensor"] for f in self.read()["frames"]],["shadowcam","nac"])
+        self.assertNotIn("sensors",json.loads((self.run/"plan.json").read_text())["guided"])
+        self.reader.reset_mock()
+        self.book.state["hash"]="other"
+        with self.assertRaises(ValidationError):
+            self.read()
+        self.reader.assert_not_called()
+        self.book.state["hash"]="frozen"
+        def mutate(*args):
+            self.book.snap["images"][0]["sensor"]="nac"
+            return [{},{}]
+        self.reader.side_effect=mutate
+        with self.assertRaises(ValidationError):
+            self.read()
+
+    def test_explicit_sensors_are_never_replaced(self):
+        for sensors in (None,[],["shadowcam","nac"],[None,"nac","shadowcam"]):
+            self.plan["guided"]["sensors"]=sensors
+            self.freeze()
+            with self.subTest(sensors=sensors), self.assertRaises(ValidationError):
+                self.read()
+        self.reader.assert_not_called()
+
     def test_reject_stale_run_grid_terrain_scene_and_version(self):
         for obj,key,wrong in ((self.state,"plan_sha256","other"),(self.book.state,"hash","new"),
                               (self.book.snap["grids"]["output"],"resolution_m",3.),

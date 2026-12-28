@@ -143,6 +143,53 @@ class ApiTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_browser_lifetime_is_per_page_and_late_ping_does_not_reopen(self):
+        server = self.server
+        a, b, c = "a"*32, "b"*32, "c"*32
+        def page(key, state):
+            return self.request("POST", "/api/browser", {"state":state, "page":key})[0]
+
+        self.assertNotEqual(page(a, "open"), 200)
+        with patch.object(server, "browser_mode", True):
+            start = time.monotonic()
+            self.assertEqual(page(a, "open"), 200)
+            self.assertEqual(page(b, "open"), 200)
+            self.assertEqual(page(b, "closing"), 200)
+            self.assertGreaterEqual(server.close_after, start + 900)
+            self.assertEqual(page(a, "closing"), 200)
+            last = server.close_after
+            self.assertAlmostEqual(last, time.monotonic()+12, delta=2)
+            self.assertEqual(page(a, "open"), 200)
+            self.assertEqual(server.close_after, last)
+            # A reload or back/forward restoration starts a new page lifetime.
+            self.assertEqual(page(c, "open"), 200)
+            self.assertGreaterEqual(server.close_after, start + 900)
+            self.assertEqual(page(b, "closing"), 200)
+            self.assertGreaterEqual(server.close_after, start + 900)
+            self.assertEqual(page(c, "closing"), 200)
+            self.assertAlmostEqual(server.close_after, time.monotonic()+12, delta=2)
+
+    def test_browser_rejects_bad_notifications_and_accepts_previous_format(self):
+        server = self.server
+        with patch.object(server, "browser_mode", True):
+            for payload in [None, [], "open", {"state":"hidden"}, {"state":"open","page":[]},
+                            {"state":"open","page":None}, {"state":"closing","page":"XYZ"},
+                            {"state":"closing","page":"x"*32}, {"state":"open","extra":True}]:
+                self.assertEqual(self.request("POST", "/api/browser", payload)[0], 400, payload)
+            self.assertEqual(self.request("POST", "/api/browser", {"state":"open"})[0], 200)
+            self.assertEqual(self.request("POST", "/api/browser", {"state":"closing"})[0], 200)
+            self.assertAlmostEqual(server.close_after, time.monotonic()+12, delta=2)
+
+    def test_navigation_pins_are_persistent_and_limited_to_optional_modules(self):
+        path = "/api/navigation"
+        self.assertEqual(json.loads(self.request("GET", path)[1]), [])
+        items = ["professional", "commands-panel", "commands-panel"]
+        self.assertEqual(self.request("PUT", path, items)[0], 200)
+        for invalid in (["input-panel"], ["other"], [1], {}):
+            self.assertEqual(self.request("PUT", path, invalid)[0], 400)
+        self.assertEqual(json.loads(self.request("GET", path)[1]), ["commands-panel", "professional"])
+        self.assertEqual(self.request("PUT", path, [])[0], 200)
+
     def test_authentication_origin_and_host_checks(self):
         cases = [({"Authorization": ""}, 401), ({"Origin": "https://other.invalid"}, 403),
                  ({"Host": "attacker.invalid"}, 403)]
@@ -321,6 +368,24 @@ class ApiTests(unittest.TestCase):
             time.sleep(.02)
         self.assertEqual(json.loads(body)["report"]["reused_after_recheck"],1)
 
+    def test_expanded_panels_persist_only_known_sections(self):
+        endpoint = "/api/panels/expanded"
+        def read():
+            code, body, _ = self.request("GET", endpoint)
+            self.assertEqual(code, 200)
+            return json.loads(body)
+        self.assertEqual(read(), [])
+        saved = ["cn-ground-more", "prod-tune"]
+        self.assertEqual(self.request("PUT", endpoint, saved + saved)[0], 200)
+        for bad in ({"prod-tune": True}, ["prod-tune", "other"], [{}], ["cn-start"]):
+            self.assertEqual(self.request("PUT", endpoint, bad)[0], 400)
+        self.assertEqual(read(), saved)
+        path = Path(self.tmp.name) / "advanced-panels.json"
+        path.write_text("[", encoding="utf-8")
+        self.assertEqual(read(), [])
+        self.assertEqual(self.request("PUT", endpoint, [])[0], 200)
+        self.assertEqual(read(), [])
+
     def test_basemap_registry_preferences_and_preparation_boundaries(self):
         code,body,_=self.request("GET","/api/basemaps")
         self.assertEqual(code,200)
@@ -341,6 +406,31 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request('POST','/api/environment/plan',{'kind':'arbitrary-command'})[0],400)
         self.assertEqual(self.request('PUT','/api/environment/profile',{'prefix':'relative','isisdata':None})[0],400)
         self.assertEqual(self.request('GET','/api/environment/active')[0],200)
+
+    def test_setup_failure_available_in_first_configuration_report(self):
+        self.server.service.setup_error="请保留旧环境，重新检查可用空间"
+        self.server.service.setup_started=True
+        code,body,_=self.request("GET","/api/environment")
+        self.assertEqual(code,200)
+        setup=json.loads(body)["setup"]
+        self.assertTrue(setup["auto_started"])
+        self.assertIn("旧环境",setup["startup_issue"])
+        later=json.loads(self.request("GET","/api/environment")[1])["setup"]
+        self.assertNotIn("startup_issue",later)
+        self.assertNotIn("auto_started",later)
+
+    def test_confirm_setup_accepts_only_reuse_guard_or_plain_start(self):
+        path="/api/environment/jobs/fixture/start"
+        with patch.object(self.server.service.dependencies, "start", return_value={"accepted":True}) as start:
+            for body in ({"require_existing":False},{"require_existing":1},
+                         {"require_existing":True,"other":1},[],{"path":"/tmp/other"}):
+                self.assertEqual(self.request("POST",path,body)[0],400)
+            start.assert_not_called()
+            self.assertEqual(self.request("POST",path,{"require_existing":True})[0],200)
+            start.assert_called_once_with("fixture",require_existing=True)
+            start.reset_mock()
+            self.assertEqual(self.request("POST",path,{})[0],200)
+            start.assert_called_once_with("fixture")
 
     def test_label_read_api_uses_only_selected_task_product_and_fixed_arguments(self):
         image=Path(self.tmp.name)/'label-test.img'

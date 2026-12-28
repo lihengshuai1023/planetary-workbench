@@ -1,5 +1,6 @@
 """Handoff of historical settings is opt-in and independent of the old files."""
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -39,7 +40,7 @@ class Recipes(unittest.TestCase):
         folder.mkdir(parents=True)
         reports=[]
         if options["mode"]==chain.DEM:
-            reports=[dict(id="merged",result=dict(fusion=dict(stereo=dict(valid_pixels=12,area_pixels=20))))]
+            reports=[dict(id="merged",kind="dem",result=dict(fusion=dict(stereo=dict(valid_pixels=12,area_pixels=20))))]
         elif options["mode"]==chain.ORTHO:
             reports=[dict(kind="ortho",id=f"ortho-{i+1}",result=dict(raster=dict(valid_pixels=25))) for i in range(3)]
         fields=dict(region=None,grids=dict(output=dict(resolution_m=10)),images=self.images,
@@ -47,12 +48,44 @@ class Recipes(unittest.TestCase):
         if parent:
             fields.update(upstream={k:parent[k] for k in ("id","revision","hash")})
             options=dict(options,parent_id=parent["id"])
-        snap=dict(task_id=self.tid,revision=1,steps=[None]*len(reports),options=options,title=code,**fields)
+        steps=[dict(id=r["id"],kind=r["kind"]) for r in reports]
+        snap=dict(task_id=self.tid,revision=1,steps=steps,options=options,title=code,**fields)
         state=dict(id=folder.name,task_id=self.tid,status="succeeded",revision=1,count=len(reports),
                    completed=reports,created_at="2026-10-13",hash=fingerprint(snap))
         atomic_json(folder/"snapshot.json",snap)
         atomic_json(folder/"state.json",state)
         return state,snap
+
+    def test_recover_actual_size_only_when_recorded(self):
+        state,parent=self.save("b",self.fusion,self.batch)
+        opts=dict(self.ortho,follow_tiles=True)
+        del opts["tile_size"]
+        _,child=self.save("c",opts,state)
+        self.assertIsNone(recipes.stage(parent,state,child))
+        child["grids"]["output"]["tiling"]=dict(edge=2048)
+        saved=recipes.stage(parent,state,child)
+        self.assertEqual(saved["settings"]["tile_size"],2048)
+        self.assertNotIn("follow_tiles",saved["settings"])
+
+    def test_damaged_ortho_step_or_partial_run_cannot_offer_dom_recipe(self):
+        a,_=self.save("b",self.fusion,self.batch)
+        b,snap=self.save("c",self.ortho,a)
+        self.save("d",self.dom,b)
+        for invalid in ([None]*3,snap["steps"][:-1],[snap["steps"][0]]*3):
+            folder=self.root/"production"/self.tid/b["id"]
+            broken=dict(snap,steps=invalid)
+            state=dict(b,hash=fingerprint(broken))
+            atomic_json(folder/"snapshot.json",broken)
+            atomic_json(folder/"state.json",state)
+            child=self.root/"production"/self.tid/("d"*32)
+            ch=json.loads((child/"snapshot.json").read_text())
+            ch["upstream"]["hash"]=state["hash"]
+            meta=json.loads((child/"state.json").read_text())
+            atomic_json(child/"snapshot.json",ch)
+            atomic_json(child/"state.json",dict(meta,hash=fingerprint(ch)))
+            history=recipes.previous(self.root,self.tid,self.now)
+            self.assertNotIn("d"*32,[v["id"] for v in history["items"]])
+            self.assertGreater(history["omitted"],0)
 
     def test_recover_only_verified_parameters_no_paths_no_holdout_sun_optional(self):
         a,_=self.save("b",self.fusion,self.batch)

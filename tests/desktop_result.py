@@ -19,13 +19,14 @@ def main():
     parser.add_argument("scratch",type=Path)
     parser.add_argument("--fixture",dest="name",default=None)
     parser.add_argument("--step")
-    parser.add_argument("--spots",help="另一份同冻结点集的调参检验记录")
+    parser.add_argument("--spots",help="另一份同冻结点集、同用途的调参或对照检验记录")
     parser.add_argument("--seams",help="同格网显示图的对照版本")
     parser.add_argument("--capture",type=Path)
     parser.add_argument("--width",type=int,default=1280)
     parser.add_argument("--height",type=int,default=860)
     parser.add_argument("--dark",action="store_true")
     parser.add_argument("--software",action="store_true",help="检查无 WebGL 时的深度缓冲绘制")
+    parser.add_argument("--switch-to",help="同任务的另一版成果，用于复查切层、关窗和交付重查（不导出）")
     parser.add_argument("--downstream",help="预演指定旧版的关联更新与整幅切换")
     parser.add_argument("--rematch",action="store_true")
     parser.add_argument("--sites",choices=("cross","seam","registration","nac","shadowcam","weak"),
@@ -48,15 +49,32 @@ def main():
         task,rid=runs[0].parent.name,runs[0].name
     app=WorkbenchService(base)
     info=app.results.request(task,rid,"layers",{})
-    step=args.step or next(x["step"] for x in info["layers"] if x["role"]=="product")
-    primary=next(x for x in info["layers"] if x["id"]==step+"/product")
+    primary=next((x for x in info["layers"] if x["role"]=="product"
+                  and (not args.step or x["id"]==args.step+"/product")),None)
+    if not primary:
+        issues=app.production.detail(task,rid).get("invalid_steps") or {}
+        reason=issues.get(args.step) or next(iter(issues.values()),"请核对验收库、步骤名和成果类型")
+        raise RuntimeError(f"{args.name or rid} 未找到可用的主成果图层（{args.step or '默认步骤'}）· {reason}")
+    step=primary["step"]
     if args.start_rework and (not root.is_relative_to((Path(__file__).parents[1]/"tmp/v025-check").resolve())
                               or step not in ("display","merged")):
         raise ValueError("请选择临时验收库中的融合版本")
     fixture=dict(task=task,run=rid,step=step,kind=primary["type"],mode=info["mode"],
                  rematch=args.rematch,sites=args.sites,software=args.software,rework=step in ("display","merged"),start_rework=args.start_rework)
     if args.spots:
-        fixture["spots"]=json.loads((root/(args.spots+".json")).read_text())["id"]
+        other=json.loads((root/(args.spots+".json")).read_text())
+        if other["task"]!=task or other["id"]==rid:
+            raise ValueError("请选择同任务的另一份高程检验")
+        a,b=[app.production.detail(task,key)["snapshot"] for key in (rid,other["id"])]
+        assert all(check["options"]["purpose"]=="tune" for check in (a,b))
+        only=[check["laser"].get("comparison_only",False) for check in (a,b)]
+        assert only[0] is only[1] and isinstance(only[0],bool)
+        fixture.update(spots=other["id"],comparisonOnly=only[0])
+    if args.switch_to:
+        other=json.loads((root/(args.switch_to+".json")).read_text())
+        if other["task"]!=task or other["id"]==rid or args.delivery or args.start_rework:
+            parser.error("切换复查需要同任务另一版成果，不能与导出或返工同时使用")
+        fixture["switchTo"]=other["id"]
     if args.seams:
         fixture["seams"]=json.loads((root/(args.seams+".json")).read_text())["id"]
     if args.planar:

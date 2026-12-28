@@ -94,7 +94,8 @@ def run(root, args):
         patch.object(service.tiles, "tile", side_effect=forbidden) as tiles,
         patch.object(service.production, "start", side_effect=forbidden) as production,
     ):
-        result = run_window(service, fixture, capture, script_name="desktop_pair_selection.js")
+        result = run_window(service, fixture, capture, script_name="desktop_pair_selection.js",
+                            checkpoint="pair-target-recomputed")
         assert verify.call_count==3,verify.call_count
         tiles.assert_not_called()
         production.assert_not_called()

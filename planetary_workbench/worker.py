@@ -48,7 +48,8 @@ def execute(store,run_id):
                 "snapshot_sha256":digest,"saved_at":now(),"results":results})
             with store.connection() as db:
                 db.executemany("""UPDATE products SET availability=?,availability_checked_at=?,availability_detail=?
-                    WHERE id=? AND size=? AND mtime_ns=? AND metadata_signature=?""",pending)
+                    WHERE id=? AND size=? AND mtime_ns=? AND metadata_signature=?
+                    AND json_extract(metadata,'$.raster_metadata.file_version') IS ?""",pending)
                 db.execute("UPDATE runs SET checked_count=?,heartbeat_at=? WHERE id=? AND status='running'",(len(results),now(),run_id))
             pending.clear();last_saved=time.monotonic()
         try:
@@ -64,7 +65,7 @@ def execute(store,run_id):
                     "reason":check["detail"],"file_status":check["status"],"checked_at":check["checked_at"],
                     "reused_after_recheck":bool(reused)})
                 pending.append((check["status"],check["checked_at"],check["detail"],product["id"],product["size"],
-                                product["mtime_ns"],product.get("metadata_signature")))
+                                product["mtime_ns"],product.get("metadata_signature"),product.get("raster_version")))
                 print(now(),f"{index+1}/{len(snapshot['inputs'])}",product["path"],check["detail"],"复核旧检查点" if reused else "",flush=True)
                 if len(results)==1 or len(results)%50==0 or time.monotonic()-last_saved>=1:save_progress()
             save_progress()

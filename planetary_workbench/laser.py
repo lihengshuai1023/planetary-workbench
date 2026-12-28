@@ -49,9 +49,16 @@ def _local(value,suffix,limit):
     if not isinstance(value,str) or not value or not Path(value).is_absolute() or "\x00" in value:
         raise ValidationError("请选择本机已有的 "+suffix+" 文件")
     p=Path(value).resolve()
-    if not p.is_file() or p.suffix.lower()!=suffix or not 0<p.stat().st_size<=limit:
+    if not p.is_file() or p.suffix.lower()!=suffix:
+        if p.name!=p.name.rstrip():
+            raise ValidationError("文件名末尾含空白，请选择以 "+suffix+" 结尾的文件")
         raise ValidationError("请核对 "+suffix+" 格式、大小和读取权限")
-    return dict(name=p.name,path=str(p),attrs=attrs(p.stat()),bytes=p.stat().st_size)
+    info=p.stat()
+    if not 0<info.st_size<=limit:
+        raise ValidationError("请核对 "+suffix+" 文件大小，不能使用空文件")
+    if suffix==".xyzi" and info.st_size%32:
+        raise ValidationError("PGDA XYZI 每点须有 32 字节，请检查文件是否完整")
+    return dict(name=p.name,path=str(p),attrs=attrs(info),bytes=info.st_size)
 
 
 def settings(payload):
@@ -89,7 +96,7 @@ def settings(payload):
 
 def estimate(task,payload,root,job):
     opts,local=settings(payload)
-    if opts.get("revision")!=task["revision"]:
+    if type(opts.get("revision"))!=int or opts["revision"]!=task["revision"]:
         raise ConflictError("任务已更新，请刷新后重新估算")
     area=Area(task.get("region"),opts["buffer_m"])
     cache=directory(root,"cache",True)
@@ -97,8 +104,13 @@ def estimate(task,payload,root,job):
     if kind=="ode":
         report=sources.plan_ode(cache,task["region"],opts,job)
     elif kind.startswith("pgda"):
-        report=sources.plan_pgda(cache,task["region"],kind,job)
+        report=sources.plan_pgda(cache,task["region"],kind,job,area=area)
     else:
+        if kind=="xyzi" and area.grid["name"]!="Moon_South_Polar":
+            raise ValidationError("PGDA 南极点云仅用于南极投影区，请使用 ODE 检索其他位置")
+        if kind=="csv":
+            laser_points.check_csv(Path(local["file"]["path"]),opts,job)
+        sources.space(cache,0)
         size=local["file"]["bytes"]
         report=dict(kind=kind,estimated=size//32 if kind=="xyzi" else None,download=0,cached=0,total=1)
     orbit_bytes=sources.INDEX_BYTES if opts["online_orbits"] else 0
@@ -106,12 +118,17 @@ def estimate(task,payload,root,job):
     expected=report["download"]+orbit_bytes
     report.update(orbit_bytes=orbit_bytes,budget_ok=not budget or expected<=budget)
     snap=dict(schema=1,task=task["id"],region=fingerprint(task["region"]),options=opts,files=local,report=report)
-    public=dict(**{k:report[k] for k in ("kind","estimated","download","cached","total","orbit_bytes","budget_ok")},
-                name=KINDS[kind],reviewed=fingerprint(snap),created=now(),buffer_m=area.buffer,
-                local_bytes=local["file"]["bytes"] if "file" in local else None,
-                options=opts,region_hash=snap["region"])
+    public=_estimate_summary(snap,now())
     atomic_json(root/"estimate.json",dict(public=public,snapshot=snap))
     return public
+
+
+def _estimate_summary(snap,created):
+    report,opts,local=snap["report"],snap["options"],snap["files"]
+    return dict(**{k:report[k] for k in ("kind","estimated","download","cached","total","orbit_bytes","budget_ok")},
+                name=KINDS[opts["kind"]],reviewed=fingerprint(snap),created=created,buffer_m=opts["buffer_m"],
+                local_bytes=local["file"]["bytes"] if "file" in local else None,
+                options=opts,region_hash=snap["region"])
 
 
 def _snapshot(task,root,body):
@@ -247,12 +264,22 @@ def partition(root,key,stamp,verify=None):
     if not isinstance(stamp,str) or not SHA.fullmatch(stamp):
         raise ValidationError("请选择已冻结的整轨分组版本")
     frozen=document(folder/"frozen.json")
+    if not isinstance(frozen.get("created"),str) or not frozen["created"]:
+        raise ValidationError("整轨分组缺少冻结时间，请核对原始分组")
     content={k:v for k,v in frozen.items() if k not in ("created","warnings","reviewed")}
     if (frozen.get("reviewed")!=stamp or fingerprint(content)!=stamp or frozen["collection"]!=key or
             frozen["content"]!=meta["sha256"] or frozen["source"]!=meta["source_hash"]
             or frozen["region"]!=meta["region_hash"]):
         raise ValidationError("整轨分组与当前点集不一致，请重新核验")
+    compare=laser_split.comparison_only(frozen)
+    if compare or frozen.get("rules")==laser_split.COMPARISON:
+        rule="preserve-frozen-orbits-v1" if meta.get("parent") else laser_split.COMPARISON
+        if (not compare or frozen["rules"]!=rule or frozen["options"]!={"comparison_only":True}
+                or any(role!="tune" for _,role,_,_ in frozen["groups"])
+                or any(frozen["summary"][k]["points"] for k in ("control","check","omit"))):
+            raise ValidationError("高程对照点集的用途与冻结记录不符，请核对原分组")
     if meta.get("parent") and (frozen.get("inherited")!=meta["parent"]["reviewed"]
+            or compare!=meta["parent"].get("comparison_only",False)
             or meta["orbit_roles"]!=fingerprint([row[:2] for row in frozen["groups"]])):
         raise ValidationError("裁剪点集的轨道用途已变化，请核对原始分组")
     return folder,meta,frozen
@@ -269,7 +296,8 @@ def _partition(root,task,body,job,freeze):
     path=folder/"frozen.json"
     if path.exists() or meta.get("parent"):
         raise ConflictError("分组已冻结，请打开原版本核对，不能重新分配最终检查点")
-    job.update(stage="整轨分配控制、调参和最终检查点")
+    job.update(stage="核对区内可供高程对照的整轨光斑" if laser_split.comparison_only(body) else
+               "整轨分配控制、调参和最终检查点")
     with closing(laser_points.readonly(folder/"spots.db")) as db:
         db.set_progress_handler(lambda:int(job.stop.is_set()),100000)
         result=laser_split.group(db,meta,body["options"])
@@ -327,13 +355,24 @@ class Laser:
             return result
         if (root/"estimate.json").is_file():
             try:
-                snap=document(root/"estimate.json")
-                if (snap["snapshot"]["region"]==fingerprint(task["region"])
-                        and snap["public"]["reviewed"]==fingerprint(snap["snapshot"])
-                        and snap["snapshot"]["options"]["revision"]==task["revision"]):
-                    result["estimate"]=snap["public"]
-            except (KeyError,TypeError,ValueError):
+                record=document(root/"estimate.json")
+                snap,public=record["snapshot"],record["public"]
+                if snap["task"]!=tid or public!=_estimate_summary(snap,public["created"]):
+                    raise ValidationError("估算记录与本任务或已核对参数不一致")
+                if snap["region"]==fingerprint(task["region"]) and snap["options"]["revision"]==task["revision"]:
+                    result["estimate"]=public
+            except (KeyError,TypeError,ValueError,RecursionError):
                 result["issues"].append("上次估算记录无法核对，请重新估算")
+        if (root/"surveys").exists():
+            from . import height_external
+            result["surveys"]=[]
+            for entry in directory(root,"surveys").iterdir():
+                if HEX.fullmatch(entry.name):
+                    try:
+                        result["surveys"].append(height_external.summary(root,entry.name,task))
+                    except (OSError,KeyError,ValueError,TypeError,ValidationError):
+                        result["issues"].append(f"外部检核点表 {entry.name[:8]} 无法复核")
+            result["surveys"].sort(key=lambda item:item["created"],reverse=True)
         if not (root/"datasets").exists():
             return result
         for item in directory(root,"datasets").iterdir():
@@ -341,12 +380,16 @@ class Laser:
                 continue
             try:
                 path,meta=dataset(root,item.name)
-                planned=summary=None
+                planned=summary=core_orbits=None
+                compare=False
                 if meta.get("parent") or (path/"frozen.json").exists():
                     planned=document(path/"frozen.json")["reviewed"]
                     frozen=partition(root,item.name,planned)[2]
                     summary={k:frozen["summary"][k]["core"] for k in ("control","tune","check")}
+                    core_orbits=laser_split.core_orbits(frozen)
+                    compare=laser_split.comparison_only(frozen)
                 result["collections"].append(dict(_summary(meta),frozen=planned,core_by_role=summary,
+                        core_orbits_by_role=core_orbits,comparison_only=compare,
                         previous=meta["region_hash"]!=fingerprint(task["region"])))
             except (OSError,KeyError,ValueError,TypeError):
                 result["issues"].append(f"点集 {item.name[:8]} 的来源或分组文件不完整，已暂停使用")
@@ -380,6 +423,10 @@ class Laser:
         return partition(self._root(tid),body["collection"],body["reviewed"],verify)
 
     def submit(self,tid,operation,body):
+        if operation=="external":
+            from . import height_external
+            task=self.store.get_task(tid)
+            return height_external.freeze(self._root(tid,True),task,body)
         if operation=="view":
             return self.view(tid,body)
         if operation not in ("estimate","acquire","partition","freeze","stop","find-local","reuse"):
@@ -394,8 +441,14 @@ class Laser:
                 return other.status()
             if self.closed or (other and other.status()["running"]):
                 raise ConflictError("激光点作业正在运行，请稍后再试")
-            job=self.jobs[tid]=Job(operation,tid)
-            threading.Thread(target=self._run,args=(job,task,operation,body),daemon=True).start()
+            job=Job(operation,tid)
+            if operation in ("partition","freeze") and isinstance(body,dict):
+                job.update(collection=body.get("collection"))
+            try:
+                threading.Thread(target=self._run,args=(job,task,operation,body),daemon=True).start()
+            except (RuntimeError,OSError) as exc:
+                raise ValidationError("无法启动激光点作业，请稍后重试") from exc
+            self.jobs[tid]=job
             return job.status()
 
     def _run(self,job,task,operation,body):

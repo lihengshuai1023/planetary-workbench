@@ -97,6 +97,84 @@ class ProductionRasterTests(unittest.TestCase):
         run = self.jobs.start(self.tid, {"options": opts, "hash": plan["hash"]})
         return wait_for(self.jobs, self.tid, run["id"], timeout=25)
 
+    def test_buffer_crop_preserves_heights_and_real_resampling(self):
+        """同格距外扩裁切应保持原值，非整数偏移和真正的缩放仍要插值。"""
+        from planetary_workbench.production_grid import interpolation_grid, polar_projection
+        grid = make_grid(rectangle(dict(west=15.303,east=15.323,south=-9.625,north=-9.605)),4)
+        polar = dict(grid,wkt=polar_projection("south")[2])
+        code = """
+import sys,json,runpy
+import numpy as np
+from osgeo import gdal
+gdal.UseExceptions()
+path,pairs=json.loads(sys.argv[1])
+geo=runpy.run_path(path)
+for k,(grid,large) in enumerate(pairs):
+    rows,cols=large['height'],large['width']
+    yy,xx=np.indices((rows,cols))
+    data=((yy*29+xx*157)%139).astype(np.float32)
+    data[21,25]=-9999
+    name=f"source{k}.tif"
+    ds=gdal.GetDriverByName("GTiff").Create(name,cols,rows,1,gdal.GDT_Float32)
+    ds.SetGeoTransform(geo["geotransform"](large))
+    ds.SetProjection(large["wkt"].replace("D_Moon_2000","D_MOON").replace("Moon 2000","GCS_MOON"))
+    ds.GetRasterBand(1).SetNoDataValue(-9999)
+    ds.GetRasterBand(1).WriteArray(data)
+    ds=None
+    target=geo['align'](name,grid,f"crop{k}")
+    h,w=grid['height'],grid['width']
+    values,mask=geo['pixels'](target,(0,0,w,h))
+    raw=data[4:-4,4:-4]
+    assert np.array_equal(mask,raw!=-9999)
+    assert np.array_equal(values[mask],raw[mask]),np.max(np.abs(values[mask]-raw[mask]))
+    west,south,east,north=grid["extent"]
+    shifted=dict(grid,extent=[west+2,south,east+2,north])
+    interp=geo['align'](name,shifted,f"shift{k}").ReadAsArray()
+    assert np.allclose(interp[5:10,:-1],(raw[5:10,:-1]+raw[5:10,1:])/2)
+    src=geo["open_raster"](name)
+    assert geo["_aligned_warp"](src,pairs[1-k][0]) is None
+    coarse=dict(grid,width=w//2,height=h//2,extent=[west,north-8*(h//2),west+8*(w//2),north])
+    scales=geo["_aligned_warp"](src,coarse)["warpOptions"]
+    assert scales==["XSCALE=0.5","YSCALE=0.5"],scales
+    old=geo['align'](name,grid,f"old{k}",legacy=True)
+    ref=gdal.Warp(f"ref{k}.vrt",src,format="VRT",dstSRS=grid["wkt"],width=w,height=h,
+                  outputBounds=grid["extent"],outputType=gdal.GDT_Float32,dstNodata=geo["NODATA"],
+                  resampleAlg="bilinear",errorThreshold=0.0,multithread=False,warpMemoryLimit=64)
+    assert np.array_equal(old.ReadAsArray(),ref.ReadAsArray())
+"""
+        source=Path(__file__).resolve().parents[1]/"planetary_workbench/production_raster.py"
+        run_gdal(self.root,PREFIX,code,json.dumps([str(source),[(g,interpolation_grid(g)) for g in (grid,polar)]]))
+
+    def test_legacy_alignment_reproduces_old_snapshot_only_for_resume(self):
+        from planetary_workbench.production_plan import make_plan
+        from planetary_workbench.auditstate import fingerprint
+        new=self.jobs.plan(self.tid,self.options)
+        self.assertEqual(new["snapshot"]["raster_alignment"],"pixel_spacing_v1")
+        old=make_plan(self.service.catalog,self.service.dependencies.report(),self.tid,self.options,legacy_alignment=True)
+        frozen=new["snapshot"].copy()
+        frozen.pop("raster_alignment")
+        self.assertEqual(old["hash"],fingerprint(frozen))
+        self.assertNotEqual(old["hash"],new["hash"])
+
+    def test_mosaic_uses_actual_input_dimensions_for_preflight_time(self):
+        import math
+        from planetary_workbench import production_targets as targets
+        from planetary_workbench.auditstate import fingerprint
+        settings=targets.presets()["standard"]["values"]|dict(dom_m=60,seconds_per_mpx=3600)
+        record=targets.save(self.service.store,self.tid,dict(version=0,settings=settings))
+        opts=self.options|dict(resolution_m=60,target_version=record["version"])
+        plan=self.jobs.plan(self.tid,opts)
+        self.assertTrue(plan["runnable"],plan["blockers"])
+        # Inputs were made at 30 m. The output is coarser and has a hole.
+        grid=make_grid(self.service.store.get_task(self.tid)["region"],30)
+        mpx=2*grid["width"]*grid["height"]/1e6
+        self.assertEqual(plan.get("input_timing"),dict(input_mpx=round(mpx,5),
+                                                      estimated_seconds=math.ceil(mpx*3600)))
+        self.assertEqual(fingerprint(plan["snapshot"]),plan["hash"])
+        self.assertEqual(self.jobs.plan(self.tid,opts)["hash"],plan["hash"])
+        self.assertNotIn("input_timing",plan["snapshot"])
+        self.assertNotIn("samples",plan["snapshot"]["images"][0])
+
     def test_mosaic_outside_and_source_tracking(self):
         state = self.execute()
         product = self.jobs.register(self.tid, state["id"], "mosaic")["product_id"]
@@ -146,6 +224,28 @@ class ProductionRasterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError,"上次读取栅格失败"):
             self.service.control.preview(self.tid,dict(ids=[self.ids[0],key]))
 
+    def test_contributor_boundary_with_two_tiny_rasters(self):
+        # Reuse both small fixtures so the bit at input 16 is carried by
+        # the second band, also where none of the first 15 slots is valid.
+        code = """import json,sys
+from osgeo import gdal
+gdal.UseExceptions()
+args=json.loads(sys.argv[1])
+sys.path.insert(0,args["path"])
+import production_raster as r
+req=dict(grid=args["grid"],kind="mosaic",run_id="two-rasters",blend="mean",
+         sources=["left.tif"]*15+["right.tif"],surface="moon",unit="radiance")
+stats=r.render(req)
+ds=gdal.Open("contributors.tif")
+bands=ds.ReadAsArray()
+_,rows,cols=bands.shape
+print(json.dumps([stats["contributors"]["bands"],bands[:,rows//2,[1,4,cols//2,-2]].tolist()]))
+"""
+        args=dict(path=str(Path(__file__).resolve().parents[1]/"planetary_workbench"),
+                  grid=make_grid(self.service.store.get_task(self.tid)["region"],30))
+        self.assertEqual(json.loads(run_gdal(self.root,PREFIX,code,json.dumps(args))),
+                         [2,[[0,32767,65535,32767],[1,1,65535,0]]])
+
     def test_mosaic_mask_preserves_holes_and_has_correct_overlap_and_order(self):
         for blend, target in (("mean", 4), ("first", -4)):
             with self.subTest(blend=blend):
@@ -163,6 +263,11 @@ class ProductionRasterTests(unittest.TestCase):
 
                 self.assertEqual(read("DOM.tif"), [True, 12, target, -4, "mosaic", 1737400])
                 self.assertEqual(read("coverage-count.tif"), [True, 1, 2, 1, "count", 1737400])
+                self.assertEqual(read("mosaic-contributors.tif"),
+                                 [True,2,3 if blend=="mean" else 1,1,"contributors",1737400])
+                info=stats["contributors"]
+                self.assertEqual(info["blend"],blend)
+                self.assertEqual(sum(info["used"]),sum(stats["input_pixels"]) if blend=="mean" else stats["valid_pixels"])
                 self.assertTrue(self.jobs.preview(self.tid, state["id"], "mosaic").startswith(b"\x89PNG"))
                 product = self.jobs.register(self.tid, state["id"], "mosaic")
                 record = self.service.catalog.inspect_raster(self.tid, product["product_id"], PREFIX)

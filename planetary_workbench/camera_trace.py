@@ -55,11 +55,11 @@ def _columns(entries):
 
 def _angle_residual(t, q):
     """两侧四元数按真实时间短弧插值，再用弦长求旋转角。首末及大转角不外推。"""
-    if len(t) < 3:
-        return None
     lengths = np.linalg.norm(q,axis=1)
     if np.max(abs(lengths-1)) > 1e-5:
         raise ValueError("姿态四元数长度异常")
+    if len(t) < 3:
+        return None
     q = q / lengths[:,None]
     left, middle, right = q[:-2], q[1:-1], q[2:]
     dot = (left*right).sum(axis=1)
@@ -179,20 +179,45 @@ def inspect(cube):
 
 def compare(base, other):
     """仅比较同观测、同相机、同裁窗且都成功的原像测点，给出月球球面位移。"""
+    if not all(isinstance(r,dict) and all(isinstance(r.get(k),dict) for k in ("label_fields","trace","isis"))
+               for r in (base,other)):
+        return None
     f, g = base["label_fields"], other["label_fields"]
     a, b = base.get("trace",{}), other.get("trace",{})
     keys = ("instrument", "target", "observed_at", "stop_time", "samples", "lines")
-    if any(not f.get(k) or f[k]!=g.get(k) for k in keys):
+    if (any(not f.get(k) or f[k]!=g.get(k) for k in keys)
+            or any(type(f[k]) is not int or f[k]<1 for k in ("lines","samples"))):
         return None
     def scene(meta):
-        return re.sub(r"(?<=[SLR])[EC]$", "",meta.get("product_id","").upper())
+        value=meta.get("product_id")
+        return re.sub(r"(?<=[SLR])[EC]$", "",value.upper()) if isinstance(value,str) else ""
     if not scene(f) or scene(f)!=scene(g) or a.get("grid_id")!=b.get("grid_id") or not a.get("grid_id"):
         return None
 
     def points(report):
-        return {(p["sample"],p["line"]):p for p in report["isis"]["points"] if not p.get("error")}
+        rows=report["isis"].get("points")
+        if not isinstance(rows,list):
+            return None
+        result={}
+        for p in rows:
+            if not isinstance(p,dict):
+                return None
+            if p.get("error"):
+                continue
+            # A malformed coordinate must not become a zero displacement
+            # through the trigonometric roundoff clamp below.
+            if not all(type(p.get(k)) in (int,float) and lo<=p[k]<=hi for k,lo,hi in (
+                    ("sample",1,f["samples"]),("line",1,f["lines"]),("latitude",-90,90),("longitude",-180,180))):
+                return None
+            key=p["sample"],p["line"]
+            if key in result:
+                return None
+            result[key]=p
+        return result
 
     first, second = points(base), points(other)
+    if first is None or second is None or type(base["isis"].get("requested")) is not int:
+        return None
     delta = []
     for key in first.keys() & second.keys():
         p, q = first[key], second[key]
@@ -200,14 +225,16 @@ def compare(base, other):
         lon = math.radians(q["longitude"]-p["longitude"])
         h = math.sin((lat-end)/2)**2 + math.cos(lat)*math.cos(end)*math.sin(lon/2)**2
         delta.append(2*1737400*math.asin(math.sqrt(min(1,max(0,h)))))
-    changes = {}
-    for field in (CK,SPK):
-        old = a.get("tables",{}).get(field,{}).get("id")
-        new = b.get("tables",{}).get(field,{}).get("id")
-        changes[field] = old!=new if old and new else None
+    def changed(old,new):
+        return old!=new if old and new else None
+    def table(trace,field):
+        tables=trace.get("tables")
+        item=tables.get(field) if isinstance(tables,dict) else None
+        return item.get("id") if isinstance(item,dict) else None
+    changes={k:changed(table(a,k),table(b,k)) for k in (CK,SPK)}
     return dict(common=len(delta),total=base["isis"]["requested"],changed=changes,
-                shape_changed=a.get("shape")!=b.get("shape"),
-                model_changed=base.get("camera_model_packages")!=other.get("camera_model_packages"),
+                shape_changed=changed(a.get("shape"),b.get("shape")),
+                model_changed=changed(base.get("camera_model_packages"),other.get("camera_model_packages")),
                 max_m=max(delta) if delta else None,median_m=float(np.median(delta)) if delta else None,
                 rms_m=math.sqrt(math.fsum(v*v for v in delta)/len(delta)) if delta else None,
-                other_version=b.get("table_id"),checked_at=other["checked_at"])
+                other_version=b.get("table_id"),checked_at=other.get("checked_at"))

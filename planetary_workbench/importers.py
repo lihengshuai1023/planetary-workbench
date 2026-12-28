@@ -15,7 +15,14 @@ def _import_native(properties, geometry, kind):
     definition = properties[kind]
     if properties.get("coordinate_system") != MOON_CRS or not isinstance(definition, dict):
         raise ValidationError("缺少工作台区域定义或坐标系不符")
-    if kind=="wrapped_region":
+    if kind in ("wide_rectangle","pwb_rectangle"):
+        from .meridian_regions import wide_polar_rectangle
+        region=validate_region({"kind":"rectangle","bounds":definition,
+                                "source":"import_geojson_explicit_crs","source_coordinate_system":MOON_CRS})
+        if region.get("wraps") or wide_polar_rectangle(region)!=(kind=="wide_rectangle") or (
+                kind=="pwb_rectangle" and region["bounds"]["east"]-region["bounds"]["west"]>180):
+            raise ValidationError("经纬矩形范围与标记不符")
+    elif kind=="wrapped_region":
         if (definition.get("kind") not in ("polygon","multipolygon","rectangle")
                 or set(definition)!={"kind","bounds" if definition["kind"]=="rectangle" else "parts"}):
             raise ValidationError("跨缝区域缺少原始定义")
@@ -73,7 +80,9 @@ def import_geojson(document, coordinate_system):
         if embedded is not None and embedded != source_crs:
             raise ValidationError("文件坐标元数据与所选定义不一致")
         document = document.get("geometry")
-        models = properties.keys() & {"polar_rectangle","polar_polygon","wrapped_region"}
+        models = properties.keys() & {"polar_rectangle","polar_polygon","wrapped_region","wide_rectangle"}
+        if "pwb_rectangle" in properties and ("geometry_sha256" in properties or embedded is not None):
+            models.add("pwb_rectangle")
         if len(models)>1:
             raise ValidationError("存在冲突的原始区域定义")
         if models:

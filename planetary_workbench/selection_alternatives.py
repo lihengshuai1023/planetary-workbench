@@ -25,12 +25,12 @@ def workload(pixels, scenes, chosen):
                 missing_dimensions=sum(not v for v in inputs))
 
 
-def _exposure_loss(grid, pair, chosen, masks, repeat, enough, options):
+def _exposure_loss(grid, pair, chosen, masks, repeat, enough, options, *, disjoint=False,poll=lambda:None):
     """仅按原达标格核算。假设一次曝光整体不可用，另一端也可能牵连多对。"""
     for scene in pair.scenes:
         failed = exposure(scene)
         active = [e for e in chosen if all(exposure(s) != failed for s in e.scenes)]
-        planes = union(active, masks, repeat)
+        planes = union(active, masks, repeat,disjoint=disjoint,poll=poll)
         lost = enough & ~planes[-1]
         repairable = lost & planes[-2] if repeat > 1 else lost
         for _, info, alt in options:
@@ -38,6 +38,8 @@ def _exposure_loss(grid, pair, chosen, masks, repeat, enough, options):
             gain = 0
             if not blocked and repairable:
                 gain = repairable & alt.bits(masks)
+                if disjoint:
+                    gain &= union([*active,alt],masks,repeat,disjoint=True,poll=poll)[-1]
                 # 其他左右条带组合已经覆盖的位置不增加同一曝光对的计数。
                 family = observation(alt)
                 if family:
@@ -57,9 +59,10 @@ def substitutes(grid, result, candidates, masks, local, sizes, controls, budget,
     selected = {frozenset(e.scenes) for e in chosen}
     refs = Counter(s for e in chosen for s in e.scenes)
     repeat = len(result["layers"])
+    strict = result.get("disjoint") and repeat>1
     enough = result["layers"][-1]
     # 多一层区分冗余覆盖和某像对独占的门槛贡献。
-    critical = enough & ~union(chosen,masks,repeat+1)[-1]
+    critical = 0 if strict else enough & ~union(chosen,masks,repeat+1)[-1]
     families = {e.key:observation(e) for e in chosen}
     items = []
     for pair in chosen:
@@ -70,6 +73,10 @@ def substitutes(grid, result, candidates, masks, local, sizes, controls, budget,
             if family and peer.key != pair.key:
                 retained[family] = retained.get(family,0) | peer.bits(masks)
         needed = pair.bits(masks) & critical & ~retained.get(families[pair.key],0)
+        if strict:
+            from .selection_matching import Matching
+            rest=Matching.build((v for v in chosen if v is not pair),masks,repeat,poll)
+            needed=enough & ~rest.layers[-1]
         # 即使区域已经冗余，仍可按该对原覆盖范围寻找替代。
         reference = needed or pair.bits(masks)
         others = {s for s,n in refs.items() if n>int(s in pair.scenes)} | controls
@@ -89,6 +96,10 @@ def substitutes(grid, result, candidates, masks, local, sizes, controls, budget,
                 overlap &= ~retained.get(observation(other),0)
             if not overlap:
                 continue
+            if strict and needed:
+                overlap &= rest.add(other,masks,commit=False)
+                if not overlap:
+                    continue
             group = {exposure(r) for r in other.scenes}
             if len(group) < 2:
                 continue
@@ -114,7 +125,7 @@ def substitutes(grid, result, candidates, masks, local, sizes, controls, budget,
         if best:
             unique={row[1]["key"]:row for row in (*best.values(),*retained_alternatives)}
             options=sorted(unique.values(),key=lambda z:z[0],reverse=True)
-            _exposure_loss(grid, pair, chosen, masks, repeat, enough, options)
+            _exposure_loss(grid, pair, chosen, masks, repeat, enough, options,disjoint=strict,poll=poll)
             items.append(dict(key=pair.key, critical_percent=grid.percent(needed),
                               alternatives=[v for _,v,_ in options]))
     return items
@@ -129,6 +140,10 @@ def supplements(grid, result, candidates, masks, local, sizes, controls, budget,
     if not missing:
         return []
     one_short = planes[-2] if len(planes) > 1 else missing
+    strict = result.get("disjoint") and len(planes)>1
+    if strict:
+        from .selection_matching import Matching
+        active=Matching.build(result["chosen"],masks,len(planes),poll)
     retained, selected = {}, set()
     for c in result["chosen"]:
         selected.add(tuple(sorted(c.scenes)))
@@ -146,7 +161,8 @@ def supplements(grid, result, candidates, masks, local, sizes, controls, budget,
             poll()
         if len({exposure(s) for s in entry.scenes}) != len(entry.scenes) or tuple(sorted(entry.scenes)) in selected:
             continue
-        bits = additional(entry, entry.bits(masks), retained) & missing
+        bits = (active.add(entry,masks,commit=False) if strict else
+                additional(entry, entry.bits(masks), retained)) & missing
         if not bits:
             continue
         added = set(entry.scenes) - owned - local
@@ -204,8 +220,9 @@ def backup_groups(plan, requests):
         raise ValidationError("请选择当前推荐方案中的备用像对")
     if not requests:
         return []
-    if len(plan["groups"])+len(requests)>MAX_PAIRS:
-        raise ValidationError(f"主对与备用对合计不能超过 {MAX_PAIRS} 对，请减少备用或分区")
+    # Bound this request independently of the number of scheduled runs.
+    if len(requests)>MAX_PAIRS:
+        raise ValidationError(f"每份方案最多保留 {MAX_PAIRS} 对备用，请减少备用或分区")
     chosen={p["key"]:p for p in plan["groups"]}
     options={(p["key"],a["key"]):a for p in plan["alternatives"] for a in p["alternatives"]}
     used={frozenset(p["scenes"]) for p in chosen.values()}
@@ -236,6 +253,8 @@ def backup_groups(plan, requests):
 def with_backups(plan,requests,budget):
     """Charge the union including controls, and validate all files again when applying."""
     from .domain import ValidationError
+    from .control_graph import MAX_IMAGES
+    from .production_pairs import MAX_PAIRS
     backups=backup_groups(plan,requests)
     if not backups:
         return plan
@@ -249,8 +268,19 @@ def with_backups(plan,requests,budget):
                 items[scene]=dict(item,roles=list(item["roles"]))
             if "备用" not in items[scene]["roles"]:
                 items[scene]["roles"].append("备用")
-    if len(items)>64:
-        raise ValidationError("保留备用后超过控制网的 64 景上限，请减少备用或分区")
+    # The UI packs several complete groups per run. One primary, all of
+    # its fallbacks and every bridge/anchor must always fit the same run.
+    pins={s for s,v in items.items() if {"桥接","锚定"}.intersection(v["roles"])}
+    standby={}
+    for backup in backups:
+        standby.setdefault(backup["primary"],[]).append(backup)
+    for group in plan["groups"]:
+        refs=pins.union(group["scenes"])
+        options=standby.get(group["key"],[])
+        for backup in options:
+            refs.update(backup["scenes"])
+        if len(refs)>MAX_IMAGES or len(options)+1>MAX_PAIRS:
+            raise ValidationError(f"单组主备像对及桥接、锚定景超过 {MAX_IMAGES} 景或 {MAX_PAIRS} 对，请减少备用或连接景")
     pending=[v for v in items.values() if not v["local"]["available"]]
     total=sum(v["size"] or 0 for v in pending)
     unknown=sum(v["size"] is None for v in pending)

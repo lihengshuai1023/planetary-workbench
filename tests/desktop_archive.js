@@ -25,7 +25,8 @@
   }
   function show(id){
     document.querySelector('[data-section="'+id+'"]').click();
-    check($(id).getClientRects().length>0,'未显示模块 '+id);
+    const area=id==='online-search-panel'&&!onlineSession?$('query-panel'):$(id);
+    check($('workspace').dataset.view===id&&area.getClientRects().length>0,'未显示模块 '+id);
     check(document.documentElement.scrollHeight<=innerHeight+1&&
       document.querySelector('main').scrollHeight<=document.querySelector('main').clientHeight+1,'页面出现额外纵向滚动');
     check($('save').getBoundingClientRect().bottom<=$('workspace').getBoundingClientRect().top,'保存按钮被遮挡');
@@ -46,17 +47,27 @@
     await openTask(fixture.task);
     if(fixture.first){
       check(!onlinePage&&!downloadManifest&&!transferJob,'临时库应为空');
+      check(!$('cn-initial-options').open,'高级选项应默认收起');
+      $('cn-initial-options').querySelector('summary').click();
+      show('transfer-panel');
+      check($('transfer-history').hidden,'空任务不应显示空批次选择框');
+      $('transfer-pending').click();
+      check(!$('manifest-panel').hidden,'待下载清单入口失效');
+      $('manifest-transfers').click();
+      check(!$('transfer-panel').hidden,'无法返回后台下载');
       for(const id of ['study-panel','input-panel','production-panel','results-panel','workflow-panel','online-search-panel'])show(id);
+      check(!$('table-splitter').getClientRects().length&&$('online-submit').getClientRects().length,'首次查询前应留出完整检索区');
+      $('online-text').value='M013049982';$('online-region').value='study';
+      $('online-form').requestSubmit($('online-submit'));
+      await expect(()=>!onlineBusy&&onlinePage?.total_loaded===1,'等待样例观测');
       for(const [id,key] of [['side-splitter','ArrowLeft'],['table-splitter','ArrowUp']]){
         const bar=$(id),before=bar.getAttribute('aria-valuenow');
+        check(bar.getClientRects().length,'出现结果后分隔条不可见 '+id);
         bar.dispatchEvent(new KeyboardEvent('keydown',{key}));
         check(before!==bar.getAttribute('aria-valuenow'),'分隔条未响应键盘 '+id);
         bar.dispatchEvent(new MouseEvent('dblclick'));
         check(before===bar.getAttribute('aria-valuenow'),'分隔条未恢复 '+id);
       }
-      $('online-text').value='M013049982';$('online-region').value='study';
-      $('online-form').requestSubmit($('online-submit'));
-      await expect(()=>!onlineBusy&&onlinePage?.total_loaded===1,'等待样例观测');
       const pct=onlinePage.items[0].region_relation?.coverage_percent;
       check(Number.isFinite(pct)&&pct>0&&pct<100,'缺少极区覆盖率');
       $('online-coverage').value=(100+pct)/2;
@@ -146,8 +157,17 @@
       check(!$('online-search-panel').hidden&&$('manifest-panel').hidden&&onlinePage.selected_count===1
         &&$('online-order').value==='coverage'&&$('status').textContent.includes('已保存下载清单'),
         '保存后应留在原检索页并保持勾选和排序，提示保存成功');
-      $('cart-shortcut').click();
+      check($('download-receipt-open').getClientRects().length,'保存后缺少已保存清单的核对入口');
+      $('download-receipt-open').click();
       check(!$('manifest-panel').hidden,'保存后应能通过查看清单手动进入');
+      check($('manifest-current').classList.contains('read-only')&&!$('download-remove').getClientRects().length&&
+        $('transfer-open').getClientRects().length,'核对普通清单时不应优先显示移除入口');
+      $('cart-edit').click();
+      check($('download-remove').getClientRects().length&&$('download-target').getClientRects().length,'编辑待选文件入口失效');
+      show('online-search-panel');$('download-receipt-open').click();
+      check($('manifest-current').classList.contains('read-only')&&!$('download-remove').getClientRects().length,
+        '重新核对清单未退出待选编辑');
+      $('cart-edit').click();
       check(downloadCart.file_count===2&&files.every(f=>downloadManifest.files.some(saved=>saved.id===f.id)),
         '再次保存应补回 XML 并对原始影像去重');
       check($('saved-manifest-summary').textContent.includes('合计 '+total),'已保存清单大小不正确');
@@ -174,10 +194,33 @@
       $('download-target').dispatchEvent(new Event('input'));
       $('transfer-open').click();
       await expect(()=>$('transfer-dialog').open,'打开下载选择');
+      check($('transfer-engine').value==='aria2-auto','新批次应默认智能加速');
+      check($('transfer-network').value==='direct'&&$('transfer-network-hint').textContent.includes('直连出口'),'默认直连须显示出口说明');
+      $('transfer-network').value='system';
+      $('transfer-network').dispatchEvent(new Event('change'));
+      check(!$('transfer-network-hint').textContent.includes('直连出口'),'跟随系统时提示应更新');
+      $('transfer-network').value='direct';
+      $('transfer-network').dispatchEvent(new Event('change'));
+      check($('transfer-network-hint').textContent.includes('直连出口'),'没有说明直连范围');
       check($('transfer-target').value===fixture.target&&!downloadManifest.target_directory&&
         document.querySelectorAll('#transfer-choices input:checked').length===2,
         '仅填写目录不应回退到历史目录、改写快照或取消勾选');
       check($('transfer-selection').textContent.includes('合计 '+total),'下载前未显示合计');
+      const directory=value=>{
+        $('transfer-target').value=value;
+        $('transfer-target').dispatchEvent(new Event('input'));
+      };
+      for(const bad of ['', ' ~/Downloads ', 'relative', '/', '/./', '/tmp/../home', '//not-local']){
+        directory(bad);
+        check($('transfer-start').disabled&&$('transfer-target-hint').textContent,'未说明目录问题 '+bad);
+      }
+      $('transfer-form').requestSubmit();
+      check(!transferBusy&&$('transfer-dialog').open,'无效目标目录不应启动传输');
+      directory(fixture.target);
+      check(!$('transfer-start').disabled&&!$('transfer-target-hint').textContent,'修正目录后仍不能提交');
+      $('transfer-none').click();
+      check($('transfer-start').disabled&&$('transfer-target-hint').textContent.includes('文件'),'清空下载选择后没有下一步提示');
+      $('transfer-all').click();
       await pickXml('transfer-conditions','#transfer-choices');
       check($('transfer-selection').textContent.includes(humanBytes(downloadManifest.files.find(f=>f.role==='label').bytes)),'条件勾选没有更新本次下载合计');
       $('transfer-all').click();
@@ -189,21 +232,73 @@
       await preview('plan');
       $('transfer-start').click();
       await expect(()=>settled('running')&&transferJob.files.some(f=>f.role==='raw'&&f.downloaded_bytes>0),'开始后台下载');
+      check($('transfer-history').selectedOptions[0].parentElement.label.includes('进行中'),'运行批次分组');
       check($('transfer-amount').textContent.includes(' / '+total),'后台下载未显示总大小');
+      const currentJob=transferJob;
+      renderTransfer({...currentJob,files:currentJob.files.map(f=>({...f,status:'downloading',aria_speed:1000000}))});
+      check($('transfer-amount').textContent.includes('aria2 合计 '+humanBytes(2000000)+'/s'),'后台下载未汇总双路速度');
+      check($('transfer-amount').textContent.includes('近期均速')&&$('transfer-amount').textContent.includes('整批约剩'),'未显示近期均速或整批预计耗时');
+      renderTransfer({...currentJob,unknown_size_count:1,completed_count:1,downloaded_bytes:100,
+        files:currentJob.files.map((f,i)=>i?{...f,status:'pending',total_bytes:null,estimated_bytes:9900,downloaded_bytes:0}:
+          {...f,status:'completed',total_bytes:100,downloaded_bytes:100})});
+      check(Math.abs($('transfer-meter').value-.01)<.001,'标签完成不能算作已下载一半数据');
+      const retry=document.querySelector('#transfer-actions [data-action=retry-failed]');
+      const switchRoute=document.querySelector('#transfer-actions [data-action=switch-network]');
+      check(retry.hidden&&!switchRoute.hidden&&switchRoute.textContent.includes('系统'),'运行中线路操作或重试时机异常');
+      const withIssue=(status,extra={})=>({...currentJob,failed_count:status==='failed'?1:0,
+        files:currentJob.files.map((f,i)=>i?{...f,status,...extra}:f)});
+      renderTransfer(withIssue('failed',{error:'传输中断'}));
+      check(!retry.hidden&&retry.textContent.includes('重试失败文件（1）')&&
+        $('transfer-message').textContent.includes('优先重试'),'部分失败时缺少立即重试入口');
+      renderTransfer(withIssue('retry_queued'));
+      check(retry.hidden&&$('transfer-files').textContent.includes('已排队重试'),'重复排队未禁用');
+      renderTransfer(withIssue('reconnecting',{reconnect_at:Date.now()/1000+12,reconnect_attempt:2}));
+      check(!retry.hidden&&retry.textContent.includes('立即重连')&&
+        $('transfer-files').textContent.includes('第 2 次'),'重连中未提供立即重试或进度');
+      renderTransfer({...currentJob,request:'switch:system'});
+      check(switchRoute.hidden&&retry.hidden&&$('transfer-state').textContent.includes('切换线路'),'切换中的状态不清晰');
+      renderTransfer(currentJob);
       check(!$('transfer-panel').hidden,'提交后未显示下载进度');
+      check(transferJob.network==='direct'&&$('transfer-route-line').hidden,'运行中不应切换线路');
       action('pause');
       await expect(()=>settled('paused'),'暂停');
+      check($('transfer-history').selectedOptions[0].parentElement.label.includes('需处理'),'暂停后应移至需处理');
+      show('workflow-panel');
+      const next=()=>document.querySelector('[data-wf=next]');
+      await expect(()=>next()?.textContent==='继续上次工作 · 传输批次'&&$('workflow-nodes').textContent.includes('需处理 1'),'任务总览应指向已暂停的批次');
+      check(!document.querySelector('[data-wf=resume]'),'同一批次不应给出两个继续入口');
+      next().click();
+      check(!$('transfer-panel').hidden&&settled('paused'),'查看下载批次不应自动续传');
       const file=transferJob.files.find(f=>f.role==='raw');
       check(file.downloaded_bytes>0&&file.downloaded_bytes<file.total_bytes,'应保留部分进度');
+      check(!$('transfer-route-line').hidden&&$('transfer-resume-network').value==='direct','应显示已选线路');
+      check(!$('transfer-speed-line').hidden&&$('transfer-resume-engine').value==='aria2-auto','应允许切换兼容的加速方式');
+      $('transfer-resume-engine').value='aria2-6';
+      $('transfer-resume-network').value='system';
       await preview('paused');
       action('resume');
       await expect(()=>settled('running')&&transferJob.attempts===2,'从断点继续');
+      check(transferJob.network==='system'&&$('transfer-route-line').hidden,'未按新线路继续');
+      check(transferJob.files.every(f=>f.engine==='aria2-6')&&$('transfer-speed-line').hidden,'未按选定的加速方式继续');
+      try{
+        let prompt='';
+        window.confirm=text=>{prompt=text;return false;};
+        action('switch-network');
+        check(prompt.includes('直连')&&!transferBusy,'切换线路必须能取消');
+        window.confirm=()=>true;
+        action('switch-network');
+      }finally{window.confirm=originalConfirm;}
+      await expect(()=>!transferBusy&&transferJob.attempts===3&&transferJob.network==='direct','运行中切换线路并继续');
+      check(transferJob.id===currentJob.id,'切换线路后批次变化');
       check(!dirty&&!products.length,'下载影响了任务配置或本地输入');
       state.job=transferJob.id;
     }else{
+      check($('cn-initial-options').open&&!$('prod-tune').open,'重开未恢复独立面板展开偏好');
       show('transfer-panel');
       await expect(()=>settled('completed')&&localReport,'重开等待后台进程完成');
-      check(transferJob.id===fixture.job&&transferJob.attempts===2,'未恢复同一下载批次');
+      check($('transfer-history').selectedOptions[0].parentElement.label.includes('已完成')&&
+        $('manifest-transfers').textContent.includes('已完成 1'),'完成批次及清单入口未同步');
+      check(transferJob.id===fixture.job&&transferJob.attempts===3,'未恢复同一下载批次');
       const file=transferJob.files.find(f=>f.role==='raw');
       check(file.resumed_bytes>0&&file.verification==='pds4_md5','续传校验依据异常');
       check(localLink(file.id)?.path.startsWith(fixture.roots[1]),'手选路径未恢复');
@@ -212,6 +307,7 @@
       await preview('completed');
       action('import');
       await expect(()=>!transferBusy&&products.length===1,'登记下载结果');
+      check(document.querySelector('#transfer-actions [data-action=import]').hidden&&!$('transfer-inputs').hidden,'已关联仍要求登记');
       check(!products[0].selected&&products[0].path.startsWith(fixture.target),'下载的影像应为未勾选');
       show('manifest-panel');
       $('locations-panel').open=true;$('location-import').click();
@@ -245,6 +341,17 @@
       $('transfer-start').click();
       await expect(()=>settled('completed')&&transferJob.id!==fixture.job,'自动核对重复项');
       check(transferJob.reused_count===2&&transferJob.files.every(f=>f.reused),'同一目录的已完成文件未复用');
+      check(document.querySelector('#transfer-actions [data-action=import]').hidden,'复用影像重复登记');
+      const reused=transferJob;
+      const stereo={version:2,primary:1,backups:1,total:3,linked:3,pending:[],primary_missing:[],backup_missing:[],other_missing:[]};
+      renderTransfer({...reused,stereo_plan:stereo});
+      check($("transfer-stereo").textContent==="继续生产"&&$("transfer-message").textContent.includes("已关联 3/3")&&
+        document.querySelector('#transfer-actions [data-action=import]').hidden,"组片齐备只提示继续生产");
+      renderTransfer({...reused,stereo_plan:{...stereo,linked:2,pending:["B"],backup_missing:["B"]}});
+      check($("transfer-message").textContent.includes("主对已齐，仅备用缺 1 景"),"备用缺项误报主对缺片");
+      renderTransfer({...reused,stereo_plan:{...stereo,linked:2,pending:["A"],primary_missing:["A"]}});
+      check($("transfer-message").textContent.includes("主对 1 景")&&$("transfer-stereo").textContent.includes("复核"),"主对缺项");
+      renderTransfer(reused);
       check($('transfer-state').textContent.includes('复用 2 个')&&
         $('transfer-history').selectedOptions[0].textContent.includes('复用 2 个'),'批次摘要未标明复用数量');
       check([...$('transfer-files').children].every(row=>row.textContent.includes('跳过重复下载')),'文件行缺少复用标记');

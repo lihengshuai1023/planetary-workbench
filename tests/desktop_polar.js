@@ -25,7 +25,7 @@
   async function filter(text,matched){
     const previous=onlinePage;
     $('online-filter').value=text;$('online-filter-apply').click();
-    await until(()=>onlinePage!==previous&&onlinePage.offset===0&&onlinePage.matched===matched,'按编号筛选 '+text);
+    await until(()=>!onlineBusy&&onlinePage!==previous&&onlinePage.offset===0&&onlinePage.matched===matched,'按编号筛选 '+text);
   }
   try{
     await openTask(fixture.task);
@@ -57,9 +57,16 @@
     const revision=current.revision;
     await openTask(fixture.other);await openTask(fixture.task);
     check(editor.viewKey==='south','重开后未定位南极');box();
+    $('region-degrees').click();
+    check(!dirty&&readRegion().extent.every((v,i)=>v===extent[i]),'切换单位损失角点精度');
     await saveTask();check(revision===current.revision,'重开后原样保存改变精度');
+    $('region-metres').click();
     await capture('polar-box');
     change('online-source','lroc_nac');$('search-current-region').click();
+    await until(()=>!onlineBusy&&onlinePage?.received===60&&onlinePage.directory?.[0]?.checked===60,'本地目录按 EDR 索引 60 景');
+    check(onlinePage.total_loaded===60&&onlinePage.items.length===50,'本地索引分页错误');
+    // 本地 NAC 目录只建 EDR 索引。另用联网模式的离线响应覆盖 EDR/CDR 按景合并。
+    change('online-directory','online');$('online-submit').click();
     await until(()=>!onlineBusy&&onlinePage?.received===120,'加载 NAC');
     check(onlinePage.total_loaded===60&&onlinePage.matched===60&&onlinePage.items.length===50,'未在分页前按景合并');
     check(!$('online-type')&&!$('result-type')&&!q('#online-table [data-sort=type]')&&
@@ -79,7 +86,7 @@
     check(onlinePage.selected_count===0&&!previewId,'查大小改变选择或预览');
     const coverage=q('#online-table [data-sort=coverage]');
     coverage.click();
-    await until(()=>first()==='M100000059R'&&coverage.dataset.direction==='desc','覆盖率降序');
+    await until(()=>!onlineBusy&&first()==='M100000059R'&&coverage.dataset.direction==='desc','覆盖率降序');
     check(q('#online-results [data-action=size]').textContent==='132.24–264.47 MB','排序丢失归档大小');
     check(q('#online-results tr td:nth-child(2)').textContent.trim()===first(),'结果行未显示景编号');
     check(/^M100000059R[EC]$/.test(onlinePage.items[0].product_id),'产品编号丢失');
@@ -87,12 +94,15 @@
     await until(()=>!onlineBusy&&onlinePage.selected_count===1,'跨页选择');
     await capture('polar-sort');
     coverage.click();
-    await until(()=>first()==='M100000000R'&&coverage.dataset.direction==='asc','覆盖率升序');
+    await until(()=>!onlineBusy&&first()==='M100000000R'&&coverage.dataset.direction==='asc','覆盖率升序');
+    check(!$("online-next").hidden&&$("status").textContent.includes("本页外 1 景"),"跨页显示勾选范围");
     const scenes=new Set(onlinePage.items.map(item=>item.scene_id));
-    $('online-next').click();await until(()=>onlinePage.offset===50,'排序后翻页');
+    $('online-next').click();await until(()=>!onlineBusy&&onlinePage.offset===50,'排序后翻页');
     onlinePage.items.forEach(item=>scenes.add(item.scene_id));
     check(scenes.size===60&&onlinePage.items.length===10&&!onlinePage.has_more,'跨页存在重复或遗漏的景');
-    check(onlinePage.items.at(-1).selected&&onlinePage.footprints.length===1,'翻页丢失选择或重复绘制足迹');
+    await until(()=>editor.searchProducts.length===1,'等待异步读取已勾选足迹');
+    check(onlinePage.items.at(-1).selected&&editor.searchProducts.length===1,'翻页丢失选择或重复绘制足迹');
+    check(!$("status").textContent.includes("本页外"),"已翻到勾选所在页仍显示本页外");
     for(const id of ['M100000059RE','M100000059RC']){
       await filter(id,1);
       check(first()==='M100000059R'&&onlinePage.items[0].selected,'按产品编号未找到同一已选景 '+id);
@@ -100,7 +110,7 @@
     await filter('M10000005',10);
     check(first()==='M100000050R','按景筛选后丢失覆盖率排序');
     q('#online-table [data-sort=resolution]').click();
-    await until(()=>first()==='M100000059R','分辨率排序');
+    await until(()=>!onlineBusy&&first()==='M100000059R','分辨率排序');
     check(onlinePage.selected_count===1&&!dirty&&!$('online-text').value,'筛选改写勾选或查询条件');
     await openTask(fixture.other);await openTask(fixture.task);go('online-search-panel');
     check($('online-filter').value==='M10000005'&&onlinePage.matched===10&&first()==='M100000059R'&&
@@ -122,6 +132,8 @@
     await until(()=>!$('manifest-panel').hidden,'主动查看清单');
     $('download-save').click();
     await until(()=>!downloadBusy&&downloadManifest?.file_count===3,'保存历史清单');
+    check(!$('cart-edit').hidden,'未提供编辑普通清单入口');
+    $('cart-edit').click();
     const selectAll=$('download-select-all'),remove=$('download-remove');
     const cartRow=role=>q('#download-cart-files input[value="'+downloadCart.files.find(file=>file.role===role).id+'"]');
     check(remove.disabled&&!selectAll.checked,'清单默认勾选错误');
@@ -148,7 +160,7 @@
       $('file-save').click();
       await until(()=>!downloadBusy&&!$('file-dialog').open&&downloadManifest?.file_count===1,'单景直接保存清单');
       check(!$('online-search-panel').hidden&&$('download-history').children.length===2,'单景保存应保留原页面和历史清单');
-      go('manifest-panel');selectAll.click();remove.click();
+      go('manifest-panel');$('cart-edit').click();selectAll.click();remove.click();
       await until(()=>!downloadBusy&&downloadCart?.file_count===0,'移除最后一项');
       check(selectAll.disabled&&remove.disabled&&$('download-save').disabled,'清空后按钮未禁用');
     }finally{window.confirm=previousConfirm;}

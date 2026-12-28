@@ -18,9 +18,23 @@ import dom_render
 import terrain_raster as tr
 
 
-def read(base,name):
+def run_for(base,name):
     ref=json.loads((base/(name+".json")).read_text())
     run=base/"app/production"/ref["task"]/(ref["id"] if "id" in ref else ref["production"])
+    # Older minimal fixtures contain only the frozen plan and the result tree.
+    if (run/"state.json").exists():
+        state=json.loads((run/"state.json").read_text())
+        if (state["status"]!="succeeded" or state["task_id"]!=ref["task"] or state["id"]!=run.name
+                or "hash" in ref and ref["hash"]!=state["hash"]):
+            raise ValueError(f"引用 {name} 与已完成的运行不符")
+    return run
+
+
+def read(base,name):
+    return read_run(run_for(base,name))
+
+
+def read_run(run):
     plan=json.loads((run/"snapshot.json").read_text())
     mode=plan["options"]["mode"]
     if mode in ("final_ortho","ortho","geometry","dem"):
@@ -36,15 +50,20 @@ def read(base,name):
                     continue
                 if f["name"].endswith(".tif"):
                     result[step["id"]+"/"+f["role"]]=str(folder/f["name"])
-        assert result
-        return plan,result
-    key=plan["steps"][-1]["id"]
-    files=json.loads((run/"results"/key/"step.json").read_text())["files"]
-    return plan,{f["role"]:str(run/"results"/key/f["name"]) for f in files if f["name"].endswith(".tif")}
+    else:
+        key=plan["steps"][-1]["id"]
+        files=json.loads((run/"results"/key/"step.json").read_text())["files"]
+        result={f["role"]:str(run/"results"/key/f["name"]) for f in files if f["name"].endswith(".tif")}
+    if not result:
+        raise ValueError(f"运行 {run.name} 没有可对照的 TIFF 栅格")
+    return plan,result
 
 
 def compare(first,second,g):
-    assert set(first)==set(second)
+    if not first or set(first)!=set(second):
+        raise ValueError("对照图层为空或双方图层不一致")
+    if all(os.path.samefile(first[role],second[role]) for role in first):
+        raise ValueError("双方引用了同一组栅格文件，请使用独立对照")
     n=0
     for role in first:
         a,b=[gdal.OpenEx(x[role],gdal.OF_READONLY|gdal.OF_RASTER,allowed_drivers=["GTiff"]) for x in (first,second)]
@@ -61,6 +80,8 @@ def compare(first,second,g):
             values=[ds.ReadAsArray(*win) for ds in (a,b)]
             assert np.array_equal(*values),(role,win,np.count_nonzero(values[0]!=values[1]))
             n+=values[0].size
+    if not n:
+        raise ValueError("没有实际比较任何像元")
     print("equal",n,"values in",len(first),"TIFFs")
 
 
@@ -74,11 +95,17 @@ if __name__=="__main__":
     parser.add_argument("--reference")
     parser.add_argument("--reference-root",type=Path)
     a=parser.parse_args()
+    if a.reference_root and not a.reference:
+        parser.error("--reference-root 需同时指定 --reference")
     base=a.root.resolve()
-    plan,actual=read(base,a.primary)
+    primary=run_for(base,a.primary)
+    plan,actual=read_run(primary)
     g=plan["grids"]["output"]
     if a.reference:
-        compare(actual,read(a.reference_root.resolve() if a.reference_root else base,a.reference)[1],g)
+        other=run_for(a.reference_root.resolve() if a.reference_root else base,a.reference)
+        if primary.parts[-2:]==other.parts[-2:] or primary.samefile(other):
+            parser.error("主版和对照版是同一运行，请指定不同运行")
+        compare(actual,read_run(other)[1],g)
     else:
         req=dict(run_id="whole",options=plan["options"],grid=g)
         paths={f["id"]:f["path"] for f in plan["upstream"]["files"]}

@@ -13,10 +13,12 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import __version__
 from .archive_files import attrs
 from .auditstate import atomic_json, fingerprint
-from .domain import ConflictError, ValidationError
+from .domain import ConflictError, ProductionBusyError, ValidationError
 from .environment import small_json
+from .height_sampling import sampling
 from .production_inputs import check_source
 from .production_plan import make_plan
 from .store import now
@@ -64,11 +66,21 @@ def artifact(folder, item, *, full=False, poll=lambda: None):
         not re.fullmatch(r"(?:[A-Za-z0-9_-]+\.(?:cub|tif|png|adjust|csv|match)|(?:sensor-quality|trial-site|trial)\.json|stereo-align-[LR]\.txt)", name)
         or path.resolve() != path
         or not path.is_file()
-        or attrs(path.stat()) != item["attrs"]
-        or full
-        and digest(path, poll) != item["sha256"]
     ):
-        raise ValidationError(f"成果 {name} 已变化或缺失，依赖它的结果失效，请重新运行")
+        raise ValidationError(f"成果 {name} 已变化或缺失，依赖它的结果失效。请检查原成果目录")
+    current = attrs(path.stat())
+    recorded = item["attrs"]
+    if not isinstance(recorded, list) or len(recorded) != len(current):
+        raise ValidationError(f"成果 {name} 的文件属性记录不完整，依赖它的结果失效。请核对原任务库")
+    if current != recorded:
+        if current[2:4] == recorded[2:4]:
+            raise ValidationError(
+                f"成果 {name} 的文件标识或状态时间已变化，原记录失效。大小和修改时间相同也不能确认内容一致。"
+                "若复制或迁移过文件，请先打开原任务库核对"
+            )
+        raise ValidationError(f"成果 {name} 的大小或修改时间已变化，依赖它的结果失效。请核对原文件")
+    if full and digest(path, poll) != item["sha256"]:
+        raise ValidationError(f"成果 {name} 的 SHA-256 校验未通过，依赖它的结果失效。请核对原文件")
     return path
 
 
@@ -90,6 +102,24 @@ def locked(path, *, wait=False, grace=0, shared=False):
     finally:
         # 不能显式 LOCK_UN，启动进程和后台进程共享同一个打开文件描述。
         os.close(fd)
+
+
+@contextmanager
+def worker_locks(run, slot_path, handles, *, shared=False):
+    """核实并接管启动端传入的运行名额和本次作业锁。"""
+    slot, worker = map(int, handles)
+    for fd, path in ((slot, slot_path), (worker, run / "worker.lock")):
+        if not os.path.samestat(os.fstat(fd), path.stat()):
+            raise ValidationError("后台作业锁与工作目录不符")
+    try:
+        fcntl.flock(slot, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield slot, worker
+    finally:
+        # 已发布终态，尽快交还名额，不等待解释器的退出清理。
+        # 与启动进程共享打开文件描述，不能主动 LOCK_UN。
+        os.close(worker)
+        os.close(slot)
 
 
 def checkpoint_info(point):
@@ -282,6 +312,108 @@ def request_for(run):
     return document(path).get("action") if path.is_file() else None
 
 
+_HEIGHT_POINTS = ("collection", "reviewed", "source", "sha256", "frame", "orbit_version", "n", "orbits")
+
+
+def _height_sample(snap):
+    """Only a menu hint. Opening the comparison still rechecks both snapshots and tables."""
+    opts, ref, version = snap.get("options"), snap.get("laser"), snap.get("algorithm")
+    if not all(isinstance(v, dict) for v in (opts, ref, version)):
+        return {}
+    diameter = opts.get("diameter_m")
+    keys = _HEIGHT_POINTS + ("purpose",)
+    script = version.get("height_residuals.py")
+    external = ref.get("kind") == "external"
+    if (type(diameter) not in (int, float) or not 0 <= diameter <= 200
+            or not script or not all(ref.get(k) for k in keys)):
+        return {}
+    identity = {k: ref[k] for k in keys}
+    identity.update(kind=ref.get("kind"), comparison_only=ref.get("comparison_only", False), diameter=float(diameter),
+                    external=external, algorithm=script)
+    if external:
+        identity["survey_algorithm"] = version.get("height_external.py")
+    return {"height_sampling": fingerprint(identity), "height_diameter": diameter}
+
+
+def _height_basis(snap):
+    """只解释已有筛选结果。既不替换取样指纹，也不根据标题推断用途。"""
+    ref, opts, scripts = snap["laser"], snap["options"], snap["algorithm"]
+    use, only = ref["purpose"], ref.get("comparison_only", False)
+    external = ref.get("kind") == "external"
+    versions = [scripts["height_residuals.py"]]
+    if external:
+        versions.append(scripts.get("height_external.py"))
+    if (use not in ("check", "tune") or opts.get("purpose", use) != use or type(only) is not bool
+            or opts.get("external", False) is not external or only and use != "tune"
+            or external and (use != "check" or opts["diameter_m"] != 0)
+            or not all(isinstance(v, str) and v for v in versions)):
+        return None
+    return dict(points=fingerprint({k: ref[k] for k in _HEIGHT_POINTS}),
+                kind=fingerprint(ref["kind"]) if ref.get("kind") else None,
+                use="comparison" if only else use, algorithm=fingerprint(versions))
+
+
+def _height_hint(run, state, cache):
+    """只复用同一任务、同一快照文件版本的脱敏提示，不缓存点表或快照。"""
+    try:
+        path = run / "snapshot.json"
+        if path.is_symlink() or not path.is_file():
+            return None
+        stat = path.stat()
+        if stat.st_size > 128 * 1024:
+            return None
+        key = (run, tuple(attrs(stat)), state["task_id"], state["id"], state["revision"],
+               state["count"], len(state["completed"]), state["hash"])
+        if cache is not None and (entry := cache.get(key)):
+            return entry
+        snap = snapshot_for(run, state)
+        opts, origin = snap["options"], snap["upstream"]
+        if opts.get("mode") != "height_check" or opts.get("parent_id") != origin["id"]:
+            return None
+        hint = _height_sample(snap)
+        entry = ({"id": origin["id"], "hash": origin["hash"]}, hint, _height_basis(snap) if hint else None)
+        if cache is not None:
+            if len(cache) >= 256:
+                cache.clear()
+            cache[key] = entry
+        return entry
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _height_parent(run, state, menu=None, cache=None):
+    """只作版本选择提示。实际同点对照仍按两份冻结快照及成果核对。"""
+    parent = state.get("height_parent")
+    code, diameter = state.get("height_sampling"), state.get("height_diameter")
+    tagged = (isinstance(code, str) and re.fullmatch("[0-9a-f]{64}", code)
+              and type(diameter) in (int, float) and 0 <= diameter <= 200)
+    hint = {}
+    if menu is not None and tagged:
+        hint = dict(height_sampling=code, height_diameter=diameter)
+    # 只为旧版已结束的高程检验读取小快照。普通成图、正在运行和缺损记录直接跳过。
+    steps = state.get("completed")
+    if ((parent is None or (menu is not None and not tagged))
+            and isinstance(steps, list) and len(steps) == 1 and isinstance(steps[0], dict)
+            and steps[0].get("kind") == "height_check"):
+        entry = _height_hint(run, state, cache)
+        if entry and (parent is None or parent == entry[0]):
+            parent, hint = entry[:2]
+    if not (isinstance(parent, dict) and isinstance(parent.get("id"), str) and isinstance(parent.get("hash"), str)
+            and re.fullmatch("[0-9a-f]{32}", parent["id"]) and re.fullmatch("[0-9a-f]{64}", parent["hash"])
+            and parent["id"] != state.get("id")):
+        return None
+    if menu is not None:
+        if hint and isinstance(steps, list) and len(steps)==1 and isinstance(steps[0], dict):
+            result = steps[0].get("result")
+            report = result.get("validation") if isinstance(result, dict) else None
+            mode = sampling({"diameter_m":hint["height_diameter"]}, report)
+            if mode["sampling_source"]=="conflict":
+                hint = {}
+            menu["height_sampling_source"] = mode["sampling_source"]
+        menu.update(hint)
+    return parent["id"], parent["hash"]
+
+
 def summary(state):
     result = {
         key: state.get(key)
@@ -303,7 +435,28 @@ def summary(state):
             "hash",
         )
     }
+    from .trial_baseline import hint
     result["finished"] = len(state["completed"])
+    result.update(hint(state))
+    # 只读状态即可区分同名实算，轮询历史时无需逐份打开大型运行快照。
+    # 旧记录在正式单对匹配完成后也能确认所用方法，不推断多对和试验的方法。
+    method = state.get("matching")
+    stereo = [s for s in state["completed"] if isinstance(s, dict) and s.get("kind") == "stereo"]
+    if len(stereo) == 1 and isinstance(stereo[0].get("result"), dict):
+        data = stereo[0]["result"]
+        from .stereo_geometry import menu_key
+        if key := menu_key(state):
+            result["stereo_pair"] = key
+        if type(data.get("relative_adjustment")) is bool:
+            result["relative_adjustment"] = data["relative_adjustment"]
+        if method is None:
+            method = data.get("algorithm")
+            if data.get("alignment") == "none" and method in ("asp_mgm", "asp_bm"):
+                method = "map_" + method[4:]
+            elif data.get("alignment") == "local_epipolar" and method == "asp_mgm":
+                method = "local_mgm"
+    if method in ("asp_bm", "asp_mgm", "map_bm", "map_mgm", "local_mgm", "custom"):
+        result["matching"] = method
     return result
 
 
@@ -312,6 +465,7 @@ class Production:
         self.catalog = catalog
         self.dependencies = dependencies
         self.store = catalog.store
+        self._height_hints = {}
 
     def _task_folder(self, task_id, create=False):
         self.store.get_task(task_id)
@@ -333,7 +487,8 @@ class Production:
     def list(self, task_id):
         task = self.store.get_task(task_id)
         folder = self.store.data_dir / "production" / task_id
-        runs, issues = [], []
+        runs, issues, parents = [], [], {}
+        checks = []
         if folder.exists():
             for path in self._task_folder(task_id).iterdir():
                 if (
@@ -348,13 +503,47 @@ class Production:
                             or not isinstance(state["created_at"], str) or not isinstance(state["completed"], list)):
                         raise ValidationError("运行记录与目录不符")
                     item = summary(state)
+                    if parent := _height_parent(path, state, item, self._height_hints):
+                        parents[item["id"]] = parent
+                        if (item.get("height_sampling") and state["status"] == "succeeded"
+                                and len(state["completed"]) == 1 and isinstance(state["completed"][0], dict)
+                                and state["completed"][0].get("kind") == "height_check"):
+                            checks.append((item, path, state))
                     if state["status"] in ACTIVE:
                         item["request"] = request_for(path)
                     runs.append(item)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     issues.append(f"运行 {path.name[:8]} 的状态记录无法读取，请检查任务目录")
+        # 同一条件的记录不需要额外解释。细分提示不能放宽原菜单的预筛。
+        if len({item["height_sampling"] for item, _, _ in checks}) > 1:
+            for item, path, state in checks:
+                entry = _height_hint(path, state, self._height_hints)
+                if not entry:
+                    continue
+                origin, tag, basis = entry
+                if (basis and (origin["id"], origin["hash"]) == parents[item["id"]]
+                        and all(item.get(k) == v for k, v in tag.items())):
+                    item["height_basis"] = basis.copy()
+        if parents:
+            sources = {r["id"]: r for r in runs}
+            for rid, (source, digest) in parents.items():
+                sources[rid]["height_dem"] = source
+                row = sources.get(source)
+                if row and row["hash"] == digest and row.get("matching"):
+                    sources[rid]["height_matching"] = row["matching"]
+                    if "relative_adjustment" in row:
+                        sources[rid]["height_adjustment"] = row["relative_adjustment"]
         runs.sort(key=lambda i: (i["created_at"], i["id"]), reverse=True)
         result = {"items": runs, "revision": task["revision"]}
+        from .workflow_product import describe
+        versions=describe(self,task)
+        if versions["version"]:
+            result["versions"]=versions
+            if versions["ready"]:
+                chosen=versions["product"]
+                for row in runs:
+                    if row["id"]==chosen["id"] and row["hash"]==chosen["hash"]:
+                        row["adopted"]=versions["version"]
         if issues:
             result["issues"] = issues
         return result
@@ -368,15 +557,27 @@ class Production:
             from .production_recheck import changed
             state["recheck_count"] = changed(snapshot, state)
         state["snapshot"] = snapshot
-        if "pairs" in snapshot["options"]:
+        if (snapshot["options"].get("mode")=="height_check" and state["status"]=="succeeded"
+                and not state["invalid_steps"] and len(state["completed"])==1):
+            from .result_report import height_tendency
+            report=state["completed"][0].get("result",{}).get("validation")
+            if tendency:=height_tendency(report,snapshot["options"],snapshot.get("laser")):
+                state["height_tendency"]=tendency
+            from .height_orbits import breakdown
+            if profile:=breakdown(run,snapshot,state["completed"][0]):
+                state["height_orbits"]=profile
+        multi_trial="trial_pairs" in snapshot["options"]
+        if "pairs" in snapshot["options"] and not multi_trial:
             from .production_pairs import status
             state["pair_results"]=status(snapshot,state,state["invalid_steps"])
-        if snapshot.get("camera_review") or snapshot.get("selection_forecast"):
+        if not multi_trial and (snapshot.get("camera_review") or snapshot.get("selection_forecast")):
             from .pair_evidence import report
             state["selection_evidence"]=report(snapshot,state,state["invalid_steps"],state.get("pair_results"))
         if "trial" in snapshot["options"]:
-            from .stereo_trial import compare
-            state["trial_comparison"] = compare(state["completed"], state["invalid_steps"])
+            from .production_pairs import trials
+            from .trial_baseline import context
+            state["trial_comparison"]=trials(snapshot,state,state["invalid_steps"])
+            state.update(context(state))
         elif snapshot.get("targets"):
             from .production_targets import check
             state["target_report"] = check(snapshot, state["completed"], state["invalid_steps"])
@@ -434,9 +635,11 @@ class Production:
         if not isinstance(payload, dict) or set(payload) != {"options", "hash"}:
             raise ValidationError("请先检查并确认处理方案")
         folder = self._task_folder(task_id, True)
+        acquired = False
         try:
             with locked(folder.parent / "production.lock", grace=0.35,
                         shared=bool(allocation and allocation["shared"])) as slot:
+                acquired = True
                 plan = self.plan(task_id, payload["options"])
                 if payload["hash"] != plan["hash"]:
                     raise ConflictError("任务、工具或输入已改变，请重新检查方案")
@@ -451,7 +654,13 @@ class Production:
                 state = {
                     "id": run.name,
                     "task_id": task_id,
+                    "workbench_version": __version__,
                     "title": snapshot["title"],
+                    **({"height_parent": {k: snapshot["upstream"][k] for k in ("id", "hash")}, **_height_sample(snapshot)}
+                       if snapshot["options"]["mode"] == "height_check" else {}),
+                    **({"matching": snapshot["options"]["matching"]}
+                       if any(s["kind"] == "stereo" for s in snapshot["steps"])
+                       and "matching" in snapshot["options"] and "pairs" not in snapshot["options"] else {}),
                     "hash": plan["hash"],
                     "revision": snapshot["revision"],
                     "status": "queued",
@@ -471,7 +680,9 @@ class Production:
                 with locked(run / "worker.lock") as worker:
                     self._launch(run, state, slot, worker)
         except BlockingIOError as exc:
-            raise ConflictError("工作台已有实算任务正在运行，请等待或暂停当前任务") from exc
+            if not acquired:
+                raise ProductionBusyError("工作台已有实算任务正在运行。本次尚未启动，可以加入队列或稍后重试。") from exc
+            raise ConflictError("启动状态待核对，请先查看「运行与成果」。") from exc
         return summary(state)
 
     def control(self, task_id, run_id, action, *, allocation=None):
@@ -495,8 +706,12 @@ class Production:
             ):
                 state = document(run / "state.json")
                 snapshot = snapshot_for(run, state)
-                batch="pairs" in snapshot["options"]
+                from .production_pairs import branched
+                batch=branched(snapshot["options"])
                 invalid=invalid_steps(run,state,snapshot) if batch else {}
+                if (state["status"] in ("failed","partial") and "trial" in snapshot["options"]
+                        and not invalid and len(state["completed"])==len(snapshot["steps"])):
+                    raise ConflictError("试匹配方法均已执行。请打开运行记录，更换试验窗口或方法后重新检查方案。")
                 if state["status"] not in RETRYABLE and state["status"] not in ACTIVE and not invalid:
                     from .production_recheck import changed
                     if (state["status"] != "succeeded" or batch or len(state["completed"]) != state["count"]
@@ -511,7 +726,8 @@ class Production:
                     state.update(retry_pair=retry[1] if retry else None,
                                  pending_errors={**state.get("pending_errors",{}),**state.get("branch_errors",{}),**invalid})
                 plan = make_plan(self.catalog, self.dependencies.report(), task_id, snapshot["options"],
-                                 frozen_network=snapshot.get("control_network"))
+                                 frozen_network=snapshot.get("control_network"),
+                                 legacy_alignment="raster_alignment" not in snapshot)
                 state.pop("recheck_pending", None)
                 if state["hash"] != plan["hash"]:
                     from .production_recheck import proposal

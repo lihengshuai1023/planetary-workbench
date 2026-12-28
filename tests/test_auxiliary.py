@@ -65,6 +65,18 @@ class AuxiliaryTests(unittest.TestCase):
             time.sleep(.01)
         self.fail("后台准备超时")
 
+    def test_start_error_preserves_reviewed_plan(self):
+        ready = self.submit("plan", self.options)
+        self.assertEqual(ready["status"], "ready")
+        with patch("threading.Thread.start", side_effect=OSError("no threads")):
+            for action, body in (("plan", self.options),
+                                 ("apply", dict(id=ready["plan"]["id"], confirm=True)),
+                                 ("cache", dict(id=ready["plan"]["id"], confirm=True))):
+                with self.subTest(action=action), self.assertRaisesRegex(ValidationError, "启动"):
+                    self.aux.submit(self.task, action, body)
+                self.assertEqual(self.aux.status(self.task), ready)
+        self.assertEqual(self.submit("plan", self.options)["status"], "ready")
+
     def test_hide_stale_plan_when_only_the_selected_scene_changes(self):
         self.assertEqual(self.submit("plan", self.options)["status"], "ready")
         replacement = self.add(self.task, shadow(self.root / "M013142802SE.cub"))
@@ -72,6 +84,15 @@ class AuxiliaryTests(unittest.TestCase):
         stale = self.aux.status(self.task)
         self.assertEqual(stale["status"], "stale")
         self.assertNotIn("plan", stale)
+
+    def test_auxiliary_source_preserves_spaces_but_destination_checks_are_strict(self):
+        source = write(self.root / " 校正 50% '甲'.csv  ", b"chosen")
+        write(self.root / source.name.rstrip(), b"other")
+        relative = "kplo/calibration/one.csv"
+        with self.assertRaisesRegex(ValidationError, "空白"):
+            self.aux.change("import", {"path": str(source), "relative_path": relative + " "})
+        result = self.aux.change("import", {"path": str(source), "relative_path": relative})
+        self.assertEqual(Path(result["imported"]).read_bytes(), b"chosen")
 
     def test_registered_directory_and_import_shared_without_overwriting(self):
         self.register()
@@ -103,6 +124,35 @@ class AuxiliaryTests(unittest.TestCase):
             self.assertEqual(set(item["task_ids"]), {self.task, other})
             self.assertTrue(item["protected"])
             self.assertEqual(item["use_count"], 2)
+
+    def test_manual_copy_invalidates_another_tasks_download_plan(self):
+        self.register()
+        (self.extra/"kplo/calibration/radiance.csv").unlink()
+        with patch.object(auxiliary_files, "remote_files", return_value={"radiance.csv": 4}):
+            ready = self.submit("plan", dict(self.options, online=True))
+        self.assertEqual(ready["plan"]["download_count"], 1)
+        old = self.aux.jobs[self.task]["plan"]
+        # A new service has no shared in-memory jobs, but sees the same import directory.
+        other = WorkbenchService(self.root/"db").auxiliary
+        result = other.change("import", {"path": str(write(self.root/"copy.csv", b"1234")),
+                                        "relative_path": "KPLO/Calibration/radiance.csv"})
+        self.assertTrue(result["imported"].endswith("/kplo/calibration/radiance.csv"))
+        stale = self.aux.status(self.task)
+        self.assertEqual(stale["status"], "stale")
+        self.assertNotIn("plan", stale)
+        with patch("planetary_workbench.auxiliary._download", side_effect=AssertionError), self.assertRaises(ConflictError):
+            self.aux.apply(old)
+        fresh = self.submit("plan", self.options)["plan"]
+        self.assertEqual((fresh["blockers"], fresh["download_count"]), ([], 0))
+        self.assertIn(result["imported"], [item["path"] for item in fresh["files"]])
+
+    def test_auto_destination_uses_selected_name_even_for_linked_data(self):
+        path = self.root/"base/kernels/archive/lro/Kernels/ik/LRO_name_v12.ti"
+        path.parent.mkdir(parents=True)
+        path.symlink_to(write(self.root/"data-untitled"))
+        result = self.aux.change("import", {"path": str(path)})
+        self.assertTrue(result["imported"].endswith("/lro/kernels/ik/LRO_name_v12.ti"))
+        self.assertEqual(Path(result["imported"]).read_bytes(), path.read_bytes())
 
     def test_manual_destination_and_directory_validation(self):
         for name in ("../bad", "/tmp/a.csv", "kplo/calibration/../a.csv", "kplo/kernels/ck/tool.py", "base/n/a.csv"):
@@ -304,6 +354,23 @@ class AuxiliaryTests(unittest.TestCase):
             self.assertEqual(self.aux.status(self.task)["status"],"stopped")
             self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
             self.assertEqual(self.submit("plan",opts)["plan"]["download_count"],0)
+
+    def test_successful_switch_retains_receipt_when_quota_refresh_fails(self):
+        self.register()
+        (self.extra/"kplo/calibration/radiance.csv").unlink()
+        inventory = self.service.inventory
+        inventory.configure({"cache_limit_bytes": 2**20})
+        with patch.object(auxiliary_files, "remote_files", return_value={"radiance.csv": 4}):
+            ready = self.submit("plan", dict(self.options, online=True))
+        def copy(root, prefix, item):
+            return write(root/"cache"/item["relative_path"], b"1234")
+        with patch.object(inventory, "refresh", side_effect=[inventory.refresh(), OSError("索引不可写")]), \
+                patch("planetary_workbench.auxiliary._download", side_effect=copy):
+            done = self.submit("apply", {"id": ready["plan"]["id"], "confirm": True})
+        self.assertEqual(done["status"], "done")
+        self.assertIn("索引不可写", done["message"])
+        self.assertNotEqual(done["result"]["current"], str(self.data))
+        self.assertEqual(done["result"]["current"], self.service.dependencies.profile()["isisdata"])
 
     def test_cache_limit_before_download_and_bad_length_no_switch(self):
         self.register()

@@ -1,5 +1,4 @@
 #pipeline-library{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
-#pipeline-library>strong{padding:8px 4px 0;border-top:1px solid var(--line);font-size:13px;color:var(--dim)}
 #pipeline-list{display:grid;grid-template-columns:minmax(0,1fr);gap:3px;max-height:32vh;overflow:auto}
 .pipeline-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px}
 #pipeline-list button{background:transparent;box-shadow:none;border:none}
@@ -13,7 +12,11 @@
 #pipeline-editor .cmd-line,#pipeline-bar .cmd-line{flex-wrap:wrap}
 #pipeline-editor .pipeline-head h2{font-size:18px;white-space:nowrap}
 #pipeline-title{flex:1 1 160px;min-width:0}
-#pipeline-delete,#pipeline-remove,#pipeline-discard{color:var(--danger)}
+#pipeline-delete,#pipeline-discard{color:var(--danger)}
+#pipeline-manage::after{content:"▾"}
+#pipeline-manage[aria-expanded=true]::after{content:"▴"}
+#pipeline-actions{justify-content:flex-end;gap:6px;margin-top:8px}
+#pipeline-actions :is(#pipeline-delete,#pipeline-discard):hover{background:var(--danger-bg)}
 #pipeline-state{white-space:nowrap}
 .pipeline-guidance{margin-top:10px;font-size:13px}
 #pipeline-undo-remove{font-size:13px;padding:4px 9px}
@@ -45,9 +48,13 @@
 #cmd-history progress{width:100%;margin:10px 0;accent-color:var(--primary)}
 #cmd-history .cmd-output small{display:block}
 #cmd-history .cmd-final{color:var(--success);font-weight:600}
+@container(max-width:670px){
+  #pipeline-editor .pipeline-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:7px}
+  #pipeline-editor .pipeline-head #pipeline-title{grid-row:1;grid-column:2/4;width:100%}
+  #pipeline-state{grid-row:1;grid-column:4;justify-self:end}
+  #pipeline-graph{grid-column:2;justify-self:end}
+}
 @container(max-width:580px){
-  #pipeline-editor .pipeline-head{gap:6px}
-  #pipeline-editor .pipeline-head #pipeline-title{flex-basis:100%;order:-1}
   #pipeline-editor .pipeline-add-row{gap:6px}
   #pipeline-editor .pipeline-add-row #pipeline-search{flex-basis:100%}
 }

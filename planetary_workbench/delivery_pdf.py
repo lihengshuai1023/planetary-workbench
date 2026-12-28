@@ -175,7 +175,9 @@ class Layout:
         d.image(self.folder/"quality"/("issues.png" if issue else "overview.png"),x,y,w,h)
         self.y+=h+9
         sampled=self.doc["scope"]=="sampled"
-        if not issue:
+        if not issue and (empty:=p.empty_map_note(self.doc)):
+            d.text(L,self.y,empty,8,MUTED)
+        elif not issue:
             lo,hi=q["range"]
             d.text(L,self.y,p.fmt(lo,4),8,MUTED)
             dx=L+self.widths(p.fmt(lo,4),8)+7
@@ -185,7 +187,7 @@ class Layout:
             d.text(dx+13*len(q["colors"] or [])+6,self.y,p.fmt(hi,4)+" "+self.info["unit"],8,MUTED)
             d.text(L+247,self.y,"深灰无检核值 · 浅灰区外" if sampled else "深灰缺测 · 浅灰区外",8,MUTED)
         else:
-            legend=(("#2d928a","已检"),("#f6b93e","未取值"),("#c34743","超限"),("#c5d1e1","未抽样"),("#eef2f7","区外")) if sampled else (
+            legend=p.sample_legend(self.doc)[0] if sampled else (
                 ("#2d928a","有值"),("#f6b93e","风险"),("#c34743","缺测"),("#eef2f7","区外"))
             for i,(color,name) in enumerate(legend):
                 d.box(L+i*57,self.y,9,9,color)
@@ -208,21 +210,32 @@ class Layout:
         for line in self.wrap(f["title"],BODY-10,22):
             d.text(L,self.y,line,22,INK,True)
             self.y+=30
-        d.text(L,self.y,f["grid"],10,MUTED)
-        self.y+=25
+        for line in self.wrap(f["grid"],BODY-8,10):
+            d.text(L,self.y,line,10,MUTED)
+            self.y+=14
+        self.y+=11
         w=(BODY-16)/3
         for i,(k,v) in enumerate(f["cards"]):
             x=L+i*(w+8)
             d.box(x,self.y,w,63,PAPER)
             d.box(x,self.y,w,2,ACCENT)
             d.text(x+11,self.y+9,k,9,MUTED)
-            d.text(x+11,self.y+26,v,min(17,17*(w-30)/max(1,self.widths(v,17))),INK,True)
+            size=min(17,17*(w-30)/max(1,self.widths(v,17)))
+            if size<10 and " / " in v:
+                first,last=v.split(" / ",1)
+                for j,line in enumerate((first+" /",last)):
+                    d.text(x+11,self.y+24+j*16,line,min(14,14*(w-30)/max(1,self.widths(line,14))),INK,True)
+            else:
+                d.text(x+11,self.y+26,v,size,INK,True)
         self.y+=76
+        if note:=p.sampling_note(self.doc):
+            self.note(note)
         self.figure(height=286)
         for i,(k,v) in enumerate(f["limits"]):
             x=L+i*BODY/4
-            d.text(x,self.y,k,9,MUTED)
-            d.text(x,self.y+16,v,11,INK if v!="未满足" else "#b03326",True)
+            d.text(x,self.y,k,min(9,9*(BODY/4-6)/max(1,self.widths(k,9))),MUTED)
+            size=min(11,11*(BODY/4-6)/max(1,self.widths(v,11)))
+            d.text(x,self.y+16,v,size,INK if v!="未满足" else "#b03326",True)
         self.y+=48
         d.box(L,self.y,BODY,.7,RULE)
         self.y+=13
@@ -239,7 +252,7 @@ class Layout:
 
         def measure(values):
             cells=[self.wrap(v,w-11,font) for v,w in zip(values,widths,strict=True)]
-            return cells,max(map(len,cells))*12+9
+            return cells,max(map(len,cells))*12+7
 
         def row(measured,head=False,alternate=False):
             cells,height=measured
@@ -248,14 +261,14 @@ class Layout:
             x=L
             for lines,w in zip(cells,widths):
                 for j,line in enumerate(lines):
-                    d.text(x+5,self.y+4+12*j,line,font,INK,head)
+                    d.text(x+5,self.y+3+12*j,line,font,INK,head)
                 x+=w
             self.y+=height
             d.box(L,self.y-.5,BODY,.5,RULE)
 
         heading=measure(s["head"])
         rows=[measure(r) for r in s["rows"]]
-        after=7+(14*len(self.wrap(s["note"],BODY-16,9))+4 if s["note"] else 0)
+        after=4+(14*len(self.wrap(s["note"],BODY-16,9))+7 if s["note"] else 0)
         start=27+heading[1]
         total=start+sum(h for _,h in rows)+after
         # Prefer one page for a small section. Long tables repeat their
@@ -274,26 +287,29 @@ class Layout:
                 self.heading(s["title"]+" · 续")
                 row(heading,True)
             row(entry,alternate=i%2)
-        self.y+=7
+        self.y+=4
         if s["note"]:
             self.note(s["note"])
-        self.y+=16
+        self.y+=12
 
     def draw(self):
         self.overview()
         if self.doc.get("issues"):
             self.start()
-            self.heading("空间缺口与风险")
-            self.d.text(L,self.y,p.issue_note(self.doc),10,MUTED)
-            self.y+=25
-            self.figure(True,220)
             sampled=self.doc["scope"]=="sampled"
-            self.note("缩略图优先显示超限与未取值，未抽样区域的高程质量未知。下表只定位没有检验值的区域。" if sampled else
+            self.heading("检核点分布与风险" if sampled else "空间缺口与风险")
+            for line in self.wrap(p.issue_note(self.doc),BODY-8,10):
+                self.d.text(L,self.y,line,10,MUTED)
+                self.y+=14
+            self.y+=11
+            self.figure(True,220)
+            self.note(p.sample_legend(self.doc)[1] if sampled else
                       "缩略图按缺测、风险、有值的顺序显示。按原始格网计算连通区和面积，风险格可能正常成像。")
             rows=p.gap_rows(self.doc)
             if rows:
                 self.section(p.section("无检核值区域" if sampled else "缺口定位",["编号","位置","格数","投影面积 / m²","行 / 列","标记"],
                     rows[:7],[.65,.72,1,1.4,1.15,2.45],"按面积显示前 7 个。见 quality/gaps.csv。打开本版成果，在全区缺口列表输入编号定位。"))
+                self.section(p.gap_dimensions(self.doc,7))
         for record in p.details(self.doc):
             self.section(record)
         self.d.end_page()

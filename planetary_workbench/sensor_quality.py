@@ -59,6 +59,8 @@ def column_contrast(values, valid, first, sensor, width):
 
 class CubeQuality:
     def __init__(self, width, height, sensor, unit):
+        if width<=0 or height<=0:
+            raise ValueError("定标像元尺寸无效")
         self.width, self.height = width, height
         self.sensor, self.unit = sensor, unit
         self.edge = 128 if width*height <= 900_000_000 else 256
@@ -68,10 +70,39 @@ class CubeQuality:
         self.counts = np.zeros(6, dtype="int64")
         self.cells = [None]*(self.rows*self.cols)
         self.last = None
+        self.pending = None
 
     def feed(self, x, y, values, valid):
-        if x%self.edge or y%self.edge or values.shape!=valid.shape:
+        if (values.ndim!=2 or values.shape!=valid.shape or valid.dtype.kind!="b"
+                or min(values.shape)==0 or min(x,y)<0):
+            raise ValueError("定标像元或有效掩膜尺寸无效")
+        h,w = values.shape
+        if x+w>self.width or y+h>self.height:
+            raise ValueError("检查分块超出定标影像")
+        # 整型相机复核按全宽 128 行计算原始校验和。大图的质量格为 256 行，
+        # 只拼当前一行质量格，5064 列的 Float32 + 掩膜占约 6.2 MiB。
+        if self.pending is not None:
+            top, pixels, mask = self.pending
+            if (x or y!=top+128 or w!=self.width or h!=pixels.shape[0]-128 or values.dtype!=pixels.dtype):
+                raise ValueError("定标质量图缺少相邻分条")
+            pixels[128:],mask[128:] = values,valid
+            y,values,valid = top,pixels,mask
+            h = values.shape[0]
+            self.pending = None
+        elif (self.edge==256 and x==0 and w==self.width and h==128 and y%256==0 and y+h<self.height
+              and w*128<=1048576):
+            shape = min(256,self.height-y),w
+            pixels,mask = np.empty(shape,values.dtype),np.empty(shape,bool)
+            pixels[:128],mask[:128] = values,valid
+            self.pending = y,pixels,mask
+            return
+        if (x%self.edge or y%self.edge or (w%self.edge and x+w!=self.width)
+                or (h%self.edge and y+h!=self.height)):
             raise ValueError("检查分块未对齐定标像元")
+        if any(self.cells[row*self.cols+col] is not None
+               for row in range(y//self.edge, (y+h-1)//self.edge+1)
+               for col in range(x//self.edge, (x+w-1)//self.edge+1)):
+            raise ValueError("定标质量图收到重复区块")
         # 只按同一行相邻块传递最后一列，不跨行或跨景。
         prev = None
         if self.last and self.last[:2]==(x,y):
@@ -97,7 +128,7 @@ class CubeQuality:
                 self.cells[index] = [*counts,noise,texture,float(f"{columns:.6g}") if columns is not None else None]
 
     def report(self):
-        if any(v is None for v in self.cells):
+        if self.pending is not None or any(v is None for v in self.cells):
             raise ValueError("定标质量网格不完整")
         counts=dict(zip((*SPECIAL,"other"),self.counts.tolist()))
         name=("NAC 奇偶列差" if self.sensor=="nac" and self.width==5064 else

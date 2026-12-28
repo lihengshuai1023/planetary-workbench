@@ -25,6 +25,7 @@ STATUSES.update({"ref_"+k:"参照"+v for k,v in list(STATUSES.items()) if k!="ok
 LIGHTS = {"unknown":"明暗未知", "light":"光照区", "shadow":"阴影区"}
 CSV_HEADER = ("id","lon_deg","lat_deg","sigma_xy_m","column","row","light")
 REL_HEADER = ("id","ref_column","ref_row","column","row","light")
+DRAFT_COLUMN = "planar_draft_v1"
 MAX_ROWS = 1000
 
 
@@ -66,6 +67,8 @@ def records(raw, relative):
                 if None in r or None in r.values() or len(rows)>=MAX_ROWS:
                     raise ValidationError(f"请核对 CSV 第 {reader.line_num} 行的列数，单次最多 {MAX_ROWS} 点")
                 rows.append({k:v.strip() if k in ("id","light") else _slot(v) for k,v in r.items()})
+        except ValidationError:
+            raise
         except (ValueError,csv.Error) as exc:
             raise ValidationError(f"CSV 第 {reader.line_num} 行无法读取，请检查分隔符与数字") from exc
     else:
@@ -108,6 +111,66 @@ def _location(lon,lat):
     return [0. if abs(lat)==90 else round((lon+180)%360-180,9),round(lat,9)]
 
 
+def _parse(book, layer, raw, relative):
+    """An exported draft may have unfinished fields. It is never a valid run request."""
+    if not isinstance(raw,str) or DRAFT_COLUMN not in raw.partition("\n")[0]:
+        return dict(rows=records(raw,relative))
+    reader=csv.DictReader(StringIO(raw.lstrip("\ufeff")),strict=True)
+    rows=[]
+    try:
+        header=reader.fieldnames
+        if header not in ([*CSV_HEADER,DRAFT_COLUMN],[*REL_HEADER,DRAFT_COLUMN]):
+            raise ValidationError("草稿列名已变化，请使用原始草稿或按模板导入点表")
+        for item in reader:
+            if None in item or None in item.values() or len(rows)>=MAX_ROWS:
+                raise ValidationError(f"请核对草稿第 {reader.line_num} 行的列数，单次最多 {MAX_ROWS} 点")
+            context=item.pop(DRAFT_COLUMN)
+            if not rows:
+                draft=json.loads(context)
+            elif context:
+                raise ValidationError("草稿包含多份量测依据，请分开导入")
+            code=item["id"]
+            if code.strip():
+                _text(code,72,"点号")
+            if item["light"] not in LIGHTS:
+                raise ValidationError("请核对草稿中的明暗区")
+            row={k:v if k in ("id","light") else _slot(v) for k,v in item.items()}
+            if any(not math.isfinite(v) for v in row.values() if isinstance(v,float)):
+                raise ValidationError("量测数值应为有限数字")
+            rows.append(row)
+    except ValidationError:
+        raise
+    except (csv.Error,ValueError,RecursionError) as exc:
+        raise ValidationError(f"草稿第 {reader.line_num} 行无法读取，请核对格式") from exc
+    if not rows:
+        raise ValidationError("草稿没有量测行")
+    check_keys(draft,("task_id","run","version","layer","purpose","peer","source","source_version","limit_m","index"))
+    if (draft["task_id"],draft["run"],draft["version"],draft["layer"])!=(book.tid,book.rid,book.version,layer):
+        raise ValidationError("草稿与当前任务、运行或图层版本不符，请在原图 A 上恢复")
+    kind=draft["purpose"]
+    if not isinstance(kind,str) or kind not in LABELS or header!=[*(REL_HEADER if kind=="relative" else CSV_HEADER),DRAFT_COLUMN]:
+        raise ValidationError("草稿类型不符，请核对检查用途与参照图")
+    if (kind=="relative")!=relative:
+        raise ValidationError(f"请切换至「{LABELS[kind]}」后恢复草稿")
+    if draft["peer"] is not None:
+        peer=draft["peer"]
+        check_keys(peer,("run","layer","version"),("band",))
+        if (not relative or peer.get("band",1)!=1 or
+                any(not isinstance(peer[k],str) or not peer[k] for k in ("run","layer","version"))):
+            raise ValidationError("参照图版本无效")
+    elif relative and any(p[k] is not None for p in rows for k in ("ref_column","ref_row")):
+        raise ValidationError("草稿缺少量测时的参照图 B")
+    for key,limit in (("source",160),("source_version",64)):
+        v=draft[key]
+        if not isinstance(v,str) or len(v)>limit or v and not v.isprintable():
+            raise ValidationError("请核对草稿参照来源及版本")
+    number(draft["index"],0,len(rows)-1,integer=True)
+    limit=draft["limit_m"]
+    if limit is not None and (type(limit) not in (float,int) or not -math.inf<limit<math.inf):
+        raise ValidationError("单点偏差提示值应为有限数字，单位为米")
+    return dict(rows=rows,draft=draft)
+
+
 def _stats(values):
     z=sorted(v for v in values if v is not None)
     n=len(z)
@@ -137,8 +200,10 @@ def _classify(row,layer,sources):
     src=sources.get(ident,{})
     support=c.get("support")
     row.update(sensor=layer.get("sensor") or src.get("sensor") or "unknown",product=src.get("product"),
-               terrain=("unknown" if support is None or int(support) & (64|2048)
-                        else "lola" if int(support)&16 else "interpolation" if int(support)&8 else "observed"))
+               terrain=("reviewed" if support is not None and int(support)&4096
+                        else "unknown" if support is None or int(support) & (64|2048)
+                        else "reviewed" if int(support)&4096 else "lola" if int(support)&16
+                        else "interpolation" if int(support)&8 else "observed"))
     risk=c.get("fallback")
     row["quality"]="unknown" if risk is None else "fallback" if risk else "regular"
 
@@ -153,17 +218,36 @@ def _strata(rows,limit):
     return result
 
 
-def _coverage(grid,rows):
-    """Count cells with actual paired support, not image coverage or accuracy."""
+def _distribution(grid,rows,limit):
+    """Describe the sampling pattern. Never infer an area accuracy from occupied bins."""
     x0,y0,x1,y1=grid["extent"]
-    cells=Counter()
-    for r in rows:
+    cells=[[] for _ in range(16)]
+    for k,r in enumerate(rows):
         if r["status"]=="ok":
             x,y=r["ref"]["xy"]
             i=min(3,max(0,int(4*(x-x0)/(x1-x0))))
             j=min(3,max(0,int(4*(y1-y)/(y1-y0))))
-            cells[4*j+i]+=1
-    return [cells[i] for i in range(16)]
+            cells[4*j+i].append(k)
+    active=[None]*16
+    if "mask" in grid:
+        try:
+            from shapely.geometry import box,shape
+            polygon=shape(grid["mask"])
+            if polygon.is_valid:
+                dx,dy=(x1-x0)/4,(y1-y0)/4
+                for k in range(16):
+                    j,i=divmod(k,4)
+                    rect=box(x0+i*dx,y1-(j+1)*dy,x0+(i+1)*dx,y1-j*dy)
+                    active[k]=bool(cells[k]) or polygon.intersection(rect).area>0
+        except ImportError:
+            pass  # Optional geometry dependency. Keep support unknown on old installations.
+    result=[]
+    for k,indices in enumerate(cells):
+        stats=_stats(rows[i]["radial_m"] for i in indices)
+        result.append(dict(in_region=active[k], n=len(indices), rmse_m=stats.get("rmse"),
+                           over=sum(rows[i]["radial_m"]>limit for i in indices) if limit is not None else None,
+                           worst=max(indices,key=lambda i:rows[i]["radial_m"],default=None)))
+    return result
 
 def _basis(book,key):
     layer=book.layer(key)
@@ -182,22 +266,57 @@ def _ledger_keys(source,items):
 
 
 def _network(book,source,items):
+    return network_history(book.path.parents[2],book.tid,book.snap,source,items)
+
+
+def network_history(root,tid,snap,source,items,vertical=False,*,used=None):
     """Never pass held-out reference coordinates to an editing or fitting API."""
     from . import control_network as control, joint_adjustment as joint
-    binding=(book.snap.get("camera_solution") or {}).get("binding") or book.snap.get("binding")
+    camera=snap.get("camera_solution") or {}
+    if "components" in camera or "ortho_bindings" in snap:
+        components=camera.get("components")
+        ortho=components is None
+        if ortho:
+            links=[snap.get("upstream"),*snap.get("additional_parents",[])]
+            bindings=snap["ortho_bindings"]
+            if len(bindings)!=len(links) or not all(b and b.get("id") for b in bindings):
+                return None,["正射组缺少对应相机版本，检查点独立性待查。"]
+            by_run={link["id"]:b["id"] for link,b in zip(links,bindings,strict=True) if link}
+            if (len(by_run)!=len(links) or set(by_run)!=set(s.get("source_run") for s in snap["scenes"]) or
+                    any(by_run[s["source_run"]]!=s.get("camera_id") for s in snap["scenes"])):
+                return None,["原正射与相机版本未逐组对应，检查点独立性待查。"]
+            components=[dict(binding=b) for i,b in enumerate(bindings) if b not in bindings[:i]]
+        if used is None:
+            used=_ledger_keys(source,items)
+        proofs=[]
+        warnings=[]
+        for component in components:
+            proof,issues=network_history(root,tid,{"binding":component.get("binding")},source,items,vertical,used=used)
+            warnings.extend(issues)
+            if not proof or not ortho and proof["network_sha256"]!=component.get("network_sha256"):
+                warnings.append("分组控制网或相机版本无法核实，检查点独立性待查。")
+            else:
+                proofs.append(proof)
+        if not proofs or len(proofs)!=len(components):
+            return None,list(dict.fromkeys(warnings or ["缺少完整的分组相机版本，不能核实独立性。"]))
+        return {"components":proofs},list(dict.fromkeys(warnings))
+    binding=camera.get("binding") or snap.get("binding")
     if not binding:
         return None,["该版本缺少可复核的联合相机与控制网记录，无法排除同源影响。"]
     try:
-        run=control._run(book.path.parents[2],book.tid,binding["run_id"])
-        state,_=joint._read(joint._work(run,binding["id"]))
+        run=control._run(root,tid,binding["run_id"])
+        state,model=joint._read(joint._work(run,binding["id"]))
         net,token=control._version(run,control._state(run),binding["version"])
         if (token!=state["network_sha256"] or state["solution_sha256"]!=binding["solution_sha256"]
                 or state["version"]!=binding["version"]):
             raise ValidationError("相机解与网络不符")
     except (OSError,KeyError,ValueError,ValidationError):
         return None,["原控制网或相机版本无法核实，检查点独立性待查。"]
-    used=_ledger_keys(source,items)
+    if used is None:
+        used=_ledger_keys(source,items)
     reasons=[]
+    if vertical and model.get("laser"):
+        reasons.append("联合相机引用了激光控制面，外部点与控制轨道的隔离尚未核实。")
     for t in net.get("overrides",{}).values():
         g=t.get("ground")
         if not g:
@@ -268,13 +387,32 @@ def get(book,layer,ident):
     return report
 
 
-def history(book,layer=None):
+def history_index(book,layer=None):
+    """Keep unreadable headers separate from verified detail. Never follow a changed pointer."""
     key=fingerprint(_basis(book,layer)) if layer else None
+    rows,skipped=[],0
     with _connect(book) as db:
-        if db is None:
-            return []
-        records=db.execute("SELECT header FROM reports WHERE (? IS NULL OR basis=?) ORDER BY rowid DESC",(key,key))
-        return [json.loads(x[0]) for x in records]
+        if db is not None:
+            # Let one undecodable row fail locally instead of breaking cursor iteration.
+            records=db.execute("SELECT CAST(id AS BLOB),CAST(header AS BLOB) FROM reports "
+                               "WHERE (? IS NULL OR basis=?) ORDER BY rowid DESC",(key,key))
+            for raw,header in records:
+                try:
+                    ident=raw.decode("ascii") if raw else ""
+                    info=json.loads(header)
+                except (ValueError,TypeError,RecursionError):
+                    info=None
+                if (not isinstance(info,dict) or not re.fullmatch("[0-9a-f]{64}",ident)
+                        or info.get("id")!=ident or layer and
+                        (info.get("run",book.rid)!=book.rid or info.get("layer",layer)!=layer)):
+                    skipped+=1
+                else:
+                    rows.append(info)
+    return rows,skipped
+
+
+def history(book,layer=None):
+    return history_index(book,layer)[0]
 
 
 def _audit(db,book,settings,items):
@@ -286,6 +424,8 @@ def _audit(db,book,settings,items):
     camera=None
     if purpose=="check":
         camera,reasons=_network(book,settings["source"],items)
+        if not settings.get("source_version"):
+            reasons.append("参照资料版本缺失。请核实来源批次，另用未参与检验的地物进行终检。")
         if book.state["status"] not in ("succeeded","partial"):
             raise ValidationError("终检前须完成本次运行并冻结产品")
         if settings["basis"]["kind"]=="geometry":
@@ -304,7 +444,10 @@ def _audit(db,book,settings,items):
                     flags.add("本产品已有这些点的终检记录，重复量测仅作复核。")
             elif purpose=="check":
                 flags.add("部分点已用于开发或同源对照。")
-    return camera,reasons+sorted(flags),keys
+    # Keep all prior independence checks, but an unmeasured row has revealed
+    # no image residual. It must not consume a future check point.
+    measured=_ledger_keys(settings["source"],[p for p in items if p["column"] is not None])
+    return camera,reasons+sorted(flags),measured
 
 
 def _report(db,book,settings,items,observed,layer,request):
@@ -322,28 +465,33 @@ def _report(db,book,settings,items,observed,layer,request):
     limit=settings["limit_m"]
     stats=statistics(rows,limit)
     grid=book.grids[layer["grid"]]
-    cells=_coverage(grid,rows)
+    distribution=_distribution(grid,rows,limit)
+    cells=[cell["n"] for cell in distribution]
     purpose=settings["purpose"]
     evidence=("no_evidence" if not stats["n"] else "external_samples" if purpose=="check" and not reasons
               else "dependent" if purpose=="check" else purpose)
     target=(book.snap.get("targets") or {}).get("settings",{}).get("horizontal_m")
+    sigma=max((r["sigma_xy_m"] for r in rows if r["status"]=="ok" and purpose!="relative"),default=None)
+    reliable=sigma is not None and target is not None and math.sqrt(2)*sigma<target
     notes=["仅适用于有量测的地物。分量按参照点的当地正东、正北计算，极点方向未定义。"]
     if purpose=="relative":
         notes.append("各自量取同一地物，以当前图 A 减参照图 B。只反映两图相对位移。")
     elif purpose=="check":
         notes.append("外部点独立性依赖用户核对来源、版本及使用历史。统计含参照点和影像量测误差。")
+        if target is not None and sigma is not None and not reliable:
+            notes.append("有效参照点中有按等方差估计的平面标准误不小于目标，请换用误差更小的点表。")
     else:
         notes.append("本组用于对照，独立平面精度未检验。")
     if not stats["n"]:
         notes.append("没有同时有效的量测，精度未检验。")
-    elif 0 in cells:
-        notes.append("部分图幅分区没有有效检查点，未检区域不能外推。")
+    elif any(not cell["n"] and cell["in_region"] is not False for cell in distribution):
+        notes.append("部分分区没有有效检查点，未检区域不能外推。")
     stamp=now()
     report=dict(schema=SCHEMA,created=stamp,**settings,rows=rows,camera=camera,
                 evidence=evidence,reasons=reasons,notes=notes,stats=stats,groups=_strata(rows,limit),cells=cells,
-                target_m=target,meets_sample_target=(stats["radial"]["rmse"]<=target
-                    if target is not None and evidence=="external_samples" else None),
-                area_accuracy="not_evaluated")
+                reference_sigma_max_m=sigma,target_m=target,meets_sample_target=(stats["radial"]["rmse"]<=target
+                    if reliable and evidence=="external_samples" else None),
+                distribution=distribution,area_accuracy="not_evaluated")
     ident=fingerprint(report)
     header=dict(id=ident,created=stamp,kind=purpose,evidence=evidence,n=stats["n"],total=stats["total"],
                 rmse=stats["radial"].get("rmse"),layer=layer["id"],run=book.rid)
@@ -356,7 +504,8 @@ def compare(left,right):
     """Use the same stable survey IDs AND identical reference values on the two products."""
     if (left["purpose"]=="relative" or right["purpose"]=="relative") and left.get("peer")!=right.get("peer"):
         raise ValidationError("两次相对量测的参照影像不同，无法逐点比较")
-    if left["source"]!=right["source"] or left["frame"]!=right["frame"]:
+    if (left["source"]!=right["source"] or left["frame"]!=right["frame"] or
+            left.get("source_version")!=right.get("source_version")):
         raise ValidationError("仅能比较同一来源、版本和框架的参照点")
     def index(report):
         return {s["id"].casefold():s for s in report["rows"]}
@@ -384,7 +533,11 @@ def _validate_request(book,data):
         raise ValidationError("请核实并选择 MOON_ME_DE421 框架，使用行星中心纬度、东经与米制误差")
     if book.state["status"] in ("running","queued"):
         raise ValidationError("当前运行仍在更新，请等待产品冻结后再进行检验")
+    version=data.get("source_version")
+    if kind=="relative" and version is not None:
+        raise ValidationError("相对配准按参照图层版本核对，不使用点表版本")
     return dict(basis=_basis(book,data["layer"]),purpose=kind,
+                source_version=_text(version,64,"参照资料版本") if version not in (None,"") else None,
                 source=_text(data.get("source"),160,"参照来源及版本") if kind!="relative" else "registered_image",
                 frame=survey.FRAME if kind!="relative" else "registered_moon_grid",
                 limit_m=None if data.get("limit_m") is None else number(data["limit_m"],.001,100000),
@@ -396,6 +549,8 @@ def run(views,book,data):
     layer=book.layer(data["layer"])
     relative=settings["purpose"]=="relative"
     rows=records(data["rows"],relative)
+    if settings["purpose"]=="check" and not any(p["column"] is not None for p in rows):
+        raise ValidationError("外部终检还没有量测点，请先在图 A 上量测，或导出草稿稍后继续")
     entry=book.entry(layer["id"],mask=True)
     ctx={}
     context_keys={}
@@ -451,7 +606,7 @@ def run(views,book,data):
 
 
 def request(views,tid,rid,op,data):
-    spec={"setup":((),()),"parse":(("rows","relative"),()),"run":(("purpose","rows"),("source","frame","limit_m","confirm","peer")),
+    spec={"setup":((),()),"parse":(("rows","relative"),()),"run":(("purpose","rows"),("source","source_version","frame","limit_m","confirm","peer")),
           "read":(("id",),()),"compare":(("id","previous"),())}
     if op not in spec:
         raise ValidationError("未知平面检验操作")
@@ -465,7 +620,7 @@ def request(views,tid,rid,op,data):
     if op=="parse":
         if type(data["relative"]) is not bool:
             raise ValidationError("请核对模板类型")
-        return dict(rows=records(data["rows"],data["relative"]))
+        return _parse(book,layer,data["rows"],data["relative"])
     if op=="setup":
         return dict(history=history(book),statuses=STATUSES,max_rows=MAX_ROWS,
                     target_m=(book.snap.get("targets") or {}).get("settings",{}).get("horizontal_m"))

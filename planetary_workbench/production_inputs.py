@@ -246,7 +246,6 @@ def shadow_kernels(data, image):
                 and path.is_file()
                 and not path.is_symlink()
                 and path.stat().st_size
-                and not any(c in str(path) for c in "(),+$\n\r")
             ):
                 candidates.append((-int(match[3]), match[1], match[2], str(path)))
         if not candidates:

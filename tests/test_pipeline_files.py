@@ -60,6 +60,18 @@ class PipelineFiles(unittest.TestCase):
                     self.api("write-file", path=dest, recipe=self.recipe)
                 self.assertEqual(json.loads(Path(dest).read_text()), data)
 
+    def test_output_directory_with_trailing_space_avoids_sibling(self):
+        target = self.root / "导出 "
+        neighbor = self.root / "导出"
+        target.mkdir()
+        neighbor.mkdir()
+        output = target / "检查.pwf.json"
+        self.api("write-file", path=str(output), recipe=self.recipe)
+        self.assertEqual(self.api("read-file", path=str(output))["recipe"], self.recipe)
+        self.assertEqual(list(neighbor.iterdir()), [])
+        with self.assertRaises(ValidationError):
+            self.api("read-file", path=str(output) + " ")
+
     def test_archive_preserves_independent_fragments_and_original_unmodified_attachments(self):
         tool = self.root / "mix.py"
         tool.write_text('raise AssertionError("do not execute")')

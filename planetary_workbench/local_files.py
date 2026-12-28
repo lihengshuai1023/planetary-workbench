@@ -25,6 +25,20 @@ def check_path(path):
     return attrs(info)
 
 
+def _duplicates(links):
+    """相同归档 URL 已按 id 合并。同一清单内的不同文件不能复用同一路径或硬链接。"""
+    seen, duplicates = {}, set()
+    for fid, link in links.items():
+        paths = [link["path"]]
+        if link["attrs"][1]:
+            paths.append(tuple(link["attrs"][:2]))
+        for key in paths:
+            previous = seen.setdefault(key, fid)
+            if previous != fid:
+                duplicates.update((previous, fid))
+    return duplicates
+
+
 class LocalFiles:
     def __init__(self, planner, catalog):
         self.planner = planner
@@ -63,6 +77,10 @@ class LocalFiles:
         self.tasks.get_task(task_id)
         if not isinstance(payload, dict):
             raise ValidationError("位置参数必须为对象")
+        payload = payload.copy()
+        expected = payload.pop("expected_updated_at", None)
+        if expected is not None and (not isinstance(expected, str) or not ("id" in payload or "remove" in payload)):
+            raise ValidationError("请核对登记位置的版本")
         remove = set(payload) == {"remove"} and isinstance(payload["remove"], str)
         if not remove:
             if (
@@ -80,6 +98,9 @@ class LocalFiles:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             locations = self._locations(db, task_id)
+            key = payload.get("remove" if remove else "id")
+            if expected is not None and not any(v["id"] == key and v["updated_at"] == expected for v in locations):
+                raise ConflictError("其他窗口已更改或移除此位置，未提交。请核对目录后重新选择")
             if remove:
                 count = db.execute(
                     "DELETE FROM data_locations WHERE task_id=? AND id=?", (task_id, payload["remove"])
@@ -122,8 +143,21 @@ class LocalFiles:
             raise ValidationError("需要已保存的下载清单")
         return verified_files(self.planner.get(task_id, search_id, manifest_id))
 
+    def _binding_report(self, db, task_id, files, unavailable):
+        # 关联随任务共享，新清单可能首次取得大小。冲突只针对该清单，保留用户原始关联。
+        links = self._bindings(db, task_id, {f["id"] for f in files})
+        conflicts = {f["id"]: "size_mismatch" for f in files if f["id"] in links
+                     and f.get("bytes") not in (None, links[f["id"]]["attrs"][2])}
+        conflicts.update({fid: "unavailable" for fid, token in unavailable.items()
+                          if fid in links and token == fingerprint(links[fid])})
+        conflicts.update(dict.fromkeys(_duplicates(links), "duplicate"))
+        return dict(bindings=links, revision=fingerprint(links), binding_conflicts=conflicts)
+
     def report(self, task_id, search_id, manifest_id):
         files = self._files(task_id, search_id, manifest_id)
+        return self._report(task_id, manifest_id, files)
+
+    def _report(self, task_id, manifest_id, files):
         with self.connection() as db:
             db.execute("BEGIN")
             row = db.execute(
@@ -131,13 +165,18 @@ class LocalFiles:
                 (task_id, manifest_id),
             ).fetchone()
             result = json.loads(row[0]) if row else {"status": "not_checked", "candidates": {}}
-            result["bindings"] = self._bindings(db, task_id, {f["id"] for f in files})
-            result["revision"] = fingerprint(result["bindings"])
+            result.update(self._binding_report(db, task_id, files, result.get("unavailable", {})))
             return result
 
     def scan(self, task_id, search_id, manifest_id):
         files = self._files(task_id, search_id, manifest_id)
         locations = self.locations(task_id)
+
+        def latest(db):
+            row = db.execute("SELECT json_extract(document,'$.id') FROM local_matches WHERE task_id=? AND manifest_id=?",
+                             (task_id, manifest_id)).fetchone()
+            return row[0] if row else None
+
         started = time.monotonic()
         report = {
             "id": str(uuid.uuid4()),
@@ -157,7 +196,8 @@ class LocalFiles:
         def problem(message):
             report["status"] = "partial"
             if len(report["errors"]) < 12:
-                report["errors"].append(str(message)[:450])
+                # 挂载盘可能带有无法解码的子目录名，不应使整个匹配结果无法显示。
+                report["errors"].append(str(message)[:450].encode("utf-8", "backslashreplace").decode())
 
         def permitted():
             if (
@@ -208,10 +248,12 @@ class LocalFiles:
 
         # 仅在明确点击匹配时查本任务的已下载文件和已登记影像。
         with self.connection() as db:
+            previous = latest(db)
+            links = self._bindings(db, task_id, {f["id"] for f in files})
             rows = db.execute(
                 """SELECT j.target_directory,f.state FROM download_jobs j
                 JOIN download_files f ON j.id=f.job_id WHERE j.task_id=? AND j.status='completed'
-                ORDER BY j.created_at DESC LIMIT ?""",
+                ORDER BY coalesce(json_extract(f.state,'$.checked_at'),j.created_at) DESC,j.rowid DESC LIMIT ?""",
                 (task_id, MAX_ENTRIES + 1),
             )
             for root, document in rows:
@@ -232,11 +274,15 @@ class LocalFiles:
                 candidate(Path(row[0]), "catalog")
         for location in locations:
             pending = [Path(location["path"])]
-            while pending and permitted():
+            while pending:
                 folder = pending.pop()
                 if (folder, location["recursive"]) in visited:
                     continue
+                if not permitted():
+                    break
                 visited.add((folder, location["recursive"]))
+                if location["recursive"]:
+                    visited.add((folder, False))
                 try:
                     with directory(folder) as handle, os.scandir(handle) as entries:
                         for entry in entries:
@@ -254,6 +300,23 @@ class LocalFiles:
         report["matched_files"] = sum(
             any(c["basis"] != "size_mismatch" for c in rows) for rows in report["candidates"].values()
         )
+        # 仅显式匹配时复核既有引用，不删除或自动改绑。改绑后旧检查结论不再适用。
+        unavailable = {}
+        for fid, link in links.items():
+            if any(c["path"] == link["path"] and c["attrs"] == link["attrs"]
+                   for c in report["candidates"].get(fid, ())):
+                continue
+            if time.monotonic() - started >= MAX_SECONDS:
+                problem("未能复核全部旧关联，请缩小登记范围")
+                break
+            try:
+                if check_path(Path(link["path"])) == link["attrs"]:
+                    continue
+            except (OSError, ValidationError):
+                pass
+            unavailable[fid] = fingerprint(link)
+        if unavailable:
+            report["unavailable"] = unavailable
         if not locations and not report["inspected"]:
             report["status"] = "not_checked"
             report["errors"].append("尚未登记目录，本任务也没有已下载或已索引的影像")
@@ -261,12 +324,13 @@ class LocalFiles:
             db.execute("BEGIN IMMEDIATE")
             if locations != self._locations(db, task_id):
                 raise ConflictError("登记位置发生变化，请重新匹配")
+            if latest(db) != previous:
+                raise ConflictError("另一个窗口已更新匹配结果，请核对最新候选")
             db.execute(
                 "INSERT OR REPLACE INTO local_matches VALUES(?,?,?)",
                 (task_id, manifest_id, json.dumps(report)),
             )
-            report["bindings"] = self._bindings(db, task_id, {f["id"] for f in files})
-            report["revision"] = fingerprint(report["bindings"])
+            report.update(self._binding_report(db, task_id, files, unavailable))
         return report
 
     def bind(self, task_id, search_id, payload):
@@ -282,7 +346,7 @@ class LocalFiles:
         ids = {f["id"] for f in files}
         if not set(payload["choices"]) <= ids:
             raise ValidationError("选择的本地关联不属于当前清单")
-        original = self.report(task_id, search_id, manifest_id)
+        original = self._report(task_id, manifest_id, files)
         bindings = original["bindings"]
         if payload["expected_revision"] != fingerprint(bindings):
             raise ConflictError("其他窗口已经更改关联，请刷新后再试")
@@ -307,6 +371,9 @@ class LocalFiles:
                 "scan_id": payload["scan_id"],
                 "quality_status": "not_evaluated",
             }
+        updated = {k: v for k, v in (bindings | changes).items() if v}
+        if any(changes.get(fid) for fid in _duplicates(updated)):
+            raise ValidationError("同一份本地文件不能对应本清单中的多个来源，请分开选择或解除重复关联")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -331,15 +398,43 @@ class LocalFiles:
                     )
         return self.report(task_id, search_id, manifest_id)
 
-    def import_images(self, task_id, search_id, manifest_id):
+    def import_images(self, task_id, search_id, manifest_id, *, expected_revision=None):
         files = self._files(task_id, search_id, manifest_id)
-        with self.connection() as db:
-            links = self._bindings(db, task_id, {f["id"] for f in files})
-        references = {
-            Path(links[f["id"]]["path"]): links[f["id"]]["attrs"]
-            for f in files
-            if f["id"] in links
-            and not f["display_only"]
-            and f["role"] in ("raw", "calibrated", "map_projected")
-        }
-        return self.catalog.import_references(task_id, references)
+        report = self._report(task_id, manifest_id, files)
+        if expected_revision is not None and expected_revision != report["revision"]:
+            raise ConflictError("本地关联已变化，请核对最新位置后再登记")
+        references, skipped = {}, []
+        for file in files:
+            link = report["bindings"].get(file["id"])
+            if not link or file["display_only"] or file["role"] not in ("raw", "calibrated", "map_projected"):
+                continue
+            conflict = report["binding_conflicts"].get(file["id"])
+            if conflict:
+                issue = {"size_mismatch":"与清单大小不符", "duplicate":"同一文件已关联多个来源",
+                         "unavailable":"原位置不可用或文件已变化"}[conflict]
+                skipped.append(file["filename"]+" "+issue)
+            else:
+                references[Path(link["path"])] = link["attrs"]
+        if skipped:
+            reason = f"{len(skipped)} 个旧关联未登记，请重新匹配。包括 {skipped[0]}"
+            if not references:
+                raise ValidationError(reason)
+
+        def confirm(db, staged):
+            # 在目录事务提交前复核已暂存文件。附加的检索库只读至事务结束，
+            # 不在遍历文件时持有关联写锁，也不影响其他登记入口。
+            for path in staged:
+                try:
+                    if check_path(path) == references[path]:
+                        continue
+                except (OSError, ValidationError):
+                    pass
+                raise ConflictError(f"{path.name} 在登记时变化，本次未登记，请重新匹配")
+            db.execute("ATTACH DATABASE ? AS archive_refs", (str(self.planner.searches.path),))
+            if self._bindings(db, task_id, {f["id"] for f in files}) != report["bindings"]:
+                raise ConflictError("登记期间本地关联已变化，本次未登记，请核对最新位置")
+
+        result = self.catalog.import_references(task_id, references, before_commit=confirm)
+        if skipped:
+            result["errors"].append(reason)
+        return result

@@ -13,10 +13,25 @@ DEFAULTS=dict(mode="joint",anchors=[],surface_index=None,angles_sigma=.01,twist=
               huber_m=2.5,roundtrip_px=.25,projection="auto")
 
 
+class MeasurementProblem(ValidationError):
+    """Structured links back to the frozen observations of an unsuccessful solve."""
+    def __init__(self, message, indices, tracks=None, affected=()):
+        super().__init__(message)
+        self.review = dict(scenes=sorted(indices), measures=[])
+        for code,i in affected:
+            peers=sorted(b if i==a else a for a,b in tracks[code]["edges"] if i in (a,b))
+            self.review["measures"].append(dict(track=code,index=i,peer=peers[0] if peers else None))
+            if len(self.review["measures"])>=25:
+                break
+
+
 def options(payload,n):
-    if not isinstance(payload,dict) or set(payload)-DEFAULTS.keys()-{"height"}:
+    if not isinstance(payload,dict) or set(payload)-DEFAULTS.keys()-{"height","surface_model"}:
         raise ValidationError("请核对联合平差参数")
     o={**DEFAULTS,**payload}
+    if "surface_model" in payload and (payload["surface_model"]!="lola128" or o["surface_index"] is not None
+                                         or "height" in payload):
+        raise ValidationError("本机 LOLA 地形仅用于 Jigsaw 方案，请勿同时指定另一景的形状面")
     if "height" in payload:
         from .height_solution import parameters
         o["height"]=parameters(payload["height"])
@@ -45,8 +60,10 @@ def options(payload,n):
 def tracks(net):
     """Expand legacy coordinates once, never fabricate an endpoint from the other camera."""
     from .control_reference import verify_unique
+    from .control_measurements import verify_pixel_roles
     edits=net.get("overrides",{})
     verify_unique(edits)
+    verify_pixel_roles(edits, net["points"])
     direct=defaultdict(list)
     for pair in net["pairs"]:
         for row in pair["matches"]:
@@ -66,14 +83,10 @@ def tracks(net):
             result[k].update(window=t.get("window",""),reference=t.get("reference"),ground=t.get("ground"),
                     covariance={m["index"]:(m["sigma_x"],m["sigma_y"],m["rho"]) for m in t["measures"] if m["active"]},
                     weighted=any(m["active"] and (m["sigma_x"],m["sigma_y"],m["rho"])!=(1.,1.,0.) for m in t["measures"]))
-    used={}
     for code,t in result.items():
         single=len(t["sl"])==1 and (t.get("ground") or {}).get("kind")=="xyz"
         if not single and (not t["edges"] or topology(t["sl"],t["edges"])["count"]!=1):
             raise ValidationError(f"{code} 的直接量测连接不完整，请检查停用状态")
-        for i,xy in t["sl"].items():
-            if used.setdefault((i,xy),t["purpose"])!=t["purpose"]:
-                raise ValidationError("拟合、调参和终检之间有重复量测，请整轨留出")
     return result
 
 
@@ -193,7 +206,7 @@ def solve(runtime,folder,paths,serial,group,observations,opts):
                  "errorpropagation=no","-verbose","-log=solve.pvl"])
     log=tool("jigsaw",args)
     if not re.search(r"\bConverged\s*=\s*TRUE\b",log,re.I):
-        raise ValidationError("Jigsaw 未收敛，未发布改正相机。请复核弱连接、形状面与角度先验")
+        raise MeasurementProblem("Jigsaw 未收敛，未发布改正相机。请复核弱连接、形状面与角度先验",group["ids"])
     tool("cnetbin2pvl",["from=updated.net","to=updated.pvl"])
     return log,keys,args
 
@@ -247,8 +260,11 @@ def validate_solution(folder,group,observations,serial,log,keys):
         if len(ids)>1:
             counts.update(ids)
     support=topology(group["ids"],edges)
-    if support["count"]!=1 or any(counts[i]<3 for i in group["ids"]):
-        raise ValidationError("剔除异常量测后分网或有影像不足 3 个支撑点，请补充桥接量测")
+    sparse=[i for i in group["ids"] if counts[i]<3]
+    if support["count"]!=1 or sparse:
+        priority=sorted(rejected,key=lambda t:(t[1] not in sparse,t[1],t[0]))
+        raise MeasurementProblem("剔除异常量测后分网或有影像不足 3 个支撑点，请补充桥接量测",
+                                 sparse or group["ids"],observations,priority)
     corrections={}
     filenames={f"scene-{i}.cub":i for i in group["ids"]}
     for path in folder.glob("solve__bundleout_images*.csv"):

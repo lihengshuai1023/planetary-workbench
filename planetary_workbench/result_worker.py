@@ -26,12 +26,18 @@ def request(req):
     if action=="pair_window":
         import result_pair_window
         return result_pair_window.evaluate(req)
+    if action=="terrain_review":
+        import terrain_review
+        return terrain_review.preview(req)
+    if action=="terrain_fill_preview":
+        import rework_raster
+        return rework_raster.preview_fill(req)
     if action=="rematch_count":
         import rematch_raster
         return rematch_raster.preview(req)
-    if action=="transfer":
+    if action in ("transfer","screening"):
         import result_diagnostics as diagnostics
-        return diagnostics.transfer(req)
+        return getattr(diagnostics,action)(req)
     if action in ("diagnose","issue_page","overlay"):
         import result_diagnostics as diagnostics
         return {"diagnose":diagnostics.diagnose,"issue_page":diagnostics.page,"overlay":diagnostics.overlay}[action](req)
@@ -51,6 +57,8 @@ def request(req):
         return rr.tile(req)
     if action=="compare":
         return rr.compare(req)
+    if action=="series":
+        return rr.series(req)
     raise ValueError("未知的成果查询")
 
 

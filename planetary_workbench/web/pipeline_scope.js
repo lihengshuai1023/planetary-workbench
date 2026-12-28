@@ -32,7 +32,8 @@ window.createPipelineScope=({read,changed,check})=>{
     return wanted;
   }
   function resetSelection(){
-    picks.clear();mode.value="all";changed();
+    // 与逐项取消最后一个勾选一致，恢复全部应由用户明确切换范围。
+    picks.clear();mode.value="picked";changed();
   }
   mode.onchange=()=>{
     if(mode.value!=="picked")picks.clear();
@@ -93,7 +94,8 @@ window.createPipelineScope=({read,changed,check})=>{
       const stat=stats[i],def=definitions[i];
       if(!stat)return;
       let value="未执行",kind="";
-      if(!def?.runnable){value="待接入";kind="warn";}
+      if(def?.controlOnly){value="转控制网";kind="warn";}
+      else if(!def?.runnable){value="待接入";kind="warn";}
       else if(stale.has(i)){value="需重查";kind="warn";}
       else if(stat.skipped&&!stat.n){value="按条件跳过";}
       else if(stat.n&&stat.n===stat.ok){
@@ -112,6 +114,21 @@ window.createPipelineScope=({read,changed,check})=>{
   }
   return {
     update,decorate,reset,display,
+    remap(order){
+      // 只保留原先选中的步骤，新增步骤不自动加入。移除最后一个选中项后仍为空选。
+      const {steps,index}=read(),wanted=range(steps,index);
+      reset();
+      if(wanted&&order.length){
+        mode.value="picked";
+        order.forEach((old,i)=>{if(wanted.includes(old))picks.add(i);});
+      }
+    },
+    // 撤销会还原原来的拓扑，空勾选和相对当前位置的范围也要原样恢复。
+    snapshot:()=>({mode:mode.value,picks:[...picks]}),
+    restore(saved){
+      reset(saved.picks);
+      mode.value=saved.mode;
+    },
     freezeSelection(){
       if(!["one","from","to"].includes(mode.value))return;
       const {steps,index}=read(),wanted=range(steps,index);

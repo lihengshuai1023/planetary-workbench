@@ -28,6 +28,15 @@ def stage(parent, state, child):
     for key in defaults["settings"]:
         if key in opts:
             defaults["settings"][key] = opts[key]
+    followed=mode==chain.ORTHO and opts.get("follow_tiles") is True
+    if followed:
+        # A direct run can resolve its block size from its parent. Recover
+        # only the actual frozen choice, never a new grid's default.
+        from .production_grid import TILE_SIZES
+        size=child["grids"]["output"].get("tiling",{}).get("edge")
+        if type(size) is not int or size not in TILE_SIZES:
+            return None
+        defaults["settings"]["tile_size"]=size
     # A branch that used only a subset of pairs/cameras, or extra edits,
     # cannot be reproduced by the full automated stage. Check the actual
     # handoff from its original parent before offering any parameters.
@@ -35,6 +44,9 @@ def stage(parent, state, child):
     previous_options = derived.options(opts)
     if mode == chain.ORTHO:
         previous_options.setdefault("sun_m", 0)
+        if followed:
+            previous_options.pop("follow_tiles")
+            previous_options["tile_size"]=size
     if derived.options(handoff) != previous_options:
         return None
     if mode == chain.ORTHO:

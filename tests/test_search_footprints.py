@@ -57,6 +57,52 @@ class FootprintTests(unittest.TestCase):
             self.searches.select(self.task,sid,dict(ids=[items[0]["id"]],selected=False))
             self.assertFalse(self.searches.page(self.task, sid).get("footprint_centers"))
 
+    def test_center_only_selection_crosses_the_inline_limit_and_pending_overrides_stale_geometry(self):
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed):
+                items = [dict(image(i), footprint=None, center_latitude=-83, center_longitude=195)
+                         for i in range(201)]
+                items[0].update(footprint=image(0)["footprint"],footprint_audit=dict(status="pending"))
+                items[1].update(footprint_audit=None,raw_metadata=None,region_relation=None)
+                items[2].update(footprint_audit={"source":"旧记录"})
+                sid = self.register(items, indexed=indexed)
+                page = self.searches.page(self.task, sid, relation="footprint_pending")
+                self.assertEqual(page["matched"], 201)
+                self.assertIsNone(page["items"][0]["footprint"])
+                summary = page["footprint_summary"]
+                self.assertEqual((summary["available"],summary["centers"],summary["center_total"]), (0,201,201))
+                self.assertFalse(page.get("footprint_centers"))
+                batch = search_footprints.page(self.searches, self.task, sid, 0, summary["key"])
+                self.assertEqual((batch["items"], batch["next_offset"]), ([], None))
+                self.assertEqual(batch["centers"], [dict(scene=row["product_id"],xy=[-165,-83]) for row in items])
+                self.searches.select(self.task, sid, dict(ids=[items[-1]["id"]],selected=False))
+                self.assertEqual(self.searches.page(self.task, sid)["footprint_centers"],batch["centers"][:-1])
+                with self.assertRaises(ConflictError):
+                    search_footprints.page(self.searches, self.task, sid, 0, summary["key"])
+
+    def test_center_limit_independent_of_outline_batches_and_result_pages(self):
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed):
+                items = [image(i) for i in range(1005)]
+                for row in items[501:]:
+                    row.update(footprint=None,center_latitude=7,center_longitude=30)
+                items[501]["center_longitude"] = 361
+                items[502]["center_latitude"] = False
+                sid = self.register(items, indexed=indexed)
+                page = self.searches.page(self.task, sid, q="不匹配")
+                summary = page["footprint_summary"]
+                self.assertEqual((summary["available"],summary["centers"],summary["center_total"]), (501,500,502))
+                self.assertFalse(page.get("footprint_centers"))
+                other = self.searches.page(self.task, sid, offset=50)
+                self.assertEqual(summary,other["footprint_summary"])
+                self.assertFalse(other.get("footprint_centers"))
+                head, tail = (search_footprints.page(self.searches, self.task, sid, offset, summary["key"])
+                              for offset in (0,500))
+                self.assertEqual([point["scene"] for point in head["centers"]],
+                                 [r["product_id"] for r in items[503:1003]])
+                self.assertEqual((head["next_offset"],len(tail["items"]),tail["centers"],tail["next_offset"]),
+                                 (500,1,[],None))
+
     def test_pages_follow_source_order_and_ignore_visible_table_filters(self):
         for indexed in (True, False):
             with self.subTest(indexed=indexed):

@@ -3,36 +3,51 @@ const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('nod
 class Element{
   constructor(tag,text=''){
     this.tag=tag;this.value='';this.checked=false;this.disabled=false;this.textContent=text;
-    this.listeners={};this.children=[];this.dataset={};
+    this.listeners={};this.children=[];this.dataset={};this.validity={valid:true};this.isConnected=true;
     const classes=new Set();
     this.classList={add:name=>classes.add(name),remove:name=>classes.delete(name),contains:name=>classes.has(name),
       toggle:(name,enabled)=>enabled?classes.add(name):classes.delete(name)};
   }
   addEventListener(name,fn){this.listeners[name]=fn;}
-  replaceChildren(...nodes){this.children=nodes;}
+  get textContent(){
+    return this.text+this.children.map(n=>n instanceof Element?n.textContent:String(n)).join("");
+  }
+  set textContent(value){this.text=String(value??"");this.children=[];}
+  replaceChildren(...nodes){this.textContent="";this.append(...nodes);}
   append(...nodes){for(const node of nodes)if(node instanceof Element)node.parentElement=this;this.children.push(...nodes);}
   setAttribute(name,value){this[name]=value;}
+  removeAttribute(name){delete this[name];}
   focus(){this.focused=true;}
+  scrollIntoView(){this.visible=true;}
   closest(selector){return selector.split(', ').includes(this.tag)?this:this.parentElement?.closest(selector)||null;}
   click(){if(!this.disabled)return this.listeners.click?.({target:this});}
   showModal(){this.open=true;}
   close(){this.open=false;this.listeners.close?.();}
+  add(option){if(!this.children.length)this.value=option.value;this.append(option);}
+  querySelectorAll(){return [];}
+  querySelector(selector){return selector.includes('value=')?new Element('option'):null;}
+  reset(){}
+  get elements(){return [];}
 }
 const elements=new Map(),el=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
 const inputs=id=>el(id).children.map(row=>row.children[0].children[0]);
+const rateButton=new Element('button'),rateCell=new Element('th');
+rateButton.dataset.sort='scene_rate';rateCell.append(rateButton);
 function querySelectorAll(selector){
+  if(selector==='#online-table [data-sort]')return [rateButton];
   const match=selector.match(/^#(transfer-choices|file-options|download-cart-files) input(:checked)?$/);
   return match?inputs(match[1]).filter(input=>!match[2]||input.checked):[];
 }
 const item={id:'product',product_id:'M013049982SE',mission:'KPLO',instrument:'ShadowCam',size_estimates:{raw:260000000,calibrated:1040000000},footprint:{type:'Polygon'},selected:false};
-const file={id:'raw',filename:'raw.cub',role:'raw',bytes:99};
+const file={id:'raw',filename:'M013049982SE.cub',role:'raw',bytes:99,
+  relative_path:'shadowcam/observation/2023/003/M013049982S/M013049982SE.cub'};
 const created_at='2026-11-07T00:00:00Z',emptyCart={revision:0,file_count:0,known_bytes:0,unknown_size_count:0,groups:{},files:[]};
 let postPayload,resolvePost,selectionWrites=0,preview,fit,section,cartCount,cart=emptyCart,history=[],lastRequest;
 const context=vm.createContext({$:el,node:(tag,text)=>new Element(tag,text),current:{id:'task'},dirty:true,
   currentSearchRegion:()=>({kind:'rectangle',bounds:{west:-80,east:-77,south:-88,north:-87}}),
   editor:{setSearch(){},fitSearch:footprint=>fit=footprint},status:()=>{},fail:error=>{throw error;},
   window:{workbenchView:{previewFootprint:value=>preview=value,show:id=>section=id,cartChanged:n=>cartCount=n},addEventListener(){}},
-  document:{querySelectorAll},URL,Blob,encodeURIComponent,setTimeout,confirm:()=>true,localLink:()=>null,showLocalManifest(){},
+  taskTicket:1,document:{querySelectorAll,querySelector:()=>null},URL,Blob,encodeURIComponent,setTimeout,confirm:()=>true,localLink:()=>null,showLocalManifest(){},
   api:async(path,method,body)=>{
     if(path.endsWith('/file-sizes')&&body.product_id){
       assert.equal(method,'POST');assert.equal(body.product_id,item.id);
@@ -63,17 +78,165 @@ const context=vm.createContext({$:el,node:(tag,text)=>new Element(tag,text),curr
     if(path==='tasks/other/searches')return [];
     if(path==='tasks/task/searches')return ['new','previous'].map(id=>({id,revision:1,created_at}));
     lastRequest=new URL(path,'https://example.org').searchParams;
-    return {criteria:{source:'shadowcam',text:'',use_region:true,start_date:'',end_date:'',max_resolution:null,product_type:''},
+    return {id:path.split('?')[0].split('/').pop(),task_id:'task',criteria:{source:'shadowcam',text:'',use_region:true,start_date:'',end_date:'',max_resolution:null,product_type:''},
       region_source:'request_snapshot',items:[{...item}],footprints:[],created_at,revision:1,current_revision:1,
       total_reported:60,total_loaded:60,matched:60,spatial_review:{study_area_m2:100},selected_count:Number(item.selected),offset:Number(lastRequest.get('offset'))};
   }});
 const run=code=>vm.runInContext(code,context);
-for(const file of ['search','files','batch','transfers'])run(fs.readFileSync('planetary_workbench/web/'+file+'.js','utf8'));
+const app=fs.readFileSync('planetary_workbench/web/app.js','utf8');
+run(app.slice(app.indexOf("let productVisit="),app.indexOf("function showProduct(")));
+const raw=new Element('details');raw.append(el('product-detail'));raw.open=true;
+context.availabilityLabels={};
+for(const file of ['record-json','image-picker','search','files','batch','transfers'])run(fs.readFileSync('planetary_workbench/web/'+file+'.js','utf8'));
 async function openTask(id){
   context.current={id};
   run('clearOnline()');await run('loadOnlineHistory()');
 }
+async function historyRecovery(){
+  const base=context.api,fail=context.fail,errors=[];
+  let broken,delay,release,ids=['new','previous'],key='original',onAdd;
+  context.fail=error=>errors.push(error.message);
+  context.api=async(path,method,body)=>{
+    if(path==='tasks/task/searches')return ids.map(id=>({id,revision:1,created_at}));
+    if(path.endsWith('/additions'))return onAdd(body);
+    const prior=path.includes('/previous');
+    if(path.endsWith('/download-cart')){
+      if(prior&&broken==='cart')throw Error("待选异常");
+      return {...emptyCart,revision:prior?8:7};
+    }
+    const ret=await base(path,method,body);
+    if(!path.includes('?'))return ret;
+    if(prior&&broken==='page')throw Error("历史异常");
+    if(prior&&broken==='id')return {...ret,task_id:'foreign'};
+    if(delay)await new Promise(resolve=>release=resolve);
+    return {...ret,criteria:{...ret.criteria,source:prior?'lroc_nac':'shadowcam',text:ret.id},
+      selection_key:key,selected_count:key==='original'?0:1,added_count:1};
+  };
+  const change=id=>{el('online-history').value=id;return el('online-history').listeners.change()};
+  const state=()=>[run('onlineSession'),run('onlinePage?.id'),el('online-history').value,el('online-order').value,
+    run('onlineOffset'),el('online-text').value,run('downloadCart?.revision'),el('download-target').value];
+  try{
+    await openTask('task');
+    el('online-order').value='newest';el('download-target').value='target-A';
+    await run('loadOnlinePage(false,50)');
+    const original=state();
+    for(broken of ['page','cart','id']){
+      await change('previous');
+      assert.deepEqual(state(),original);
+      assert.match(el('online-status').textContent,/未切换/);
+    }
+    broken=null;
+    await assert.rejects(run("loadOnlineHistory('missing')"),/未切换/);
+    assert.deepEqual(state(),original);
+    await run("loadOnlineHistory('previous')");
+    assert.equal(el('online-source').value,'lroc_nac','返回原检索时恢复未编辑的查询条件');
+    assert.equal(run('downloadCart.revision'),8);
+    el('online-text').value='new draft';
+    await run("loadOnlineHistory('new')");
+    assert.equal(el('online-text').value,'new draft');
+    delay=true;
+    const move=change('previous');await new Promise(setImmediate);
+    el('online-text').value='draft during switch';release();await move;delay=false;
+    assert.equal(el('online-text').value,'draft during switch');
+    el('online-filter').value='M01';el('online-order').value='newest';
+    await run('refreshResultFilters()');
+    onAdd=body=>{
+      assert.equal(body.expected_selection_key,'original');
+      key='second';throw Object.assign(Error('勾选已变化'),{status:409});
+    };
+    await el('online-additions').click();
+    assert.deepEqual(errors,['勾选已变化']);
+    assert.equal(el('online-filter').value,'M01');
+    assert.equal(el('online-order').value,'newest');
+    assert.equal(run('onlinePage.selection_key'),'second');
+    onAdd=body=>{
+      assert.equal(body.expected_selection_key,'second');
+      return {selection_key:key='third',selected_count:1};
+    };
+    await el('online-additions').click();
+    assert.equal(el('online-filter').value,'');
+    assert.equal(el('online-order').value,'selected_desc');
+    onAdd=()=>new Promise(resolve=>release=resolve);
+    const pending=el('online-additions').click();await openTask('other');
+    release({selection_key:'late',selected_count:1});await pending;
+    assert.equal(run('onlineSession'),null);
+    assert.equal(el('online-order').value,'source');
+    ids=['new'];await openTask('task');
+    assert.equal(run('onlineSession'),null,'原记录已移除时不能误开另一份检索');
+    assert(!el('online-history').disabled);
+    await change('new');
+    assert.equal(run('onlineSession'),'new');
+  }finally{
+    context.api=base;context.fail=fail;
+    run('onlineViews.clear();onlineOwner=null');
+  }
+}
+async function tableScroll(){
+  // Match the narrow desktop layout: two sticky columns, a 22px overlay and a long product ID.
+  const rows=el('online-results'),replace=rows.replaceChildren,workspace=el('workspace');
+  const wrap=Object.assign(new Element('.table-wrap'),{scrollLeft:162,scrollTop:2234,scrollHeight:2401,
+    clientHeight:167,scrollWidth:1012,clientWidth:850,getBoundingClientRect:()=>({left:0})});
+  const heading=new Element('tr');
+  heading.cells=[null,{getBoundingClientRect:()=>({right:354})}];heading.append(rateCell);
+  wrap.append(heading,rows);
+  let x=811;
+  rateCell.cellIndex=8;rateButton.getClientRects=()=>[{}];
+  rateCell.getBoundingClientRect=()=>({left:x-wrap.scrollLeft,right:x+58-wrap.scrollLeft,width:58});
+  // Removing all rows temporarily clamps both scroll offsets to zero in WebKit.
+  rows.replaceChildren=function(){wrap.scrollTop=wrap.scrollLeft=0;replace.call(this);};
+  const active=workspace.dataset.view;
+  workspace.dataset.view='online-search-panel';
+  await run('loadOnlinePage()');
+  assert.deepEqual([wrap.scrollLeft,wrap.scrollTop],[162,2234]);
+  const refreshing=run('loadOnlinePage()');
+  wrap.scrollLeft=96;wrap.scrollTop=710;
+  await refreshing;
+  assert.deepEqual([wrap.scrollLeft,wrap.scrollTop],[96,710],"preserve a pan during refresh");
+
+  const press=async()=>{
+    context.document.activeElement=rateButton;rateButton.focused=false;
+    rateButton.click();context.document.activeElement=context.document.body;
+    await new Promise(setImmediate);
+  };
+  wrap.scrollLeft=0;
+  await press();
+  assert.equal(rateButton.dataset.direction,'desc');assert(rateButton.focused);
+  assert.equal(rateCell.getBoundingClientRect().right,828,"header clear of the scrollbar");
+  assert.equal(wrap.scrollTop,0);
+  x=460;wrap.scrollLeft=162;await press();
+  assert.equal(rateButton.dataset.direction,'asc');
+  assert.equal(rateCell.getBoundingClientRect().left,356,"header clear of the sticky ID");
+  wrap.scrollLeft=0;x=811;
+  const pending=press();wrap.scrollLeft=21;await pending;
+  assert.equal(wrap.scrollLeft,21,"do not override a later pan");
+  const refocused=press();context.document.activeElement=el('online-filter');await refocused;
+  assert(!rateButton.focused);assert.equal(wrap.scrollLeft,21);
+  // Tab may focus a header even though its centre is still behind WebKit's overlay.
+  let frame;
+  context.requestAnimationFrame=fn=>frame=fn;
+  const grid=el('online-table');grid.tag='#online-table';grid.append(heading);
+  grid.parentElement=wrap;
+  context.document.activeElement=rateButton;
+  wrap.scrollLeft=0;grid.listeners.keydown({key:'Tab'});frame();
+  assert.equal(rateCell.getBoundingClientRect().right,828);
+  wrap.scrollLeft=0;grid.listeners.keydown({key:'Tab'});context.document.activeElement=el('online-filter');frame();
+  assert.equal(wrap.scrollLeft,0,"do not pan after focus leaves the table");
+  // The next page grows after a long ID appears. Follow a previously visible sort only.
+  wrap.scrollLeft=0;x=670;
+  const next=run('loadOnlinePage(false,50)');
+  rows.replaceChildren=function(){x=811;wrap.scrollTop=wrap.scrollLeft=0;replace.call(this);};
+  await next;
+  assert.equal(rateCell.getBoundingClientRect().right,828);
+  wrap.scrollLeft=0;
+  await run('loadOnlinePage(false,0)');
+  assert.equal(wrap.scrollLeft,0,"panning away from a sorted column is intentional");
+  rows.replaceChildren=replace;rows.parentElement=null;rateCell.parentElement=null;
+  workspace.dataset.view=active;context.document.activeElement=undefined;
+  el('online-order').value='source';
+  await run('loadOnlinePage(false,0,true)');
+}
 (async()=>{
+  await historyRecovery();
   run('clearOnline()');
   el('online-filter-apply').click();
   assert.match(el('online-status').textContent,/尚无检索结果/);
@@ -90,7 +253,39 @@ async function openTask(id){
   assert(el('online-rim').disabled&&el('online-west').disabled);
   await run('submitOnlineSearch()');
   assert.equal(postPayload,undefined);
-  assert.match(el('online-status').textContent,/研究区及外围/);
+  assert.match(el('online-validation').textContent,/不限区域/);
+  assert(el('online-text').focused&&el('online-form').visible);
+  // Clearing the date must repair stale WebKit validation without swallowing a real error.
+  const emptyDate=context.window.imagePicker.emptyDate;
+  let refreshed=0;
+  const dateField={value:'',validity:{valid:true},matches:s=>s===':invalid',
+    setCustomValidity:text=>{assert.equal(text,'');refreshed++;}};
+  assert(emptyDate(dateField));assert.equal(refreshed,1);
+  assert(!emptyDate({...dateField,validity:{valid:false,badInput:true}}));
+  emptyDate({...dateField,validity:{valid:false,customError:true}});
+  assert.equal(refreshed,1);
+  el('online-start').value='2024-03-01';el('online-end').value='2024-02-29';
+  await run('submitOnlineSearch()');
+  assert.match(el('online-validation').textContent,/起始日期不能晚于/);
+  assert.equal(postPayload,undefined);
+  el('online-start').value='2024-02-29';el('online-end').value='';
+  el('online-end').validity.badInput=true;
+  await run('submitOnlineSearch()');
+  assert.match(el('online-validation').textContent,/有效的 UTC 日期/);
+  el('online-end').validity.badInput=false;
+  run("onlinePage={criteria:{start_date:'2023-02-29',end_date:'2024-02-31'},truncated:true};searchIntegrity(onlinePage)");
+  assert(el('online-complete').hidden);
+  assert.match(el('online-integrity-info').textContent,/原记录日期无效/);
+  run("searchIntegrity({criteria:{},truncated:true,batch_issue:'本批排除 2 条日期未知的记录。总数待核对。'})");
+  assert.match(el('online-integrity-info').textContent,/排除 2 条/);
+  run("searchIntegrity({criteria:{},truncated:true,batch_issue:'说明'.repeat(240)})");
+  assert.match(el('online-integrity-info').textContent,/重试/);
+  const confirm=context.confirm,questions=[];
+  context.confirm=text=>{questions.push(text);return false;};
+  await run('submitOnlineSearch()');
+  assert.match(questions[0],/留空的日期不作限制/);
+  assert.equal(postPayload,undefined);
+  context.confirm=confirm;run('onlinePage=null');
   context.customDraft=custom;
   run('fillOnlineCriteria(customDraft)');
   assert.equal(el('online-region').value,'custom');
@@ -98,6 +293,8 @@ async function openTask(id){
   run('fillOnlineCriteria({use_region:true,rim_m:100000})');
   el('has-region').checked=false;
   const work=run('submitOnlineSearch()');
+  assert(el('online-pairs').disabled);
+  run('afterOnlineFilter(()=>{throw Error("检索未完成，不应打开上一次检索的像对")})');
   assert.equal(postPayload.rim_m,100000);
   assert.equal(postPayload.region.bounds.west,-80); // dirty draft must reach backend
   el('online-text').value='next request';
@@ -115,10 +312,57 @@ async function openTask(id){
   resolvePost({});await reviewWork;
   assert.equal(el('online-submit').disabled,false);
   assert.equal(el('online-filter-apply').disabled,false);
+  await tableScroll();
 
+  // All three representations must keep the full name and distinguish the final character.
+  const short=item.product_id,shape=item.footprint;
+  for(const tag of ['button','a','strong']){
+    item.footprint=tag==='button'?shape:null;
+    item.source_url=tag==='strong'?null:'https://data.im-ldi.com/mds/lroc_published/1';
+    for(const last of ['A','B']){
+      const name='M'+'1'.repeat(198)+last;
+      item.product_id=name;
+      await run('loadOnlinePage()');
+      const row=el('online-results').children[0];
+      const id=row.children[1].children[0];
+      assert.equal(id.tag,tag);assert.equal(id.textContent,name);assert(id.title.includes(name));
+      assert.equal(id.children.at(-1).textContent,name.slice(-8));
+      assert(row.children[0].children[0]['aria-label'].includes(name));
+    }
+  }
+  item.product_id=short;item.footprint=shape;delete item.source_url;
+  await run('loadOnlinePage()');
+  assert.equal(el('online-results').children[0].children[1].children[0].children.length,0);
+
+  // The UTC column must use the same day as the date filter even with a non-UTC system zone.
+  for(const [raw,shown,full] of [
+    ['2010-01-02T00:00:00.000001+01:00','2010-01-01 23:00:00','2010-01-01T23:00:00.000001Z'],
+    ['2010-01-01T23:00:00.000002Z','2010-01-01 23:00:00','2010-01-01T23:00:00.000002Z'],
+    ['2024-02-29 23:15:00.000300-0330','2024-03-01 02:45:00','2024-03-01T02:45:00.000300Z'],
+    ['2025-01-01 00:01:02+08','2024-12-31 16:01:02','2024-12-31T16:01:02Z'],
+    ['2025-01-01T00:00:00.123456','2025-01-01 00:00:00','2025-01-01T00:00:00.123456Z'],
+    ['2024-02-29','2024-02-29','2024-02-29'],
+    ['20250101T001234Z','2025-01-01 00:12:34','2025-01-01T00:12:34Z'],
+    ['2024-03-01T00:59:59.999999999+01:00','2024-02-29 23:59:59','2024-02-29T23:59:59.999999999Z'],
+    ['0001-01-01T00:00Z','0001-01-01 00:00:00','0001-01-01T00:00:00Z'],
+    ...[null,{},'非法时间','2023-02-29T12:00:00Z','2024-01-01T01:2345Z','0001-01-01T00:00:00+01:00',
+        '9999-12-31T23:00:01-0100','2024-03-01T00:15:00+00:60','2024-02-29X10:00:00Z',
+        '2025-01-01T24:00:00Z','2025-01-01T00:00:00+25:00'].map(v=>[v,'—','未知'])
+  ]){
+    item.observed_at=raw;
+    await run('loadOnlinePage()');
+    const td=el('online-results').children[0].children[2];
+    assert.equal(td.textContent,shown);
+    assert.equal(td.title,full);
+    assert.equal(td['aria-label'],full);
+    assert.equal(run('onlinePage.items[0].observed_at'),raw);
+  }
+  delete item.observed_at;
+  await run('loadOnlinePage()');
   const row=el('online-results').children[0];
   const size=row.children[6].children[0];
   assert.equal(size.textContent,'约 260 MB–1.04 GB');
+  assert.deepEqual(size.children.map(n=>n.textContent),["约 260 MB","–1.04 GB"]);
   await size.click();
   assert.equal(size.textContent,'260.12 MB–1.04 GB');
   assert.match(size.title,/260,123,456 字节/);
@@ -141,6 +385,7 @@ async function openTask(id){
   el('online-filter').value='M01';el('online-coverage').value='25';el('online-order').value='coverage';
   el('online-scene-rate').value='0';el('online-effective').value='12.5';el('online-effective-status').value='scene_known';
   el('online-relation').value='intersects';el('download-target').value='/task-1';
+  await run('refreshResultFilters()');
   await run('loadOnlinePage(false,50)');
   await openTask('other');
   assert.equal(run('onlineSession'),null);assert.equal(preview,null);
@@ -167,11 +412,140 @@ async function openTask(id){
   assert.deepEqual(Object.keys(bulk.conditions),[]);
   el('online-scene-rate').value='101';
   const beforeFilter=lastRequest;
-  await run('loadOnlinePage()');
+  await run('refreshResultFilters()');
   assert.equal(lastRequest,beforeFilter);
   assert.match(el('online-status').textContent,/整景有效成像率.*100/);
   assert.throws(()=>run('onlineMatchValues()'),/整景有效成像率/);
+  assert.equal(el('online-scene-rate')['aria-invalid'],'true');
+  assert.equal(el('online-scene-rate-error').hidden,false);
+  assert(el('online-select-all').disabled);
+  await run('loadOnlinePage()');
+  assert.equal(lastRequest.get('min_scene_rate'),'0','刷新已生效条件不提交无效草稿');
+  assert.equal(el('online-scene-rate').value,'101');
   el('online-scene-rate').value='0';
+  el('online-filter').value='new draft';el('online-filter').listeners.input();
+  assert.equal(el('online-scene-rate-error').hidden,true);
+  assert.equal(el('online-filter-apply').textContent,'应用筛选');
+  assert(el('online-select-all').disabled);
+  await el('online-select-all').click();
+  assert.equal(selectionWrites,1);
+  await run('refreshResultFilters(true)');
+  assert.equal(lastRequest.get('q'),'M01','排序不应用新编号');
+  assert(el('online-select-all').disabled);
+  await openTask('other');await openTask('task');
+  assert.equal(el('online-filter').value,'new draft');
+  assert.equal(lastRequest.get('q'),'M01','重开任务不应把输入中的编号当作已应用筛选');
+  el('online-filter').value='M01';el('online-filter').listeners.input();
+  assert(!el('online-select-all').disabled);
+  // Replacing selected text with an IME candidate can briefly leave the search box empty.
+  const appliedRequest=lastRequest;
+  el('online-filter').value='';el('online-filter').listeners.input({isComposing:true});
+  await new Promise(setImmediate);
+  assert.equal(lastRequest,appliedRequest,"未确认的候选替换不应清除已应用的筛选");
+  el('online-filter').value='月面';el('online-filter').listeners.input({isComposing:false});
+  assert(el('online-select-all').disabled);
+  el('online-filter').value='M01';el('online-filter').listeners.input();
+  assert(!el('online-select-all').disabled);
+  // Press Enter during a slow sort. Subsequent unsubmitted edits must not change the request.
+  {
+    const realApi=context.api,requests=[];
+    let release;
+    const hold=new Promise(resolve=>{release=resolve;});
+    context.api=async (...args)=>{
+      const response=await realApi(...args);
+      requests.push(lastRequest.get('q'));
+      if(requests.length===1)await hold;
+      return response;
+    };
+    const sorting=run('refreshResultFilters(true)');
+    for(const text of ['first','confirmed','later draft']){
+      el('online-filter').value=text;el('online-filter').listeners.input();
+      if(text!=='later draft')el('online-filter').listeners.keydown({key:'Enter',preventDefault(){}});
+    }
+    release();await sorting;
+    assert.deepEqual(requests,['M01','confirmed']);
+    assert.equal(run('onlinePage.filters.q'),'confirmed');
+    assert.equal(el('online-filter').value,'later draft');
+    assert(el('online-select-all').disabled);
+    const clearing=run('refreshResultFilters(true)');
+    el('online-filter').listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+    await clearing;
+    assert.equal(run('onlinePage.filters.q'),'');
+    assert(!el('online-select-all').disabled);
+    context.api=realApi;
+    el('online-filter').value='M01';await run('refreshResultFilters()');
+  }
+  // Threshold review is local. The only analysis calls use a confirmed subset of this page.
+  {
+    const realApi=context.api,realConfirm=context.confirm,checks=[];
+    context.availabilityLabels={};
+    run(fs.readFileSync('planetary_workbench/web/image-picker.js','utf8'));
+    context.window.effectiveUI={controls(){},cell(){},sceneCell(){},
+      start:(kind,ids,local,force)=>checks.push([kind,Array.from(ids),local,force])};
+    el('ef-stop').hidden=true;
+    el('sq-unknown-local').parentElement=new Element('label');
+    const review=Array.from({length:11},(_,i)=>({...item,id:'scene'+i,product_id:'P'+i,
+      effective:i===1?{status:'failed'}:undefined}));
+    context.api=async (path,method)=>{
+      assert(!method);
+      const page=await realApi(path);
+      page.effective_key='region';
+      page.excluded_by_threshold={unknown:11,below:0};
+      if(lastRequest.get('threshold_view')==='unknown'){
+        page.items=review;page.matched=review.length;
+      }
+      return page;
+    };
+    run("onlineConditions={start:'2025-01-01',min_incidence:0}");
+    await run('refreshResultFilters()');
+    const angle=el('sq-condition-list').children[1];
+    assert.match(angle.textContent,/入射角 ≥ 0 °/);
+    angle.click();await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(JSON.parse(lastRequest.get('conditions')),{start:'2025-01-01'});
+    await run('loadOnlinePage(false,50)');
+    await el('sq-threshold-unknown').click();
+    assert.equal(lastRequest.get('threshold_view'),'unknown');
+    assert.equal(el('sq-condition-list').children[0].disabled,true);
+    assert.equal(el('sq-unknown-preview').hidden,false);
+    assert.match(el('sq-unknown-note').textContent,/官方产品页/);
+    assert.equal(checks.length,0);
+    context.confirm=msg=>{assert.match(msg,/8 景/);assert.match(msg,/P0、P2/);return false;};
+    await el('sq-unknown-check').click();
+    assert.equal(checks.length,0);
+    el('sq-unknown-local').checked=true;
+    el('sq-unknown-local').listeners.change();
+    context.confirm=msg=>{assert.match(msg,/仅复核本地/);return true;};
+    await el('sq-unknown-check').click();await el('sq-unknown-retry').click();
+    assert.deepEqual(checks,[
+      ['page',[0,2,3,4,5,6,7,8].map(i=>'scene'+i),true,false],
+      ['page',['scene1'],true,false]
+    ]);
+    const getPage=context.api,submitted=[];
+    run("onlinePage.matched_key='unknownIds';onlinePage.selection_key='originalSelection'");
+    context.api=async(path,method,body)=>{
+      if(!method)return getPage(path);
+      assert(path.endsWith('/selection'));
+      if(body.filters.threshold_view==='unknown'){
+        assert.equal(body.expected_matched_key,'unknownIds');
+        assert.equal(body.expected_selection_key,'originalSelection');
+      }
+      submitted.push(body.filters.threshold_view);
+      return {matched:1,selected_count:1};
+    };
+    await el('online-select-all').click();
+    await run("markOnlineMatches({},'add')");
+    assert.deepEqual(submitted,['unknown',undefined]);
+    el('online-order').value='product_asc';await run('loadOnlinePage()');
+    await el('online-unknown-return').click();
+    assert.equal(lastRequest.get('threshold_view'),null);
+    assert.equal(lastRequest.get('offset'),'50');
+    assert.equal(lastRequest.get('order'),'coverage');
+    assert.equal(el('sq-unknown-preview').hidden,true);
+    assert.equal(selectionWrites,1);
+    context.api=realApi;context.confirm=realConfirm;
+    delete context.window.effectiveUI;
+    run('onlineConditions={}');await run('refreshResultFilters()');
+  }
   const pending=run('submitOnlineSearch()');
   assert.equal(postPayload.source,'lroc_nac');assert(!('product_type' in postPayload));
   await openTask('other');assert.equal(el('online-text').value,'Second draft');
@@ -195,7 +569,15 @@ async function openTask(id){
   assert(el('transfer-open').disabled);assert(!el('download-save').disabled);
   await el('download-save').click();assert.equal(history.length,1);assert(!el('transfer-dialog').open);
   // A saved snapshot remains downloadable after edits, but only by explicit selection.
+  el('transfer-engine').value='aria2-6';
   el('transfer-open').click();assert(inputs('transfer-choices')[0].checked);
+  assert.match(el('transfer-selection').textContent,/缺少配套 XML/);
+  // Older entries without a path still open without guessing the source archive.
+  const path=history[0].files[0].relative_path;
+  delete history[0].files[0].relative_path;
+  run('updateTransferSelection()');
+  assert.doesNotMatch(el('transfer-selection').textContent,/缺少配套 XML/);
+  history[0].files[0].relative_path=path;
   assert(!el('transfer-start').disabled);el('transfer-dialog').close();
   el('download-target').value='/changed';el('download-target').listeners.input();
   assert.match(el('saved-manifest-summary').textContent,/目标目录已变更/);
@@ -333,11 +715,92 @@ async function openTask(id){
   assert.equal(preview.footprint,null);
   await bounded.children.at(-1).children[0].click();
   assert(el('product-summary').children.some(node=>node.textContent.includes('不计入覆盖')));
+  assert(el('product-dialog').open&&!raw.open&&el("product-dialog").scrollTop===0);
   assert(el('product-summary').children.some(node=>node.textContent.includes('172.5° 至 -175°')));
   el('online-estimated').click();await new Promise(setImmediate);
   assert.equal(lastRequest.get('relation'),'footprint_estimated');
   el('online-results').children[0].children[1].children[0].click();assert.equal(fit,item.footprint);
   assert.equal(history.length,1);assert.equal(selectionWrites,1);
+  await pairAndPickerScopes(context.api);
   console.log('Footprint verification, stop, retry, audit labels, filters and bounds passed');
   console.log('Search, preview, task isolation, and download preparation checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+async function pairAndPickerScopes(request){
+  context.dirty=context.saving=context.selectionPending=false;
+  context.window.pairConditions={recommended:{},mount:()=>({fields:[],resetView(){},write(){},refresh(){}})};
+  for(const id of ['selected','order','effective-status'])el('an-'+id).parentElement=new Element('label');
+  run(fs.readFileSync('planetary_workbench/web/analysis.js','utf8'));
+  const sent=[];
+  context.api=async(path,method,body)=>{
+    if(method==='POST'&&path.endsWith('/pairs')){sent.push(body);throw Error('停止在本地请求');}
+    return request(path,method,body);
+  };
+  const submit=()=>el('an-filter').onsubmit({preventDefault(){}});
+  run('Object.assign(onlinePage,{selection_key:"AB",selected_count:2,area_key:"region"})');
+  run('onlineFilterRefresh={};onlineBusy=true;onlineControls()');
+  assert(!el('online-pairs').disabled);
+  el('online-pairs').onclick();
+  assert(!el('analysis-dialog').open);
+  const deferred=run('onlineFilterRefresh.open');
+  run('onlineFilterRefresh=null;onlineBusy=false;onlineControls()');
+  deferred();
+  assert(el('analysis-dialog').open&&el('an-selected').checked);
+  run('onlineSession="new";onlinePage.total_loaded=3209');
+  submit();assert.match(el('an-message').textContent,/检索.*已切换/);
+  run('onlineSession="verified";onlinePage.area_key="different"');
+  submit();assert.match(el('an-message').textContent,/研究区已切换/);
+  run('onlinePage.area_key="region";onlinePage.selection_key="CD"');
+  submit();assert.match(el('an-message').textContent,/勾选已变化/);
+  assert.equal(sent.length,0);
+  submit();await new Promise(setImmediate);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].search_id,'verified');
+  assert.equal(sent[0].selection_key,'CD');
+  assert.equal(sent[0].expected_area_key,'region');
+  context.api=async(path,method,body)=>{
+    if(path.endsWith('/pairs')&&method==='POST')return {source:'online',search_id:'verified'};
+    if(path.includes('/selection?'))return {selection_key:'EF',selected_ids:['E','F'],items:[]};
+    const data=await request(path,method,body);
+    return {...data,selected_count:2,selection_key:'EF',area_key:'region'};
+  };
+  submit();await new Promise(setImmediate);
+  assert.match(el('an-message').textContent,/勾选已变化/);
+  assert.equal(run('onlinePage.selection_key'),'EF');
+  el('analysis-dialog').close();
+
+  // Confirming stale results must refresh only the count. A second user action is required.
+  let timer,previews=0;
+  const writes=[];
+  Object.assign(context,{availabilityLabels:{},clearTimeout(){},setTimeout:fn=>{timer=fn;},
+    Option:class{constructor(label,value){this.value=value;}}});
+  context.document.body=new Element('body');
+  for(const id of ['online-relation','online-effective-status'])el(id).options=[];
+  run(fs.readFileSync('planetary_workbench/web/image-picker.js','utf8'));
+  context.api=async(path,method,body)=>{
+    if(!path.endsWith('/selection'))return request(path,method,body);
+    if(body.operation==='count'){
+      assert(body.include_keys);
+      return ++previews===1?{matched:2,selected_count:2,selection_key:'EF',matched_key:'XY'}:
+        {matched:2,selected_count:3,selection_key:'EFG',matched_key:'XZ'};
+    }
+    writes.push(body);
+    if(writes.length===1)throw Object.assign(Error('匹配影像已变化。'),{status:409});
+    return {matched:2,selected_count:2};
+  };
+  run('openOnlineConditions()');
+  const dialog=context.document.body.children[0],form=dialog.children[0];
+  const buttons=form.children.at(-1).children,apply=buttons.at(-1),op=buttons.at(-2);
+  await timer();op.value='replace';op.onchange();
+  const confirm=()=>form.onsubmit({submitter:apply,preventDefault(){}});
+  await confirm();
+  assert(dialog.open&&apply.disabled);
+  await timer();
+  assert(dialog.open&&!apply.disabled);
+  assert.equal(writes.length,1);
+  assert.match(form.children.at(-2).textContent,/变化.*匹配 2 景.*原已选 3 景/);
+  await confirm();
+  assert.equal(dialog.open,false);
+  assert.deepEqual(writes.map(b=>[b.operation,b.expected_matched,b.expected_selection_key,b.expected_matched_key]),
+    [['replace',2,'EF','XY'],['replace',2,'EFG','XZ']]);
+}

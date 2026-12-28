@@ -15,7 +15,14 @@
   const use=button("载入新方案",apply,"cam-change-apply");use.className="primary";
   foot.append(note,use);dialog.append(head,body,foot);document.body.append(dialog);
   let session;
-  const live=s=>s===session&&dialog.open&&current?.id===s.task&&Object.is(current.revision,s.revision);
+  function live(s){
+    if(s!==session||!dialog.open)return false;
+    if(current?.id===s.task&&current.revision===s.revision)return true;
+    s.plan=null;use.disabled=true;
+    if(s.select)s.select.disabled=true;
+    status("任务或版本已切换，请关闭后从当前运行重新打开。",true);
+    return false;
+  }
   const history=s=>`tasks/${s.task}/production/${s.run.id}/camera-change`;
   function close(){
     session=null;
@@ -24,6 +31,11 @@
   dialog.oncancel=()=>{session=null;};
   function status(text,error=false){
     note.classList.toggle("error",error);note.textContent=text;
+  }
+  function matches(s,p){
+    const r=s.request;
+    return p.reference?.source===r.source&&p.reference.hash===r.hash&&p.reference.proof&&
+      p.impact?.revision===r.revision&&Object.keys(r.binding).every(k=>p.impact.binding?.[k]===r.binding[k]);
   }
   function table(labels,rows){
     const wrap=node("div",undefined,"table-wrap"),t=node("table");
@@ -58,7 +70,7 @@
     if(p.review)box.append(node("p",`原像对和复核设置将带入草稿。请在「平差后智能选片」重新验证覆盖、交会角及遮挡后应用，原复核不再适用。`,"notice"));
     if(p.manual_window)box.append(node("p","原手工匹配窗口已解除，请在新方案中复核自动裁窗。","warning"));
     if(p.source_revision!==s.revision||o.target_version!==(window.targetsUI?.saved()?.version??undefined))
-      box.append(node("p","任务版本或生产目标已变。按当前保存的目标检查，原匹配参数请重新核对。","warning"));
+      box.append(node("p","任务版本或生产与验收指标已变。按当前保存的目标检查，原匹配参数请重新核对。","warning"));
     if(m.pairs.length){
       const rows=m.pairs.map(t=>[t.number,t.left+" ＋ "+t.right,
         t.backup==null?"主对":`第 ${t.backup+1} 对的备用，门槛 ${number(t.threshold)}%`,
@@ -74,36 +86,49 @@
     use.disabled=false;
   }
   async function preview(s){
-    if(!live(s))return;
+    if(!live(s)||s.applying)return;
     const token=++s.seq;
     s.plan=null;use.disabled=true;s.info.replaceChildren();
     if(!s.select.value)return status("请选择另一版相机。");
     const c=s.data.candidates[Number(s.select.value)];
     const {source,hash}=s.data;
+    s.request={source,hash,revision:s.revision,binding:c.binding,origin:s.run.hash};
     status("正在核对原片、相机版本与求解组…");
     try{
-      const plan=await api(history(s),"POST",{source,hash,revision:s.revision,binding:c.binding});
+      const plan=await api(history(s),"POST",s.request);
       if(!live(s)||s.seq!==token)return;
-      s.plan=plan;
+      if(!matches(s,plan))throw Error("相机版本与所选运行不符，请重新打开。");
       describe(s,plan);
+      s.plan=plan;
     }catch(e){if(live(s)&&s.seq===token)status(e.message,true);}
   }
   async function apply(){
     const s=session;
     if(!s||!live(s)||!s.plan||s.applying)return;
     if(dirty||saving||selectionPending)return status("请先保存任务和本地勾选，再重新预演。",true);
+    if(s.viewer&&!window.resultView.canClose())return;
     const p=s.plan,o=p.options;
     s.applying=true;use.disabled=s.select.disabled=true;
-    status("正在载入已核对的新版本…");
+    status("正在复核任务和相机版本…");
     try{
+      // Another window may have changed the task or the camera files since preview.
+      const verified=await api(history(s),"POST",s.request);
+      if(!live(s)||s.plan!==p)return;
+      if(!matches(s,verified)||verified.reference.proof!==p.reference.proof)
+        throw Error("任务、原片或相机版本发生变化，请重新预演。");
       await window.productionUI.useSolution(o.image_ids,o.pairs?"multi":o.mode,p.impact.binding,p.images,
         {...p,live:()=>live(s)&&s.plan===p});
-      if(session===s)close();
+      if(!live(s)||s.plan!==p)return;
+      close();
       if(s.viewer)window.resultView.close();
       const action=$(p.review?"prod-pair-review":"prod-plan");
       action?.scrollIntoView({block:"nearest"});action?.focus({preventScroll:true});
-    }catch(e){if(live(s))status(e.message,true);}
-    finally{if(live(s))use.disabled=s.select.disabled=s.applying=false;}
+    }catch(e){
+      if(live(s)){
+        s.plan=null;s.select.value="";s.info.replaceChildren();
+        status(e.message,true);
+      }
+    }finally{if(live(s)){use.disabled=!s.plan;s.select.disabled=s.applying=false;}}
   }
   async function open(run,viewer=false){
     if(run.task_id!==current?.id)return;
@@ -115,7 +140,7 @@
       if(!live(s))return;
       if(data.revision!==s.revision)throw Error("任务已变，请重新打开。");
       const form=node("label","新相机版本"),select=s.select=node("select");
-      select.id="cam-change-select";select.add(new Option("选择已核验的相机版本",""));
+      select.id="cam-change-select";select.add(new Option("选择候选相机版本",""));
       const names={joint:"联合",sensor:"分传感器",components:"按连通组"};
       data.candidates.forEach(({binding:b,method,created,mode,same_network},i)=>{
         select.add(new Option(`${short(b.id)} · ${method} · ${names[mode]} · ${same_network?"同一控制网":"其他控制网"} · ${new Date(created).toLocaleString("zh-CN",{hour12:false})}`,String(i)));
@@ -124,23 +149,35 @@
       body.append(node("p",`原运行 ${short(data.source)} · ${data.title} · 相机 ${short(data.binding.id)}`,"muted"),form);
       s.info=node("section");s.info.id="cam-change-impact";
       body.append(s.info,derived(data.descendants));
-      const bad=data.descendants.unreadable.length+data.issues.length;
-      if(bad)body.append(node("p",`另有 ${bad} 份记录无法核实。范围以可读取的版本为准。`,"warning"));
+      const reasons={coverage:"原片不全",groups:"分属不同求解组",source:"来源或相机已变或无法读取"};
+      const skipped=Object.entries(data.excluded||{}).map(([k,n])=>reasons[k]+" "+n+" 份");
+      if(skipped.length)body.append(node("p","已排除不适用的版本 · "+skipped.join("，"),"muted"));
+      const bad=data.descendants.unreadable.length;
+      if(bad||data.issues.length)body.append(node("p",[bad?bad+" 份下游记录无法核实。":"",
+        ...data.issues.slice(0,3),data.issues.length>3?"另有 "+(data.issues.length-3)+" 项记录异常。":""].join(" "),"warning"));
       body.scrollTop=0;
       if(!data.candidates.length){
-        select.disabled=true;return status("还没有其他可用相机解。请到控制网另存平差方案并完成回读。");
+        select.disabled=true;return status("暂无可替换的版本。请在控制网核对原片，并确保全部原片在同一求解组内。");
       }
       status("选择相机后将自动预演，要求底片一致且属于同一求解组。");
     }catch(e){if(live(s))status(e.message,true);}
   }
   function supported(run){
     const snap=run.snapshot;
-    return !["running","queued","paused"].includes(run.status)&&!snap.options.trial&&
-      !!(snap.camera_solution||snap.binding||snap.options.mode==="height_check"&&run.selection_evidence);
+    return !["running","queued","paused"].includes(run.status)&&!snap.options.trial&&!snap.additional_parents?.length&&
+      !!(snap.camera_solution||snap.binding||snap.options.mode==="height_check"&&(snap.validation?.camera||run.selection_evidence));
   }
   function actions(run,busy){
     const root=$("prod-camera-change");
     root.hidden=busy||!supported(run);root.replaceChildren();
+    if(!busy&&run.snapshot.additional_parents?.length){
+      root.hidden=false;
+      root.append(node("span","更换相机请先打开对应的原组，核对重算影响后再融合。","prod-note"));
+      for(const link of [run.snapshot.upstream,...run.snapshot.additional_parents]){
+        root.append(button("原组 "+short(link.id),()=>window.productionUI.showRun(link.id).catch(fail)));
+      }
+      return;
+    }
     if(root.hidden)return;
     root.append(button("更换相机 · 预演重算",()=>open(run),"cam-change-open"));
     const change=run.snapshot.camera_change;

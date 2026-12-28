@@ -26,6 +26,23 @@ def cameras(net):
 
 
 class Support(TestCase):
+    def test_farthest_empty_cell_is_inside_hull_and_unchanged_by_paging(self):
+        net = network()[2]
+        for point,(x,y) in zip(net["points"],[(0,0),(399,0),(399,399),(0,399),(0,1),(1,0)]):
+            point["measures"][0][1:] = [x,y]
+        f = show(net,divisions=8)["support"]
+        self.assertEqual(f["interior"],dict(cell=27,distance=3,count=60))
+        picks=show(net,divisions=8)["suggestions"]
+        self.assertEqual(picks[0]["cell"],27)
+        self.assertEqual(picks,show(net,divisions=8,cell=27)["suggestions"])
+        self.assertTrue(1<len(picks)<=5)
+        self.assertTrue(all(f["bins"][p["cell"]]==0 for p in picks))
+        self.assertEqual(show(net,divisions=8,cell=27)["total"],0)
+        for point in net["points"]:
+            point["measures"][0][2]=10
+        self.assertIsNone(show(net)["support"]["interior"])
+        self.assertFalse(show(net)["suggestions"])
+
     def test_gaps_include_edges_and_use_nearest_pixel_centres(self):
         self.assertIsNone(support.gap([0., .5, 2., 3.], 4))
         self.assertEqual(support.gap([2, 2, 3, 4, 5, 5], 6),
@@ -103,6 +120,23 @@ class Support(TestCase):
             with self.assertRaises(ValidationError):
                 support.residuals(net, images, encoded(rows), n)
 
+    def test_rank_rejected_and_retained_separately_and_require_same_solve(self):
+        net = network()[2]
+        first,second=(p["id"] for p in net["points"][:2])
+        solved = dict(groups=[dict(ids=[0,1],anchor=0),dict(ids=[2],anchor=2)],
+                      residuals={(first,0):(True,(1.,2.)),(first,1):(False,(4.,3.)),
+                                 (first,2):(False,(9.,1.)),(second,0):(True,(3.,2.))})
+        report=support.review_residuals(net,solved)
+        self.assertEqual((report["rejected"],report["retained"]),(2,2))
+        self.assertEqual([r["track"] for r in report["rows"]],[second,first,first,first])
+        self.assertIsNone(report["rows"][2]["peer"])
+        self.assertTrue(report["rows"][1]["anchor"])
+        self.assertEqual(report["rows"][1]["peer"],1)
+        self.assertEqual(support.review_residuals(net,solved,1)["rows"][0]["length"],5)
+        for index in (True,3,-1):
+            with self.assertRaises(ValidationError):
+                support.review_residuals(net,solved,index)
+
     def test_cross_page_selection_does_not_change_profile(self):
         net = network()[2]
         net["points"] = [dict(id=str(i), measures=[[0, i%400, i//400], [1, 1, 1]]) for i in range(7000)]
@@ -133,6 +167,20 @@ class Support(TestCase):
 
 
 class Connectivity(TestCase):
+    def test_two_ends_and_rejections_change_single_cell_risk(self):
+        from planetary_workbench.control_connectivity import compare
+        net=network(chain=True)[2]
+        for j,p in enumerate(net["points"]):
+            p["measures"][0][1:]=[30*j,10]
+            p["measures"][1][1:]=[5+j if j<3 else 30*j,10]
+        ids=[p["id"] for p in net["points"]]
+        solved=dict(groups=[dict(ids=[0,1,2],anchor=1)],cameras=[dict(sensor="nac")]*3,
+                    residuals={(k,i):(i==0 and k==ids[0],(0.,0.)) for k in ids for i in range(3)})
+        data=compare(net,solved)
+        self.assertEqual(data["original"]["links"][0]["cluster"],dict(index=1,cell=0,count=3))
+        self.assertNotIn("cluster",data["adjusted"]["links"][0])
+        self.assertEqual(show(net,1,peer=0,solved=solved)["support"]["bins"][0],2)
+
     def test_critical_tracks_are_not_independent_links(self):
         from planetary_workbench.control_connectivity import _stage
         triangle = {(0,1): ["p"], (0,2): ["p"], (1,2): ["p"]}

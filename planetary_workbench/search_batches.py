@@ -6,10 +6,34 @@ import zlib
 from datetime import datetime, time, timedelta, timezone
 
 from .domain import ValidationError
+from .observation_time import observation_utc, in_date_range
 
 
 class ResponseTooLarge(ValidationError):
     """单次响应过大，可以缩短时间范围重查。"""
+
+
+class MetadataTimeout(ValidationError):
+    """目录查询超时，区别于限流、连接错误和用户主动停止。"""
+
+
+def _timeout_ranges(lo, hi, source):
+    """长时间段超时后，在数据密集的年份用短批次重查。两端均查询，不能假定任务起止日期。"""
+    step = timedelta(days=75 if source == 'shadowcam' else 10)
+    tick = timedelta(microseconds=1)
+    first = max(lo, datetime(2022 if source == 'shadowcam' else 2008, 1, 1))
+    last = min(hi, datetime(datetime.now(timezone.utc).year, 12, 31, 23, 59, 59, 999999))
+    if hi - lo < step or first >= last:
+        mid = lo + (hi - lo) // 2
+        return [(lo, mid), (mid + tick, hi)]
+    spans = [(lo, first - tick)] if lo < first else []
+    while last - first >= step:
+        spans.append((first, first + step - tick))
+        first += step
+    spans.append((first, last))
+    if last < hi:
+        spans.append((last + tick, hi))
+    return spans
 
 
 def _stamp(value):
@@ -17,13 +41,16 @@ def _stamp(value):
 
 
 def _instant(value):
-    try:
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo:
-            return parsed.astimezone(timezone.utc).replace(tzinfo=None)
-        return parsed
-    except (ValueError, TypeError, OverflowError):
-        return None
+    moment = observation_utc(value)
+    return moment.replace(tzinfo=None) if moment else None
+
+
+def within_dates(rows, criteria):
+    """仅核对用户限定的日期。未限制日期时保留无时间的原始记录。"""
+    start, end = criteria.get("start_date"), criteria.get("end_date")
+    if not (start or end):
+        return rows
+    return [row for row in rows if in_date_range(row.get("start_time"), start, end)]
 
 
 def _boundary(lo, hi, times, repeated):
@@ -71,6 +98,7 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
             pending = [(datetime.fromisoformat(a), datetime.fromisoformat(b),
                         (fp[0], bytes.fromhex(fp[1])) if fp else None, n)
                        for a, b, fp, n in state[4]]
+    timed_out = any(r.get('timeout') for r in requests)
     while pending:
         if checkpoint and requests:
             stack = [(a.isoformat(), b.isoformat(), (fp[0],fp[1].hex()) if fp else None,n)
@@ -81,11 +109,12 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
         lo, hi, previous, repeated = pending.pop()
         first = not requests
         address = url if first else query_url(criteria, (_stamp(lo), _stamp(hi)))
-        report(stage='fetch', requests=len(requests)+1, received=count, total=target)
+        report(stage='fetch', requests=len(requests)+1, received=count, total=target,
+               **({'time_batches': timed_out} if checkpoint else {}))
         entry = {'url': address}
         requests.append(entry)
         try:
-            if first:
+            if first and not checkpoint:
                 if initial is None:
                     raise ResponseTooLarge('首批响应超过限制')
                 response, digest = initial
@@ -95,6 +124,8 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
             if first:
                 target = total
             entry.update(sha256=digest, total_reported=total, received=len(rows))
+            rows = within_dates(rows, criteria)
+            excluded = entry["received"] - len(rows)
             transferred += len(rows)
             if window:
                 matched = []
@@ -122,6 +153,12 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
             db.executemany('INSERT OR IGNORE INTO raw VALUES (?,?,?)', records())
             if not window:
                 count += db.total_changes - before
+            if excluded:
+                # 误回的条数不能当作重复项，来源总数也不再能证明查询完整。
+                entry["date_excluded"] = excluded
+                issues.append(f"本批排除 {excluded} 条 UTC 日期未知或超出范围的记录。总数待核对。")
+                target = None
+                break
             if target is not None and count >= target:
                 if count != target:
                     issues.append('来源总数在检索期间发生变化')
@@ -136,12 +173,27 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
             if repeated and (not times or repeated >= 3):
                 issues.append('来源连续返回相同的截断记录')
                 break
+            # SER 常按新到旧返回。优先查末条时刻及更早记录，同一时刻的另一侧相机也要保留。
+            # 另一段仍进断点栈，只有全局唯一产品数与来源一致时才可以提前结束。
+            if (checkpoint and target is not None and not repeated and len(times)==len(rows)
+                    and times and lo < times[-1] < times[0] <= hi
+                    and all(a >= b for a, b in zip(times, times[1:]))):
+                pending.append((times[-1] + timedelta(microseconds=1), hi, fingerprint, 0))
+                pending.append((lo, times[-1], fingerprint, 0))
+                continue
         except ResponseTooLarge:
             times = []
             entry['oversize'] = True
             fingerprint = None
             repeated = 0
         except ValidationError as exc:
+            # 一次目录同步只因超时改用短批一次。再次超时保留进度，避免断网时一直重试。
+            if (checkpoint and not timed_out and isinstance(exc, MetadataTimeout)
+                    and hi - lo >= timedelta(days=30)):
+                timed_out = entry['timeout'] = True
+                spans = _timeout_ranges(lo, hi, criteria['source'])
+                pending.extend((a, b, None, 0) for a, b in reversed(spans))
+                continue
             if not count:
                 raise
             issues.append(str(exc)[:250])
@@ -162,7 +214,7 @@ def collect(db, criteria, initial, url, fetch, unpack, report, *, window=None, c
                      if 'received' in b and b['received'] == b['total_reported'])
     if target is not None and count != target and not issues:
         issues.append('去重后的产品数量与来源总数不符')
-    if not count and issues:
+    if not count and issues and not requests[-1].get("date_excluded"):
         raise ValidationError(issues[0])
     digest = hashlib.sha256(json.dumps(requests, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     result = dict(total_reported=target, received=count, deduplicated=transferred-count,

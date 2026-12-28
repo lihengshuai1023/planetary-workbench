@@ -1,5 +1,6 @@
 """按任务下载经核对的 PDS LOLA LDEM，独占发布米制 GeoTIFF 和来源记录。"""
 
+import errno
 import hashlib
 import http.client
 import json
@@ -52,22 +53,37 @@ def _reuse(parent, target, record, product, job):
     image = archive_files.regular_stat(parent, target.name)
     manifest = archive_files.regular_stat(parent, record.name)
     if image is None and manifest is None:
-        return False
+        return None
     job.update(stage="正在核验已有 DEM 的来源和 SHA-256")
     if image and manifest:
         try:
             saved = small_json(record)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             saved = {}
         if (saved.get("format") == "workbench_lola_v1" and saved.get("product") == product
+                and saved.get("height_units") == "m" and saved.get("height_reference") == "sphere_1737400"
+                and re.fullmatch(r"[0-9a-f]{64}", str(saved.get("source_sha256", "")))
                 and saved.get("tiff_bytes") == image.st_size
                 and saved.get("tiff_sha256") == digest(target, job.check)
-                and archive_files.attrs(image) == archive_files.attrs(target.stat())):
-            return True
+                and archive_files.attrs(image) == archive_files.attrs(target.lstat())
+                and archive_files.attrs(manifest) == archive_files.attrs(record.lstat())):
+            return [archive_files.attrs(image), archive_files.attrs(manifest)]
     raise ValidationError("已有同名文件，来源或内容无法核实。请更换目录，原文件已保留")
 
 
+def _verify_pair(target, signatures):
+    """登记前后核对同一组已校验文件，防止把目录里刚替换的文件当作官方转换成果。"""
+    try:
+        for path, expected in zip((target, target.with_suffix(".lola.json")), signatures, strict=True):
+            if path.resolve() != path or archive_files.attrs(path.lstat()) != expected:
+                raise ValidationError("LOLA DEM 或来源记录在登记期间发生变化，请重新核对")
+    except (OSError, RuntimeError) as exc:
+        raise ValidationError("LOLA DEM 或来源记录已无法读取，请重新核对") from exc
+
+
 def _problem(exc):
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "目标磁盘空间或配额不足，请腾出空间后重试，或更换下载目录"
     if isinstance(exc, BlockingIOError):
         return "同一 DEM 正在准备，请稍后重试"
     if isinstance(exc, (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError)):
@@ -134,10 +150,13 @@ class LolaDownloads:
         with self.lock:
             if self.closed or task_id in self.jobs and self.jobs[task_id].status()["running"]:
                 raise ConflictError("当前任务已有 LOLA DEM 正在准备，请等待完成或先停止")
-            self.jobs[task_id] = job
             job.thread = threading.Thread(target=self._run, args=(job, task, row, target),
                                           name="lola-dem", daemon=False)
-            job.thread.start()
+            try:
+                job.thread.start()
+            except (RuntimeError, OSError) as exc:
+                raise ValidationError("无法启动 LOLA DEM 下载，请稍后重试。") from exc
+            self.jobs[task_id] = job
         return job.status()
 
     def stop(self, task_id, payload):
@@ -172,12 +191,16 @@ class LolaDownloads:
                 if self.service.store.get_task(task["id"])["revision"] != task["revision"]:
                     raise ConflictError("任务已更改，请重新检索当前研究区的 LOLA DEM")
                 with archive_files.directory(target.parent, create=True) as parent:
-                    reused = self._prepare(task["id"], job, product, target, parent)
+                    reused, signatures = self._prepare(task["id"], job, product, target, parent)
                 self.service.inventory.record_use(target, task["id"])
                 if self.service.store.get_task(task["id"])["revision"] != task["revision"]:
                     raise ConflictError("任务已更改。DEM 已保留，请在新研究区重新检查本地文件")
                 job.update(stage="检查 DEM 头部和研究区范围", reused=reused)
+                _verify_pair(target, signatures)
                 candidate = reference_import.import_dem(self.service, task["id"], str(target))
+                _verify_pair(target, signatures)
+                if self.service.store.get_task(task["id"])["revision"] != task["revision"]:
+                    raise ConflictError("任务已更改。DEM 已保留，请在新研究区重新检查本地文件")
                 job.update(candidate=candidate, stage="已复用本地 DEM" if reused else "已下载并转换为 GeoTIFF")
         except Exception as exc:
             if job.stop.is_set():
@@ -189,11 +212,12 @@ class LolaDownloads:
 
     def _prepare(self, task_id, job, product, target, parent):
         record = target.with_suffix(".lola.json")
-        if _reuse(parent, target, record, product, job):
+        signatures = _reuse(parent, target, record, product, job)
+        if signatures:
             with job.lock:
                 job.check()
                 job.info.update(finishing=True, received=product["bytes"])
-            return True
+            return True, signatures
         _check_space(parent, product["bytes"])
         with tempfile.TemporaryDirectory(prefix=".lola-", dir=target.parent) as folder:
             temp = Path(folder)
@@ -210,22 +234,44 @@ class LolaDownloads:
             document = dict(format="workbench_lola_v1", product=product, source_sha256=source_hash,
                             tiff_sha256=digest(output, job.check), tiff_bytes=output.stat().st_size,
                             created_at=now(), height_units="m", height_reference="sphere_1737400")
-            metadata.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+            content = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+            metadata.write_bytes(content)
             with job.lock:
                 job.check()
                 job.info["finishing"] = True
-            signatures = []
-            for file in (output, metadata):
+
+            def publish(file):
                 original = archive_files.attrs(file.stat())
                 archive_files.publish(parent, str(file.relative_to(target.parent)), file.name)
                 info = archive_files.regular_stat(parent, file.name)
                 if not info or info.st_nlink != 1 or archive_files.attrs(info)[:4] != original[:4]:
                     raise ValidationError("LOLA DEM 或来源记录在发布期间发生变化，请重新检查文件")
-                signatures.append(archive_files.attrs(info))
+                return archive_files.attrs(info)
+
+            # 先发布小型来源记录，避免写入失败时遗留无法复用的同名大文件。
+            with metadata.open("rb") as source:
+                manifest = None
+                try:
+                    manifest = publish(metadata)
+                    signatures = [publish(output), manifest]
+                except (OSError, ValidationError):
+                    # 记录可能已创建但同步未完成。只撤回本次仍打开、未被改动的孤立记录。
+                    try:
+                        info = archive_files.regular_stat(parent, record.name)
+                        if (info and archive_files.regular_stat(parent, target.name) is None
+                                and (not manifest or archive_files.attrs(info) == manifest)
+                                and source.read(len(content) + 1) == content
+                                and archive_files.attrs(info) == archive_files.attrs(os.fstat(source.fileno()))
+                                and archive_files.attrs(info) == archive_files.attrs(os.stat(record.name, dir_fd=parent, follow_symlinks=False))):
+                            os.unlink(record.name, dir_fd=parent)
+                            os.fsync(parent)
+                    except (OSError, ValidationError):
+                        pass
+                    raise
             from .task_files import register_lola
             try:
                 register_lola(self.service, task_id, target, signatures)
             except (OSError, sqlite3.Error):
                 # 可继续导入已验证的 DEM。无登记凭据时删除任务将保留文件。
                 job.update(cleanup_warning="未能登记下载归属，删除任务时将保留该 DEM")
-        return False
+        return False, signatures

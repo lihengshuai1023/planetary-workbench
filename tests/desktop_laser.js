@@ -34,6 +34,13 @@
     await until(()=>!e("tools").inert&&!e("lock").hidden&&e("orbits").children.length===f.orbits,"整轨分组");
     state.stats=e("summary").textContent;
     await capture("laser-split");
+    if(f.comparison){
+      e("consent").click();e("compare").click();
+      await until(()=>!e("tools").inert&&e("regular").hidden,"切换对照预览");
+      check(!e("consent").checked&&e("freeze").disabled,"不继承常规冻结确认");
+      e("compare").click();
+      check(!e("regular").hidden&&e("check").value==="25"&&e("summary").textContent===state.stats,"恢复常规预览");
+    }
     e("orbits").children[1].click();
     await until(()=>!e("manual").hidden&&!e("fit-track").hidden,"按轨定位");
     e("fit-track").click();change("role","omit");e("assign").click();
@@ -65,6 +72,40 @@
       check(e("settings").hidden&&e("manual").hidden&&e("badge").textContent.includes("本地复用"),"沿用版本仍可编辑");
       await capture("laser-subset");
       e("close").click();
+    }
+    if(f.comparison){
+      await openTask(f.comparison);window.workbenchView.show("data-center");$("dc-laser").click();
+      await until(()=>!e("tools").inert&&e("dialog").open&&!e("form").hidden,"单轨任务");
+      change("kind","csv");change("path",f.isolated);change("frame","MOON_ME_DE421");change("buffer",60);
+      e("estimate").click();
+      await until(()=>!e("tools").inert&&!e("estimated").hidden,"单轨文件检查");
+      e("acquire").click();
+      await until(()=>!e("tools").inert&&!e("groups").hidden,"单轨点集");
+      check(e("status").textContent.includes("只有一轨"),"单轨引导");
+      e("compare").click();
+      await until(()=>!e("tools").inert&&e("regular").hidden&&!e("lock").hidden,"单轨对照预览");
+      state.comparison=e("summary").textContent;
+      check(state.comparison.includes("区内高程对照1 轨 · 2 点")&&state.comparison.includes("纯缓冲轨2 轨 · 2 点")&&
+        state.comparison.includes("跨界轨的缓冲点1 点"),"纯缓冲轨不计区内，跨界轨的区外点单列");
+      check(!e("consent").checked&&e("freeze").disabled&&!e("legend").textContent.includes("无控制点"),"不能自动冻结或标控制缺口");
+      await capture("laser-comparison");
+      e("orbits").children[0].click();
+      await until(()=>!e("fit-track").hidden,"查看对照轨");
+      check(e("manual").hidden,"对照模式禁止逐轨改作控制");
+      e("consent").click();e("freeze").click();
+      await until(()=>!e("tools").inert&&e("badge").textContent.includes("已冻结"),"确认冻结对照");
+      e("close").click();await sleep(100);
+      $("dc-laser").click();
+      await until(()=>!e("tools").inert&&e("dialog").open&&e("status").textContent.includes("已恢复"),"恢复对照分组");
+      check(e("settings").hidden&&e("lock").hidden&&e("summary").textContent.includes("「成图诊断」点「检验高程」或「新建高程检验」"),"对照分组恢复和下一步");
+      e("close").click();
+      // Real history response; exercise the selector only, never submit production.
+      await window.heightCheckUI.open({task_id:f.comparison,id:"a".repeat(32),snapshot:{title:"对照小样"}},
+        {id:"dem",label:"高程模型",result:{raster:{resolution_m:10}}});
+      check($("hc-role").disabled&&$("hc-role").value==="tune"&&$("hc-confirm-row").hidden&&
+        !$("hc-check").disabled&&$("hc-count").textContent.includes("1 轨 · 2 个光斑"),"只能选择高程对照用途");
+      await capture("laser-comparison-check");
+      window.heightCheckUI.close();
     }
     state.ok=true;
   }catch(err){state.error=String(err);state.trace=err.stack;}

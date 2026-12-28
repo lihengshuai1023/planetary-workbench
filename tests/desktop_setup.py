@@ -31,6 +31,14 @@ def run(root, args):
             path.chmod(0o755)
     manager = service.dependencies
     starts, plans = [], []
+    if args.low_space:
+        original=service.environment
+        def environment():
+            report=original()
+            # Only the explicit recheck after opening the plan sees adequate space.
+            report["storage"]=dict(report["storage"],free_bytes=(50 if plans else .1)*1024**3)
+            return report
+        service.environment=environment
 
     def plan(kind):
         assert kind == "setup"
@@ -95,7 +103,7 @@ def run(root, args):
         patch.object(service.tiles, "tile", side_effect=forbidden) as tiles,
     ):
         result = run_window(service, dict(task=task["id"], prefix=str(prefix), data=str(aux),
-                            bundle=str(bundle), auto=args.auto_start),
+                            bundle=str(bundle), auto=args.auto_start, low_space=args.low_space),
                             capture, script_name="desktop_setup.js")
         for job in (install, commands, production, tiles):
             job.assert_not_called()
@@ -112,6 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--capture",type=Path)
     parser.add_argument("--dark",action="store_true")
     parser.add_argument("--auto-start",action="store_true")
+    parser.add_argument("--low-space",action="store_true")
     parser.add_argument("--width",type=int,default=1320)
     parser.add_argument("--height",type=int,default=820)
     parser.add_argument("--zoom",type=float,default=1.0)

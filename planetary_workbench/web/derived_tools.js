@@ -15,13 +15,13 @@
     else Object.assign(c,{type:"number",min:lo,max:hi,step:"any",required:true});
     c.value=value;label.append(c);root.append(label);return c;
   }
-  function list(root,items){
+  function list(root,items,selected=null){
     const row=node("div",undefined,"prod-line"),heading=node("strong");
     const buttons=node("div",undefined,"button-row");
     const group=node("div",undefined,"dt-list");
     for(const item of items){
       const label=node("label",undefined,"check"),input=node("input");
-      Object.assign(input,{type:"checkbox",value:item.id,checked:!item.disabled,disabled:!!item.disabled});
+      Object.assign(input,{type:"checkbox",value:item.id,checked:!item.disabled&&(!selected||selected.has(item.id)),disabled:!!item.disabled});
       label.append(input,node("span",item.name),node("span",item.note,"muted"));
       group.append(label);
     }
@@ -50,26 +50,76 @@
     session=null;
     if(dlg.open)dlg.close();
   }
-  function alive(s){
-    return session===s&&current?.id===s.run.task_id&&dlg.open;
+  const runKey=run=>JSON.stringify([run.task_id,run.id,run.hash,run.revision,run.attempt,run.status,
+    run.completed?.map(step=>[step.id,step.files?.map(f=>[f.role,f.sha256])])]);
+  const owns=s=>session===s&&dlg.open;
+  const valid=s=>current?.id===s.run.task_id&&current.revision===s.revision&&runKey(s.run)===s.key;
+  const changed="任务版本或上游成果已变化，请关闭后重新打开。";
+  function actions(s){
+    const ready=!!s.check;
+    el("check").hidden=ready;
+    el("check").disabled=ready||!valid(s)||!s.ids().length;
+    el("queue").hidden=el("start").hidden=!ready;
+    el("queue").disabled=el("start").disabled=!ready||!!s.busy;
+    el("close").disabled=fields.disabled=!!s.busy;
   }
   function reset(){
     const s=session;
     if(!s||s.busy)return;
     s.check=null;s.ticket++;
-    el("queue").disabled=el("start").disabled=true;
+    actions(s);
     el("checks").replaceChildren();
-    el("check").disabled=!s.ids().length;
-    message(el("check").disabled?"请先选择影像。":"检查后再手动开始，原成果保留。");
+    if(!valid(s))return message(changed,true);
+    message(el("check").disabled?"请先选择影像。":"检查后可加入队列或手动开始，原成果保留。");
     s.changed?.();
   }
   function open(run,title,action,build){
+    if(!current||current.id!==run.task_id)return;
     clear();
     fields.replaceChildren();fields.disabled=el("close").disabled=false;
     el("title").textContent=title;el("start").textContent=action;
-    session=Object.assign({run,url:`tasks/${run.task_id}/production`,ticket:0},build(run,fields));
+    session=Object.assign({run,url:`tasks/${run.task_id}/production`,ticket:0,
+      revision:current.revision,key:runKey(run)},build(run,fields));
     reset();dlg.showModal();dlg.scrollTop=0;
     session.opened?.();
+  }
+  // 服务端会重排参数键。影像、跨组来源和手工接缝的顺序必须与表单一致。
+  function same(a,b){
+    if(a===b)return true;
+    if(!a||!b||typeof a!=="object"||typeof b!=="object"||Array.isArray(a)!==Array.isArray(b))return false;
+    return Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>Object.hasOwn(b,k)&&same(a[k],b[k]));
+  }
+  function matches(s,plan,options){
+    const snap=plan?.snapshot,g=snap?.grids?.output;
+    const positive=n=>Number.isSafeInteger(n)&&n>0;
+    if(!snap||typeof plan.hash!=="string"||!/^[a-f0-9]{64}$/.test(plan.hash)||
+       snap.task_id!==s.run.task_id||snap.revision!==s.revision||!same(options,snap.options)||
+       !Array.isArray(plan.blockers)||plan.runnable!==(plan.blockers.length===0)||
+       !Array.isArray(snap.warnings)||!Array.isArray(snap.steps)||!snap.steps.length||
+       snap.steps.some(step=>!step?.id||!step.kind)||
+       !positive(g?.width)||!positive(g.height)||!positive(snap.budget?.estimated_bytes))return false;
+    const ortho=options.mode==="final_ortho",ids=ortho?options.image_ids:options.ortho_ids;
+    const members=ortho?snap.images:snap.scenes;
+    if(!Array.isArray(members)||!same(ids,members.map(item=>ortho?item?.id:item?.step))||
+       snap.steps.filter(step=>step.kind===(ortho?"ortho":"dom_fusion")).length!==(ortho?ids.length:1))return false;
+    if(!!options.refresh!==!!snap.refresh||options.refresh&&
+       (snap.refresh.source?.id!==options.refresh.id||snap.refresh.source.hash!==options.refresh.hash))return false;
+    // 跨组更新可以从任一组发起，当前运行未必是主组。
+    const extra=options.ortho_runs||[],added=snap.additional_parents||[];
+    if(snap.upstream?.id!==options.parent_id||!Array.isArray(added)||added.length!==extra.length||
+       extra.some((r,i)=>r.id!==added[i]?.id||r.hash!==added[i].hash))return false;
+    const parents=[snap.upstream,...added];
+    if(parents.some(p=>!p.hash||p.revision==null||!Array.isArray(p.files)||!p.files.length||
+      p.files.some(f=>!f?.id||!f.sha256)))return false;
+    const link=parents.find(p=>p.id===s.run.id);
+    if(!link||link.hash!==s.run.hash||link.revision!==s.run.revision)return false;
+    // 上游重试可能沿用方案编号，仍需检查实际参与的文件摘要。
+    const files=new Map(s.run.completed.flatMap(step=>(step.files||[]).map(f=>[step.id+"/"+f.role,f.sha256])));
+    return link.files.every(f=>files.get(f.id)===f.sha256);
+  }
+  function confirmOptions(s,options){
+    if(!valid(s))throw Error(changed);
+    if(!same(s.read(),options))throw Error("设置变化，请重新检查。");
   }
   el("close").onclick=clear;
   dlg.oncancel=ev=>{if(session?.busy)ev.preventDefault();};
@@ -79,70 +129,104 @@
   form.onsubmit=async ev=>{
     ev.preventDefault();
     const s=session;
-    if(!s||s.busy||el("check").disabled)return;
-    reset();const ticket=s.ticket;
+    if(!s||!owns(s)||s.busy||s.check||el("check").disabled)return;
+    reset();if(el("check").disabled)return;
+    const ticket=s.ticket;
     try{
       el("check").disabled=true;
-      const options=s.read();
+      const options=JSON.parse(JSON.stringify(s.read()));
       message("核对上游版本、输入与目标网格…");
       const plan=await api(s.url+"/plan","POST",options);
-      if(!alive(s)||s.ticket!==ticket)return;
-      const snap=plan.snapshot;
-      el("checks").append(...snap.warnings.map(t=>node("p",t)));
-      window.resultRefresh?.impact(snap,el("checks"));
+      if(!owns(s)||s.ticket!==ticket)return;
+      confirmOptions(s,options);
+      if(!matches(s,plan,options))throw Error("检查回执不完整，或与当前任务、来源和参数不符。请刷新后重新检查。");
+      const snap=plan.snapshot,checks=el("checks");
+      if(snap.refresh&&window.resultRefresh)window.resultRefresh.impact(snap,checks);
+      else checks.append(...snap.warnings.map(t=>node("p",t)));
       if(!plan.runnable)throw Error(plan.blockers.join("。"));
-      s.check={options,hash:plan.hash};
-      el("queue").disabled=el("start").disabled=false;
       const g=snap.grids.output;
       message(`${s.ids().length} 景 · ${g.width} × ${g.height} · 预留 ${num(snap.budget.estimated_bytes/1024**3)} GiB`);
-      el("checks").scrollIntoView({block:"nearest"});
-    }catch(err){if(alive(s)&&s.ticket===ticket)message(err.message,true);}
-    finally{if(alive(s)&&s.ticket===ticket)el("check").disabled=false;}
+      checks.scrollIntoView({block:"nearest"});
+      s.check={options,hash:plan.hash};
+    }catch(err){if(owns(s)&&s.ticket===ticket)message(err.message,true);}
+    finally{if(owns(s)&&s.ticket===ticket)actions(s);}
   };
-  el("queue").onclick=()=>{
-    const s=session;
-    if(!s?.check||s.busy)return;
+  el("queue").onclick=async()=>{
+    const s=session,check=s?.check;
+    if(!check||!owns(s)||s.busy)return;
     try{
-      if(JSON.stringify(s.read())!==JSON.stringify(s.check.options)){reset();return;}
-      window.computeUI.add("production",s.check,clear);
-    }catch(e){message(e.message,true);}
-  };
-  el("start").onclick=async()=>{
-    const s=session;
-    if(!s?.check||s.busy)return;
-    try{
-      if(JSON.stringify(s.read())!==JSON.stringify(s.check.options))throw Error("设置变化，请重新检查。");
-      s.busy=true;el("close").disabled=fields.disabled=el("queue").disabled=el("start").disabled=el("check").disabled=true;
-      message("正在启动后台处理…");
-      const start=await api(s.url,"POST",s.check);
-      if(!alive(s))return;
-      clear();await window.productionUI.showRun(start.id);
-    }catch(err){
-      if(!alive(s))return;
-      s.busy=fields.disabled=el("close").disabled=false;reset();message(err.message,true);
+      confirmOptions(s,check.options);
+      await window.computeUI.add("production",check,()=>{
+        if(!owns(s)||s.check!==check||s.busy)return;
+        if(valid(s))clear();else reset();
+      });
+    }catch(e){
+      if(owns(s)&&s.check===check){reset();message(e.message,true);}
     }
   };
-
+  el("start").onclick=async()=>{
+    const s=session,check=s?.check;
+    if(!check||!owns(s)||s.busy)return;
+    try{
+      confirmOptions(s,check.options);
+      s.busy=true;actions(s);
+      message("正在启动后台处理…");
+      const start=await api(s.url,"POST",check);
+      if(!owns(s))return;
+      if(!valid(s)||typeof start?.id!=="string"||!/^[a-f0-9]{32}$/.test(start.id)||
+         start.id===check.options.parent_id||start.id===check.options.refresh?.id||
+         check.options.ortho_runs?.some(r=>r.id===start.id)||start.task_id!==s.run.task_id||
+         start.revision!==s.revision||start.hash!==check.hash||start.status!=="queued")
+        throw Error("启动回执与当前方案不符，请先在原任务的运行记录中核对，避免重复提交。");
+      clear();await window.productionUI.showRun(start.id);
+    }catch(err){
+      if(!owns(s))return;
+      s.busy=false;reset();message(err.message,true);
+    }
+  };
 
   function ortho(body,run,step,busy){
     const b=button("用此地形重新正射",()=>open(run,"用融合地形重新正射","开始重新正射",(run,root)=>{
       const snapshot=run.snapshot,r=step.result,dem=snapshot.grids.output;
-      const ids=list(root,snapshot.images.map(i=>({id:i.id,name:i.product_id,
-        note:(i.sensor==="nac"?"NAC":"ShadowCam")+" · "+(i.unit==="iof"?"I/F":"辐亮度")})));
-      root.append(node("p",`相机解 ${snapshot.camera_solution.binding.id.slice(0,10)} · 地形格距 ${num(dem.resolution_m)} m · 同一研究区`,"prod-note"));
+      const components=snapshot.camera_solution.components;
+      const choices=new Map();
+      let selection,shown;
+      const ids=()=>selection();
+      const holder=node("div");
+      const present=part=>{
+        if(selection)choices.set(shown,new Set(selection()));
+        shown=part;
+        holder.replaceChildren();
+        selection=list(holder,snapshot.images.filter((_,i)=>!part||part.indices.includes(i)).map(i=>({id:i.id,name:i.product_id,
+          note:(i.sensor==="nac"?"NAC":"ShadowCam")+" · "+(i.unit==="iof"?"I/F":"辐亮度")})),choices.get(part));
+      };
+      if(components){
+        const picker=field(root,"component","按相机版本分组正射",components.map((c,i)=>
+          [i,c.binding.id.slice(0,10)+" · "+c.indices.length+" 景"]),"0");
+        picker.onchange=()=>{present(components[+picker.value]);reset();};
+      }
+      present(components?.[0]);
+      const label=components?"沿用各自的改正相机，逐组生成正射":"相机解 "+snapshot.camera_solution.binding.id.slice(0,10);
+      root.append(holder,node("p",label+" · 地形格距 "+num(dem.resolution_m)+" m · 同一研究区","prod-note"));
       const line=node("div",undefined,"prod-fields");
       const surface=field(line,"surface","地形来源",[
         ["product",`最终 DEM · ${num(r.raster.coverage_percent)}%`],
         ["stereo",`纯立体 DEM · ${num(r.fusion.stereo.coverage_percent)}%`]
       ],"product");
       const res=field(line,"resolution","正射影像 m/像元",null,snapshot.targets?.settings?.dom_m||dem.resolution_m,0.1,1000);
-      const tile=field(line,"tile","分块边长",[[0,"整幅"],...[128,256,512,1024,2048,4096,8192].map(v=>[v,v+" 像元"])],2048);
+      const linked=dem.tiling?.edge;
+      const tile=field(line,"tile","分块边长",[...(linked?[["parent","沿用地形块宽（自动换算）"]]:[]),
+        [0,"整幅"],...[128,256,512,1024,2048,4096,8192].map(v=>[v,v+" 像元"])],linked?"parent":2048);
       const trace=field(line,"trace","相机通视检查 m",null,Math.min(120,dem.resolution_m*12),0,Math.min(20000,dem.resolution_m*512));
       const sun=field(line,"sun","太阳方向检查 m",null,0,0,Math.min(20000,dem.resolution_m*512));
       root.append(line,node("p",`最终地形中局部插值 ${num(r.fusion.fill.interpolation)} 格，LOLA 补缺 ${num(r.fusion.fill.lola)} 格。纯立体地形只取有效立体值。`,"prod-note"),
         node("p","相机通视检查判断能否看见地面。太阳方向检查按各景拍摄时刻估计局部投影阴影，填 0 可单独关闭。两项都保留定量原值。","prod-note"));
+      const reviewed=r.fusion.reviewed;
+      if(reviewed?.nac||reviewed?.shadowcam)root.append(node("p","最终地形另含人工采纳冲突格 "+
+        num(reviewed.nac+reviewed.shadowcam)+" 个。选择纯立体 DEM 可排除这些位置。","prod-gap"));
       return {ids,read:()=>({mode:"final_ortho",parent_id:run.id,image_ids:ids(),resolution_m:res.valueAsNumber,
-        trace_m:trace.valueAsNumber,sun_m:sun.valueAsNumber,surface:surface.value,...(+tile.value?{tile_size:+tile.value}:{})})};
+        trace_m:trace.valueAsNumber,sun_m:sun.valueAsNumber,surface:surface.value,
+        ...(tile.value==="parent"?{follow_tiles:true}:+tile.value?{tile_size:+tile.value}:{})})};
     }),"dt-ortho");
     b.disabled=busy||!step.result.raster.valid_pixels;
     b.className="primary dt-action";
@@ -155,6 +239,7 @@
     body.append(node("p",`无高程 ${num(m.centre)} · 地形格网外 ${num(m.outside)} · ${h.kernel?"插值邻域不全 "+num(m.neighbour):"邻域范围待核验"} · 其余缺测 ${num(m.other)}`));
     const fill=h.fill_history==="unknown"?"参考 DEM 的补缺历史未核验":(h.kernel?"受补缺影响 ":"中心为补缺 ")+num(h.affected)+" 格";
     body.append(node("p",(h.kernel?"测得地形邻域 "+h.kernel+" × "+h.kernel:"未能确认地形插值范围")+" · "+fill));
+    if(h.counts.reviewed_height)body.append(node("p","涉及人工采纳地形 "+num(h.counts.reviewed_height)+" 格，保留地形风险提示。","prod-gap"));
     if(h.counts.contradictory)body.append(node("p","实际正射有值但地形邻域不足的格子有 "+num(h.counts.contradictory)+" 个，请核对插值方式。","prod-gap"));
     if(h.solar){
       const s=h.solar,c=s.counts;

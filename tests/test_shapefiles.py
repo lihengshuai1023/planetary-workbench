@@ -57,8 +57,53 @@ class ShapefileTests(unittest.TestCase):
         zipped=[{'name':'area.zip','data':base64.b64encode(stream.getvalue()).decode()}]
         self.assertEqual(import_shape(zipped,0,MOON_CRS)['geometry'],import_shape(files,0,MOON_CRS)['geometry'])
 
+    def test_bad_attributes_and_geometry_do_not_hide_valid_neighbours(self):
+        crossed=[[0,1],[1,0],[0,0],[1,1],[0,1]]
+        last=[[30,-85],[40,-85],[35,-80],[30,-85]]
+        files=fixture([[TRIANGLE],[crossed],[last]])
+        def corrupt_first(data):
+            raw=bytearray(data)
+            raw[struct.unpack_from("<H",raw,8)[0]+1]=255
+            return bytes(raw)
+        files=mutate(files,".dbf",corrupt_first)
+        preview=inspect(files)["features"]
+        self.assertEqual([row["eligible"] for row in preview],[False,False,True])
+        self.assertIn("CPG",preview[0]["reason"])
+        self.assertIn("自相交",preview[1]["reason"])
+        for index in (0,1):
+            with self.assertRaises(ValidationError):
+                import_shape(files,index,MOON_CRS)
+        result=import_shape(files,2,MOON_CRS)
+        self.assertEqual(result["bounds"]["west"],30)
+        self.assertEqual(result["import_provenance"]["attributes"]["NAME"],"区域 3")
+        self.assertEqual(result["import_provenance"]["feature_index"],2)
+
+    def test_chinese_code_pages_and_byte_order_mark(self):
+        for cpg,encoding in [("UTF-8","utf-8"),("CP936","gbk"),("windows-936","gbk"),("GB18030","gb18030")]:
+            with self.subTest(cpg=cpg):
+                label="南极·西部"
+                files=mutate(fixture(),".cpg",lambda _:("\ufeff"+cpg+"\r\n").encode())
+                files=mutate(files,".dbf",lambda data:data.replace("区域 1".encode().ljust(40),label.encode(encoding).ljust(40)))
+                self.assertEqual(inspect(files)["features"][0]["attributes"]["NAME"],label)
+                result=import_shape(files,0,MOON_CRS)
+                self.assertEqual(validate_region(result)["import_provenance"]["attributes"]["NAME"],label)
+
+    def test_different_zip_directories_and_inconsistent_record_width_rejected(self):
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:
+            for item in fixture():
+                parent="A/" if item["name"].endswith(".shp") else "a/"
+                archive.writestr(parent+item["name"],base64.b64decode(item["data"]))
+        zipped=[{"name":"区域.zip","data":base64.b64encode(stream.getvalue()).decode()}]
+        with self.assertRaisesRegex(ValidationError,"同目录"):
+            inspect(zipped)
+        with self.assertRaisesRegex(ValidationError,"字段宽度"):
+            inspect(mutate(fixture(),".dbf",lambda data:data[:10]+struct.pack("<H",40)+data[12:]))
+
     def test_360_coordinates_are_normalized_with_source_preserved(self):
-        region=import_shape(fixture([[[[340,-85],[350,-85],[345,-80],[340,-85]]]]),0,MOON_CRS|{'longitude_range':[0,360]})
+        files=fixture([[[[340,-85],[350,-85],[345,-80],[340,-85]]]])
+        self.assertEqual(inspect(files)["features"][0]["longitude_range_end"],360)
+        region=import_shape(files,0,MOON_CRS|{'longitude_range':[0,360]})
         self.assertEqual(region['geometry']['coordinates'][0][0],[-20,-85])
         self.assertEqual(region['source_coordinate_system']['longitude_range'],[0,360])
 

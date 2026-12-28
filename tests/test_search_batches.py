@@ -45,7 +45,8 @@ class Portal:
             rows = [(ts, row) for ts, row in rows if lower <= ts <= upper]
         level = query.get(dataset + "-selectval-edr_cdr_indicator")
         if level:
-            rows = [(ts, row) for ts, row in rows if row["edr_cdr_indicator"] == level]
+            rows = [(ts, row) for ts, row in rows
+                    if row.get("edr_cdr_indicator", row["identifier"][-1]+"DR") == level]
         result = [{"dataset": dataset, "total_count": str(len(rows)),
                    "data": [row for _, row in rows[:self.limit]]}]
         return result, hashlib.sha256(json.dumps(result).encode()).hexdigest()
@@ -129,18 +130,21 @@ class BatchedSearchTests(unittest.TestCase):
                              "start_time": stamp.isoformat(" "), "edr_cdr_indicator": level})
         rows.extend([{"identifier": "EARLIER", "start_time": (day - timedelta(microseconds=1)).isoformat()},
                      {"identifier": "LATER", "start_time": (day + timedelta(days=1)).isoformat()}])
-        page = self.run_search(Portal(rows), source="lroc_nac", start_date="2024-02-29", end_date="2024-02-29")
+        portal = Portal(rows, limit=2000)
+        page = self.run_search(portal, source="lroc_nac", start_date="2024-02-29", end_date="2024-02-29")
+        self.assertTrue(all(q.get("luna_lroc_pds_nac_edrcdr-selectval-edr_cdr_indicator")=="EDR"
+                            for q in portal.queries))
         self.assertFalse(page["truncated"])
-        self.assertEqual((page["total_reported"], page["total_loaded"], page["matched"]), (6210, 3105, 3105))
+        self.assertEqual((page["total_reported"], page["total_loaded"], page["matched"]), (3105, 3105, 3105))
         self.assertEqual(sum(page["spatial_review"]["counts"].values()), 3105)
         pair = self.search.page(self.tid, self.sid, q="M1463720000")
         self.assertCountEqual([r["scene_id"] for r in pair["items"]], ["M1463720000L", "M1463720000R"])
         last = self.search.page(self.tid, self.sid, q="M1463721552LC")
         self.assertEqual(last["matched"], 1)
-        self.assertCountEqual(last["items"][0]["product_ids"], ["M1463721552LC", "M1463721552LE"])
+        self.assertEqual(last["items"][0]["product_ids"], ["M1463721552LE"])
         chosen = page["items"] + last["items"]
         ids = [v["id"] for v in chosen]
-        self.search.select(self.tid, self.sid, {"ids":[key[:-1]+"C" for key in reversed(ids)],"selected":True})
+        self.search.select(self.tid, self.sid, {"ids":list(reversed(ids)),"selected":True})
         first = self.search.selection(self.tid, self.sid)
         tail = self.search.selection(self.tid, self.sid, 50)
         self.assertEqual((first["has_more"], tail["has_more"]), (True,False))
@@ -149,6 +153,19 @@ class BatchedSearchTests(unittest.TestCase):
         self.assertEqual(first["selected_ids"], ids)
         self.assertEqual(tail["selected_ids"], ids)
         self.assertIsNone(tail["items"][0]["footprint"])
+        planner = download_manifest.DownloadPlanning(self.search)
+        snap = planner.batch_preview(self.tid, self.sid)
+        self.assertEqual(snap["selection_key"], first["selection_key"])
+        self.assertNotIn("selection_aliases", snap)
+        # 旧索引只保存 CDR 号时，批量顺序仍用原始产品，筛选外提示跟随当前按景索引。
+        legacy = ids[-1][:-1]+"C"
+        with self.search.connection() as db:
+            db.execute("UPDATE searches SET selection=? WHERE id=?", (json.dumps([legacy]), self.sid))
+        filtered = self.search.page(self.tid, self.sid, q="M1463720000")
+        snap = planner.batch_preview(self.tid, self.sid)
+        self.assertEqual(snap["selection_key"], filtered["selection_key"])
+        self.assertEqual(snap["ids"], [legacy])
+        self.assertEqual(snap["selection_aliases"], {legacy: filtered["outside_selection"][0]})
 
     def test_partial_response_stays_incomplete_on_network_error_or_ignored_date(self):
         for options in ({"unavailable": True}, {"ignore_time": True}):

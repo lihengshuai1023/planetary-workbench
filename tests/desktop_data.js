@@ -69,6 +69,12 @@
     $("aux-stage").value="calibrate";click("aux-check");
     await until(()=>ready()&&!$("aux-apply").hidden,"定标计划");
     await capture("aux");
+    // 模拟检查后到确认前变更输入范围，不能继续使用之前的计划。
+    $("aux-stage").value="camera";click("aux-apply");
+    if(!$("aux-job").hidden||!$("dc-progress").textContent.includes("输入已更改"))
+      throw Error("检查后更改输入未提示重新检查");
+    $("aux-stage").value="calibrate";click("aux-check");
+    await until(()=>ready()&&!$("aux-apply").hidden,"重新核对定标计划");
     const old=window.confirm;window.confirm=()=>true;
     click("aux-apply");
     await until(()=>ready()&&$("aux-status").textContent.includes("已核验"),"未启用辅助数据");

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shutil
 
-from . import __version__
+from . import PRODUCTION_VERSION
 from .auditstate import atomic_json, fingerprint
 from .domain import ValidationError
 from .production_inputs import check_source, reference
@@ -94,9 +94,8 @@ def freeze_parent(path,state,records,files):
                 reports={s["id"]:fingerprint(s) for s in records})
 
 
-def verify_parent(run,snapshot,*,full=False,poll=lambda:None):
+def _verify_link(run,snapshot,link,full,poll):
     from .production import digest
-    link=snapshot["upstream"]
     if link["id"]==run.name:
         raise ValidationError("不能把当前运行用作自身来源")
     path,state,_,invalid=parent(run.parents[2],snapshot["task_id"],link["id"],snapshot["options"]["mode"])
@@ -109,6 +108,12 @@ def verify_parent(run,snapshot,*,full=False,poll=lambda:None):
             raise ValidationError("上游成果与冻结清单不符，已停止")
         if full and digest(check_source(rec),poll)!=rec["sha256"]:
             raise ValidationError("上游文件内容有变，请核对来源 "+rec["id"])
+
+
+def verify_parent(run,snapshot,*,full=False,poll=lambda:None):
+    _verify_link(run,snapshot,snapshot["upstream"],full,poll)
+    for link in snapshot.get("additional_parents",[]):
+        _verify_link(run,snapshot,link,full,poll)
     if "rematch" in snapshot:
         from . import production_rematch
         production_rematch.verify(run,snapshot,full,poll)
@@ -127,7 +132,7 @@ def verify_parent(run,snapshot,*,full=False,poll=lambda:None):
         check_source(snapshot["reference"])
 
 
-def select_images(root,source,indices):
+def select_images(root,source,indices,*,with_split=False):
     from .joint_adjustment import frozen
     old=source.get("camera_solution")
     if not old:
@@ -135,7 +140,12 @@ def select_images(root,source,indices):
     images=[source["images"][i] for i in indices]
     if any(i.get("level")!="calibrated" or not i.get("attached_camera") for i in images):
         raise ValidationError("上游缺少原幅定标相机")
-    updated=frozen(root,source["task_id"],old["binding"],[i["id"] for i in images])
+    if "components" in old:
+        component=next((c for c in old["components"] if set(indices)<=set(c["indices"])),None)
+        if not component:
+            raise ValidationError("所选影像属于不同相机解，请在同一版内勾选并分组正射")
+        old=dict(old,binding=component["binding"],network_sha256=component["network_sha256"])
+    updated=frozen(root,source["task_id"],old["binding"],[i["id"] for i in images],with_split=with_split)
     if (updated["updated"]!=[old["updated"][i] for i in indices] or
         updated["network_sha256"]!=old["network_sha256"] or updated["surface"]!=old["surface"]):
         raise ValidationError("上游生产使用的相机或地形版本已发生变化，请复核后重建")
@@ -156,17 +166,17 @@ def plan(catalog,report,task_id,raw):
     if source.get("region")!=task.get("region"):
         raise ValidationError("当前研究区与上游成果不同。请恢复原研究区，或按现范围重新处理")
     extra=processor(opts["mode"]).prepare(catalog,task,report,opts,path,state,source,invalid)
-    if opts["mode"]==TERRAIN and source.get("camera_review"):
+    if opts["mode"]==TERRAIN and source.get("camera_review") and "additional_runs" not in opts:
         from .pair_evidence import freeze
         extra["selection_forecast"]=freeze(source,state,invalid,extra["groups"])
     if "rematch" in opts:
         from . import production_rematch
-        production_rematch.prepare(root,task,opts,extra,prefix=report["selected_prefix"])
+        production_rematch.prepare(root,task,opts,extra,prefix=report["selected_prefix"],catalog=catalog)
     if "rework" in opts:
         from . import production_rework
         production_rework.prepare(root,task,opts,extra,prefix=report["selected_prefix"])
     minimum=extra.pop("estimate")+RESERVE
-    snapshot=dict(schema=1,version=__version__,task_id=task_id,task_name=task["name"],
+    snapshot=dict(schema=1,version=PRODUCTION_VERSION,task_id=task_id,task_name=task["name"],
                   revision=task["revision"],region=task["region"],options=opts,**extra)
     snapshot["steps"]=steps(snapshot)
     blockers=[]
@@ -192,13 +202,26 @@ def steps(snapshot):
         if "rework" not in snapshot["options"]:
             raise ValidationError("局部返工设置与快照不一致")
         if snapshot["options"]["mode"]==TERRAIN:
-            return [dict(id="merged",kind="dem",label="沿用立体支撑与局部补缺",tools=["python"],index=None,dependencies=[])]
+            label="沿用立体支撑与局部补缺"
+            if "conflict_edit" in snapshot["rework"]:
+                label="核实冲突依据与更新最终地形"
+            return [dict(id="merged",kind="dem",label=label,tools=["python"],index=None,dependencies=[])]
     return processor(snapshot["options"]["mode"]).steps(snapshot)
 
 
 def prepare(ctx):
     verify_parent(ctx.run,ctx.plan,full=True,poll=ctx.poll)
+    projection=ctx.plan.get("rematch",{}).get("projection")
+    if projection:
+        ref=projection["reference"]
+        same=[item for item in ctx.sources if item["id"]==ref["id"]]
+        if same and same!=[ref]:
+            raise ValidationError("预投影参考地形与同名输入版本不一致")
+        if not same:
+            ctx.sources.append(ref)
     ctx.state["input_hashes"]["upstream"]=fingerprint(ctx.plan["upstream"])
+    if "additional_parents" in ctx.plan:
+        ctx.state["input_hashes"]["additional_parents"]=fingerprint(ctx.plan["additional_parents"])
     if "weight_source" in ctx.plan:
         ctx.state["input_hashes"]["weight_source"]=fingerprint(ctx.plan["weight_source"])
     for key in ("rework","refresh","rematch"):
@@ -242,6 +265,8 @@ def execute(ctx):
         verify_parent(ctx.run,ctx.plan)
         return result
     paths={i["id"]:str(check_source(i)) for i in ctx.plan["upstream"]["files"]}
+    for link in ctx.plan.get("additional_parents",[]):
+        paths.update({link["id"]+"/"+i["id"]:str(check_source(i)) for i in link["files"]})
     req,script=processor(ctx.opts["mode"]).request(ctx,paths)
     if "rematch" in ctx.plan:
         script=production_rematch.amend(ctx,req)
@@ -251,6 +276,9 @@ def execute(ctx):
     if "refresh" in ctx.plan:
         req["refresh"]=production_refresh.request(ctx)
     req.update(run_id=ctx.run.name,grid=ctx.grid,options=ctx.opts,kind=ctx.step["kind"])
+    if ctx.step["kind"] in ("dem","dom_fusion"):
+        from .production_targets import support_goal
+        req.update(support_goal(ctx.plan))
     atomic_json(ctx.work/"request.json",req)
     ctx.child_env.update(GDAL_PAM_ENABLED="NO",PROJ_NETWORK="OFF",OPENBLAS_NUM_THREADS="1",
                          OMP_NUM_THREADS="1",GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR")

@@ -210,6 +210,42 @@
     line(o?"拟合 → 有支撑":"拟合地物",both(v=>fmt(v.total)));
     line("有量测的格子",both(v=>fmt(v.occupied))+" / "+d*d);
     line("量测凸包占原图",both(v=>inside(100-v.outside_pct)));
+    if(f.interior){
+      const {count,distance,cell}=f.interior;
+      const action=node("button",`定位最远空格 · ${distance} 格`,"link");
+      action.title="从格心在凸包内的空格中，定位与最近支撑格相隔最远的一格。行、列各走一步或斜走一步均算一格。";
+      action.onclick=()=>focusGap(s,{cell});
+      line("凸包内 "+count+" 个空格",action);
+    }
+    if(r.suggestions?.length){
+      const review=node("details");
+      review.open=r.options.cell!=null||!!s.checked;
+      review.append(node("summary","建议补点窗口 · "+r.suggestions.length+" 处"),
+        node("p","优先看两景直接拟合点包围的空格，再参考构网时的整对重叠与共同纹理。候选位置的通视、纹理和对应关系仍待核实。","muted"));
+      if(r.can_probe&&!r.stale&&!s.checked){
+        const check=node("button","核对两景原图有效像元");
+        check.onclick=()=>probe(s,check);
+        review.append(check);
+      }
+      for(const v of r.suggestions){
+        const locate=node("button",where(v.cell,d)+" · 距支撑 "+v.distance+" 格","link");
+        locate.onclick=()=>focusGap(s,v);
+        const item=node("div"),note=[];
+        if(v.lost)note.push(v.lost+" 点未保留");
+        if(v.peer!=null){
+          note.push("第 "+(v.peer+1)+" 景",v.peer_center?"直接量测包围，可估位":"仅有邻近连接");
+          if(v.nearby)note.push("附近 "+v.nearby+" 格有连接");
+          if(v.overlap!=null)note.push(v.overlap?"足迹重叠 "+fmt(v.overlap,2)+"%":"足迹重叠为零，需复核");
+          if(v.common_texture!=null)note.push("整对共同纹理采样 "+v.common_texture);
+          if(v.centres_valid!=null)note.push(v.centres_valid?"两窗中心均有值":"存在无值中心",
+            "小窗有效占比较低者 "+fmt(v.min_valid_pct,1)+"%");
+          else note.push("窗口有效性未知");
+        }else note.push("可用对景未知，请先核实重叠范围");
+        item.append(locate,node("div",note.join(" · "),v.centres_valid===false||v.overlap===0?"warning":"muted"));
+        review.append(item);
+      }
+      info.append(review);
+    }
     for(const [axis,key] of [["连续空行","line_gap"],["连续空列","column_gap"]]){
       const g=f[key];
       if(!g){line("最长"+axis,"无");continue;}
@@ -222,12 +258,14 @@
       line("本景剔除 / 未提交 / 缺对端",[c.rejected||0,c.unused||0,c.unpaired||0].join(" / "));
       if(r.residuals.n)line("拟合残差 RMSE",fmt(r.residuals.rmse,3)+" px");
     }
-    if(!f.total||!f.hull.length)info.append(node("p","当前范围没有拟合支撑。请核对重叠区，检查是否需要桥接影像。","warning"));
+    if(!f.total||!f.hull.length)info.append(node("p",s.network.images.length===2?
+      "当前范围没有拟合支撑。请核对两景的重叠区和量测用途，检查能否补点。":"当前范围没有拟合支撑。请核对重叠区，检查是否需要桥接影像。","warning"));
     else if(f.hull.length<3)info.append(node("p","点位不足或共线。请在不同位置补充同名点。","warning"));
     if(o&&anchor===r.options.index)info.append(node("p","本景为锚景，残差受固定条件影响。","muted"));
     if(r.stale)info.append(node("p","来源已变化。仅可查看存档，不能编辑量测。","warning"));
     el("cut").hidden=!r.unique_links;
     const notes=["每个地物在本景计一次。只看直接连接时，两端须有该量测。未用调参和终检点。"];
+    if(f.interior)notes.push("凸包内空格按格心归属。到最近支撑格的距离按行列格数较大者计，含斜向，不能换算为月面距离。");
     if(o)notes.push("平差后仅统计同组内双方均保留的直接连接和单景三维地控。拟合残差不能代表独立精度。");
     if(r.unique_links)notes.push("黄色框标出"+(o?"平差后":"原网中")+"承担唯一连接的地物，建议在其他位置再补连接。");
     if((o||f).total>r.markers.length)notes.push("图上抽样显示 "+fmt(r.markers.length)+" 点。统计、分格和列表包含全部点。");
@@ -269,8 +307,17 @@
   function edit(s,row){
     if(!live(s)||s.pending||s.data.stale)return;
     const {index,peer}=s.data.options;
-    const pair={left:index,right:peer??row?.used?.[0]??row?.direct[0]??s.data.partners[0]?.[0]??(index?0:1)};
-    if(!row)pair.center=s.center;
+    const candidate=!row&&s.data.suggestions?.find(v=>v.cell===s.data.options.cell&&v.peer!=null);
+    const pair={left:index,right:peer??row?.used?.[0]??row?.direct[0]??candidate?.peer??s.data.partners[0]?.[0]??(index?0:1)};
+    if(!row){
+      pair.center=s.center;
+      if(candidate?.peer_center&&pair.right===candidate.peer&&!s.gap){
+        const {width,height,options:{divisions:d}}=s.data;
+        const center=[(candidate.cell%d+.5)*width/d-.5,(Math.floor(candidate.cell/d)+.5)*height/d-.5];
+        // An explicit click elsewhere in this cell takes priority over the window estimate.
+        if(center.every((x,i)=>x===s.center?.[i]))pair.peerCenter=candidate.peer_center;
+      }
+    }
     close();s.edit(row?.id??null,pair);
   }
   async function preview(s,i){
@@ -292,17 +339,37 @@
       }
     }finally{if(url)URL.revokeObjectURL(url);}
   }
-  function focusGap(s,{gap,start,end}){
+  function focusGap(s,{gap,start,end,cell}){
     if(s.zoom)el("zoom").click();
     const {width,height}=s.network.images[Number(el("image").value)],d=Number(el("divisions").value);
+    if(cell!=null){
+      const center=[clamp((cell%d+.5)*width/d-.5,width-1),clamp((Math.floor(cell/d)+.5)*height/d-.5,height-1)];
+      return load(s,{cell,center});
+    }
     const x=gap==="column_gap"?(start+end)/2:(width-1)/2;
     const y=gap==="line_gap"?(start+end)/2:(height-1)/2;
     load(s,{cell:Math.floor((y+.5)*d/height)*d+Math.floor((x+.5)*d/width),center:[x,y],gap});
+  }
+  async function probe(s,button){
+    const before=s.data;
+    button.disabled=true;button.textContent="正在读取两景原图…";
+    try{
+      const data=await s.inspect({...before.options,probe:true});
+      if(!live(s)||s.data!==before)return;
+      s.checked=data.stale?null:data.suggestions;
+      s.data=data;report(s);identify(s,data.options.cell);
+    }catch(e){
+      if(!live(s)||s.data!==before)return;
+      button.disabled=false;button.textContent="重新核对原图";
+      button.after(node("p",e.message,"warning"));
+    }
   }
   async function load(s,{cell=null,center=null,offset=0,gap=null}={}){
     if(!live(s))return;
     const index=Number(el("image").value),seq=++s.seq;
     const peer=el("peer").value===""?null:Number(el("peer").value);
+    const scope=[index,peer,el("divisions").value].join("/");
+    if(s.checkedScope!==scope){s.checked=null;s.checkedScope=scope;}
     if(index!==s.shown){
       s.shown=index;s.zoom=false;
       el("zoom").setAttribute("aria-pressed","false");el("zoom").textContent="放大量测区";
@@ -314,6 +381,8 @@
     try{
       const data=await s.inspect({index,peer,divisions:Number(el("divisions").value),cell,offset});
       if(!live(s)||s.seq!==seq)return;
+      if(data.stale)s.checked=null;
+      if(s.checked)data.suggestions=s.checked;
       if(gap){
         const g=data.support[gap],mid=center[gap==="line_gap"?1:0];
         if(!g||(g.start+g.end)/2!==mid)throw Error("拟合支撑范围已改变，请重新打开连接图。");
@@ -355,6 +424,7 @@
     el("before").hidden=el("rejected").hidden=!s.binding;
     el("body").hidden=true;
     dialog.showModal();
+    if(s.focusGap?.cell!=null)el("divisions").value="16";
     if(s.focusGap)focusGap(s,s.focusGap);else load(s);
   }
   window.controlSupport={open,close};

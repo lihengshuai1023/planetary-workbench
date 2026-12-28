@@ -11,15 +11,38 @@ from .auditstate import fingerprint
 from .domain import ValidationError
 from .production import artifact,directory
 
-ALGORITHM=2
+# Version 3 distinguishes a masked count from zero and honours disjoint-pair
+# support. Reconstruct v2 only for an exact saved repair window/token.
+ALGORITHM=3
+# Sample indexes used to lose failed spots when no alert threshold was set.
+# Invalidate only these indexes. DEM and image repair windows retain their tokens.
+HEIGHT_CHECK_ALGORITHM=4
+# Opening the results panel must never start a cloud scan or a large-area pass.
+AUTO_CELLS=1024**2
+AUTO_BYTES=96*1024**2
+
+
+def _small_request(req):
+    if req.get("cloud"):
+        return False
+    entries=[req["entry"],*req["context"].values()]
+    terrain=req.get("terrain")
+    if terrain:
+        entries.append(terrain)
+        if (terrain["grid"]["width"]*terrain["grid"]["height"]>AUTO_CELLS
+                or req["entry"]["grid"]["resolution_m"]>8*terrain["grid"]["resolution_m"]):
+            return False
+    return (sum(e["layer"]["size"] for e in entries)<=AUTO_BYTES and
+            sum(e["grid"]["width"]*e["grid"]["height"] for e in entries)<=16*AUTO_CELLS)
+
 # Each bit is independent. Missing DEM support takes precedence over a generic
 # missing ortho label, while quality risks may also affect valid pixels.
 REASONS={
     "centre":(1,"中心无高程","核查 DEM、像对和直接落点"),
     "neighbour":(2,"地形邻域不全","补足外扩地形后重做正射"),
     "outside":(4,"超出地形范围","补齐边界地形"),
-    "no_points":(8,"无直接落点且缺高程","检查共同纹理、交会角及视差"),
-    "rejected":(16,"有落点但无高程","核查点云过滤与格网化参数"),
+    "no_points":(8,"无直接落点且缺高程","核对共同纹理、视差、交会角及实际落点范围"),
+    "rejected":(16,"有落点但无高程","先核查原始落点、交会误差和格网化邻域。现有记录无法单独确定缺测原因"),
     "conflict":(32,"重叠高差冲突","复查相机版本、配准和备用对"),
     "screened":(64,"有候选但筛选未通过","查看逐对质检与模型假设"),
     "display":(128,"有原值但未用于显示","查看遮挡、接缝和回退选项"),
@@ -34,7 +57,7 @@ REASONS={
     "seam":(65536,"换源处亮度突变","对比换源两端，复核接缝与局部纹理"),
     "weak":(131072,"立体支撑薄弱","补选独立观测或备用像对"),
     "untested":(524288,"无检验样本","仅报告未检范围，不能据此判断缺高程"),
-    "spot_failed":(1048576,"光斑未能取值","查看终检点对应 DEM 和邻域"),
+    "spot_failed":(1048576,"光斑未能取值","查看逐点高差表，核对研究区边界、格心和 DEM 取样邻域"),
     "inconsistent":(262144,"地形支撑与实际投影矛盾","核对地形版本和插值方法"),
 }
 PRIMARY={k:bit for k,(bit,_,__) in REASONS.items()}
@@ -66,11 +89,15 @@ def evidence(books,book,key):
     flags=next((rr[k]["flags"] for k in ("fusion","screening","display") if k in rr),{})
     if layer["kind"]=="dem":
         stage=next(s for s in book.snap["steps"] if s["id"]==step)
-        for dep in stage["dependencies"]:
-            peer=book.steps.get(dep,{})
-            if peer.get("kind")!="stereo":
-                continue
+        stereo=[sid for sid in stage["dependencies"] if book.steps.get(sid,{}).get("kind")=="stereo"]
+        for dep in stereo:
+            peer=book.steps[dep]
             include(book,dep,"direct_count")
+            if len(stereo)==1 and "direct_count" in extra and not rr.get("fusion"):
+                key_ray=dep+"/ray_error"
+                if (key_ray in book.layers and book.layers[key_ray]["grid"]==layer["grid"]
+                        and extra["direct_count"]["layer"]["grid"]==layer["grid"]):
+                    include(book,dep,"ray_error")
             if "direct_count" not in extra:
                 item=next(f for f in peer["files"] if f["role"]=="product")
                 file=artifact(directory(directory(book.path,"results"),dep),item)
@@ -80,8 +107,20 @@ def evidence(books,book,key):
         if layer["kind"]=="dom_fusion":
             source=books.get(book.tid,book.snap["upstream"]["id"])
             parents.append(source)
-            selected=book.snap["options"]["ortho_ids"]
-            observations=[source.steps[k]["result"] for k in selected]
+            if book.snap.get("additional_parents"):
+                from .dom_groups import origin
+                by_run={book.snap["upstream"]["id"]:source}
+                observations=[]
+                for scene in book.snap["scenes"]:
+                    link,local=origin(book.snap,scene)
+                    if link["id"] not in by_run:
+                        item=by_run[link["id"]]=books.get(book.tid,link["id"])
+                        parents.append(item)
+                    if by_run[link["id"]].state["hash"]!=link["hash"]:
+                        raise ValidationError("原正射组已变化，请重新打开融合结果")
+                    observations.append(by_run[link["id"]].steps[local]["result"])
+            else:
+                observations=[source.steps[k]["result"] for k in book.snap["options"]["ortho_ids"]]
             widths={(q.get("terrain_support") or {}).get("kernel")
                     if (q.get("terrain_support") or {}).get("verified") else None for q in observations}
             kernel=next(iter(widths)) if len(widths)==1 else None
@@ -96,7 +135,7 @@ def evidence(books,book,key):
             terrain=base.entry("merged/"+name,mask=True)
     entry=book.entry(key,mask=True)
     return dict(entry=entry,context=extra,cloud=cloud,terrain=terrain,kernel=kernel,
-                flags=flags,targets=book.snap.get("targets",{}).get("settings",{})),parents
+                flags=flags,targets=(book.snap.get("targets") or {}).get("settings") or {}),parents
 
 
 def scope(grid,bounds):
@@ -142,27 +181,65 @@ class IssueStore:
         win=scope(book.grids[book.layer(key)["grid"]],extent)
         return self.ensure_window(book,key,win)
 
-    def ensure_window(self,book,key,win,expected=None):
+    def overview(self,book,key):
+        """Only full-area indexes are comparable to the frozen product's totals."""
+        win=scope(book.grids[book.layer(key)["grid"]],None)
+        if not self.lock.acquire(blocking=False):
+            return None,"busy"
+        try:
+            token=self.ensure_window(book,key,win,automatic=True)
+            if token is None:
+                return None,"deferred"
+            return self.data[token]["summary"],"spatial"
+        finally:
+            self.lock.release()
+
+    def ensure_window(self,book,key,win,expected=None,*,automatic=False):
         """Recreate a released index only on its original product, grid and integer window."""
-        token=fingerprint([book.tid,book.rid,book.version,key,win,ALGORITHM])
+        identity=[book.tid,book.rid,book.version,key,win]
+        sampled=book.layer(key)["kind"]=="height_check"
+        legacy=not sampled and not automatic and expected is not None and expected==fingerprint([*identity,2])
+        version=HEIGHT_CHECK_ALGORITHM if sampled else ALGORITHM
+        token=fingerprint([*identity,2 if legacy else version])
         if expected is not None and token!=expected:
             raise ValidationError("成果或诊断版本已变化，请从成果地图重新定位补选范围")
         with self.lock:
             if token in self.data:
                 rec=self.data[token]
-                self._verify(rec)
+                try:
+                    self._verify(rec)
+                except (OSError,ValidationError):
+                    self.data.pop(token)["dir"].cleanup()
+                    raise
+                if not automatic:
+                    rec["automatic"]=False
                 self.data.move_to_end(token)
                 return token
+            # Background summaries must not evict a manual selection or hold up a
+            # user looking at another product. An existing full index is free to use.
+            release=next((k for k,v in self.data.items() if v.get("automatic")),None) if len(self.data)>=3 else None
+            if automatic:
+                if win[2]*win[3]>AUTO_CELLS or self.views.analysis.lock.locked():
+                    return None
+                if len(self.data)>=3 and release is None:
+                    return None
             req,parents=evidence(self.views.books,book,key)
+            if automatic and not _small_request(req):
+                return None
+            if legacy:
+                req["restore_v2"]=True
             td=TemporaryDirectory(prefix="lunar-diagnosis-")
             try:
                 work=dict(path=td.name,win=win)
-                output=self.views.analysis.run(self.views.prefix(),dict(req,action="diagnose",work=work,bits=PRIMARY),seconds=480)
+                output=self.views.analysis.run(self.views.prefix(),dict(req,action="diagnose",work=work,bits=PRIMARY),
+                                               seconds=10 if automatic else 480)
                 files=[req["entry"],*req["context"].values(),*[e for e in
                        (req.get("terrain"),req.get("cloud")) if e]]
                 rec=dict(dir=td,work=work,books=[book,*parents],files=files,layer=key,summary=output,
-                         created=time.monotonic())
+                         created=time.monotonic(),automatic=automatic)
                 self._verify(rec)
+                if release:
+                    self.data.pop(release)["dir"].cleanup()
                 self.data[token]=rec
                 while len(self.data)>3:
                     self.data.popitem(last=False)[1]["dir"].cleanup()
@@ -198,8 +275,14 @@ class IssueStore:
             if "review" in data and (not isinstance(review,str) or review not in rec["summary"].get("review",{})
                                      or gap_id is not None or p is not None):
                 raise ValidationError("请单独选择本次诊断已发现的复核类别")
-            req=dict(action="issue_page",work=rec["work"],entry=book.entry(key),page=page,point=p,gap_id=gap_id,review=review)
+            order=data.get("sort","area")
+            if order not in ("area","gain","width"):
+                raise ValidationError("请按面积、等效宽度或潜在修复收益排列")
+            req=dict(action="issue_page",work=rec["work"],entry=book.entry(key),page=page,point=p,gap_id=gap_id,review=review,sort=order)
             response=self.views.analysis.run(self.views.prefix(),req)
-            return dict(response,token=token,summary=rec["summary"],window=rec["work"]["win"],
-                        reasons={k:dict(bit=v,title=t,advice=a) for k,(v,t,a) in REASONS.items()})
+            reasons={k:dict(bit=v,title=t,advice=a) for k,(v,t,a) in REASONS.items()}
+            if req["entry"]["layer"]["kind"]=="height_check":
+                reasons["unknown"].update(title="检验点数未知",
+                    advice="请核对检验候选点数图或逐点高差表。缺少计数时，无法区分未抽样和取值失败。")
+            return dict(response,token=token,summary=rec["summary"],window=rec["work"]["win"],reasons=reasons)
 

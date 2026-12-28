@@ -21,6 +21,7 @@
 #query-panel .panel-heading button{padding:4px 8px}
 #query-panel button{font-size:.93rem}
 #query-panel #online-submit,#query-panel #sq-save{min-height:36px;font-size:1rem;width:100%}
+#sq-pick-count{margin:4px 0 9px;line-height:1.5}
 .sq-query-actions{
   grid-column:1/-1;display:flex;align-self:start;position:sticky;bottom:calc(-1 * var(--inset));z-index:1;
   padding:6px 0 9px;background:var(--surface)
@@ -37,18 +38,47 @@
 .sq-footprint-bounds{font-size:.94rem;white-space:pre-line;overflow-wrap:anywhere;user-select:text;cursor:text;font-variant-numeric:tabular-nums}
 #online-scope-hint{color:var(--dim);font-size:.89rem;line-height:1.6}
 #query-panel #cart-shortcut:not([hidden]){display:inline-flex}
+#sq-filter.empty-search>:not(.panel-heading,#sq-filter-info,#sq-filter-query),
+#sq-filter.empty-search #online-filter-reset,
+#sq-analysis.empty-search #effective-tools>:not(.panel-heading,#sq-results),
+#sq-analysis.empty-search #ef-conditions,
+#sq-analysis.empty-scope #sq-results>:not(#sq-overview){display:none}
+#sq-overview .sq-recover{margin:10px 0}
+#sq-prepare{width:100%}
+#sq-scope-note,#manifest-scope-note{color:var(--caution);line-height:1.55}
+#manifest-scope-note{margin:5px 0 0}
+#manifest-panel details:has(#download-document:empty){display:none}
+#batch-dialog .batch-settings.single{grid-template-columns:1fr}
+#batch-dialog .batch-settings.single label:not(:first-child),#batch-status:empty{display:none}
+#batch-dialog .batch-settings.single select{width:min(100%,410px)}
 #sq-query-next button{flex:1;color:var(--accent)}
 #query-panel details{border-top:1px solid var(--line);padding-top:12px;margin:16px 0}
 #query-panel details p,.sq-hint{color:var(--dim);font-size:.92rem;line-height:1.65;margin:8px 0 12px}
 #query-panel .sq-row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin:10px 0;flex-wrap:wrap}
+#sq-active-conditions,#sq-threshold-unknown,#sq-unknown-preview{margin-bottom:12px}
+#sq-filter #online-conditions{width:100%;margin:8px 0 0;color:var(--accent)}
+#sq-condition-list{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+#sq-condition-list button{font-size:.9rem;padding:4px 8px;white-space:normal;text-align:left}
+#sq-unknown-preview{padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+#sq-unknown-preview .sq-hint{margin-top:0}
+#sq-unknown-preview .sq-row{margin-bottom:0}
 .sq-filter-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:end}
 .sq-filter-grid label{font-size:.93rem;font-weight:500;margin:0}
 .sq-filter-grid .sq-wide{grid-column:1/-1}
 #sq-filter .sq-filter-grid :is(input,select){width:100%;max-width:none;margin-top:5px;padding-block:6px}
 #sq-filter .sq-row button{flex:1}
+#sq-filter-info{overflow-wrap:anywhere}
+#sq-filter-pending{margin:6px 0 12px;color:var(--caution);font-size:.92rem}
+.sq-filter-grid input[aria-invalid=true]{border-color:var(--danger)}
+.sq-filter-grid:has(input[aria-invalid=true]){align-items:start}
+.sq-filter-grid input[aria-invalid=true]+span{display:block;color:var(--danger);font-size:.9rem;margin-top:3px}
+/* 下载准备已提供保存按钮。展开列表时仍保留工具栏入口。 */
+#deck:not([data-focus=list]):has(#sq-download:not([hidden])) #batch-open{display:none}
 .sq-block{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
 #sq-analysis #effective-tools{border:0;margin:0;padding:0}
-#sq-analysis .ef-actions{gap:6px;position:sticky;top:calc(-1 * var(--inset));padding:6px 0;z-index:1;background:var(--surface)}
+#sq-analysis .ef-actions{gap:6px;position:sticky;top:calc(-1 * var(--inset));padding:6px 0;z-index:1;background:var(--surface);margin:4px 0}
+#ef-region{display:flex;align-items:center;justify-content:space-between;gap:5px;flex:1 0 100%;font-size:.93rem;color:var(--caution)}
+#ef-region button{padding:3px 7px;color:var(--accent)}
 #sq-analysis .ef-actions select{font-size:.95rem}
 #sq-analysis #ef-status{overflow-wrap:anywhere}
 #sq-analysis #ef-retry{white-space:normal;max-width:100%}
@@ -65,12 +95,20 @@
 #ep-plan .ep-row:has(#ep-box) button{flex:auto}
 #ep-budget,#ep-info,#ep-note,#ep-hint{color:var(--dim);font-size:.91rem;margin:6px 0 8px;line-height:1.55;overflow-wrap:anywhere}
 #ep-hint{margin-bottom:0}
+#ep-islands{margin-top:6px;font-size:.93rem}
+#ep-islands .ep-row{margin-top:6px;flex-wrap:wrap}
+#ep-islands select{min-width:112px;flex:1}
+#ep-part-note{line-height:1.5;margin:.45em 0 0}
 #ep-panel #ep-contributors{width:100%;margin-top:8px}
 #ep-selection{margin-top:5px;font-size:.91rem;line-height:1.5}
 #ep-note.sq-error{color:var(--danger)}
 #map .ol-dragbox{border:2px solid #ffde55;box-shadow:0 0 0 1px #17213a;background:#ffde5528}
-#sq-results{margin-top:13px;font-size:.94rem}
-#sq-results:empty{margin:0}
+#sq-results{margin-top:10px;font-size:.94rem}
+#sq-overview .sq-hint{margin:4px 0;line-height:1.45}
+#sq-overview .sq-metrics{margin:6px 0}
+#sq-overview .sq-metrics>div{padding:7px 10px}
+#sq-analysis #ep-settings-panel{margin:8px 0 12px;padding-top:8px}
+#sq-analysis #ep-estimate:empty{display:none}
 #sq-results .sq-error{color:var(--danger)}
 .sq-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
 .sq-metrics>div{border-radius:var(--radius);background:var(--tone);display:flex;flex-direction:column;padding:10px 12px}
@@ -154,18 +192,45 @@
   grid-template-columns:1fr 1fr;gap:5px;padding:8px;z-index:6;
   background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--lift)
 }
-#online-search-panel #sq-column-options{left:clamp(10px,38%,445px);gap:3px 10px}
+#online-search-panel #sq-column-options{left:clamp(10px,38%,445px);width:min(23rem,94vw);gap:3px 8px;max-height:calc(var(--results,40vh) - 54px);overflow:auto;color:var(--ink)}
+#deck[data-focus=list] #sq-column-options{max-height:60vh}
+#online-search-panel #sq-column-options[popover]{position:fixed;inset:auto;margin:0}
+#sq-column-options :is(.sq-column-views,small){grid-column:1/-1}
+#sq-column-options small{white-space:normal;line-height:1.4;padding:3px 5px 6px}
+.sq-column-views{display:grid;gap:3px;grid-template-columns:repeat(4,1fr);background:var(--tone);padding:3px;border-radius:7px}
+#sq-column-options .sq-column-views button{background:transparent;border-color:transparent;min-height:28px;padding:3px}
+#sq-column-options .sq-column-views button:hover{background:var(--hover)}
+#sq-column-options .sq-column-views button[aria-pressed=true]{background:var(--selected);color:var(--accent);font-weight:600}
+#online-search-panel #sq-columns.has-hidden{color:var(--accent)}
+#online-search-panel #sq-columns.sort-hidden::after{content:"↕";color:var(--caution)}
 #sq-column-options label{font-size:.93rem;gap:6px;cursor:pointer;margin:0;padding:3px 6px;border-radius:5px}
 #sq-column-options label:hover{background:var(--tone)}
 #online-search-panel #sq-selected{color:var(--accent);background:var(--selected);border-color:transparent}
 #online-search-panel #sq-page{font-size:.92rem;min-width:40px;text-align:center;letter-spacing:.02em;font-variant-numeric:tabular-nums}
 #online-summary{margin-right:5px}
-#online-table :is(td,th){padding-inline:7px}
+/* Fractional sidebars can otherwise create a one-pixel horizontal scroll range. */
+#online-table{width:round(down,100%,1px)}
+#online-table :is(td,th){padding:3px 7px}
+#online-table td{height:36px}
+#online-table th{height:34px}
+#online-table :is(th,td):first-child{position:sticky;left:0}
+#online-table :is(th,td):nth-child(2){position:sticky;left:var(--sq-check,0)}
+#online-table[data-columns=all] :is(th,td):nth-child(2),
+#online-table[data-columns=custom] :is(th,td):nth-child(2){box-shadow:1px 0 var(--line)}
+#online-table th:nth-child(-n+2){z-index:3}
+#online-table td:nth-child(-n+2){z-index:1;background:var(--surface)}
+#online-table tr:hover td:nth-child(-n+2){background:var(--hover)}
+#online-table tr.is-selected td:nth-child(-n+2){background:var(--selected)}
+#online-table tr.is-preview td:nth-child(-n+2){background:var(--caution-bg)}
+#online-search-panel .table-wrap{scroll-padding:36px 0 0 calc(var(--sq-check,0px) + 10rem)}
 #online-table th{white-space:nowrap}
 #online-table :is(td,th):first-child{width:71px}
 #online-table th input{vertical-align:middle;margin-right:3px}
 #online-table td:first-child{text-align:left;padding-left:13px}
 #online-table td:nth-child(2){white-space:nowrap}
+/* 限制编号本身，避免固定单元格内的按钮越过列边界拦截点击。 */
+#online-results .sq-long-id,#online-results .sq-long-id>span{display:inline-block;vertical-align:middle}
+#online-results .sq-long-id>span:first-child{max-width:calc(min(310px,35cqi) - 8em);overflow:hidden;text-overflow:ellipsis}
 #online-table td:last-child{white-space:nowrap;width:1%}
 #online-table td:nth-child(6){white-space:nowrap}
 #online-results .sq-audit-label{color:var(--caution);display:block;font-weight:600}
@@ -176,7 +241,11 @@
 #online-results .ef-value:not([data-status=pending]){background:var(--success-bg);color:var(--success)}
 #online-results .ef-value:is([data-status=failed],[data-status=unknown],[data-status=partial]){background:var(--caution-bg);color:var(--caution)}
 #online-results .ef-value:after{content:" ›";font-size:1rem;margin-left:3px}
-#online-results .ef-value+small{padding-left:6px}
+#online-table #online-results .ef-value+small{display:inline;margin-left:4px}
+#online-table .coverage-value{display:inline;margin-left:5px}
+#online-table td:is(:nth-child(3),:nth-child(4),:nth-child(5)){white-space:nowrap}
+#online-table th button{gap:0}
+#online-table th button::after{margin-left:3px}
 #online-results .ef-value:hover{background:var(--hover);text-decoration:underline}
 #online-table tr.is-preview{box-shadow:inset 3px 0 var(--caution)}
 #online-table.sq-hide-3 :is(td,th):nth-child(3),
@@ -188,8 +257,7 @@
 #online-table.sq-hide-9 :is(td,th):nth-child(9),
 #online-table.sq-hide-10 :is(td,th):nth-child(10){display:none}
 @container (max-width:1210px){
- #online-table th :is([data-sort=effective],[data-sort=scene_rate]) span span{display:block}
- #online-search-panel .table-wrap{scroll-padding-top:56px}
+ #online-table .sq-wide-label{display:none}
  #online-table :is(td,th){padding-inline:4px}
  #online-table td:last-child button{padding-inline:4px}
  #online-search-panel .filters{flex:1 1 150px;max-width:230px}
@@ -202,7 +270,7 @@
  #online-search-panel .list-toolbar button{font-size:.86rem;padding-inline:5px}
  #online-summary{flex:0 0 auto;min-width:0;max-width:140px}
  #online-table td{font-size:.88rem}
- #online-table td:nth-child(3){min-width:91px}
+ #online-table:not([data-columns=all]) th .sq-time{display:none}
  #online-table td:nth-child(4){min-width:59px}
  #online-table td:nth-child(5){min-width:82px}
  #online-table td:last-child{white-space:normal;width:135px;min-width:100px}
@@ -224,13 +292,52 @@
  #online-table td:nth-child(2){min-width:0}
 }
 @container (max-width:965px){
+ #online-table:not([data-columns=all]) td:nth-child(3){line-height:1.1}
+ #online-table:not([data-columns=all]) td .sq-time{display:block;color:var(--dim)}
  #online-table :is(th,td):first-child{padding-left:6px;width:52px}
  #online-table th button[data-sort=selected]{font-size:0}
- #online-table td:nth-child(3){max-width:91px}
- #online-table td:nth-child(5){max-width:85px}
- #online-table td:nth-child(7) button{white-space:normal;text-align:left;display:inline-block}
+ #online-table th button:not([data-direction]):not([data-sort=selected])::after{display:none}
+ #online-table td:nth-child(7) button{text-align:left;display:inline-block}
  #online-table td button{padding-inline:3px}
+}
+/* Keep the full field set readable in short split panes without shrinking type. */
+#online-table.sq-dense :is(th,td){padding-inline:3px}
+#online-table.sq-dense td{line-height:1.14;padding-block:1px}
+#online-table.sq-dense th{padding-block:1px}
+#online-search-panel .table-wrap:has(.sq-dense){scroll-padding-top:44px}
+#online-table.sq-dense #online-results .ef-value{min-height:23px;line-height:1.12;padding:1px 4px}
+#online-table.sq-dense :is(.sq-wide-label,.sq-break,th .sq-time){display:none}
+#online-table.sq-dense :is(.sq-out,td .sq-time,.coverage-value),
+#online-table.sq-dense #online-results .ef-value+small{display:block;margin-left:0}
+#online-table.sq-dense td .sq-time{color:var(--dim)}
+#online-table.sq-dense td:nth-child(4){white-space:normal}
+#online-table.sq-dense #online-results button[data-action=size]{display:block;line-height:1.14;text-align:left;padding:1px 0}
+#online-table.sq-dense .sq-size-limit{display:block;white-space:nowrap}
+#online-table.sq-dense td:nth-child(7){padding-inline:1px}
+#online-table.sq-dense th button:not([data-direction]):not([data-sort=selected])::after{display:none}
+#online-table.sq-dense th :is([data-sort=relation],[data-sort=coverage]){display:flex;min-height:20px;line-height:1.12;padding-block:1px}
+#online-table.sq-dense th button[data-sort=selected]{font-size:0}
+#online-table.sq-dense th button{padding-inline:1px}
+#online-table.sq-dense :is(th,td):first-child{width:42px;padding-left:5px}
+/* WebKit 的覆盖式滚动条会截走最右侧操作的点击，即使宽屏显示的是文字按钮。 */
+#online-table #online-results td:last-child{padding-right:22px}
+#online-search-panel .table-wrap:has(.sq-hide-10){padding-right:20px}
+/* 仅在有横向滚动条时给末行留出可点击区域，尤其是小窗大字下的勾选框。 */
+#online-search-panel .table-wrap.sq-horizontal{scroll-padding-bottom:22px}
+#online-search-panel .table-wrap.sq-horizontal::after{content:"";display:block;height:22px}
+@container (max-width:965px){
+ #online-table.sq-dense th :is([data-sort=effective],[data-sort=scene_rate]){display:block;line-height:1.14;text-align:left;padding-block:1px}
+ #online-table.sq-dense .sq-scope{display:block}
+ #online-table.sq-dense th .sq-wide-label{display:inline}
 }
 @container (max-width:780px){
  #online-search-panel #sq-selected:not([hidden]){display:none}
 }
+
+/* 选片可以从检索结果或已有勾选进入，无须先做全量核验。 */
+.pick-launch{display:flex;align-items:center;border:1px solid var(--accent);border-radius:9px;overflow:hidden;margin-inline:10px}
+#search-bar .pick-launch button{min-height:30px;color:var(--accent);font-weight:600;border-radius:0;background:var(--selected)}
+#search-bar .pick-launch #smart-list:not(:disabled){color:white;background:var(--primary)}
+#search-bar .pick-launch button:hover:not(:disabled){color:white;background:var(--primary-hover)}
+#search-bar .pick-launch button:focus-visible{outline-offset:-3px}
+@media(max-width:1220px){.pick-launch{margin-inline:4px}}

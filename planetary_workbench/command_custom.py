@@ -130,6 +130,8 @@ def table(path, output):
     try:
         with path.open("rb") as stream:
             buf = stream.read(1024**2+1)
+            if attrs(os.fstat(stream.fileno())) != output["attrs"]:
+                raise ValidationError("读取时命令成果已变化，请核对原始文件")
         truncated = len(buf)>1024**2
         if truncated:
             buf = buf[:1024**2].rpartition(b"\n")[0]

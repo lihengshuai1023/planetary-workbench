@@ -10,7 +10,7 @@ COLORS = {
 }
 
 
-def estimate(service, task_id, result, indices, field, outlines):
+def measure(service, task_id, result, indices, field, outlines):
     if (not isinstance(indices, list) or not 1 <= len(indices) <= len(result["items"])
             or any(type(i) is not int or not 0 <= i < len(result["items"]) for i in indices)
             or len(set(indices)) != len(indices) or field not in ("mask", "signal", "texture")):
@@ -41,7 +41,7 @@ def estimate(service, task_id, result, indices, field, outlines):
 
     # 每一对先求交，再按像对求并。共景不能产生用户未选择的新像对。
     union = duplicate = geometry = unknown = 0
-    by_exposure, contributions = {}, []
+    by_exposure, contributions, candidates = {}, [], []
     for i, pair in zip(indices, pairs):
         a, b = pair["left"]["scene"], pair["right"]["scene"]
         common = outlines[a] & outlines[b]
@@ -59,7 +59,9 @@ def estimate(service, task_id, result, indices, field, outlines):
         if reason:
             unknown |= bits
             bits = 0
-        unique = additional(Candidate((a, b), 0), bits, by_exposure, commit=True)
+        candidate = Candidate((a, b), pair["score"], angle, pair["ratio"], qualified=bits)
+        candidates.append(candidate)
+        unique = additional(candidate, bits, by_exposure, commit=True)
         duplicate |= union & unique
         contributions.append(dict(index=i, gain=grid.percent(bits & ~union),
                                   coverage=grid.percent(bits), reason=reason))
@@ -67,6 +69,11 @@ def estimate(service, task_id, result, indices, field, outlines):
     unknown &= ~union
     areas = dict(dem=union, redundant=duplicate, unknown=unknown,
                  gap=grid.inside & ~(union | unknown), geometry=geometry)
-    return dict(region=region, grid=grid.description(), pending=pending, contributions=contributions,
+    return grid, scenes, records, possible, candidates, pending, contributions, areas
+
+
+def estimate(service, task_id, result, indices, field, outlines):
+    grid, _, _, _, _, pending, contributions, areas = measure(service, task_id, result, indices, field, outlines)
+    return dict(region=result["region"], grid=grid.description(), pending=pending, contributions=contributions,
                 areas={k: grid.percent(bits) for k, bits in areas.items()},
                 layers={k: cg.overlay(grid, bits, COLORS[k]) for k, bits in areas.items() if bits})

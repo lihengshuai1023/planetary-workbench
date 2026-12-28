@@ -23,6 +23,12 @@
       if(!save.width||save.right>innerWidth+1)problems.push(id+" 保存任务不可见");
       const brand=q(".brand strong").getBoundingClientRect(),toggle=$("toggle-tasks").getBoundingClientRect();
       if(brand.right>toggle.left)problems.push(id+" 导航按钮压住了标题");
+      const title=$("task-title"),name=title.getBoundingClientRect();
+      if(name.width<Math.min(current.name.length,5)*parseFloat(getComputedStyle(title).fontSize)-1||
+         title.textContent!==current.name||title.title!==current.name||!$("switch-task").getAttribute("aria-label")?.includes(current.name))
+        problems.push(id+" 任务名缺失或被遮挡");
+      if($("task-home").getBoundingClientRect().right>$("usage-help").getBoundingClientRect().left)
+        problems.push(id+" 任务库和帮助重叠");
       if(!$("sidebar").hidden&&q(".task-nav").scrollWidth>q(".task-nav").clientWidth+1)problems.push(id+" 导航横向溢出");
       if(!$("deck").hidden&&!$("deck").dataset.focus&&$("map").clientHeight<80)problems.push(id+" 地图高度不足");
     }
@@ -37,10 +43,19 @@
   function show(id){
     const link=q('[data-section="'+id+'"]');
     if($("sidebar").hidden)$("toggle-tasks").click();
+    if(link&&!link.getClientRects().length){
+      if(id==="transfer-panel")$("nav-professional").click();
+      else $("nav-more").click();
+    }
     check(link&&!link.disabled&&link.getClientRects().length,"缺少导航 "+id);
     link.click();
-    check(link.getAttribute("aria-current")==="page"&&$(id).getClientRects().length,"未打开 "+id);
+    const main=id==="online-search-panel"&&!onlineSession?$("query-panel"):$(id);
+    check(link.getAttribute("aria-current")==="page"&&main.getClientRects().length,"未打开 "+id);
     viewport(id);
+    key(document,"F1");
+    check($("usage-guide").open&&$("usage-module").textContent===$("current-module").textContent&&
+      $("usage-tip").textContent&&q("#usage-links button"),"当前页帮助缺失 "+id);
+    q('[data-close="usage-guide"]').click();
   }
   try{
     state.dark=matchMedia("(prefers-color-scheme: dark)").matches;
@@ -52,6 +67,17 @@
     window.workbenchView.list([]);
     check(!$("welcome-tips").hidden&&$("filter-line").hidden,"首次启动状态错误");
     await shot("empty");
+    const sameCode="区域复查立体测绘任务同名分块 B02";
+    const similarlyNamed=[
+      {...tasks[0],name:"最近更新",id:"aa189b02-1234-4321-bbbb-111111111111"},
+      {...tasks[1],name:sameCode,id:"bb778899-1234-4321-bbbb-222222222222"}];
+    window.workbenchView.list(similarlyNamed);
+    type("task-filter","b02");
+    const first=q("#tasks .task-open:not([hidden])");
+    check(first.dataset.taskId===similarlyNamed[1].id&&first.querySelector("strong").textContent===sameCode&&
+      first.querySelector(".task-suffix")?.textContent==="B02","任务名应排在编号片段之前并能辨认末尾代号");
+    type("task-filter","");
+    check(q("#tasks .task-open").dataset.taskId===similarlyNamed[0].id,"清空条件没有恢复原排序");
     window.workbenchView.list(tasks);
     await shot("welcome");
     type("task-filter","立体 DEM");
@@ -72,6 +98,34 @@
     $("cancel-create").click();
     check(!$("create-dialog").open&&document.activeElement===$("welcome-create"),"取消新建后焦点未返回");
     await openTask(f.task);
+    // 同名前缀任务需能凭末尾编号区分，未保存与运行返回入口不能盖住任务名。
+    const testName="南极研究区立体成图第一期复核 · 分区 A01";
+    showTaskHeader({...current,name:testName});
+    const dirtyMark=$("dirty-indicator"),back=$("timeline-back"),note=$("environment-note");
+    const oldNote=note.textContent,hidden=note.hidden;
+    dirtyMark.hidden=back.hidden=note.hidden=false;
+    note.textContent="空间预警";
+    const title=$("task-title"),tail=title.querySelector(".task-suffix");
+    check(title.textContent===testName&&tail?.textContent==="A01"&&title.clientWidth>85&&
+      tail.getBoundingClientRect().right<=title.getBoundingClientRect().right+1&&
+      $("task-home").getBoundingClientRect().right<=$("usage-help").getBoundingClientRect().left,
+      "窄窗口任务名称或末尾的分区号不可见");
+    note.textContent=oldNote;note.hidden=hidden;back.hidden=true;
+    showTaskHeader(current);
+    show("study-panel");
+    if(!$("nav-professional").checked){
+      if($("sidebar").hidden)$("toggle-tasks").click();
+      check(!$("nav-more").hidden&&q('[data-section="transfer-panel"]').hidden,"默认下载入口应合并");
+      $("nav-more").click();
+      const commands=q('[data-section="commands-panel"]'),pin=commands.nextElementSibling;
+      pin.click();$("nav-more").click();
+      check(commands.getClientRects().length,"固定模块不应收起");
+      $("nav-more").click();pin.click();$("nav-more").click();
+      check(!commands.getClientRects().length,"取消固定后应收起");
+      $("nav-professional").click();
+      check(!$("nav-more").getClientRects().length&&!q('[data-section="transfer-panel"]').hidden,"专业导航恢复原始入口");
+      $("nav-professional").click();
+    }
     await until(()=>$("map").querySelector("canvas"),"未绘制地图");
     editor.map.getView().adjustZoom(-1.4);
     await shot("study");
@@ -109,9 +163,13 @@
     document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
     check($("basemap-controls").hidden,"Esc 未关闭底图设置");
     show("online-search-panel");
+    check(!$("table-splitter").getClientRects().length&&!$("online-search-panel").getClientRects().length,
+      "首次检索前不显示空表和分隔条");
     $("online-source").value="lroc_nac";
     $("online-form").requestSubmit($("online-submit"));
     await until(()=>!onlineBusy&&onlinePage?.items.length===9,"模拟检索失败");
+    check($("table-splitter").getClientRects().length&&$("online-search-panel").getClientRects().length,
+      "检索后未恢复结果表和分隔条");
     q("#online-results input").click();
     await until(()=>!onlineBusy&&onlinePage?.selected_count===1,"模拟勾选失败");
     await shot("search");
@@ -134,18 +192,44 @@
     key(document.activeElement,"Enter");
     check($("map").clientHeight>0&&!!previewId&&Number.isFinite(editor.map.getView().getResolution()),"列表预览足迹未还原地图");
     check(JSON.stringify(regionDraft)===region&&!dirty,"足迹预览修改了草稿");
+    for(const mode of ["dom","dem","local"]){
+      $("online-order").value=mode;$("online-order").dispatchEvent(new Event("change"));
+      await until(()=>onlinePage.rank_note&&$("sq-order-note").textContent===onlinePage.rank_note&&
+        (mode==="dom"?onlinePage.rank_note.includes("局部对比度"):mode==="dem"?onlinePage.rank_note.includes("纹理覆盖"):onlinePage.rank_note.includes("登记")),
+        "用途初筛缺说明 "+mode);
+      check(onlinePage.selected_count===1&&onlinePage.items[0].rank_reason,"切换用途不得清空勾选或缺少理由");
+    }
     for(const id of ["input-panel","manifest-panel","transfer-panel","production-panel","results-panel",
-                     "control-panel","data-center","workflow-panel"]){
+                     "control-panel","data-center","compute-panel","workflow-panel"]){
       show(id);
       if(id==="input-panel"){
+        check(!$("status").textContent.includes("未改变勾选和研究区"),"在线检索提示残留在本地输入");
         $("catalog-focus").click();
         check(!$("map").getClientRects().length,"本地输入列表未展开");
         key(document,"Escape");
         check($("map").clientHeight>0,"未还原本地输入分栏");
       }
-      if(["production-panel","control-panel","data-center"].includes(id))await shot(id.replace("-panel",""));
+      if(id==="workflow-panel")await until(()=>q(".wf-next h3")?.textContent.includes("继续选片"),"总览应识别已有检索");
+      if(id==="control-panel"){
+        await until(()=>$("cn-add-images")?.getClientRects().length,"空控制网应直接提供导入");
+        check(!$("cn-find").getClientRects().length&&$("cn-selected").disabled,"空控制网显示无效的选择操作");
+      }
+      if(["production-panel","control-panel","data-center","results-panel","workflow-panel"].includes(id))await shot(id.replace("-panel",""));
     }
+    show("results-panel");
+    const history=$("timeline-open");
+    const queue=q("#results-panel [data-go=compute-panel]");
+    if(innerWidth>=1024)check(history.getBoundingClientRect().top<queue.getBoundingClientRect().bottom,"成果页导航无故换行");
+    history.click();
+    await until(()=>$("timeline-dialog").open&&!$("timeline-refresh").disabled,"打开全部运行记录");
+    for(const source of ["commands","audit"]){
+      const select=$("timeline-source");
+      select.value=source;select.dispatchEvent(new Event("change"));
+      check(select.value===source,"缺少运行来源 "+source);
+    }
+    $("timeline-dialog").close();
     show("commands-panel");
+    $("cmd-browse").click();
     await until(()=>q('[data-command="yolo_crater"]'),"未找到检测命令");
     q('#cmd-engine [data-engine="custom"]').click();
     q('[data-command="yolo_crater"]').click();

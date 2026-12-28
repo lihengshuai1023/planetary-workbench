@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import run_scratch, control_cache
+from .archive_files import checkpoint_files
 from .domain import ValidationError
 from .labels import candidates, linked_xml
 from .store import now
@@ -210,6 +211,24 @@ def reserve_auxiliary(data_dir, size):
         raise ValidationError("无法为辅助文件预留缓存空间，请更新索引、检查容量上限或清理缓存")
 
 
+def storage_warning(directory, free_bytes, settings=None):
+    """环境检查只读已有的预警设置，独立于每个安装计划的硬性空间要求。"""
+    if settings is None:
+        path = Path(directory) / "inventory.sqlite3"
+        try:
+            if path.is_file():
+                with _connection(path, timeout=0.1) as db:
+                    settings = _meta(db, "settings")
+        except (sqlite3.Error, OSError, ValueError, TypeError, RecursionError):
+            pass  # 索引暂不可读时仍能启动工作台并检查环境。
+    limit = settings.get("min_free_bytes") if isinstance(settings, dict) else None
+    if type(limit) is not int or limit < 0:
+        limit = DEFAULTS["min_free_bytes"]
+    if free_bytes < limit:
+        return f"工作台磁盘剩余空间低于预警值（{limit / 1024**3:g} GiB）"
+    return None
+
+
 def _summary(db, directory):
     summary = _meta(db, "summary", dict(total=0, total_bytes=0, allocated_bytes=0, cache_bytes=0,
                                         missing=0, by_kind=[], by_task=[], warnings=[], complete=False,
@@ -217,8 +236,9 @@ def _summary(db, directory):
     free = shutil.disk_usage(directory)
     settings = _meta(db, "settings", DEFAULTS.copy())
     summary.update(settings=settings, free_bytes=free.free, disk_bytes=free.total)
-    if free.free < settings["min_free_bytes"]:
-        summary["warnings"].append("工作台所在磁盘的剩余空间低于预警值")
+    summary["storage_warning"] = storage_warning(directory, free.free, settings)
+    if summary["storage_warning"]:
+        summary["warnings"].append(summary["storage_warning"])
     if settings["cache_limit_bytes"] and summary["cache_bytes"] >= settings["cache_limit_bytes"]:
         summary["warnings"].append("缓存已达到或超过容量上限，可预览清理建议")
     return summary
@@ -327,6 +347,15 @@ class DataInventory:
             if result["facets"]["tasks"]:
                 with self.store.connection() as library:
                     names, archived = {}, set()
+                    # 仅查当前页精确路径的现有任务引用，不能用工作流占用或同名文件代替。
+                    paths = [item["path"] for item in result["items"]]
+                    links = {}
+                    if paths:
+                        for path, tid, pid in library.execute("""
+                                SELECT p.path, t.task_id, p.id FROM products p
+                                JOIN task_products t ON t.product_id=p.id
+                                WHERE p.path IN (SELECT value FROM json_each(?))""", (json.dumps(paths),)):
+                            links.setdefault(path,{})[tid] = pid
                     for tid,name,deleted in library.execute(
                             "SELECT t.id,t.name,d.task_id FROM tasks t LEFT JOIN deleted_tasks d ON t.id=d.task_id"):
                         if deleted:
@@ -337,9 +366,20 @@ class DataInventory:
                     entry.update(name=names.get(key,entry["name"]),deleted=key in archived)
                 for item in result["items"]:
                     item["task_names"]=[names.get(t,t) for t in item["task_ids"]]
+                    item["catalog_links"]=links.get(item["path"],{})
             if include_ids:
                 result["matches"] = list(db.execute("SELECT f.id,"+disposition+source+" ORDER BY f.path",args))
             return result
+
+    def refresh_after_commit(self, receipt):
+        # The filesystem has already changed. Never turn a failed follow-up
+        # scan into an invitation to repeat the original operation.
+        try:
+            if not self.refresh()["complete"]:
+                receipt["refresh_warning"] = "索引扫描不完整，请核对目录及访问权限。"
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            receipt["refresh_warning"] = str(exc)[:300] or "索引更新失败。"
+        return receipt
 
     def refresh(self):
         with self.lock:
@@ -537,9 +577,9 @@ class _Scan:
                               expected=doc.get("attrs"), **_scene(bound))
             if "download_files" not in tables:
                 return
-            rows = db.execute("""SELECT j.task_id,j.id,j.target_directory,f.file_id,f.state
+            rows = db.execute("""SELECT j.task_id,j.id,j.target_directory,f.file_id,f.state,j.status
                 FROM download_jobs j JOIN download_files f ON f.job_id=j.id ORDER BY j.created_at DESC""")
-            for task, job, root, fid, raw in rows:
+            for task, job, root, fid, raw, status in rows:
                 doc = json.loads(raw)
                 target = Path(root) / doc["relative_path"]
                 if target.is_file() or doc.get("status") == "completed":
@@ -550,9 +590,14 @@ class _Scan:
                         info["category"] = role
                     self._add(target, task, "download", "归档下载", "下载目标", **info,
                               expected=doc.get("file_attrs") if _key(target) not in self.files else None)
-                part = target.with_name(f".lunar-{job}-{fid[:16]}.part")
-                if part.is_file():
-                    self._add(part, task, "download", "下载中", "断点续传", **_scene(target))
+                for part, _ in checkpoint_files(target, job, fid):
+                    if doc.get("reused"):
+                        stage, reason = "复用前断点", "已复用目标文件，保留原批次断点"
+                    elif status in ("queued", "running") and doc.get("status") not in ("failed", "completed"):
+                        stage, reason = "下载中", "断点续传"
+                    else:
+                        stage, reason = "保留断点", "下载断点，供原批次核对"
+                    self._add(part, task, "download", stage, reason, **_scene(target))
 
     def _image_kernels(self, image, task, info):
         scene = {"observation": info["observation"], "products": info["products"]}
@@ -576,7 +621,10 @@ class _Scan:
                 continue
             task=parts[0]
             if task==".inspections":
-                self._add(path,None,"other","LOLA 激光点","同源终检记录",category="终检使用记录")
+                self._add(path,None,"other","高程检验","同源终检记录",category="终检使用记录")
+                continue
+            if parts[1]=="surveys":
+                self._add(path,task,"result","高程检验","冻结外部检核点",category="外部检核点表")
                 continue
             if cache_product(self.root,path):
                 self._add(path,None,"cache","LOLA 激光点",category="南极点云" if path.suffix==".xyzi" else "ODE 原表",
@@ -732,6 +780,10 @@ class _Scan:
         for upstream in plan.get("refresh",{}).get("source",{}).get("files",[]):
             self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
                       "更新前的对照版本","已用于后续处理",expected=upstream["attrs"])
+        for branch in plan.get("additional_parents",[]):
+            for upstream in branch["files"]:
+                self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
+                          "跨组融合来源","已用于后续处理",expected=upstream["attrs"])
         for upstream in plan.get("upstream",{}).get("files",[]):
             self._add(Path(upstream["path"]),task,"result" if upstream["role"]=="product" else "intermediate",
                       "上游成果","已用于后续处理",expected=upstream["attrs"])
@@ -739,6 +791,10 @@ class _Scan:
             ref = plan["reference"]
             self._add(Path(ref["path"]), task, "image", "参考地形", "生产快照引用",
                       category="DEM", expected=ref.get("attrs"))
+        elif projection:=plan.get("rematch",{}).get("projection"):
+            ref=projection["reference"]
+            self._add(Path(ref["path"]),task,"image","重匹配预投影地形","生产快照引用",
+                      category="DEM",expected=ref["attrs"])
         environment = plan.get("environment", {})
         if environment.get("isisdata"):
             root = Path(environment["isisdata"])

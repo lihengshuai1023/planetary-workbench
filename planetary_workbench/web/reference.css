@@ -1,7 +1,7 @@
 #prod-reference{margin:12px 0;padding:12px 14px;background:var(--tone);border-radius:var(--radius)}
 #prod-reference-file{overflow-wrap:anywhere;color:var(--dim)}
 #prod-reference button,#ref-box button{font-size:13px}
-#dem-dialog{width:min(820px,94vw);max-height:92vh;overflow:auto}
+#dem-dialog{width:min(820px,94vw);max-height:92vh;overflow:auto;scroll-padding:64px 0 14px}
 #dem-dialog>.panel-heading{position:sticky;top:0;background:var(--surface);z-index:2}
 #dem-dialog .an-tabs{width:fit-content}
 #dem-region{margin:12px 0 18px;font-size:13px;gap:8px;color:var(--dim)}
@@ -18,7 +18,7 @@
 #dem-meter{width:100%;display:block;margin:8px 0}
 #dem-job small,#dem-properties{color:var(--dim)}
 #dem-dialog #dem-status:empty{display:none}
-#dem-dialog #dem-status:not(:empty){margin-top:14px}
+#dem-dialog #dem-status:not(:empty){margin-top:14px;overflow-wrap:anywhere}
 #dem-dialog .error{color:var(--danger)}
 #dem-dialog #dem-coverage:not(.error){color:var(--success)}
 #dem-dialog .path-field{flex-wrap:wrap}

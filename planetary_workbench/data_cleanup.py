@@ -524,8 +524,7 @@ class DataCleanup:
                         _record(db, result)
                 result['status'] = 'completed'
                 _record(db, result)
-            self.inventory.refresh()
-            return result
+            return self.inventory.refresh_after_commit(result)
 
 
 def _version(bundle):
@@ -558,18 +557,25 @@ def _unlink_checked(parent, entry):
         fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
             os.rename(name, name, src_dir_fd=parent, dst_dir_fd=fd)
+            checked = False
             try:
                 moved = regular_stat(fd, name)
                 # rename 会更新 ctime；其余属性和物理文件身份必须完全一致。
                 if (moved is None or moved.st_nlink != 1
                         or attrs(moved)[:-1] != [entry[k] for k in IDENTITY[:-1]]):
                     raise ValidationError('清理时文件被替换，已保留')
+                checked = True
                 os.unlink(name, dir_fd=fd)
             except (OSError, ValidationError):
                 try:
                     # 不覆盖可能刚生成的同名文件。
                     os.link(name, name, src_dir_fd=fd, dst_dir_fd=parent, follow_symlinks=False)
                     os.unlink(name, dir_fd=fd)
+                    if checked:
+                        # 仅在隔离后已核实且撤销完成时，供仍持原文件锁的回收站复核。
+                        back = regular_stat(parent, name)
+                        if back and back.st_nlink == 1 and attrs(back)[:-1] == attrs(moved)[:-1]:
+                            entry["_rollback"] = attrs(back)
                 except OSError as exc:
                     raise ValidationError(f'原路径被占用或无法还原，请检查同目录下 {temporary}/{name}') from exc
                 raise

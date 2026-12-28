@@ -1,5 +1,6 @@
 """Windowed DEM registration, per-sensor fusion and explicit hole provenance."""
 import math
+import tempfile
 
 import numpy as np
 from osgeo import gdal
@@ -56,7 +57,7 @@ def sampling(ds,grid,step,blur=0.):
     return samples
 
 
-def registrations(req,ref):
+def registrations(req,ref,work=None):
     opts,grid,groups=req["options"],req["grid"],req["groups"]
     res=grid["resolution_m"]
     # Bound the sample sets independently of output size. Bias corrections
@@ -82,7 +83,7 @@ def registrations(req,ref):
     row,col=np.indices(fixed.shape[1:])
     blocks=(row//chunks)*7919+(col//chunks)*101
     rows=[]
-    for g in groups:
+    for i,g in enumerate(groups):
         if g["id"]==anchor:
             item=dict(status="anchor",correction_m=0.,samples=0)
         else:
@@ -91,7 +92,11 @@ def registrations(req,ref):
             keep=(np.isfinite(moving).all(axis=0)&np.isfinite(fixed).all(axis=0)&
                   (np.hypot(fixed[1],fixed[2])<1.)&(np.hypot(moving[1],moving[2])<1.))
             item=model.registration(delta[keep],fixed[1][keep],fixed[2][keep],blocks[keep],
-                                    res,opts["max_bias_m"],opts["align"]=="vertical")
+                                    res,opts["max_bias_m"],opts["align"] in ("vertical","xyz"))
+            if opts["align"]=="xyz":
+                if not opts.get("point_fusion") or not work:
+                    raise ValueError("水平平移必须使用有来源的真实点云")
+                groups[i]=tr.point_module().test_shift(g,item,grid,fixed,moving,blocks,keep,step,blur,opts,work,sampling)
         rows.append(dict(item,id=g["id"],anchor=anchor,step_px=step,scale_ratio=scale))
     return rows
 
@@ -219,16 +224,21 @@ def source_weights(groups,corrections,window,core,edge,calibration=None):
     return result
 
 
-def weight_map(groups,grid,run):
-    ds=gdal.GetDriverByName("GTiff").Create("pair-weights.tif",grid["width"],grid["height"],
-        len(groups),gdal.GDT_Float32,options=[*geo.OPTIONS,"INTERLEAVE=BAND"])
+def weight_map(groups,grid,run,name="pair-weights.tif",kind="pair_weights"):
+    count=kind in ("cloud_counts","cloud_origins")
+    ds=gdal.GetDriverByName("GTiff").Create(name,grid["width"],grid["height"],
+        len(groups),gdal.GDT_UInt32 if count else gdal.GDT_Float32,options=[*geo.OPTIONS,"INTERLEAVE=BAND"])
     ds.SetGeoTransform(geo.geotransform(grid))
     ds.SetProjection(grid["wkt"])
-    ds.SetMetadata(dict(WORKBENCH_PRODUCT="pair_weights",WORKBENCH_RUN=run))
+    ds.SetMetadata(dict(WORKBENCH_PRODUCT=kind,WORKBENCH_RUN=run))
     for i,g in enumerate(groups,1):
         band=ds.GetRasterBand(i)
         band.SetDescription(g["id"])
-        band.SetNoDataValue(geo.NODATA)
+        band.SetNoDataValue(4294967295 if count else geo.NODATA)
+        if kind=="cloud_heights":
+            band.SetUnitType("m")
+    if kind=="cloud_heights":
+        ds.SetMetadataItem("HEIGHT_REFERENCE","sphere_1737400")
     return ds
 
 
@@ -258,12 +268,85 @@ def layers_for(groups,grid,run,weighted=False):
     return layers,files
 
 
-def stereo(req,mask,ref):
+def check_group_alignment(groups,registration,*,bias_limit=None):
+    if len({g.get("camera_id") for g in groups})<=1:
+        return
+    for group,fit in zip(groups,registration,strict=True):
+        if fit["status"]=="anchor":
+            continue
+        if fit["status"] not in ("reported","adjusted","adjusted_xyz","no_improvement") or fit.get("horizontal")!="estimated":
+            raise ValueError(f"运行 {group['source_run'][:8]} 第 {group['source_number']} 对与共同基准缺少可靠配准或偏移过大"
+                             f"（{fit['status']}）。请核对重叠、坡向分布与相机解，或改选同版像对。")
+        # Check actual retained heights, including when no correction was
+        # applied. The training offset can be small while a held-out sector
+        # is displaced. Local weighting must not mask a camera disagreement.
+        if bias_limit is not None:
+            applied=fit["status"]
+            stats=fit["after_xyz" if applied=="adjusted_xyz" else "after_vertical" if applied=="adjusted" else "before"]
+            residual=fit["plane_bias_m" if applied=="adjusted_xyz" else "offset_m"]+fit["correction_m"]
+            if not max(abs(stats["median"]),abs(residual))<=bias_limit:
+                raise ValueError(f"运行 {group['source_run'][:8]} 第 {group['source_number']} 对跨组配准未通过。"
+                                 f"实际采用后，拟合区残差 {residual:.3f} m，留出区高差中位数 {stats['median']:.3f} m，"
+                                 f"限值 {bias_limit:g} m。请核对高程基准和对应相机解，或改选同组像对。")
+
+
+class GroupStats:
+    """Contributions retained after fusion, on each source's original core."""
+    def __init__(self,req,edges):
+        self.rows=[]
+        for i,scope in enumerate(req.get("group_scopes",())):
+            indices=[j for j,g in enumerate(req["groups"]) if g["source_run"]==scope["run"]]
+            if not indices:
+                raise ValueError("缺少跨组统计的原始像对")
+            grid=scope["grid"]
+            mask=None if grid==req["grid"] else geo.area_mask(grid,f"group-area-{i}.tif")
+            self.rows.append((scope,mask,indices,[edges[j] for j in indices],{},
+                              np.zeros((2,len(indices)+1),dtype="i8")))
+
+    def update(self,x,y,area,current):
+        h,w=area.shape
+        for scope,mask,indices,edges,cache,hist in self.rows:
+            dx,dy=scope["offset"]
+            if mask is None:
+                inside=area
+            else:
+                left,top=max(dx,x),max(dy,y)
+                right,bottom=min(x+w,dx+mask.RasterXSize),min(y+h,dy+mask.RasterYSize)
+                if left>=right or top>=bottom:
+                    continue
+                inside=np.zeros_like(area)
+                inside[top-y:bottom-y,left-x:right-x]=mask.ReadAsArray(left-dx,top-dy,right-left,bottom-top)>0
+                if (inside&~area).any():
+                    raise ValueError("跨组统计范围超出核心并集，请检查分区边界")
+            selected=current[indices][:,inside]
+            n=selected.shape[1]
+            if not n:
+                continue
+            if not selected.any() or len(indices)==1:
+                hits=int(selected.sum())
+                hist[:,0]+=n-hits
+                hist[:,1]+=hits
+            else:
+                pairs,_,disjoint=model.support_counts(selected,edges,cache)
+                hist[0]+=np.bincount(pairs,minlength=hist.shape[1])
+                hist[1]+=np.bincount(disjoint,minlength=hist.shape[1])
+
+    def report(self):
+        return {scope["run"]:dict(area_pixels=int(hist[0].sum()),pairs=hist[0].tolist(),disjoint=hist[1].tolist())
+                for scope,_,_,_,_,hist in self.rows}
+
+
+def stereo(req,mask,ref,work=None):
+    if req["options"].get("point_fusion") and work is None:
+        with tempfile.TemporaryDirectory(dir=".",prefix="projected-points-") as tmp:
+            return stereo(dict(req,groups=list(req["groups"])),mask,ref,work=tmp)
     groups,grid,run=req["groups"],req["grid"],req["run_id"]
     opts=req["options"]
     edges=[tuple((p["sensor"],v) for v in p["observations"]) for p in groups]
     sensors=[p["sensor"] for p in groups]
-    registration=registrations(req,ref)
+    group_stats=GroupStats(req,edges)
+    registration=registrations(req,ref,work) if work else registrations(req,ref)
+    check_group_alignment(groups,registration,bias_limit=min(opts["max_bias_m"],opts["conflict_m"]))
     for g in groups:
         for path in g["files"].values():
             if path.endswith(".tif"):
@@ -273,6 +356,15 @@ def stereo(req,mask,ref):
         raise ValueError("局部跨源调权需要同时选择 NAC 与 ShadowCam 同源像对")
     layers,files=layers_for(groups,grid,run,bool(calibration_info))
     weights=weight_map(groups,grid,run)
+    projections={}
+    counted=0
+    if work and opts["align"]=="xyz":
+        # Identity stencils are evidence too. The layer set must stay stable
+        # if a later rematch starts or stops accepting a fitted XY correction.
+        for role in ("cloud_heights","cloud_counts","cloud_origins"):
+            file=role+".tif"
+            projections[role]=weight_map(groups,grid,run,file,role)
+            files.append([file,role])
     hist=np.zeros((3,2*len(groups)+1),dtype="i8")
     hits=np.zeros(len(groups),dtype="i8")
     contribution=np.zeros(len(groups))
@@ -292,9 +384,14 @@ def stereo(req,mask,ref):
         normalized=combined["weights"]
         valid=np.isfinite(combined["height"])
         current=normalized>0
+        group_stats.update(x,y,area,current)
         if not np.allclose(normalized.sum(axis=0),valid.astype(float),atol=1e-6):
             raise ValueError("像对相对贡献回算不一致，未保留融合结果")
         points=(n*current).sum(axis=0)
+        if work:
+            if np.any(valid&(points<1)) or np.any(points>=np.iinfo("u4").max):
+                raise ValueError("逐点融合出现无支撑格或累计点数溢出，请检查点云来源")
+            counted+=int(points.sum())
         pair_counts=combined["counts"]
         risk=combined["flags"]
         risk[(pair_counts[1]<2*pair_counts[0])&valid]|=16
@@ -312,6 +409,15 @@ def stereo(req,mask,ref):
             contribution[i-1]+=weight.sum()
             hits[i-1]+=int((weight>0).sum())
             weights.GetRasterBand(i).WriteArray(np.where(area,weight,geo.NODATA).astype("f4"),x,y)
+            if projections:
+                screened=area&np.isfinite(z[i-1])
+                tr.write_band(projections["cloud_heights"],i,x,y,z[i-1],screened)
+                tr.write_band(projections["cloud_counts"],i,x,y,n[i-1],screened)
+                if "cloud_origins" in projections:
+                    # Row-major 3 x 3 neighbourhood around each destination.
+                    # An unshifted observation contributes from its centre.
+                    offsets=read_layer(groups[i-1],"origins",(x,y,w,h)) if registration[i-1].get("move_m") else 16
+                    tr.write_band(projections["cloud_origins"],i,x,y,offsets,screened)
         arrays=dict(stereo=combined["height"],angle=combined["angle"],sigma=combined["sigma"],
                     spread=combined["spread"],valid_pairs=pair_counts[0],observations=pair_counts[1],
                     disjoint=pair_counts[2],possible=combined["candidate_count"],points=points,
@@ -329,7 +435,11 @@ def stereo(req,mask,ref):
         layers.pop(name).FlushCache()
     weights.FlushCache()
     weights=None
+    projections.clear()
     stats=tr.stats_for("stereo-DEM.tif",grid,mask,allow_empty=True)
+    if goal:=req.get("support_goal"):
+        counts="disjoint-count.tif" if goal["basis"]=="disjoint" else "pair-count.tif"
+        stats["support_gap"]=geo.support_gap(req,mask,tr.aligned(counts,grid))
     if any(sum(v)!=stats["area_pixels"] or sum(v[1:])!=stats["valid_pixels"] for v in hist):
         raise ValueError("立体覆盖统计与回读 DEM 不符")
     by_sensor={}
@@ -337,7 +447,16 @@ def stereo(req,mask,ref):
         by_sensor[sensor]=tr.stats_for(sensor+"-DEM.tif",grid,mask,allow_empty=True)
     votes=[dict(id=g["id"],number=g["number"],band=i+1,pixels=int(hits[i]),weight=float(contribution[i]))
            for i,g in enumerate(groups)]
+    for vote,g in zip(votes,groups):
+        if "source_run" in g:
+            vote.update({k:g[k] for k in ("source_run","source_number","source_pair","camera_id")})
     extra={}
+    if work:
+        points=tr.point_module()
+        extra["cloud"]=points.export(groups,registration,grid,votes,counted)
+        files.append([points.JOINT,"joint_points"])
+    if group_stats.rows:
+        extra["group_support"]=group_stats.report()
     if calibration_info:
         if sum(calibration_info["counts"].values())!=stats["area_pixels"]:
             raise ValueError("权重分区统计与研究区不一致")

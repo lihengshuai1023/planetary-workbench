@@ -125,6 +125,17 @@ class CommandLibrary(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate(spice,{"FROM":"abc",key:"true"})
 
+    def test_local_paths_never_resolve_to_trimmed_siblings(self):
+        self.add("cnetbin2pvl", parameter("FROM", "filename", "<fileMode>input</fileMode>")
+                 + parameter("TO", "filename", "<fileMode>output</fileMode>"))
+        cnet = detail(self.prefix, "cnetbin2pvl")
+        selected = str(self.prefix / "控制网 " / "A.net")
+        params = {"FROM": selected, "TO": "out.pvl"}
+        self.assertEqual(validate(cnet, params), params)
+        for invalid in (" " + selected, selected + " ", selected + "\n", selected + ".txt"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                validate(cnet, dict(params, FROM=invalid))
+
     def test_input_lists_and_expressions(self):
         self.add("fx", parameter("FROMLIST","filename","<fileMode>input</fileMode>") +
                  DEST + parameter("EQUATION","string"))

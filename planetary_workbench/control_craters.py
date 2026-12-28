@@ -129,12 +129,25 @@ def available(service,task_id,body):
     source=_source(service,task,body["run"],images)
     by_path={r["path"]:r["id"] for r in refs.values()}
     jobs={}
-    for state in service.commands.history(task_id):
+    issues=[]
+    skipped=0
+    for state in service.commands.history(task_id,include_logs=False,issues=issues):
         if state.get("status")!="succeeded" or state.get("name")!="yolo_crater":
             continue
-        for d in state.get("detections",[]):
+        # Picking a candidate must not require every older job to be readable.
+        # _bound still verifies the selected job against the original plan/files.
+        records=state.get("detections")
+        if (not isinstance(records,list) or not records or
+                any(not isinstance(d,dict) or type(d.get("count")) is not int or d["count"]<0
+                    or not all(isinstance(d.get(k),str) and d[k] for k in ("id","csv","image_sha256"))
+                    for d in records) or len({d["id"] for d in records})!=len(records)):
+            skipped+=1
+            continue
+        for d in records:
             jobs.setdefault((d.get("id"),d.get("image_sha256")),[]).append(
                 dict(id=state["id"],name=d["csv"],count=d["count"],created_at=state["created_at"]))
+    if skipped:
+        issues.append(f"有 {skipped} 批检测记录不完整或重复，已跳过")
     items=[]
     for i,view in zip(images,source["ortho"]):
         key=by_path.get(view["path"])
@@ -143,7 +156,7 @@ def available(service,task_id,body):
     current={v["path"] for v in source["ortho"]}
     previous=[dict(id=key,name=Path(r["path"]).name,path=r["path"]) for key,r in refs.items()
               if r["path"] not in current and Path(r["path"]).suffix.lower() in (".tif",".tiff")]
-    return dict(items=items,hash=source["run_sha256"],previous=previous)
+    return dict(items=items,hash=source["run_sha256"],previous=previous,issues=issues)
 
 
 def _bound(service,task,view,job):

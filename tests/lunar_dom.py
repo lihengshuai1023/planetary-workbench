@@ -30,6 +30,8 @@ def run(root,args):
         opts.update(transition=True,halo_guard=True)
     if args.seam_tone:
         opts.update(transition=True,seam_tone=True)
+    if args.protect_peaks:
+        opts.update(transition=True,seam_tone=True,protect_peaks=True)
     if args.seam_pairs:
         opts["seam_pairs"]=True
     plan=app.production.plan(tid,opts)
@@ -66,6 +68,7 @@ if __name__=="__main__":
     parser.add_argument("--transition",action="store_true")
     parser.add_argument("--halo-guard",action="store_true",help="also limit newly introduced bright or dark bands")
     parser.add_argument("--seam-tone",action="store_true",help="compute a single guarded offset from unadjusted")
+    parser.add_argument("--protect-peaks",action="store_true",help="seam guidance with local limits on amplified peaks")
     parser.add_argument("--name",default="final-ortho")
     parser.add_argument("--run-id")
     parser.add_argument("--blend",choices=("multiscale","best","adaptive"),default="multiscale")

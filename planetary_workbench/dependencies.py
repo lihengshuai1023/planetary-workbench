@@ -38,6 +38,12 @@ def child_environment(prefix,data=None):
     return value
 
 
+class DependencySpaceError(ValidationError):
+    def __init__(self, free_bytes, minimum_free_bytes):
+        self.issue = {"free_bytes": free_bytes, "minimum_free_bytes": minimum_free_bytes}
+        super().__init__("磁盘空间低于补充计划预留要求，未开始安装")
+
+
 class DependencyManager:
     def __init__(self,data_dir,tool_bins=()):
         self.data_dir=Path(data_dir).resolve();self.root=self.data_dir/"dependencies";self.tool_bins=tuple(tool_bins)
@@ -45,8 +51,8 @@ class DependencyManager:
     def profile(self):
         try:
             value=small_json(self.root/"profile.json",16384)
-            if not isinstance(value.get("prefix"),str) or not Path(value["prefix"]).is_absolute():return {}
-            if value.get("isisdata") is not None and (not isinstance(value["isisdata"],str) or not Path(value["isisdata"]).is_absolute()):return {}
+            if not isinstance(value.get("prefix"),str) or "\x00" in value["prefix"] or not Path(value["prefix"]).is_absolute():return {}
+            if value.get("isisdata") is not None and (not isinstance(value["isisdata"],str) or "\x00" in value["isisdata"] or not Path(value["isisdata"]).is_absolute()):return {}
             return value
         except (OSError,ValueError):return {}
 
@@ -153,17 +159,30 @@ class DependencyManager:
         except (ValueError,TypeError,AttributeError):raise ValidationError("无效的补充记录")
         return self.root/"jobs"/job_id
 
-    def start(self,job_id):
-        directory=self._directory(job_id);plan=self.job(job_id)["plan"]
-        if self.report()["fingerprint"]!=plan["fingerprint"]:raise ValidationError("检测结果已变化，请重新生成补充计划")
+    def start(self,job_id,*,require_existing=False):
+        directory=self._directory(job_id)
+        info=self.job(job_id)
+        if info.get("retry_issue"):
+            raise ValidationError(info["retry_issue"])
+        plan=info["plan"]
+        reuse=plan.get("reuse_environment") is True
+        if require_existing and not reuse:
+            raise ValidationError("原科研环境已变化，请重新核对补齐计划。")
+        report=self.report()
+        if report["fingerprint"]!=plan["fingerprint"]:raise ValidationError("检测结果已变化，请重新生成补充计划")
+        if plan["kind"]=="setup":
+            from .basic_setup import describe, matching_source
+            matching_source(report,describe(report),plan)
         self.root.mkdir(parents=True,exist_ok=True);lock=(self.root/"prepare.lock").open("a")
         try:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise ValidationError("另一个补充任务正在运行")
             if (directory/"state.json").exists() and small_json(directory/"state.json").get('status') not in ('failed','interrupted'):
                 raise ValidationError("此计划已执行或正在执行")
-            if shutil.disk_usage(self.root).free<plan["minimum_free_bytes"]:raise ValidationError("磁盘空间低于补充计划预留要求，未开始安装")
-            atomic_json(directory/"state.json",{"status":"queued","updated_at":now()})
+            free = shutil.disk_usage(self.root).free
+            if free < plan["minimum_free_bytes"]:
+                raise DependencySpaceError(free, plan["minimum_free_bytes"])
+            atomic_json(directory/"state.json",{"status":"queued","updated_at":now(),"reuse_environment":reuse})
             atomic_json(self.root/"active.json",{"id":job_id})
             with (directory/"prepare.log").open("ab") as log:
                 process=subprocess.Popen([sys.executable,"-m","planetary_workbench.dependencies","--data-dir",str(self.data_dir),"--job-id",job_id,"--lock-fd",str(lock.fileno())],
@@ -190,6 +209,13 @@ class DependencyManager:
                     state.update(status="interrupted",error="补充进程已退出；保留目录和日志，可重试此计划",updated_at=now())
                     atomic_json(directory/"state.json",state)
                 except BlockingIOError:pass
+        if state.get("status") in ("failed","interrupted") and plan.get("kind")=="setup" and plan.get("install"):
+            from .basic_setup import describe, retry_plan
+            report=self.report()
+            try:
+                plan=retry_plan(report,describe(report),directory,plan) or plan
+            except ValidationError as exc:
+                return {"plan":plan,"state":state,"log":text,"retry_issue":str(exc)}
         return {"plan":plan,"state":state,"log":text}
 
     def active(self):
@@ -234,8 +260,11 @@ class DependencyManager:
     def execute(self,job_id,lock_fd):
         directory=self._directory(job_id);plan=small_json(directory/"plan.json")
         with os.fdopen(lock_fd,"a"):
-            atomic_json(directory/"state.json",{"status":"running","updated_at":now()})
             try:
+                state_file=directory/"state.json"
+                if plan["kind"]=="setup" and state_file.exists() and small_json(state_file).get("reuse_environment"):
+                    plan=dict(plan,reuse_environment=True)
+                atomic_json(state_file,{"status":"running","updated_at":now()})
                 destination=Path(plan["destination"]).resolve()
                 self.tool_bins=tuple(plan.get("tool_bins", self.tool_bins))
                 if plan["kind"]=="setup":
@@ -302,17 +331,21 @@ class DependencyManager:
                     profile={"prefix":plan["prefix"],"isisdata":str(destination)}
                 verified=self.verify(profile,persist=False)
                 if any(item["runtime_status"]!="passed" for item in verified["tools"]):raise ValidationError("启动验证未通过，未切换原配置；暂存目录和日志保留")
+                if plan["kind"]=="install_software" and (verified.get("validation") or {}).get("science_status")=="failed":
+                    raise ValidationError("科研 Python 启动验证未通过，未切换原配置；暂存目录和日志保留")
                 if repair:
                     original=Path(plan['previous_data'])/repair['relative_missing']
                     if original.is_file() and original.stat().st_size>0:raise ValidationError('原缺项已被其他操作补齐，未切换目录；请重跑原环境诊断')
                 self.configure(profile,expected_fingerprint=plan['fingerprint'])
-                atomic_json(self.root/"validation.json",verified["validation"])
-                warning=None
+                from .basic_setup import save_validation
+                warning=save_validation(self,verified["validation"])
                 if repair:
                     from .store import TaskStore
                     from .catalog import Catalog
                     try:Catalog(TaskStore(self.data_dir)).publish_camera_repair(repair,camera,self.report())
-                    except (ValidationError,KeyError) as exc:warning=str(exc);print(now(),warning,flush=True)
+                    except (ValidationError,KeyError) as exc:
+                        warning=" · ".join(filter(None,(warning,str(exc))))
+                        print(now(),warning,flush=True)
                 atomic_json(directory/"state.json",{"status":"completed","updated_at":now(),"warning":warning,
                     "notice":"缺核补充及中心点复验完成；不代表完整时间覆盖或科学质量通过" if repair else "补充及工具启动验证完成；任务的相机、时间覆盖和科学质量仍待核验"})
                 return 0

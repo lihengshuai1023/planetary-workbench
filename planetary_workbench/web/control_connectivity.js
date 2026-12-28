@@ -13,6 +13,7 @@
       <select id="cng-scene" aria-label="按景定位"></select>
       <select id="cng-filter" aria-label="突出显示">
         <option value="all">全部实测连接</option><option value="weak">薄弱连接</option>
+        <option value="cluster">单格集中 ≥ 半数</option>
         <option value="cross">跨传感器</option><option value="lost">平差后未采用</option>
         <option value="fit">按最大拟合残差</option>
         <option value="reduced">平差后点数减少</option>
@@ -24,7 +25,7 @@
     <p id="cng-message" role="status"></p>
     <div id="cng-body" hidden>
       <section id="cng-table" hidden>
-        <p>按原图统计拟合量测。空行和空列取含两端的最长连续空段，凸包外按整景面积计。点击空行或空列占比，在原图定位这段范围。像元行列从 0 起算。</p>
+        <p>空行和空列取原图最长空段，凸包外按整景面积计。内空格按 16 × 16 分格，统计格心位于凸包内却没有量测的格子。点击数字可定位空段或离支撑最远的空格。像元行列从 0 起算。</p>
         <p id="cng-fit-note" class="muted">仅统计有同组对端的采纳点和已采纳的单景三维地控。拟合均方根以像素计，独立精度需另行检验。</p>
         <table><thead id="cng-columns"></thead><tbody id="cng-rows"></tbody></table>
       </section>
@@ -54,7 +55,7 @@
   const live=s=>s&&s===session&&s.task===current?.id&&dialog.open;
   const fmt=v=>Number(v).toLocaleString("zh-CN");
   const key=e=>e.left+"-"+e.right;
-  const weak=e=>e.bridge||e.critical||e.few;
+  const weak=e=>e.bridge||e.critical||e.few||!!e.cluster;
   let session;
 
   // Divide the canvas between independent components before laying out any
@@ -131,6 +132,7 @@
     if(s.index!=null&&e.left!==s.index&&e.right!==s.index)return false;
     switch(el("filter").value){
       case "weak":return !e.lost&&weak(e);
+      case "cluster":return !!e.cluster;
       case "cross":return !e.lost&&relation(s,e);
       case "lost":return e.lost;
       case "fit":return e.fit&&el("px").validity.valid&&e.fit.max_px>=(el("px").valueAsNumber||0);
@@ -161,10 +163,10 @@
         if((e.lost&&!on)||(on?(weak(e)||e.lost?2:1):0)!==layer)continue;
         if(on){active.add(e.left);active.add(e.right);}
         const a=pos[e.left],b=pos[e.right];
-        c.strokeStyle=!on?"#8292a830":e.lost?"#ff9595":e.bridge?"#ff9a56":e.critical||e.few?"#ebc774":relation(s,e)?"#8bdaff":"#a1b2cb";
+        c.strokeStyle=!on?"#8292a830":e.lost?"#ff9595":e.bridge?"#ff9a56":weak(e)?"#ebc774":relation(s,e)?"#8bdaff":"#a1b2cb";
         c.lineWidth=!on?1:e.bridge||e.critical?2.7:e.lost?1.1:Math.min(3,.9+Math.log2(e.points)/4);
         c.globalAlpha=on&&s.index==null&&layer===1?.55:1;
-        c.setLineDash(on&&e.lost?[3,5]:on&&!e.bridge&&(e.critical||e.few)?[5,4]:[]);
+        c.setLineDash(on&&e.lost?[3,5]:on&&!e.bridge&&weak(e)?[5,4]:[]);
         c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);c.stroke();
       }
     }
@@ -236,6 +238,7 @@
       }
       const note=el("filter").value==="fit"?
         "每个保留地物取两端较大的拟合残差，按像对最大值降序。以原图像素计，只用于定位复核。":
+        el("filter").value==="cluster"?"任一端的原图按 16 × 16 分格，若至少 2 点且占该连接一半以上（含一半）落在同一格，先检查这处支撑能否分散。":
         el("filter").value==="reduced"?"逐对比较拟合点数。未入组、分网求解与实际剔除分别列出。":
         el("filter").value==="lost"?
         "虚线表示原控制网中存在、平差后不再共同参与的连接。分网求解也会有这种情况。":
@@ -258,10 +261,13 @@
         const range=(g,unit)=>g?fmt(g.start)+"–"+fmt(g.end)+unit+"（"+g.pct.toFixed(1)+"%）":"无";
         a.append(node("p","最长空段按 0 起算。行 "+range(support.line_gap," 行")+"，列 "+range(support.column_gap," 列")));
         if(support.outside_pct===100)a.append(node("p","点数不足或量测共线，建议在已有量测带外补点。","warning"));
+        if(support.interior)a.append(btn("定位凸包内空格 · 距支撑 "+support.interior.distance+" 格",
+          ()=>s.original(n,null,el("stage").value==="adjusted",{cell:support.interior.cell})));
       }
     }
     const action=btn("查看原图支撑",()=>s.original(n,null,el("stage").value==="adjusted"));
-    if(!r.degree)a.append(node("p",el("stage").value==="adjusted"?"当前阶段为孤立景。请核对是否参与本组求解，再检查重叠区能否补点。":"原控制网中的孤立景。请检查重叠区能否补点或增加桥接影像。","warning"));
+    if(!r.degree)a.append(node("p",el("stage").value==="adjusted"?"当前阶段为孤立景。请核对是否参与本组求解，再检查重叠区能否补点。":
+      g.scenes.length===2?"两景未连通。请核对重叠范围和筛选条件，检查能否补点。":"原控制网中的孤立景。请检查重叠区能否补点或增加桥接影像。","warning"));
     else if(r.cut)a.append(node("p","缺少这景时会分网。请在它连接的影像间寻找替代路径。","warning"));
     a.append(action);
     if(s.supplement&&!s.reply.stale&&(r.cut||!r.degree))
@@ -271,6 +277,7 @@
   function list(s,page=0){
     const all=s.edges.filter(e=>included(s,e)),box=el("list");
     if(el("filter").value==="fit")all.sort((a,b)=>b.fit.max_px-a.fit.max_px);
+    if(el("filter").value==="cluster")all.sort((a,b)=>b.cluster.count/b.points-a.cluster.count/a.points);
     if(el("filter").value==="reduced")all.sort((a,b)=>(s.old.get(key(b))-b.points)-(s.old.get(key(a))-a.points));
     s.page=page;
     box.replaceChildren();
@@ -296,15 +303,23 @@
       ].filter(Boolean);
       item.append(line);
       if(notes.length)item.append(node("small",notes.join(" · "),weak(e)||e.lost?"cng-risk":"muted"));
+      if(e.cluster){
+        const {index:i,count,cell}=e.cluster;
+        item.append(node("small",`第 ${i+1} 景同一格有 ${count} 点，格外仅 ${e.points-count} 点。请核对共区并在其他位置补点。`,"cng-risk"),
+          btn("检查集中位置",()=>s.original(i,i===e.left?e.right:e.left,el("stage").value==="adjusted",{cell})));
+      }
       const reductions=[
         e.split_solve?"两景分组求解":e.absent?"影像未入组":"",
         e.rejected?"至少一端被剔除 "+fmt(e.rejected)+" 点":"",
         e.unused?"量测未提交 "+fmt(e.unused)+" 点":""
       ].filter(Boolean);
       if(reductions.length)item.append(node("small",reductions.join(" · "),"cng-risk"));
-      if(e.split_sizes) item.append(node("small",(e.sole_track?"失去地物 "+e.sole_track:"失去这条连接")+
+      if(e.split_sizes&&s.graph.scenes.length===2)
+        item.append(e.sole_track?node("small","两景仅靠地物 "+e.sole_track+" 连接，请在其他位置补充同名点。","cng-risk"):
+          node("small","双景只有一条连接，无需为此增加第三景。拟合偏差不能代替独立检验。","muted"));
+      else if(e.split_sizes) item.append(node("small",(e.sole_track?"失去地物 "+e.sole_track:"失去这条连接")+
         " 后，该组将分为 "+e.split_sizes.join("、")+" 景。建议在其他位置补点或寻找绕行连接。","cng-risk"));
-      if(e.split_sizes&&s.supplement&&!s.reply.stale)
+      if(e.split_sizes&&s.graph.scenes.length>2&&s.supplement&&!s.reply.stale)
         item.append(routeButton(s,"找绕行像对",{edge:e}));
       if(e.fit){
         const f=e.fit;
@@ -335,7 +350,8 @@
       ["n",adjusted?"保留":"拟合",r=>r.support.total],
       ["line","空行",r=>r.support.line_gap?.pct??0],
       ["col","空列",r=>r.support.column_gap?.pct??0],
-      ["outside","凸包外",r=>r.support.outside_pct]
+      ["outside","凸包外",r=>r.support.outside_pct],
+      ["interior","内空格",r=>r.support.outside_pct===100?null:r.support.interior?.count??0]
     ];
     if(adjusted)columns.push(
       ["lost","减少",r=>s.reply.original.scenes[r.index].support.total-r.support.total],
@@ -371,7 +387,14 @@
         const gap=id==="line"?"line_gap":id==="col"?"column_gap":null;
         const text=v==null?"—":percent?(v>0&&v<.1?"<0.1":v.toFixed(1))+"%":id==="rmse"?v.toFixed(2):fmt(v);
         const td=node("td");
-        if(gap&&r.support[gap]){
+        if(id==="interior"&&r.support.interior){
+          const {cell,distance}=r.support.interior;
+          const open=btn(text,()=>s.original(i,null,adjusted,{cell}));
+          open.dataset.gap=id;
+          open.title="定位 "+name(s,i)+" 凸包内最远的空格，距支撑 "+distance+" 格";
+          open.setAttribute("aria-label",open.title+" · 共 "+text+" 个空格");
+          td.append(open);
+        }else if(gap&&r.support[gap]){
           const {start,end}=r.support[gap],axis=id==="line"?"行":"列";
           const focus=btn(text,()=>s.original(i,null,adjusted,{gap,start,end}));
           focus.dataset.gap=gap;
@@ -438,7 +461,8 @@
     cross.hidden=cross.disabled=el("nac").hidden||el("shadow").hidden;
     if(cross.disabled&&el("filter").value==="cross")el("filter").value="all";
     el("anchor").hidden=!adjusted;el("cut").hidden=!g.articulations.length;
-    el("weak").hidden=!g.weak_edges.length;el("thin").hidden=!g.few&&!g.critical;
+    el("weak").hidden=!g.weak_edges.length;el("thin").hidden=!g.links.some(e=>e.few||e.critical||e.cluster);
+    el("thin").textContent="少点、唯一地物或单格集中";
     legend();
     el("scene").replaceChildren(option("全部影像 · "+g.scenes.length+" 景",""),
       ...g.scenes.map(r=>option(name(s,r.index)+(r.anchor?" · 锚景":"")+(!r.degree?" · 孤立":""),r.index)));

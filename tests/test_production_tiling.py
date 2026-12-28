@@ -70,6 +70,25 @@ class TilingSuggestionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "131072"):
             self.suggest("ortho")
 
+    def test_follow_through_terrain_to_ortho_and_queue(self):
+        from planetary_workbench import compute_chain, final_ortho
+        self.save(mode="size", size_km=1.024)
+        edge = self.suggest("dem", 4)["tile_size"]
+        dem = production_grid.make_grid(self.region, 4, tile_size=edge)
+        self.assertEqual(edge, 256)
+        self.assertEqual(production_grid.inherited_edge(self.region, dem, 1), 1024)
+        snap = dict(region=self.region, grids={"output": dem}, camera_solution={"version":1},
+                    options={"mode":"dem","pairs":[1]}, targets={"settings":{"dom_m":1}})
+        recipe = compute_chain.template(snap)
+        self.assertEqual(recipe["stages"][1]["settings"]["tile_size"], 1024)
+        self.assertEqual(dem["tiling"]["edge"], 256)
+        raw = dict(image_ids=["a"], surface="stereo", resolution_m=1, follow_tiles=True)
+        self.assertTrue(final_ortho.settings(raw)["follow_tiles"])
+        with self.assertRaises(ValidationError):
+            final_ortho.settings(dict(raw, tile_size=128))
+        with self.assertRaises(ValidationError):
+            production_grid.inherited_edge(self.region, {}, 1)
+
     def test_reject_inapplicable_inputs(self):
         for req in (dict(mode="camera"), dict(mode="mosaic"), dict(mode="stereo_dom"),
                     dict(mode="ortho", trace_m=550), dict(res=.01), dict(tile_size=128)):

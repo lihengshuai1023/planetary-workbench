@@ -35,7 +35,13 @@ def run(ctx, grid, outputs, command):
         command(grid, Path(next(iter(outputs.values()))).stem.split("-")[0])
         return
     edge = grid["tiling"]["edge"]
-    counts = layout(grid, edge)
+    counts = grid["tiling"]
+    # Legacy runs used every tile. Retain their checkpoint numbering. For
+    # sparse grids independently regenerate the active set before any work.
+    checked = (layout(grid,edge,support=counts.get("support_px")) if "active" in counts
+               else layout(dict(grid,mask=None),edge))
+    if counts != checked:
+        raise ValidationError("有效分块与冻结范围不符，请重新检查方案")
     key = binding(ctx, {"grid": grid, "outputs": outputs, "version": 1})
     root = directory(_root(ctx,ctx.step["kind"]),key,True)
     prepared, reused, size = [], 0, 0

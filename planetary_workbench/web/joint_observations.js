@@ -94,6 +94,10 @@
       return frame;
     }
     if(s.fine)return frame;
+    if(s.marker.defect){
+      panel.append(node("div",(s.marker.guided?"构网正射位置":"改正相机位置")+" · 经度 "+fmt(coords[0],6)+"° · 纬度 "+fmt(coords[1],6)+"°","muted"));
+      return frame;
+    }
     panel.append(node("div",coords?(s.marker.previous?s.marker.location+" 版位置 · ":"")+"经度 "+fmt(coords[0],6)+"° · 纬度 "+fmt(coords[1],6)+"°":
                    "距调参地物 "+s.marker.tune+" 的原像量测 "+fmt(s.marker.gaps[index],1)+" 像素","muted"));
     const extent=s.marker.extents?.[index];
@@ -157,7 +161,7 @@
       }
       el("note").textContent=(native?"原图方向和地面尺度各自独立。"+unavailable:
         (shared?"十字为本景，虚线圆为对景。":"两景按各自量测居中，显示范围不同。")+
-        (finer?"位置来自较细正射，平面差来自同一版相机复核。":"构网位置来自原正射，平面差来自相机复核。"))+
+        (s.marker.defect?"正射位置为构网时的原始量测。":finer?"位置来自较细正射，平面差来自同一版相机复核。":"构网位置来自原正射，平面差来自相机复核。"))+
         "列行从 1 起算。亮度各自拉伸，原值须按各自单位解读。";
       if(finer&&s.marker.first){
         const a=s.marker.first,b=s.marker.second;
@@ -200,7 +204,7 @@
       }
       if(s.fine.initial&&[...el("variant").options].some(o=>o.value===s.fine.initial))el("variant").value=s.fine.initial;
     }
-    el("residual").textContent=s.fine?"":marker.tune?
+    el("residual").textContent=marker.defect?marker.defect:s.fine?"":marker.tune?
       ("同对保留的直接拟合点 · "+(marker.inside?"两端均在":"至少一端在")+marker.radius+" 像素半径"+(marker.inside?"内":"外")):
       (marker.previous?"两端平面差　A "+fmt(Math.hypot(...marker.previous))+" 米 · B ":"两端平面差 ")+fmt(Math.hypot(...marker.adjusted))+" 米"+
       (marker.previous?" · 差 "+window.jointSupport.difference(marker.delta)+" 米":"");

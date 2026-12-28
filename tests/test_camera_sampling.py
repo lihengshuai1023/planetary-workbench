@@ -62,6 +62,11 @@ class SamplingTests(unittest.TestCase):
         }
 
     def test_small_and_large_grids_are_bounded_unique_and_cover_extremes(self):
+        for length in (0,-1,True):
+            with self.assertRaises(ValidationError):
+                sampling.parse_grid("",1,length)
+            with self.assertRaises(ValidationError):
+                sampling.sample_step(length,1)
         for x, y in ((1, 1), (2, 3), (3144, 83968), (3072, 1), (2**30, 2**30)):
             with self.subTest(x=x, y=y):
                 points = sampling.grid_points(x, y)
@@ -106,6 +111,40 @@ class SamplingTests(unittest.TestCase):
             with self.subTest(original=original), self.assertRaises(ValidationError):
                 sampling.parse_roundtrip(text.replace(original, new, 1), 3, 3)
 
+    def test_truncated_asp_conflicting_datum_and_finite_rms(self):
+        text=asp(1,1)
+        for raw in [text.split("Pixel:")[0]+"Number of samples: 1\nPixel:",
+                    text.replace("D_MOON","D_MOON Semi-major axis: 6400000"),
+                    text.replace("D_MOON","D_MOON Name: OTHER")]:
+            with self.assertRaises(ValidationError):
+                sampling.parse_roundtrip(raw,1,1)
+        for n in (0,1e308):
+            large=asp(2,2).replace("-3e-05,4e-05",str(n)+",0").replace("1e-05,0","0,0")
+            self.assertEqual(sampling.parse_roundtrip(large,2,2)["rms_px"],n)
+
+    def test_points_from_another_cube_or_target_do_not_count_as_lunar_samples(self):
+        for text in (grid(5,5).replace("Sample =","Filename = other.cub\n  Sample =",1),
+                     grid(5,5).replace("1737400","6378000",1)):
+            result=sampling.parse_grid(text,5,5,source=self.cube,moon=True)
+            self.assertEqual((result["status"],result["measured"]),("partial",24))
+            self.assertIn("error",result["points"][0])
+
+    def test_tool_change_clears_derived_numbers_and_retains_log(self):
+        for tool,mode,field,key in [("campt","grid","isis","min_resolution_m"),
+                                    ("cam_test","roundtrip","asp","rms_px")]:
+            def run(args,**kw):
+                result=self.fake_tools(args,**kw)
+                if mode in args:
+                    (self.prefix/"bin"/tool).write_text("updated tool")
+                return result
+            with patch.object(subprocess,"run",side_effect=run):
+                report=sampling.diagnose(self.cube,self.prefix,None)
+            self.assertEqual(report["input_path"],str(self.cube))
+            check=report[field]
+            self.assertEqual((check["status"],check["measured"],check["points"]),("failed",0,[]))
+            self.assertNotIn(key,check)
+            self.assertIn("raw_pvl" if field=="isis" else "log_tail",check)
+
     def fake_tools(self, args, **kw):
         mode = args[args.index("--mode") + 1]
         self.assertEqual(kw["env"]["HOME"], kw["cwd"])
@@ -120,6 +159,24 @@ class SamplingTests(unittest.TestCase):
             self.assertEqual(int(args[args.index("--step") + 1]), sampling.sample_step(3144, 83968))
             kw["stdout"].write(asp(3144, 83968).encode())
         return SimpleNamespace(returncode=0)
+
+    def test_both_tools_see_same_input_for_unicode_paths(self):
+        cube=self.root/"月面 样本.cub"
+        cube.write_bytes(self.cube.read_bytes())
+        paths=[]
+        def run(args,**kw):
+            alias=Path(args[args.index("--input")+1])
+            self.assertTrue(str(alias).isascii())
+            self.assertTrue(alias.samefile(cube))
+            paths.append(alias)
+            return self.fake_tools(args,**kw)
+        with patch.object(subprocess,"run",side_effect=run):
+            result=sampling.diagnose(cube,self.prefix,None)
+        self.assertEqual(result["input_path"],str(cube))
+        self.assertEqual(result["status"],"measured")
+        self.assertEqual(len(paths),2)
+        self.assertEqual(paths[0],paths[1])
+        self.assertFalse(paths[0].parent.exists())
 
     def test_catalog_record_locked_readonly_historical_and_bounded_metadata(self):
         service = WorkbenchService(self.root / "state")

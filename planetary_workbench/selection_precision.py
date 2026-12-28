@@ -76,11 +76,15 @@ class Precision:
         slope=np.linalg.norm(self.ray(left)-self.ray(right),axis=-1)
         error=expected_height_error(slope,gsd,self.disparity,self.pose)
         measurable=np.isfinite(slope)
-        qualified=(error<=self.target)&measurable
-        if not measurable.all():
-            self.unknown|=common&self.expand(~measurable)
+        known=common if measurable.all() else common&self.expand(measurable)
+        self.unknown|=common&~known
+        if not known:
+            self.counts["缺少可靠观测方向或像元尺度"]+=1
+            return 0,None
+        # 乘除产生的一位浮点尾差不能把等于目标值的候选判为超标。
+        qualified=(error<=math.nextafter(self.target,math.inf))&measurable
         ok=common if qualified.all() else (common&self.expand(qualified)) if qualified.any() else 0
-        self.weak|=common&~ok
+        self.weak|=known&~ok
         self.passable|=ok
         if not ok:
             self.counts["交会弱或预计误差超标"]+=1

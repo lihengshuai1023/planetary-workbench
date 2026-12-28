@@ -16,11 +16,15 @@
 #lx-tools .path-field input{min-width:0}
 .lx-cols{display:grid;grid-template-columns:1fr 1fr;gap:9px}
 #lx-tools .primary{width:100%;margin-top:10px}
+#lx-compare{width:100%;margin-top:12px}
+#lx-regular,#lx-lock{border-top:1px solid var(--line)}
+#lx-summary .lx-buffer{color:var(--dim)}
+#lx-orbits button{white-space:normal;overflow-wrap:anywhere}
 #lx-tools details{margin:10px 0}
 #lx-estimated,#lx-badge,#lx-summary>p{background:var(--tone);padding:9px 12px;border-radius:var(--radius)}
 #lx-estimated{margin-top:13px}
 #lx-view{display:flex;flex-direction:column;gap:11px}
-#lx-metrics{display:grid;grid-template-columns:repeat(4,1fr);font-variant-numeric:tabular-nums}
+#lx-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));font-variant-numeric:tabular-nums}
 #lx-metrics>div{padding:2px 12px;color:var(--dim);border-left:1px solid var(--line)}
 #lx-metrics>div:first-child{border:0;padding-left:0}
 #lx-metrics strong{display:block;color:var(--ink);font-size:18px;margin-top:2px}
@@ -46,12 +50,11 @@
 #lx-status.error{color:var(--danger)}
 #lx-meter{max-width:18vw;accent-color:var(--accent)}
 #lx-dialog footer:has(#lx-status:empty){display:none}
-@media(max-width:800px){#lx-dialog header{padding:6px 10px}#lx-history{max-width:190px}#lx-metrics{grid-template-columns:1fr 1fr;gap:5px}#lx-view{padding:8px}}
+@media(max-width:800px){#lx-dialog header{padding:6px 10px}#lx-history{max-width:190px}#lx-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}#lx-view{padding:8px}}
 
 #lx-scale{position:absolute;bottom:12px;right:12px;text-align:center;background:#111822b5;color:white;border:1px solid #fff;border-top:none;pointer-events:none;font-size:12px;white-space:nowrap}
 #lx-trek[aria-pressed=true]{background:var(--primary)}
 #lx-metrics strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#lx-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
 #lx-reuse-box{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:14px}
 #lx-local-choices{background:var(--tone);padding:4px 12px 12px;border-radius:var(--radius);margin-bottom:8px}
 #lx-local-source{max-width:100%;text-overflow:ellipsis}

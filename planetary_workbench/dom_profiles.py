@@ -58,7 +58,7 @@ def edge_pair(edges):
     return tuple(np.concatenate([e[i] for e in edges[:2]]) for i in (0,1))
 
 
-def spread(source, d, seeds, guard):
+def spread(source, d, seeds, guard, *, radius=12):
     """Propagate only along like-signed shifts of the same primary exposure."""
     source = np.where(guard==0,source,0)
     available = (source != 0) & (d != 0)
@@ -78,8 +78,8 @@ def spread(source, d, seeds, guard):
         graph.append((u,u+dy*w+dx))
     amplitude = np.abs(d).ravel()
     current = np.where(seeds.ravel(),amplitude,0.)
-    kernel = base.smooth(1.-np.arange(12)/12.)
-    for k in range(1,12):
+    kernel = base.smooth(1.-np.arange(radius)/radius)
+    for k in range(1,radius):
         later = current.copy()
         ratio = kernel[k]/kernel[k-1]
         for p,q in graph:
@@ -348,6 +348,8 @@ def generate(req,inputs,files,edge,reuse,op,*,direct=None):
         ds = tr.layer(name,grid,kind,req["run_id"],gdal.GDT_Float32 if unit else gdal.GDT_UInt32,unit)
         ds.SetMetadataItem("DISPLAY_TRANSITION_VERSION",str(direct.VERSION if direct else VERSION))
         ds.SetMetadataItem("DISPLAY_PARENT","before-transition.tif")
+        if direct and direct.PARAMETERS.get("protect_peaks"):
+            ds.SetMetadataItem("PEAK_PROTECTION_MAX_SHIFT",str(direct.PARAMETERS["protected_offset"]))
         if not direct:
             ds.SetMetadataItem("INITIAL_OFFSET","display-initial.tif")
         layers[role] = ds

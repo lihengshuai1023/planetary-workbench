@@ -1,6 +1,8 @@
 """固定的 ISIS / ASP 命令适配器。所有工具只接触当前步骤的副本。"""
 
+import math
 from pathlib import Path
+import re
 
 from .auditstate import atomic_json
 from . import production_tiles, stereo_trial, production_cameras
@@ -46,6 +48,9 @@ def _validate(ctx, kind, sources, unit, surface="", grid=None, terrain=None, *, 
         "terrain": terrain,
         "blend": ctx.opts.get("blend") if kind == "mosaic" else None,
     }
+    if (kind in ("dem","error","reference","geometry","ortho","mosaic") and
+            "raster_alignment" not in ctx.plan and "upstream" not in ctx.plan):
+        request["legacy_alignment"] = True
     if kind=="stereo":
         request["diagnostics"] = True
     if kind=="cube" and (ctx.step["kind"]!="camera" or not ctx.parents):
@@ -58,6 +63,8 @@ def _validate(ctx, kind, sources, unit, surface="", grid=None, terrain=None, *, 
         request["cdr"] = {"offset": ctx.image["pixel_offset"], "scale": ctx.image["cdr"]["scale"]}
     if kind == "mosaic":
         from .production_checkpoints import mosaic_folder
+        from .production_targets import support_goal
+        request.update(support_goal(ctx.plan))
 
         ctx.mosaic_cache = mosaic_folder(ctx, request)
         request["checkpoint_key"] = ctx.mosaic_cache.name
@@ -170,13 +177,14 @@ def camera(ctx):
             kernels = image.get("fallback", {})
             if not kernels or "kernel" not in str(exc).lower():
                 raise
-            for record in kernels.values():
-                check_source(record)
+            from .lro_kernels import kernel_paths
+            files = kernel_paths(ctx.work, {key: check_source(record) for key, record in kernels.items()},
+                                 fallback=True)
             # 失败的 spiceinit 可能已经改了标签，回到干净的工作副本。
             (ctx.work / "camera.cub").unlink()
             ctx.copy(ctx.work / "source.cub", "camera.cub")
             method = "explicit_kplo"
-            ctx.command("spiceinit", *args, *[key + "=" + kernels[key]["path"] for key in ("ck", "spk")])
+            ctx.command("spiceinit", *args, *[key + "=" + str(files[key]) for key in ("ck", "spk")])
     else:
         (ctx.work / "source.cub").rename(ctx.work / "camera.cub")
     data = describe_camera(ctx.work / "camera.cub", declared=True)
@@ -230,6 +238,17 @@ def stereo(ctx):
     return execute(ctx, ctx.opts["matching"], False)
 
 
+def _gridding_limit(output):
+    """Record only the single limit explicitly reported by point2dem, in metres."""
+    if not isinstance(output, str) or output.count("Triangulation error cutoff is") != 1:
+        return None
+    match = re.search(r"\bTriangulation error cutoff is ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?) meters\b", output)
+    if not match:
+        return None
+    value = float(match.group(1))
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def dem(ctx):
     grid = ctx.plan["grids"].get("dem", ctx.grid)
     parent = getattr(ctx, "parents", ("stereo",))[0]
@@ -240,9 +259,13 @@ def dem(ctx):
         )
     ctx.dependency(0, "stereo-PC.tif")
     padded = interpolation_grid(grid) if ctx.opts["mode"] == "stereo_dom" else grid
+    evidence = {}
     def create(tile, stem):
-        ctx.command("point2dem", "--threads", "2", "--errorimage", "--datum", "D_MOON",
-                    *target_grid(tile), "-o", stem, "stereo-PC.tif")
+        output = ctx.command("point2dem", "--threads", "2", "--errorimage", "--datum", "D_MOON",
+                             *target_grid(tile), "-o", stem, "stereo-PC.tif")
+        # Limits may differ across tiles. Never apply one tile's value to a mosaic.
+        if "tiling" not in padded and (limit := _gridding_limit(output)) is not None:
+            evidence["triangulation_cutoff_m"] = limit
 
     production_tiles.run(ctx, padded, {"-DEM.tif": "terrain-DEM.tif",
                                        "-IntersectionErr.tif": "terrain-IntersectionErr.tif"}, create)
@@ -259,6 +282,7 @@ def dem(ctx):
     return {
         "raster": stats,
         "intersection_error_m": error,
+        **evidence,
         "unit": "m",
         "height_reference": "sphere_1737400",
     }
@@ -316,6 +340,7 @@ def mosaic(ctx):
     stats = _validate(ctx, "mosaic", sources, unit, surface, ctx.grid)
     ctx.deliver("product.tif", "DOM.tif")
     ctx.deliver("count.tif", "coverage-count.tif", "count")
+    ctx.deliver("contributors.tif", "mosaic-contributors.tif", "contributors")
     return {"raster": stats, "unit": unit, "blend": ctx.opts["blend"], "surface": surface}
 
 

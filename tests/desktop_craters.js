@@ -4,7 +4,7 @@
   async function wait(check,step,n=650){
     t.stage=step;
     for(let i=0;i<n;i++){if(check())return;await delay(100);}
-    throw Error(step+" / "+[el("message"),el("stage"),$("prod-error")].map(q=>q.textContent).join("|"));
+    throw Error(step+" / "+[el("message"),el("stage"),el("crater-status"),$("prod-error"),$("prod-runs")].map(q=>q?.tagName==="SELECT"?q.value:q?.textContent).join("|"));
   }
   const snap=async key=>{
     await delay(500);
@@ -13,11 +13,14 @@
   function assert(v,m){if(!v)throw Error(m);}
   try{
     await openTask(fixture.task);
-    document.querySelector("[data-section=results-panel]").click();
     const handoff=$("prod-ground-network");
+    // 多个正射版本并存时，检测表仅对应绑定时的版本。
+    if(fixture.production)await window.productionUI.showRun(fixture.production);
+    else document.querySelector("[data-section=results-panel]").click();
     await wait(()=>!handoff.hidden&&!handoff.disabled,"正射运行");
     handoff.click();
     await wait(()=>el("guided").checked&&el("chosen").children.length===3&&!el("plan").disabled,"带入正射与相机");
+    if(fixture.production)assert(el("ground-info").textContent.includes(fixture.production.slice(0,8)),"构网正射与检测表来源不符");
     assert(el("normal").hidden&&el("import-box").hidden,"模式隔离");
     el("ground-search").value="168";
     el("craters").open=true;

@@ -8,14 +8,66 @@
     existing:"本地可用",added:"推荐新增",gap:"覆盖缺口",fillable:"当前候选可补",exhausted:"已知候选不足",nac:"仅 NAC",shadowcam:"仅 ShadowCam",both:"双源共有",
     noisy:"高频噪声风险",directional:"梯度方向单一",boundary:"外沿或内环无值",
     sharedRisk:"次数依赖共景",usablePair:"通过像对条件",poor:"成像条件不足",thin:"覆盖次数不足",blocked:"局部遮挡",rejected:"低于单对面积门槛",
-    counts:"覆盖次数 · 1 蓝、2 绿、3 黄、4+ 紫",expected:"预计达标",weak:"测高条件弱"};
+    counts:"覆盖次数 · 1 蓝、2 绿、3 黄、4+ 紫",expected:"本格预计达标",weak:"测高条件弱"};
   const color={dem:"#26d295",redundant:"#319bff",geometry:"#ffcc46",valid:"#17cd8f",left:"#40a8ff",right:"#f99632",common:"#ffdc3a",unknown:"#af8fce",
     noisy:"#f78a32",directional:"#eb76cf",boundary:"#ffd525",signal:"#41b2ff",texture:"#29e8eb",invalid:"#fa6342",existing:"#25bf99",added:"#4b9afe",
     sharedRisk:"#f77198",usablePair:"#38c57f",poor:"#dfbd61",thin:"#49aafa",blocked:"#d255dc",rejected:"#9c9878",
     gap:"#fa564b",fillable:"#ffb120",exhausted:"#ed4640",nac:"#ffb53b",shadowcam:"#3ad4f6",both:"#a478f9",expected:"#38c57f",weak:"#f28e25"};
   const blob=raw=>URL.createObjectURL(new Blob([Uint8Array.from(atob(raw),ch=>ch.charCodeAt(0))],{type:"image/png"}));
-  let scope="",job=null,timer,frame,ids=[],request=0,busy=false;
+  let scope="",job=null,timer,frame,ids=[],request=0,busy=false,checkpoint=null;
+  let preferences=null;
+  // 未知项、重试、像对、智能选片和断点都可能带入独立于分析页的读取设置。
+  function displaySettings(info){
+    if(info){
+      preferences??={local:el("local").checked,force:el("force").checked};
+      el("local").checked=!!info.local_only;
+      el("force").checked=!!info.force;
+    }else if(preferences){
+      el("local").checked=preferences.local;
+      el("force").checked=preferences.force;
+      preferences=null;
+    }
+  }
+  const recovery=node("div","","ef-row"),note=node("span","","muted");
+  const resume=node("button","继续上次重算","primary"),discard=node("button","清除断点");
+  resume.type=discard.type="button";
+  resume.id="ef-resume";discard.id="ef-discard";
+  recovery.hidden=true;
+  recovery.append(note,resume,discard);
+  el("status").after(recovery);
+  function restore(saved){
+    checkpoint=saved;
+    recovery.hidden=!saved;
+    el("run").dataset.checkpoint=String(!!saved);
+    if(!saved)return;
+    const label={page:"原列表范围",all:"全部候选",selected:"已勾选",retry:"异常项",retry_selected:"已勾选异常项"};
+    note.textContent=["上次 · 重算未完成",label[saved.scope]+" "+saved.total+" 景",
+      saved.position?"上次处理到第 "+saved.position+" 景":"",saved.tiles?"所选 "+saved.tiles+" 块"+(saved.tile_ids?.length?"（"+saved.tile_ids.slice(0,3).join("、")+(saved.tiles>3?" 等":"")+"）":""):"全区",
+      saved.sample_m?saved.sample_m+" m 采样":"自动采样",saved.local_only?"仅本地":"允许分段读取官方预览"]
+      .filter(Boolean).join(" · ")+"。继续时使用上次参数，跳过本轮已核验的影像。";
+    resume.disabled=discard.disabled=busy||onlineBusy;
+  }
   const active=()=>onlineSession&&current&&onlinePage?.id===onlineSession;
+  function historicalArea(page){
+    if(window.matchesDraftSearch?.(page))return "本次检索的未保存范围";
+    return page.revision!=null?"旧研究区 · 版本 "+page.revision:"旧研究区";
+  }
+  el("current-region").onclick=()=>{
+    if(onlineBusy||busy)return;
+    if(window.matchesDraftSearch?.(onlinePage)){
+      el("current-region").disabled=true;
+      return saveTask().finally(controls);
+    }
+    if(!$("has-region").checked){
+      window.workbenchView.show("study-panel");return;
+    }
+    window.searchWorkspace.open("query");
+    $("online-region").value="study";
+    $("online-rim").value="";
+    updateSearchScope();
+    $("online-region").focus();
+    status("已切至当前研究区。核对条件后点击「检索影像」。");
+  };
   function describe(meta={}){
     if(meta.coverage>0 && meta.coverage<.01)return "<0.01%";
     if(meta.coverage>99.99 && meta.coverage<100)return ">99.99%";
@@ -39,7 +91,8 @@
       Number.isFinite(info.area_m2)?"整景足迹 "+area(info.area_m2):"",
       info.source_m>0?"读取层格距 "+fmt(info.source_m," m"):"",
       info.sample_m>0?"等面积采样间距 "+fmt(info.sample_m," m"):"",cells,
-      info.source_pixels>0&&info.source_pixels<info.total_cells?"对应不同源像元 "+fmt(info.source_pixels)+" 个":"",reason]
+      info.source_pixels>0&&info.source_pixels<info.total_cells?"对应不同源像元 "+fmt(info.source_pixels)+" 个":"",reason,
+      !known&&info.requires_source?"补齐资料后请重新分析有效区。重试不会补齐整景资料。":""]
       .filter(Boolean).join(" · ");
     return {known,pending,value,label,detail};
   }
@@ -53,15 +106,15 @@
     const rate=sceneRate(item.effective),b=node("button",rate.value,"ef-value");
     b.type="button";
     b.dataset.status=rate.known?"known":rate.pending?"pending":"unknown";
-    b.title=rate.pending?"分析研究区与整景。缺少本地结果时会读取官方预览。":
+    b.title=rate.pending?"查看整景有效成像率详情。可在详情中分析此景。":
       "整景有效面积 ÷ 完整足迹面积 · "+rate.detail;
-    b.setAttribute("aria-label","整景有效成像率 "+rate.label+rate.value+(rate.pending?"，分析此景":"，查看详情"));
-    b.onclick=()=>show([item.id],rate.pending);
+    b.setAttribute("aria-label","整景有效成像率 "+rate.label+rate.value+"，查看详情");
+    b.onclick=()=>show([item.id],false);
     td.append(b);
     if(rate.known)td.append(node("small",rate.label));
   }
   function details(meta={}){
-    if(!Number.isFinite(meta.coverage))return meta.reason||"点击读取研究区预览，先核对本地影像";
+    if(!Number.isFinite(meta.coverage))return meta.reason||"尚未取得成像依据。点击分析时先核对本地影像。";
     return [meta.native_check?"本地原始像元抽样":"概览或投影估算",meta.source,
       "来源 "+fmt(meta.source_m," m/px"),"采样 "+fmt(meta.sample_m," m"),
       meta.level>0?"第 "+meta.level+" 层概览":"",meta.bytes?fmt(meta.bytes/1e6," MB"):""].filter(Boolean).join(" · ");
@@ -153,44 +206,58 @@
     const next=active()?onlineBase():"";
     if(scope!==next){
       scope=next;job=null;clearTimeout(timer);
+      displaySettings(null);
+      el("force").checked=false;
+      restore(null);
       if(dialog.open)dialog.close();
       el("status").classList.remove("ef-error");
       delete el("status").dataset.paused;
       delete el("status").dataset.retained;
-      el("status").textContent="优先本地正射影像，缺少时分段读取官方预览。";
+      el("status").textContent="";
       if(scope)watch(scope);
     }
     const running=!!job?.running;
-    el("project-selected").disabled=el("project").disabled=busy||!active()||onlineBusy||running;
+    const historical=active()&&onlinePage.effective_current===false;
+    el("region").hidden=!historical;
+    const draft=historical&&window.matchesDraftSearch?.(onlinePage);
+    el("region-label").textContent=draft?"研究区未保存":historical?historicalArea(onlinePage):"";
+    el("current-region").textContent=draft?"保存任务":$("has-region").checked?"去当前区检索":"设置研究区";
+    el("current-region").disabled=busy||onlineBusy||running;
+    resume.disabled=discard.disabled=busy||onlineBusy||running;
+    el("project").disabled=busy||!active()||onlineBusy||running;
+    el("project-selected").disabled=el("project").disabled||!onlinePage?.selected_count;
     el("conditions").disabled=busy||!onlinePage?.total_loaded||onlineBusy||running;
-    el("retry-selected").disabled=busy||!active()||onlineBusy||running||!onlinePage?.selected_count;
-    el("retry-selected").textContent="重试已勾选 "+(onlinePage?.selected_count||0)+" 景中的异常项";
-    el("retry").textContent="重试全部 "+(onlinePage?.total_loaded||0)+" 景中的异常项";
-    el("scope").options[0].textContent="已勾选（"+(onlinePage?.selected_count||0)+" 景）";
-    el("run").disabled=el("retry").disabled=el("recheck").disabled=busy||!active()||onlineBusy||running;
+    const count=running&&job.scope==="selected"&&job.total?job.total:onlinePage?.selected_count||0;
+    el("scope").options[0].textContent="已勾选（"+count+" 景）";
+    el("run").disabled=el("recheck").disabled=busy||!active()||onlineBusy||running;
     el("choose").disabled=!active()||onlineBusy;
-    $("smart-list").disabled=$("smart-open").disabled=!active()||onlineBusy;
+    $("smart-list").disabled=!active()||!onlinePage?.total_loaded||onlineBusy&&!onlineFilterRefresh;
+    $("smart-list").title=onlinePage?.total_loaded?"按目标推荐一组影像，预估覆盖与下载量":"先检索影像或打开有结果的历史检索";
     el("progress").hidden=el("stop").hidden=!running;
     el("run").hidden=running;
-    el("scope").disabled=el("local").disabled=el("force").disabled=running;
+    el("scope").disabled=el("local").disabled=el("force").disabled=busy||running;
+    el("scope").hidden=running&&!["page","all","selected"].includes(job.scope);
     if(running)el("recheck").textContent="正在分析 "+job.completed+" / "+job.total;
-    window.partitionUI?.busy(busy||onlineBusy||running,job);
+    window.partitionUI?.busy(busy||!active()||onlineBusy||running,job);
   }
   function report(info){
     job=info;
-    if(info.stopped&&info.scope!=="pairs"){
-      el("force").checked=!!info.force;el("local").checked=!!info.local_only;
-    }
+    displaySettings(info.running?info:null);
+    restore(info.checkpoint);
+    if(info.force&&info.checkpoint)el("force").checked=false;
     el("status").dataset.paused=String(!!info.stopped);
     el("status").dataset.retained=String(!!(info.retained||info.fallback));
     window.searchWorkspace?.progress(info);
-    el("status").textContent=info.error||[info.stage,info.force?(info.stopped?"继续时仍忽略旧缓存":"强制重算"):"",info.total?info.completed+" / "+info.total+" 景":"",
+    const kind={retry:"全部异常项",retry_selected:"已勾选异常项",pairs:"像对核验",smart:"智能选片核验"}[info.scope];
+    el("status").textContent=info.error||[kind,info.stage,info.force?(info.resuming?"从断点继续重算":"强制重算"):"",info.total?"本次进度 "+info.completed+" / "+info.total+" 景":"",
+      info.selected_tiles?"所选 "+info.selected_tiles+" 块":"",
+      !info.running?(info.local_only?"本次仅本地":"本次允许官方预览"):"",
       info.batch_count>1&&info.batch?"第 "+info.batch+" / "+info.batch_count+" 批":"",
       info.product,info.tile_count>1?"本景 "+info.tiles_done+" / "+info.tile_count+" 块":"",
       info.running?info.tile_id:"","研究区完整 "+info.known+" 景",info.partial?info.partial+" 景部分完成":"",
       info.unknown+" 景待核验",info.failed+" 景失败","整景成像率已知 "+(info.scene_known||0)+" 景",
       info.cached?"复用 "+info.cached+" 景":"",info.bytes?fmt(info.bytes/1e6," MB"):"",
-      !info.running&&info.last_failure?"最近失败 "+info.last_failure:"",
+      !info.running&&info.last_failure?"最近提示 · "+info.last_failure:"",
       info.fallback?info.fallback+" 景本次未取得完整结果，仍显示旧结果":"",
       info.retained?"其中 "+info.retained+" 景保留原全区结果。要重新核验，请清除分块选择后重算全区。":""].filter(Boolean).join(" · ");
     el("status").classList.toggle("ef-error",!!info.error);
@@ -218,7 +285,8 @@
     const previous=job;
     try{
       const data=await api(base+"/effective");
-      if(base!==scope||previous!==job||!data.id)return;
+      if(base!==scope||previous!==job)return;
+      if(!data.id){restore(data.checkpoint);window.partitionUI?.busy(busy||onlineBusy,job);return;}
       const wasRunning=job?.running;
       report(data);
       if(data.running){
@@ -233,37 +301,93 @@
       }
     }
   }
-  async function start(kind,subset=[],local=el("local").checked,force=el("force").checked,configure=false){
+  // 同一次分析只确认一次。旧检索即使仅核验一景或只用本地资料，也要核对研究区。
+  function approved(page,warning,local,total,extra="",confirmedPage=null){
+    const historical=page.effective_current===false&&page!==confirmedPage;
+    if(!historical&&!extra&&(local||total<=50))return true;
+    const lines=[historical?(window.matchesDraftSearch?.(page)?"将按本次检索的未保存范围核验，不会保存任务。":
+      "将按"+historicalArea(page)+" 核验，范围与当前任务不同。"):"",
+      warning,extra,local?"仅读取本地影像。":"优先读取本地影像，缺少时读取官方产品页和预览，每景影像数据最多 8 MiB。",
+      "继续分析？"];
+    return confirm(lines.filter(Boolean).join("\n"))&&page===onlinePage&&active()&&!onlineBusy;
+  }
+  function checkedScope(payload,selected=["selected","retry_selected"].includes(payload.scope)){
+    const request={...payload};
+    if(onlinePage.area_key)request.expected_area_key=onlinePage.area_key;
+    if(selected&&onlinePage.selection_key)
+      request.expected_selection_key=onlinePage.selection_key;
+    return request;
+  }
+  async function start(kind,subset=[],local=el("local").checked,force=el("force").checked,
+                       {configure=false,confirmedPage=null,partition=null}={}){
     if(!active())throw Error("请先打开一次检索");
     if(job?.running||busy)throw Error("分析正在进行，可以停止后再试");
     const base=scope;
-    const config=configure?window.partitionUI?.submission():null;
+    const retry=kind==="retry"||kind==="retry_selected";
+    const config=partition?{tile_ids:partition.tile_ids,options:partition.options}:
+      configure||retry?window.partitionUI?.submission():null;
     const selected=kind==="page"?(config?.ids||(subset.length?subset:onlinePage.items.map(v=>v.id))):[];
     if(kind==="page"&&!selected.length)throw Error("当前页没有影像");
     const total=kind==="all"||kind==="retry"?onlinePage.total_loaded:["selected","retry_selected"].includes(kind)?onlinePage.selected_count:selected.length;
-    const retry=kind==="retry"||kind==="retry_selected";
-    const warning=retry?"只重试"+(kind==="retry"?"全部候选":"已勾选")+" "+total+" 景中的部分完成、失败、待核验或整景采样异常项。":"将分批检查 "+total+" 景。";
-    if(total>50&&!local&&!confirm(warning+"缺少本地结果时逐景读取官方产品页和预览分块，每景影像数据最多 8 MiB。可随时暂停并复用结果。继续分析？"))return;
+    const target=kind==="selected"?"已勾选":kind==="all"?"全部候选":subset.length?"指定影像":"列表范围";
+    const scenes=retry?"只重试"+(kind==="retry"?"全部候选":"已勾选")+" "+total+" 景中的异常项":target+" "+total+" 景";
+    const warning=scenes+(config?.tile_ids?.length?" · 所选 "+config.tile_ids.length+" 块":" · 全区")+(force?" · 忽略缓存重算":"");
+    const extra=force&&checkpoint?"已有未完成的强制重算。范围或参数不同将替换旧断点，已保存的有效区结果会保留。":"";
+    if(!approved(onlinePage,warning,local,total,extra,confirmedPage))return false;
+    const replace=force&&checkpoint?{replace_checkpoint:checkpoint.token}:{};
+    // 分块限制空间范围。重试只取异常景，不能混入当前列表的 ids。
+    return submit(base,kind,selected,{...config,scope:kind,ids:selected,local_only:local,force,...replace});
+  }
+  async function submit(base,kind,selected,payload){
+    displaySettings(payload.resume?{...checkpoint,force:true}:payload);
     busy=true;controls();
     try{
-      const data=await api(base+"/effective","POST",{scope:kind,ids:selected,local_only:local,force,...config});
+      const data=await api(base+"/effective","POST",checkedScope(payload));
       if(base!==scope)return;
       window.searchWorkspace?.started(data,kind,selected);
       report(data);
       if(data.running)watch(base);
       else await finished(base,data);
-    }finally{busy=false;controls();}
+    }catch(error){
+      if(base!==scope)return;
+      if(error.status===409&&!onlineBusy)await loadOnlinePage().catch(()=>{});
+      if(base===scope)throw error;
+    }finally{
+      if(!job?.running)displaySettings(null);
+      busy=false;controls();
+    }
   }
-  // 由像对窗口等待本次任务结束，避免对每个像对发请求或重复触发整表刷新。
-  async function verifyPairs(token,mask,progress){
-    if(!active()||job?.running||busy)throw Error("请先等待当前有效区分析完成，或停止后再试");
+  resume.onclick=()=>{
+    if(!checkpoint||!active()||busy||job?.running||onlineBusy)return;
+    const {token,scope:kind,ids:original,total,local_only:local}=checkpoint;
+    if(!approved(onlinePage,"按断点中的范围继续核验 "+total+" 景，跳过本轮已有结果。",local,total)||token!==checkpoint?.token)return;
+    submit(scope,kind,original,{resume:token}).catch(reportError);
+  };
+  discard.onclick=async()=>{
+    if(!checkpoint||!active()||busy||job?.running||onlineBusy)return;
+    if(!confirm("清除本次重算的断点？已保存的有效区结果会保留。"))return;
     const base=scope;
     busy=true;controls();
     try{
-      let data=await api(base+"/effective","POST",{scope:"pairs",token,mask});
+      await api(base+"/effective","POST",{discard:checkpoint.token});
+      if(base!==scope)return;
+      restore(null);job=null;
+      el("status").classList.remove("ef-error");
+      el("status").textContent="已清除断点，保留已有分析结果。";
+    }catch(e){if(base===scope)reportError(e);}
+    finally{busy=false;controls();}
+  };
+  // 由像对窗口等待本次任务结束，避免对每个像对发请求或重复触发整表刷新。
+  async function verify(payload,progress){
+    if(!active()||job?.running||busy)throw Error("请先等待当前有效区分析完成，或停止后再试");
+    const base=scope;
+    displaySettings(payload);
+    busy=true;controls();
+    try{
+      let data=await api(base+"/effective","POST",checkedScope(payload));
       if(base!==scope)throw Error("检索已切换，请重新筛选");
       const id=data.id;
-      window.searchWorkspace?.started(data,"pairs",[]);
+      window.searchWorkspace?.started(data,payload.scope,[]);
       while(true){
         if(base!==scope||data.id!==id)throw Error("核验任务已切换，请重新筛选");
         report(data);progress(data,el("status").textContent);
@@ -274,6 +398,7 @@
       await finished(base,data);
       return data;
     }finally{
+      if(!job?.running)displaySettings(null);
       busy=false;controls();
       if(job?.running&&base===scope)watch(base);
     }
@@ -283,20 +408,24 @@
     el("scope").value="selected";
     el("scope").dispatchEvent(new Event("change"));
     el("status").textContent=report.selected_count?
-      "已选 "+report.selected_count+" 景。点击「分析有效区」开始。":"当前没有勾选影像，请重新选择分析范围。";
+      "已选 "+report.selected_count+" 景。点击「"+el("run").textContent+"」开始。":"当前没有勾选影像，请重新选择分析范围。";
   });
   function reportError(e){
     el("status").hidden=false;
     el("status").classList.add("ef-error");
     el("status").textContent=e.message;
   }
-  el("run").onclick=()=>start(el("scope").value,[],undefined,undefined,true).catch(reportError);
+  el("run").onclick=()=>start(el("scope").value,[],undefined,undefined,{configure:true}).catch(reportError);
   el("retry-selected").onclick=()=>start("retry_selected").catch(reportError);
   el("retry").onclick=()=>start("retry").catch(reportError);
+  async function stop(id){
+    if(!job?.running||job.id!==id)return;
+    await api(scope+"/effective","POST",{stop:id});
+  }
   el("stop").onclick=async()=>{
     if(!job?.running)return;
     try{
-      await api(scope+"/effective","POST",{stop:job.id});
+      await stop(job.id);
       el("status").textContent="正在暂停，保留已保存的分区结果…";
     }catch(e){el("status").textContent=e.message;}
   };
@@ -305,7 +434,7 @@
     el("unlocated").querySelectorAll("img").forEach(img=>URL.revokeObjectURL(img.src));
     el("unlocated").replaceChildren();el("layers").replaceChildren();
   }
-  async function show(keys,auto=true){
+  async function show(keys,auto=false){
     const ticket=++request,base=scope;
     ids=keys;clear();
     el("title").textContent=keys.length>1?"像对共同有效区域":"有效成像区域";
@@ -313,6 +442,8 @@
     el("review").textContent="读取研究区与已分析结果…";
     el("project-note").textContent="从原片或相机准备投影。已绑定 DEM 时生成正射，否则使用球体粗投影。";
     el("recheck").textContent=keys.length>1?"分析这两景":"分析此景";
+    el("recheck").title=el("local").checked?"仅读取本地影像":"优先本地，必要时读取官方预览";
+    el("recheck").dataset.force="false";
     if(!dialog.open)dialog.showModal();
     try{
       const data=await api(base+"/effective-view","POST",{ids:keys});
@@ -342,6 +473,7 @@
           xy=>el("coordinates").textContent=xy.map(v=>v.toFixed(5)+"°").join(" · "));
       const needs=data.items.filter(v=>v.meta.status==="pending");
       if(auto&&needs.length&&!job?.running)await start("page",needs.map(v=>v.id));
+      el("recheck").dataset.force=String(!needs.length);
       if(!needs.length&&!job?.running)el("recheck").textContent="重新分析";
     }catch(e){if(ticket===request)el("review").textContent=e.message;}
   }
@@ -350,21 +482,32 @@
   el("fit").onclick=()=>frame?.map.fit("region");
   el("fit-all").onclick=()=>frame?.map.fit("all");
   el("alpha").oninput=()=>frame?.setOpacity(el("alpha").value/100);
-  el("recheck").onclick=()=>start("page",ids,el("local").checked,true).catch(e=>el("review").textContent=e.message);
+  el("recheck").onclick=()=>start("page",ids,el("local").checked,el("recheck").dataset.force==="true").catch(e=>el("review").textContent=e.message);
   async function prepare(selected){
     const note=el(selected?"status":"project-note"),base=scope,owner=current?.id,ticket=request;
+    if(selected)note.hidden=false;
     if(dirty||saving){note.textContent="请先保存研究区与任务更改。";return;}
+    const payload=checkedScope({ids:selected?[]:ids},selected);
     busy=true;controls();note.textContent="核对本地影像与相机…";
     const stale=()=>base!==scope||owner!==current?.id||(!selected&&(!dialog.open||ticket!==request));
+    const changed=()=>(payload.expected_area_key&&payload.expected_area_key!==onlinePage?.area_key)||
+      (payload.expected_selection_key&&payload.expected_selection_key!==onlinePage?.selection_key);
     try{
-      const inputs=await api(base+"/effective-projection","POST",{ids:selected?[]:ids});
+      const inputs=await api(base+"/effective-projection","POST",payload);
       if(stale())return;
       await loadCatalog();
       if(stale())return;
+      if(changed())throw Error("范围已变化，请核对后重新准备投影。");
       await productionUI.useSelection(inputs.ids,inputs.mode,inputs.resolution_m);
       for(const popup of [dialog,$("smart-dialog"),$("analysis-dialog")])if(popup.open)popup.close();
       note.textContent="已载入，投影完成后请登记结果再复核。";
-    }catch(e){if(!stale())note.textContent=e.message;}
+    }catch(e){
+      if(!stale()&&e.status===409&&!onlineBusy)await loadOnlinePage().catch(()=>{});
+      if(!stale()){
+        if(selected)reportError(e);
+        else note.textContent=e.message;
+      }
+    }
     finally{busy=false;controls();}
   }
   el("project-selected").onclick=()=>prepare(true);
@@ -384,13 +527,13 @@
     const b=node("button",describe(meta),"ef-value");
     b.type="button";
     b.dataset.status=meta?.status||"pending";
-    b.title=meta?.status==="pending"||!meta?"点击分析此景的有效区，缺少本地结果时会读取官方预览":details(meta);
-    b.setAttribute("aria-label",describe(meta)+(meta?.status==="pending"||!meta?"，分析有效区":"，查看有效区详情"));
-    b.onclick=()=>show(keys);
+    b.title=meta?.status==="pending"||!meta?"查看研究区有效覆盖详情，可在详情中分析此景":details(meta);
+    b.setAttribute("aria-label",describe(meta)+"，查看有效区详情");
+    b.onclick=()=>show(keys,false);
     td.append(b);
     if(Number.isFinite(meta?.coverage))td.append(node("small",meta.native_check?"本地抽样":"估算"));
   }
-  window.effectiveUI={controls,start,verifyPairs,show,makeMap,fmt,sceneCell,sceneSummary,sceneRate,
+  window.effectiveUI={controls,start,verify,stop,show,makeMap,fmt,sceneCell,sceneSummary,sceneRate,
     cell:(item,td)=>button([item.id],item.effective,td),
     pairCell:(item,td)=>button([item.left.id,item.right.id],item.effective,td)};
   controls();

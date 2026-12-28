@@ -21,6 +21,8 @@ def run(root,step,sensors,level,check_before):
     base=fingerprint(result)
     print("previews",round(monotonic()-start,2),result["coverage"],"preflight",result.get("before"))
     if check_before:
+        if not result.get("before"):
+            raise ValueError("缺少同一批相机和研究区的初始复核。请先在测试目录运行 lunar_preflight.py，并使用相同的 --step。")
         assert result["before"]["settings_equal"] and result["before"]["terrain_equal"]
     for sensor in sensors:
         row=max((r for r in result["candidates"] if r["sensor"]==sensor),key=lambda v:v["valid"])

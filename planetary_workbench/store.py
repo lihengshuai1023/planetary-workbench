@@ -37,6 +37,22 @@ class TaskStore:
             db.execute("""CREATE TABLE IF NOT EXISTS production_targets (
                 task_id TEXT NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, saved_at TEXT NOT NULL,
                 settings TEXT NOT NULL, PRIMARY KEY(task_id,version))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS production_drafts (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id), version INTEGER NOT NULL,
+                revision INTEGER NOT NULL, saved_at TEXT NOT NULL, form TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS product_versions (
+                task_id TEXT NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL,
+                saved_at TEXT NOT NULL, restored_from INTEGER, product TEXT,
+                affected TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY(task_id,version))""")
+            if "affected" not in {row[1] for row in db.execute("PRAGMA table_info(product_versions)")}:
+                db.execute("ALTER TABLE product_versions ADD COLUMN affected TEXT NOT NULL DEFAULT '[]'")
+            # One explicit, single-use background registration per task.
+            db.execute("""CREATE TABLE IF NOT EXISTS workflow_follows (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id), receipt TEXT NOT NULL,
+                revision INTEGER NOT NULL, source_id TEXT NOT NULL, kind TEXT NOT NULL,
+                signature TEXT NOT NULL, focus TEXT NOT NULL, count INTEGER NOT NULL,
+                status TEXT NOT NULL, message TEXT NOT NULL, updated_at TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS camera_preflight (
                 task_id TEXT NOT NULL REFERENCES tasks(id), digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
                 membership TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(task_id,digest))""")
@@ -79,6 +95,16 @@ class TaskStore:
             for name,definition in [("checked_count","INTEGER NOT NULL DEFAULT 0"),
                                     ("total_count","INTEGER NOT NULL DEFAULT 0"),("heartbeat_at","TEXT")]:
                 if name not in run_columns:db.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
+            # 老库可能已经用缺少 DEFAULT 的表新建过任务或分支。仅恢复可以
+            # 确认从未编辑且没有版本引用的初版，不给部分还原的任务猜版号。
+            if any(c["name"] == "revision" and not c["notnull"] and c["dflt_value"] is None
+                   for c in db.execute("PRAGMA table_info(tasks)")):
+                db.execute("""UPDATE tasks SET revision=1
+                    WHERE revision IS NULL AND created_at=updated_at AND created_at!=''
+                      AND NOT EXISTS (SELECT 1 FROM task_history WHERE task_id=tasks.id)
+                      AND NOT EXISTS (SELECT 1 FROM task_branches WHERE parent_task_id=tasks.id)
+                      AND NOT EXISTS (SELECT 1 FROM runs WHERE task_id=tasks.id)
+                      AND NOT EXISTS (SELECT 1 FROM deleted_tasks WHERE task_id=tasks.id)""")
             # 对旧任务只登记真实存在的当前版本，不伪造过去的修改历史。
             for row in db.execute("SELECT * FROM tasks").fetchall():
                 self.record_history(db,row)
@@ -99,8 +125,13 @@ class TaskStore:
         if row is None:
             raise KeyError("任务不存在")
         item = dict(row)
-        item["region"] = json.loads(item["region"]) if item["region"] else None
-        item['reference_dem']=json.loads(item['reference_dem']) if item.get('reference_dem') else None
+        for key, label in (("region", "研究区"), ("reference_dem", "参考地形")):
+            try:
+                item[key] = json.loads(item[key]) if item.get(key) else None
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise ValidationError(
+                    f"任务「{item['name']}」版本 {item['revision']} 的{label}记录无法读取，请核对任务库备份。"
+                ) from exc
         # 同一配置可以有多个不同阶段的运行，状态随运行单独保存。
         item["execution_status"] = "per_run"
         item["quality_status"] = "not_evaluated"
@@ -109,6 +140,8 @@ class TaskStore:
     @classmethod
     def record_history(cls, db, row):
         item=cls.decode(row)
+        if type(item["revision"]) is not int or item["revision"] < 1:
+            return
         origin=db.execute("SELECT parent_task_id,parent_revision FROM task_branches WHERE child_task_id=?",(item["id"],)).fetchone()
         if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
         db.execute("INSERT OR IGNORE INTO task_history VALUES (?,?,?,?)",
@@ -136,7 +169,8 @@ class TaskStore:
         if task['reference_dem'] is not None:raise ValidationError('请创建任务后导入参考地形，再绑定产品')
         task_id, timestamp = str(uuid.uuid4()), now()
         with self.connection() as db:
-            db.execute("INSERT INTO tasks(id,name,goal,notes,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            # 部分旧任务表没有 revision 默认值，新建任务和分支均明确从版本 1 开始。
+            db.execute("INSERT INTO tasks(id,name,goal,notes,created_at,updated_at,revision) VALUES (?,?,?,?,?,?,1)",
                        (task_id, task["name"], task["goal"], task["notes"], timestamp, timestamp))
             row=db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
             self.record_history(db,row)
@@ -150,7 +184,7 @@ class TaskStore:
             raise ValidationError("保存需要 revision、task，以及 bounds 或 region")
         revision = payload["revision"]
         if type(revision) is not int or revision < 1:
-            raise ValidationError("无效的任务版本")
+            raise ValidationError("无效的任务版本，请核对配置历史与任务库备份")
         task = validate_task(payload["task"])
         if "region" in payload:
             region = validate_region(payload["region"])
@@ -163,11 +197,20 @@ class TaskStore:
             if task['reference_dem'] is not None and not db.execute('SELECT 1 FROM task_products WHERE task_id=? AND product_id=?',(task_id,task['reference_dem']['product_id'])).fetchone():
                 raise ValidationError('参考地形产品不属于当前任务')
             if item["revision"] != revision:
-                raise ConflictError("任务已由其他窗口修改，请重新打开后再保存")
+                raise ConflictError(f"其他窗口已保存到版本 {item['revision']}，本窗口的版本 {revision} 未写入。")
             if "reference_dem" not in payload["task"]:
                 task["reference_dem"] = item["reference_dem"]
             if (any(item[key] != value for key, value in task.items())
                     or _comparable_region(item["region"]) != _comparable_region(region)):
+                # 只恢复了任务主记录时，不能重用已有历史或分支所指的版本号。
+                later = db.execute("""SELECT revision FROM task_history WHERE task_id=? AND revision>?
+                    UNION ALL SELECT parent_revision FROM task_branches WHERE parent_task_id=? AND parent_revision>?
+                    ORDER BY 1 LIMIT 1""", (task_id, revision, task_id, revision)).fetchone()
+                if later:
+                    raise ConflictError(
+                        f"任务当前为版本 {revision}，历史或分支已记录版本 {later[0]}。"
+                        "未写入原任务，请点「另存我的修改」保留本次编辑并核对任务库备份。"
+                    )
                 db.execute("""UPDATE tasks SET name=?,goal=?,notes=?,region=?,reference_dem=?,
                     revision=revision+1,updated_at=? WHERE id=? AND revision=?""",
                     (task["name"], task["goal"], task["notes"], json.dumps(region) if region else None,
@@ -180,25 +223,79 @@ class TaskStore:
             if origin:item["origin"]={"task_id":origin[0],"revision":origin[1]}
             return item
 
-    def history(self,task_id):
-        self.get_task(task_id)
-        with self.connection() as db:
-            return [json.loads(row[0]) for row in db.execute(
-                "SELECT snapshot FROM task_history WHERE task_id=? ORDER BY revision DESC",(task_id,))]
+    @staticmethod
+    def _snapshot(task, revision, raw):
+        try:
+            entry = json.loads(raw)
+            if (not isinstance(entry, dict) or entry.get("id") != task["id"] or type(revision) is not int or
+                    type(entry.get("revision")) is not int or entry["revision"] != revision or revision < 1):
+                raise ValidationError("快照与任务或版号不符")
+            # 旧快照没有 reference_dem，保留原值和原有字段，不按新版重新生成。
+            validate_task({k: entry[k] for k in ("name", "goal", "notes")} |
+                          {"reference_dem": entry.get("reference_dem")})
+            region = entry["region"]
+            if region is not None and (not isinstance(region, dict) or not isinstance(region.get("bounds"), dict)
+                                       or not isinstance(region.get("geometry"), dict)
+                                       or not region["geometry"].get("coordinates")):
+                raise ValidationError("研究区记录不完整")
+            if revision == task["revision"] and (
+                any(entry.get(k) != task[k] for k in ("name", "goal", "notes", "reference_dem"))
+                or _comparable_region(entry["region"]) != _comparable_region(task["region"])
+            ):
+                raise ValidationError("快照与已保存任务不符")
+            # 单条中的 NaN 或非法字符不应令整个历史响应无法序列化。
+            json.dumps(entry, ensure_ascii=False, allow_nan=False).encode()
+            return entry
+        except ValidationError as exc:
+            raise ValidationError(f"版本 {revision} 的{exc}，不能新建分支。") from exc
+        except (KeyError, ValueError, TypeError, RecursionError) as exc:
+            raise ValidationError(f"版本 {revision} 的配置快照无法读取，不能新建分支。") from exc
 
-    def branch(self,task_id,revision,name):
+    def history(self,task_id):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            task = self._active_task(db, task_id)
+            rows = []
+            for revision, raw in db.execute(
+                    "SELECT revision,snapshot FROM task_history WHERE task_id=? ORDER BY revision DESC", (task_id,)):
+                try:
+                    entry = self._snapshot(task, revision, raw)
+                except ValidationError as exc:
+                    entry = {"revision": revision, "history_error": str(exc)}
+                if type(revision) is int and type(task["revision"]) is int and revision > task["revision"]:
+                    entry["history_ahead"] = True
+                rows.append(entry)
+            return rows
+
+    def branch(self,task_id,revision,name,*,draft=None):
         name=validate_task({"name":name})["name"]
         if type(revision) is not int:
             raise ValidationError("无效的历史版本")
+        if draft is not None:
+            if not isinstance(draft,dict) or set(draft)!={"goal","notes","reference_dem","region"}:
+                raise ValidationError("另存分支需要完整的任务配置和研究区")
+            fields=validate_task({k:draft[k] for k in ("goal","notes","reference_dem")}|{"name":name})
+            fields["region"]=validate_region(draft["region"])
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._active_task(db, task_id)
+            task = self._active_task(db, task_id)
             row=db.execute("SELECT snapshot FROM task_history WHERE task_id=? AND revision=?",(task_id,revision)).fetchone()
             if not row:
                 raise KeyError("历史版本不存在")
-            old=json.loads(row[0]); task_id_new=str(uuid.uuid4()); timestamp=now()
+            old=self._snapshot(task,revision,row[0]); task_id_new=str(uuid.uuid4()); timestamp=now()
+            # 冲突时一次写入旧版上尚未保存的配置。不覆盖其他窗口的修改，也不留下半成品分支。
+            if draft is not None:
+                ref=fields["reference_dem"]
+                if (ref and ref!=old.get("reference_dem") and not db.execute(
+                        "SELECT 1 FROM task_products WHERE task_id=? AND product_id=?",
+                        (task_id,ref["product_id"])).fetchone()):
+                    raise ValidationError("参考地形不属于原版或当前任务，请重新核对")
+                old=fields
             reference=old.get('reference_dem')
-            db.execute("INSERT INTO tasks(id,name,goal,notes,region,reference_dem,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            if reference and not db.execute("SELECT 1 FROM products WHERE id=?", (reference["product_id"],)).fetchone():
+                raise ValidationError("参考地形的原产品记录不存在，无法创建分支，请核对任务库备份。")
+            db.execute("""INSERT INTO tasks(id,name,goal,notes,region,reference_dem,created_at,updated_at,revision)
+                VALUES (?,?,?,?,?,?,?,?,1)""",
                 (task_id_new,name,old["goal"],old["notes"],json.dumps(old["region"]) if old["region"] else None,json.dumps(reference) if reference else None,timestamp,timestamp))
             # 指定参考地形属于配置；只继承该产品的未勾选只读引用，不继承影像输入选择。
             if reference:

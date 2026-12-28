@@ -34,18 +34,36 @@ def command_plan(svc,tid,kind,payload):
 
 def outline(kind,plan):
     if kind=="production":
+        from .stereo_trial import METHODS,ZONES
+        def method(k):
+            if k=="asp_bm":return "BM · 块匹配"
+            if k=="asp_mgm":return "MGM · 多方向匹配"
+            return METHODS[k][0] if k in METHODS else k
         opts=plan["options"]
         titles=[str(i.get("product_id") or Path(i.get("path","")).name or i.get("id","")[:8]) for i in plan["images"]]
         cues=[f"{len(titles)} 景"] if titles else []
         if opts.get("pairs"):
-            cues.append(f"{len(opts['pairs'])} 对")
+            cues.append(f"试验 {len(opts['trial_pairs'])} / {len(opts['pairs'])} 对" if "trial_pairs" in opts
+                        else f"{len(opts['pairs'])} 对")
         for k,label in (("resolution_m",""),("dem_resolution_m","地形 ")):
             if opts.get(k):
                 cues.append(f"{label}{opts[k]:g} m/像元")
         if opts.get("blend"):
             cues.append({"mean":"有效值均值","first":"首个有效值"}.get(opts["blend"],str(opts["blend"])))
-        if opts.get("matching"):
-            cues.append(opts["matching"])
+        if trial:=opts.get("trial"):
+            zones=trial.get("zones") or [trial.get("zone","area")]
+            cues.append("仅试匹配 · "+"、".join(ZONES.get(k,k) for k in zones))
+            if trial.get("width_m"):
+                cues.append(f"目标宽 {trial['width_m']:g} 米")
+            cues.append(" / ".join(method(k) for k in trial["methods"]))
+        elif opts.get("pair_methods"):
+            cues.append("逐对匹配 · "+" / ".join(dict.fromkeys(method(k or opts["matching"]) for k in opts["pair_methods"])))
+        elif opts.get("matching"):
+            cues.append(method(opts["matching"]))
+        if network:=opts.get("control_network"):
+            cues.append("控制网平差 · "+network["version"][:8])
+        elif opts.get("bundle"):
+            cues.append("自动双景相对平差")
         if opts.get("parent_id"):
             cues.append("上游 "+opts["parent_id"][:8])
         if titles:
@@ -131,8 +149,10 @@ def preview(svc,tid,kind,payload,host,*,reserve=False):
     info=dict(engine=kind,mode=mode,task_name=task["name"],revision=task["revision"],title=title,
                 steps=count,token=token,shared=shared,minimum=spec,rationale=rationale,summary=outline(kind,plan),
                 node=available(plan) if kind=="production" else None,
-                auto_gpu=resources.gpu_mode(kind,plan)=="auto",
+                auto_gpu=resources.gpu_mode(kind,plan)=="auto",profile=resources.profile(kind,plan),
                 follow=choices(plan) if kind=="production" else [])
+    if kind=="production" and plan["options"].get("trial"):
+        info["trial"]=True
     if reserve:
         info["_input_keys"]=input_keys(svc.store.data_dir,plan)
     return info
@@ -143,29 +163,102 @@ def locate(svc,item):
     return engine._run(item["task_id"],item["run_id"])
 
 
-def inspect(svc,item):
+def _bound_state(svc,item,*,read_only=False):
     path=locate(svc,item)
     prod=item["engine"]=="production"
-    state=production.read_status(path) if prod else command_jobs._state(path)
-    slot=state.get("compute",{})
+    if read_only:
+        state=production.document(path/"state.json")
+    else:
+        state=production.read_status(path) if prod else command_jobs._state(path)
+    slot=state.get("compute")
+    allocation=item.get("allocation")
     if (state.get("id")!=item["run_id"] or state.get("task_id")!=item["task_id"] or
-            slot.get("id")!=item["id"] or slot.get("ticket")!=item["allocation"]["ticket"]):
+            not isinstance(slot,dict) or not isinstance(allocation,dict) or not allocation.get("ticket") or
+            slot.get("id")!=item["id"] or slot.get("ticket")!=allocation["ticket"]):
         raise ConflictError("原运行已由其他方式继续，请打开原记录核对进度")
     if prod and state["hash"]!=item["info"]["token"]:
         raise ConflictError("队列方案与实际生产版本不符")
+    if item["engine"]=="pipeline" and state.get("plan_hash")!=item["info"]["token"]:
+        raise ConflictError("队列方案与实际流程版本不符")
+    return path,state
+
+
+def saved_steps(svc,item):
+    """只读列出上次保存的步骤，能否复用仍以启动时的完整校验为准。"""
+    path,state=_bound_state(svc,item,read_only=True)
+    if item["engine"]=="pipeline":
+        return [dict(label=name) for name in state["step_names"][:state["completed_steps"]]]
+    snapshot=production.snapshot_for(path,state)
+    invalid=production.invalid_steps(path,state,snapshot)
+    labels={step["id"]:step["label"] for step in snapshot["steps"]}
+    return [dict(label=labels.get(step["id"],step["id"]),issue=invalid.get(step["id"]))
+            for step in state["completed"]]
+
+
+def _complete(path,state,item,count):
+    expected=item["info"]["steps"]
+    if item["engine"]=="command":
+        return True  # A single command has no step counter.
+    if item["engine"]=="pipeline":
+        # Legacy flows without checkpoint counts only reported the final state.
+        return (state.get("step_count",expected)==expected and
+                ("completed_steps" not in state or count==expected))
+    standby=state.get("standby",[])
+    if (not isinstance(standby,list) or state.get("count",expected)!=expected or
+            not count or count+len(standby)!=expected or state.get("branch_errors")):
+        return False
+    done=[s.get("id") for s in state["completed"] if isinstance(s,dict)]
+    ids=done+standby
+    if not all(isinstance(key,str) and key for key in ids) or len(set(ids))!=expected:
+        return False
+    # A matching count alone cannot certify that the intended steps ran. Only
+    # unused backup branches in this frozen snapshot may have no output.
+    try:
+        steps=production.snapshot_for(path,state)["steps"]
+        backups={s["id"] for s in steps if (s.get("pair") or {}).get("backup_for")}
+        return set(standby)<=backups and set(ids)=={s["id"] for s in steps}
+    except (ValueError,KeyError,OSError,TypeError,AttributeError):
+        return False
+
+
+def inspect(svc,item):
+    path,state=_bound_state(svc,item)
+    prod=item["engine"]=="production"
+    slot=state["compute"]
+    # Only native run states may drive the queue. A damaged state file
+    # saying "ready" or "linking" must never authorize another launch.
+    status=state.get("status")
+    if status not in (*production.ACTIVE,*production.RETRYABLE,"succeeded"):
+        return "stale","原运行状态无效，请打开运行记录核对",item["completed"],slot
     msg=(state.get("error") or state.get("activity")) if prod else state.get("message")
-    count=len(state.get("completed",[])) if prod else state.get("completed_steps",0)
-    if state["status"]=="succeeded":
+    if prod:
+        steps=state.get("completed",[])
+        count=len(steps) if isinstance(steps,list) else None
+    else:
+        count=state.get("completed_steps",0)
+    if type(count) is not int or count<0:
+        if status not in production.ACTIVE:
+            status="stale"
+        return status,"原运行步骤计数无效，请核对运行记录",item["completed"],slot
+    if status=="succeeded":
+        if not _complete(path,state,item,count):
+            return "stale","完成记录与计划步骤不符，请核对运行记录",min(count,item["info"]["steps"]),slot
         count=item["info"]["steps"]
-    return state["status"],str(msg or "")[:900],count,slot
+    return status,str(msg or "")[:900],count,slot
 
 
 def launch(svc,item):
     kind,tid,payload=item["engine"],item["task_id"],item["payload"]
     allocation=item["allocation"]
-    svc.store.get_task(tid)
+    task=svc.store.get_task(tid)
+    if task["revision"]!=item["info"]["revision"]:
+        raise ConflictError("任务版本已变化，请重新检查方案")
     if item["info"]["token"]!=payload["hash" if kind=="production" else "token"]:
         raise ConflictError("待执行内容与已确认方案不符")
+    if item.get("resume"):
+        # A run can also be continued manually from the run history. Its
+        # latest checkpoint must still belong to this queue attempt.
+        _bound_state(svc,dict(item,allocation=item.get("prior_allocation")),read_only=True)
     if kind=="production":
         if item.get("resume"):
             return svc.production.control(tid,item["run_id"],"resume",allocation=allocation)

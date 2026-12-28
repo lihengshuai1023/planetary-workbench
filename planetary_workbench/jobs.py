@@ -41,9 +41,11 @@ def is_our_worker(row):
 
 
 def snapshot_for(task, products):
+    from .filechecks import checked_raster_version
     return {"target":"input_file_audit","task":task,
             "inputs":[{"id":p["id"],"path":p["path"],"size":p["size"],"mtime_ns":p["mtime_ns"],
-                       "metadata_signature":p.get("metadata_signature")}
+                       "metadata_signature":p.get("metadata_signature"),
+                       **({"raster_version":version} if (version:=checked_raster_version(p)) is not None else {})}
                       for p in products if p["selected"]],
             "scope":"文件及伴随元数据属性一致性审计；不读取影像像元或计算全文件校验，不代表相机、科学质量或文件内容已验证。"}
 

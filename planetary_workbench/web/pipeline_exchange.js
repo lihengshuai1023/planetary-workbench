@@ -91,16 +91,22 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
   }
   async function edit(recipe,ref){
     if(locked())return;
+    const stamp=epoch;
     const opened=await open({recipe},[],false,ref);
-    if(opened)close();
+    if(opened&&epoch===stamp){
+      close();
+      const {index,definitions}=read();
+      if(definitions[index]?.controlOnly)focusRepair();
+    }
   }
   function importFile(){
     if(locked())return;
     show("导入流程文件",text(replay?"选择标准 PWF、完整草稿 JSON 或 ZIP。只读取步骤和附件，不运行命令或自动登记程序。":"选择标准流程 JSON 文件，打开后可编辑步骤和参数。"),
       pick("source",replay?"输入 .json 或 .zip 文件的绝对路径":"输入标准流程 .json 文件的绝对路径"));
     const load=act("read","读取流程",()=>job(async live=>{
-      const path=el("source").value.trim();
-      if(!path)throw Error("请先选择本机流程文件。");
+      const path=el("source").value;
+      if(!path.trim())throw Error("请先选择本机流程文件。");
+      if(path!==path.trim())throw Error("流程文件路径首尾有空格，请核对路径和扩展名。");
       if(!replay&&!/\.json$/i.test(path))throw Error("请选择标准流程 JSON 文件。");
       if(dirty&&!confirm("当前流程包有尚未导出的改动。确定放弃更改并读取另一个文件吗？"))return;
       report("正在核对文件与步骤…");
@@ -115,8 +121,8 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
     footer.append(gap(),load);
   }
   function recipeRow(recipe,file){
-    const issues=recipe.steps.map((s,i)=>!read().items.find(o=>o.name===s.name)?.runnable?
-      "第 "+(i+1)+" 步 "+s.name:null).filter(Boolean);
+    const issues=recipe.steps.map((s,i)=>!runnable(s.name)?
+      "第 "+(i+1)+" 步 "+s.name+(controlOnly(s.name)?"（转控制网核对）":""):null).filter(Boolean);
     const filename=pack.files.length?file:base(pack.source.path);
     const frag=pack.draft?.fragments.find(f=>f.file===file);
     const hint=Array.isArray(frag?.requires)?frag.requires.map(label).join(" · "):label(frag?.requires);
@@ -231,8 +237,8 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
         if(live()){body.textContent=result.text;report("");}
       }))),body,pick("extract-dir","选择已存在的提取目录",directory));
     const extract=all=>job(async live=>{
-      const directory=el("extract-dir").value.trim();
-      if(!directory)throw Error("请选择现有的提取目录。");
+      const directory=el("extract-dir").value;
+      if(!directory.trim())throw Error("请选择现有的提取目录。");
       if(!confirm("确认将"+(all?"全部文件":member.value)+"提取到新目录？只提取你信任的资料。"))return;
       const res=await api("extract-member",{source:pack.source,file:all?"":member.value,directory});
       if(live()){
@@ -259,6 +265,9 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
   const safeName=v=>typeof v==="string"&&/^[a-z][a-z0-9_]{0,63}$/.test(v);
   const runnable=name=>read().items.find(i=>i.name===name&&i.runnable);
   const commandName=step=>step.mapped_name||step.name;
+  // 与流程依赖检查中的专用步骤对应。cnetcheck 和两种控制网格式转换可走普通命令。
+  const controlOnly=name=>["jigsaw","pointreg","autoseed","mat2cnet"].includes(name)||
+    /^cnet(2dem|2mat|add|combinept|diff|edit|extract|hist|merge|newradii|ref|split|stats|table|thinner|winnow)$/.test(name);
   // 外部记录与本机命令重名也需要人工核对，避免替换原算法。
   const external=step=>["script","external","algorithm"].includes(step.kind);
   const mapped=s=>s.kind!=="manual"&&(!external(s)||s.mapped_name)&&runnable(commandName(s));
@@ -271,21 +280,25 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
   }
   function address(step){
     const name=commandName(step);
-    if(["jigsaw","cnetcheck","cnetpvl2bin","cnetbin2pvl"].includes(name))return "control";
+    if(controlOnly(name))return "control";
     if(external(step)||String(name).startsWith("custom_"))return "custom";
     if(read().origin?.issues||read().items.some(o=>o.name===name))return "setup";
     if(!step.kind||step.kind==="command")return "custom";
     return "setup";
   }
   function jointAction(step){
-    return button("带参数到联合平差",()=>{
-      const values=step.edited_params||step.params||{};
-      const ref={step:label(step.id||"jigsaw"),params:values.explicit||values};
+    const values=step.edited_params||step.params||{},params=values.explicit||values;
+    const title=window.jointUI.hasValues(params)?"去控制网核对联合平差参数":"前往控制网查看联合平差";
+    return button(title,()=>{
+      if(read().task!==current?.id)return;
+      const ref={step:label(step.id||"jigsaw"),params};
       if(window.jointUI.offer(ref)){
         close();
         window.workbenchView.show("control-panel");
+        if($("workspace").dataset.view==="control-panel")
+          ($("cn-pwf").hidden?$("cn-build-tab"):$("cn-pwf").querySelector("span")).focus();
       }
-    });
+    },"primary");
   }
   function resolution(step,panel){
     panel=panel||address(step);
@@ -523,8 +536,8 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
     }
     attach.append(node("strong","附带程序源码或配置 · 可选"),text("只选择有权分享的文本资料。请移除口令、密钥和私有路径。"),path,
       line(place,act("include","加入附件",()=>{
-        const path=el("attachment").value.trim(),file=place.value.trim();
-        if(!path||!file){report("请确认附件路径和包内名称。",true);return;}
+        const path=el("attachment").value,file=place.value;
+        if(!path.trim()||!file||file!==file.trim()){report("请确认附件路径，包内名称首尾不能有空格。",true);return;}
         pending.push({path,file});attached();el("attachment").value=place.value="";report();
       })),files);
     const help=guide?"导出 AI 资料":"导出流程";
@@ -548,9 +561,10 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
     };
     type.onchange();
     const submit=act("write","确认导出",()=>job(async live=>{
-      const dir=el("directory").value.trim(),name=filename.value.trim(),key=type.value;
+      const dir=el("directory").value,name=filename.value,key=type.value;
       const ext=key==="guide"?".md":["kit","zip"].includes(key)?".zip":".json";
-      if(!dir||!name.toLowerCase().endsWith(ext)||/[\\/]/.test(name))throw Error("请填写目录和以 "+ext+" 结尾的新文件名。");
+      if(name!==name.trim())throw Error("新文件名首尾不能有空格，请核对后再导出。");
+      if(!dir.trim()||!name.toLowerCase().endsWith(ext)||/[\\/]/.test(name))throw Error("请填写目录和以 "+ext+" 结尾的新文件名。");
       if(key==="zip"&&el("attachment").value.trim())throw Error("请先点击「加入附件」，或清空未添加的文件路径。");
       directory=dir;
       const body={path:dir.replace(/\/$/,"")+"/"+name};
@@ -597,7 +611,9 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
         }
         panel.append(row);
       }
-      footer.append(button("基础配置",()=>{close();window.setupUI.open();}),gap(),button("重新检查",diagnose));
+      if(result.items.some(item=>item.panel==="setup")||result.issues.length)
+        footer.append(button("基础配置",()=>{close();window.setupUI.open();}));
+      footer.append(gap(),button("重新检查",diagnose));
     });
   }
   function repair(step,def){
@@ -607,6 +623,12 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
     const bad=[...Object.keys(step.params),...Object.keys(step.bindings)].filter(k=>!keys.has(k));
     if(def?.runnable&&!bad.length)return;
     row.hidden=false;
+    if(def?.controlOnly){
+      const help=text(def.reason),go=resolution(step,"control");
+      help.id="pwf-control-help";go.setAttribute("aria-describedby",help.id);
+      row.append(help,go,fold("查看原始参数和连接",node("pre",json(step))));
+      return;
+    }
     row.append(text(!def?.runnable?def?.reason||"本机找不到这条命令，可登记或关联已有命令。":
       "以下字段在本机不可用 · "+bad.join("、"),"pwf-warning"),
       fold("查看原始参数和连接",node("pre",json(step))));
@@ -624,6 +646,12 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
         replace({...step,name:combo.value});
       })));
     }
+  }
+  function focusRepair(){
+    const go=el("repair").querySelector("button");
+    if(!go)return;
+    go.focus({preventScroll:true});
+    el("repair").scrollIntoView({block:"center",inline:"nearest"});
   }
   function variables(){
     const {recipe,index}=read(),copy=clone(recipe),names=inputNames();
@@ -722,7 +750,8 @@ window.createPipelineExchange=({request,button,option,register,notice,locked,ope
   el("open-package").onclick=()=>view();
   el("builtins").onclick=library;
   el("diagnose").onclick=diagnose;
-  return {repair,origin,close,unsaved:()=>dirty,reset(){
+  return {repair,focusRepair,controlOnly,origin,close,unsaved:()=>dirty,reset(){
+    window.jointUI?.clearOffer();
     close();dirty=false;pack=null;tab="";extracted="";chosen.clear();el("open-package").hidden=true;origin(null);
   }};
 };

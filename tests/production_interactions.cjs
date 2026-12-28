@@ -3,7 +3,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("nod
 class Element {
   constructor(tag="",text="") {
     this.tag=tag; this.textContent=text; this.value=""; this.checked=false; this.disabled=false;
-    this.dataset={}; this.listeners={}; this.classList={toggle(){}};
+    this.dataset={}; this.listeners={}; this.classList={toggle(){},add(){}};
     this.parentElement={nextElementSibling:{}}; this.validity={badInput:false,valid:true};
   }
   set textContent(value){this.text=value; this.children=[];}
@@ -15,8 +15,13 @@ class Element {
   focus(){this.focused=true;}
   scrollIntoView(){this.scrolled=true;}
   append(...children){this.children.push(...children);}
+  prepend(...children){this.children.unshift(...children);}
   before(child){this.sibling=child;}
-  querySelector(name){return $(this.tag+" "+name);}
+  querySelector(name){
+    // These fixtures have no compatible height peer and no mounted version selector.
+    if(name===".rv-spot-revisions select")return null;
+    return $(this.tag+" "+name);
+  }
   replaceChildren(...children){this.textContent=""; this.append(...children); if(this.tag==="select")this.value="";}
   addEventListener(event,fn){(this.listeners[event]??=[]).push(fn);}
   fire(event){return Promise.all(this.listeners[event].map(fn=>fn({target:this})));}
@@ -41,9 +46,11 @@ const swap=()=>el("chosen").children[1].children[1].click();
 const a="/night/image.cub",b="/day/image.cub",c="/third/raw.img",dem="/ref/terrain.tif";
 const files=[a,b,c,dem].map((path,i)=>({id:String(i),path,size:1234,mtime_ns:"1000000000000000001",selected:i<2}));
 const statuses=[],starts=[];
-let lastOptions,delayPlan,run,view,gridIssue,delayTiles;
+let lastOptions,delayPlan,run,view,gridIssue,delayTiles,rejectStart;
 let otherRuns=[];
 async function api(url,method,body) {
+  if(url.endsWith("/draft"))return {version:0,form:null};
+  if(url.endsWith("/analysis/smart-plan"))return {};
   if(url.endsWith("/inputs"))return structuredClone(files);
   if(url.endsWith("/tiling")){
     assert.equal(method,"POST");
@@ -59,13 +66,15 @@ async function api(url,method,body) {
   if(url.endsWith("/plan")){
     lastOptions=structuredClone(body);
     if(gridIssue)throw Object.assign(new Error("网格超限"),{grid_issue:gridIssue});
+    const images=body.image_ids.map(id=>structuredClone(files.find(f=>f.id===id)));
     const snapshot={revision:ctx.current.revision,options:body,steps:[],grids:{},budget:{estimated_bytes:5000},
-      images:[],environment:{prefix:"test",tools:{}},warnings:[]};
+      images,environment:{prefix:"test",tools:{}},warnings:[]};
     if(delayPlan)await delayPlan;
     return {snapshot,hash:"checked",free_bytes:9999,blockers:[],runnable:true};
   }
   if(url.endsWith("/register"))return {errors:[],product_id:url.split("/").at(-2)};
   if(url.endsWith("/production")&&method==="POST"){
+    if(rejectStart)await rejectStart();
     starts.push(structuredClone(body));
     run={id:"run",task_id:ctx.current.id,status:"running",count:1,completed:[],directory:"/results",
       revision:ctx.current.revision,current_revision:ctx.current.revision,activity:"",snapshot:{options:structuredClone(body.options),steps:[],images:[],warnings:[]}};
@@ -75,14 +84,15 @@ async function api(url,method,body) {
   if(url.endsWith("/run"))return structuredClone(run);
   throw Error(url);
 }
-const ctx=vm.createContext({$,node:(...args)=>new Element(...args),api,current:null,dirty:false,saving:false,Event,
+const ctx=vm.createContext({$,node:(...args)=>new Element(...args),api,current:null,taskTicket:1,dirty:false,saving:false,Event,
   Option:class extends Element {constructor(title,value){super("option",title);this.value=value;}},
   selectionPending:false,catalogConditions:{extension:"img"},loadCatalog:async()=>ui.catalogChanged(),setTimeout:()=>1,clearTimeout(){},
   window:{workbenchView:{showResults(){view="results-panel";},show(id){view=id;}},
-    pairBatchUI:{edit(){},results(){}},trialsUI:{reference:()=>false,values:()=>({}),onChange(){},restore(){},update(){},options(){},compare(){}},
+    pairBatchUI:{edit(){},results(){},networkLinks(){return [];}},trialsUI:{name:k=>k,reference:()=>false,values:()=>({}),onChange(){},restore(){},update(){},options(){},compare(){}},
     heightCheckUI:{close(){},action(){}},cameraChange:{close(){},actions(){}},terrainFusionUI:{actions(){}},domFusionUI:{actions(){}}},
   CustomEvent:class {constructor(type,{detail}){this.type=type;this.detail=detail;}},
   document:{dispatchEvent(event){assert.equal(event.type,"workbench-run");statuses.push(structuredClone(event.detail));}}});
+vm.runInContext(fs.readFileSync("planetary_workbench/web/record-json.js","utf8"),ctx);
 vm.runInContext(fs.readFileSync("planetary_workbench/web/production_progress.js","utf8"),ctx);
 vm.runInContext(fs.readFileSync("planetary_workbench/web/production.js","utf8"),ctx);
 const ui=ctx.window.productionUI;
@@ -92,9 +102,31 @@ async function open(id,revision=1){
 }
 
 (async()=>{
+  const existing=files.splice(0);
+  await open("empty");el("prepare").onclick();
+  assert.equal(view,"input-panel");assert.ok($("catalog-import").focused);
+  files.push({...existing[0],path:"/demo.fits"});
+  await open("unusable");el("prepare").onclick();
+  assert.equal(view,"input-panel");assert.match(el("empty-note").textContent,/IMG.*CUB/);
+  files[0]={...existing[0],availability:"missing"};
+  await open("missing");el("prepare").onclick();assert.equal(view,"input-panel");
+  files[0]={...existing[0],path:"/ortho.tif"};
+  await open("mosaic");el("prepare").onclick();assert.equal(view,"production-panel");
+  files.splice(0,files.length,...existing);
   await open("moon");
   assert.deepEqual(selected(),[a,b]);
   assert.match(el("chosen").textContent,/night.*day/);
+  await input("batch-size","");
+  assert.match(el("batch-note").textContent,/默认每批 12 景/);
+  await el("batch-size").fire("blur");
+  assert.equal(el("batch-size").value,"12");
+  el("batch-size").validity.badInput=true;
+  await input("batch-size","");
+  assert.match(el("batch-note").textContent,/每批请填/);
+  await el("batch-size").fire("blur");
+  assert.equal(el("batch-size").value,"");
+  el("batch-size").validity.badInput=false;
+  await input("batch-size","12");
   await add(c); await mode("dem");
   assert.deepEqual(selected(),[]);
   assert.match(el("hint").textContent,/3 幅/);
@@ -132,7 +164,8 @@ async function open(id,revision=1){
   await open("moon",2);
   assert.equal(el("filter").value,"third");
   assert.equal(el("res").value,"8");
-  assert.ok(el("bundle").checked&&el("cal").checked);
+  assert.ok(el("bundle").checked&&!el("cal").checked,"恢复参数时须重新确认定标");
+  await input("cal",true);
   assert.deepEqual([el("left").value,el("right").value],[right,left]);
   await el("plan").click();
   files[1].mtime_ns="1000000000000000002";
@@ -148,6 +181,14 @@ async function open(id,revision=1){
   resolve(); await pending; delayPlan=null;
   assert.ok(el("start").disabled,"a stale plan cannot re-enable starting");
   await mode("ortho");
+  assert.equal(el("res").value,"2","首次影像格距使用独立默认值");
+  await input("res","7.5");
+  await mode("stereo_dom");
+  assert.equal(el("res").value,"7.5");
+  assert.equal(el("dem-res").value,"8","双景 DEM 的手动值应进入立体 DOM 的 DEM 框");
+  await input("dem-res","15");
+  await mode("ortho");
+  assert.equal(el("res").value,"7.5");
   assert.deepEqual(selected(),[a,b,c]);
   await el("plan").click();
   files[3].size++;
@@ -155,7 +196,31 @@ async function open(id,revision=1){
   assert.ok(el("start").disabled,"reference DEM changed");
   await mode("dem"); await el("plan").click();
   assert.deepEqual(selected(),[a,b]);
+  assert.equal(lastOptions.resolution_m,15,"检查方案采用独立的 DEM 格距");
+  const occupied=Object.assign(new Error("占用"),{status:409,production_busy:true});
+  rejectStart=async()=>{throw occupied;};
   await el("start").click();
+  assert.ok(!el("queue").disabled&&!el("start").disabled&&!el("queue").hidden);
+  assert.match(el("hint").textContent,/加入队列/);
+  assert.doesNotMatch(el("hint").textContent,/本地输入/);
+  let quoted;
+  ctx.window.computeUI={add:(kind,body)=>{quoted=structuredClone({kind,body});}};
+  el("queue").onclick();
+  assert.deepEqual(quoted,{kind:"production",body:{options:lastOptions,hash:"checked"}});
+  rejectStart=async()=>{assert.ok(el("start").disabled&&el("queue").disabled);await input("margin","384");throw occupied;};
+  await el("start").click();
+  assert.ok(el("start").disabled&&el("queue").disabled&&el("queue").hidden,"busy response cannot restore an edited plan");
+  await el("plan").click();
+  rejectStart=async()=>{throw Object.assign(new Error("版本已变化"),{status:409});};
+  await el("start").click();
+  assert.ok(el("queue").hidden&&el("start").disabled);
+  assert.match(el("hint").textContent,/版本已变化/);
+  rejectStart=async()=>{throw new Error("网络连接断开");};
+  await el("plan").click();await el("start").click();
+  assert.ok(el("queue").hidden&&el("start").disabled);
+  assert.match(el("hint").textContent,/避免重复/);
+  rejectStart=null;
+  await el("plan").click();await el("start").click();
   assert.deepEqual(starts,[{options:lastOptions,hash:"checked"}]);
   assert.equal(view,"results-panel");
   run.active_step="stereo";
@@ -177,15 +242,19 @@ async function open(id,revision=1){
   run.checkpoint=null;
   run.snapshot.steps=[];
   run.status="succeeded";
+  run.directory="/results/月面 复核/"+("2026-12-26_".repeat(20));
   run.completed=[{id:"dem",kind:"dem",result:{raster:{width:1,height:1,valid_pixels:1,area_pixels:1,coverage_percent:100}},
     files:[{role:"product",name:"DEM.tif",size:64}]}];
   await ui.load();
   assert.deepEqual(statuses,["running","paused","succeeded"].map(status=>({taskId:"moon",status})));
-  await el("results").children[0].children[0].children.at(-1).click();
+  const register=el("results").children[0].children[0].children.at(-1);
+  await register.click();
   assert.match(el("message").textContent,/已登记.*设为参考地形.*绑定并保存/);
-  await el("message").children[0].click();
+  assert.equal(register.dataset.locateInput,"dem");
+  assert.equal(register.dataset.register,undefined);
+  await register.click();
   assert.equal(view,"input-panel");
-  assert.equal($("catalog-search").value,"/results/dem/DEM.tif");
+  assert.equal($("catalog-search").value,run.directory+"/dem/DEM.tif");
   assert.equal(Object.keys(ctx.catalogConditions).length,0);
   assert.ok($("catalog-search-form").submitted);
   assert.ok(el("register-network").hidden);
@@ -196,6 +265,20 @@ async function open(id,revision=1){
   ctx.window.controlUI={useInputs:ids=>{transferred=Array.from(ids);}};
   await ui.load();
   assert.ok(!el("register-network").hidden);
+  ctx.dirty=true;
+  await el("register-network").click();
+  assert.match(el("message").textContent,/请保存/);
+  assert.equal(transferred,undefined);
+  ctx.dirty=false;
+  const originalRequest=ctx.api,attempts=[];
+  ctx.api=async(path,...args)=>{
+    attempts.push(path);ctx.taskTicket++;
+    return originalRequest(path,...args);
+  };
+  await el("register-network").click();
+  assert.equal(attempts.length,1);
+  assert.equal(transferred,undefined);
+  ctx.api=originalRequest;
   await el("register-network").click();
   assert.deepEqual(transferred,["camera-01","camera-02"]);
   run.invalid_steps={"camera-02":"影像已变化"};
@@ -221,7 +304,11 @@ async function open(id,revision=1){
   await ui.useNetwork(["0","1"],network);
   await swap(); await el("plan").click();
   assert.ok(!lastOptions.control_network&&note.hidden);
-  await ui.useNetwork(["0","1"],network);
+  ctx.confirm=()=>false;
+  assert.equal(await ui.useNetwork(["0","1"],network),false);
+  assert.deepEqual(selected(),[b,a],"取消后保留已交换的顺序");
+  ctx.confirm=()=>true;
+  assert.equal(await ui.useNetwork(["0","1"],network),true);
   files[0].size++; await ui.catalogChanged();
   assert.ok(note.hidden&&!el("bundle").disabled);
   await ui.useNetwork(["0","1"],network);
@@ -229,6 +316,7 @@ async function open(id,revision=1){
   await open("network"); assert.ok(!note.hidden);
   await mode("camera"); assert.ok(note.hidden);
   files[2].selected=false;
+  await testVersionTransfer(network);
   await open("limits");
   const gridHelp=el("grid-help");
   const actions=()=>gridHelp.children.at(-1).children;
@@ -260,6 +348,7 @@ async function open(id,revision=1){
   assert.equal(actions().length,1);
   await actions()[0].click();
   assert.equal(view,"study-panel");
+  gridIssue=null;
   await input("dem-res","7");
   assert.ok(gridHelp.hidden&&!el("dem-res")["aria-invalid"]);
   // 改格距后过期建议作废，预览不改变原方案，明确确认才传入生产参数。
@@ -281,7 +370,37 @@ async function open(id,revision=1){
   assert.equal(lastOptions.dem_resolution_m,7);
   await input("dem-res","6");
   assert.ok(!el("tiling").checked&&el("start").disabled);
+  await input("tiling",true);
+  const policy=bar.children[1];
+  assert.equal(policy.value,"0");
+  await el("plan").click();
+  assert.equal(lastOptions.tile_size,512);
+  assert.match(tilePreview.textContent,/本次方案已固定/);
+  await input("dem-res","5");
+  assert.ok(el("tiling").checked&&el("start").disabled);
+  await el("plan").click();
+  assert.equal(lastOptions.dem_resolution_m,5);
+  assert.equal(lastOptions.tile_size,512);
+  policy.value="1024";await policy.fire("change");
+  await el("plan").click();
+  assert.equal(lastOptions.tile_size,1024);
   assert.equal(starts.length,1);
+  const subset={grid_key:"e".repeat(64),options:{mode:"grid",rows:2,cols:2},tile_ids:["R1C2"]};
+  ctx.confirm=()=>false;
+  ui.usePartition(subset);
+  await el("plan").click();
+  assert.equal(lastOptions.partition_scope,undefined);
+  ctx.confirm=()=>true;
+  ui.usePartition(subset);
+  subset.tile_ids[0]="R1C1";
+  await el("plan").click();
+  assert.deepEqual(lastOptions.partition_scope.tile_ids,["R1C2"]);
+  assert.equal(starts.length,1);
+  const scopeBox=el("tiling-field").sibling;
+  assert.match(scopeBox.textContent,/仅生产所选.*R1C2/);
+  await scopeBox.children.at(-1).click();
+  await el("plan").click();
+  assert.equal(lastOptions.partition_scope,undefined);
   // 普通刷新保留处理页草稿。「去处理」和「载入目录勾选」才显式同步。
   await open("handoff");
   await swap();
@@ -293,12 +412,14 @@ async function open(id,revision=1){
   assert.equal(confirmations,0);
   files[1].selected=false; files[2].selected=true;
   await ui.catalogChanged();assert.deepEqual(selected(),[b,a]);
+  assert.match(el("source-info").textContent,/本地勾选与本次输入不同/,"相同数量但不同景也应提示");
   await $("catalog-process").click();
   assert.deepEqual(selected(),[b,a],"declining preserves the manual inputs");
   assert.equal(confirmations,1);
   accepted=true;
   await $("catalog-process").click();
   assert.deepEqual(selected(),[a,c]);
+  assert.doesNotMatch(el("source-info").textContent,/本地勾选与本次输入不同/);
   assert.equal(confirmations,2);
   await swap();
   files[0].selected=false;files[2].selected=false;
@@ -355,9 +476,10 @@ async function open(id,revision=1){
   const original={...item("3",dem,true),bound:true},outside=item("bad","/outside.tif",false);
   const nextDem=item("new","/new.tif",true);
   const candidates=[original,outside];
+  const priorOption=ctx.Option;
   Object.assign(ctx,{Option:Element,renderReferenceDem:renderDem,status(){},humanBytes:String,
     edited(){ctx.dirty=true;},loadCatalog:async()=>{},
-    saveTask:async()=>{ctx.current.reference_dem=ctx.referenceDemDraft;ctx.dirty=false;},
+    saveTask:async()=>{ctx.current.reference_dem=ctx.referenceDemDraft;ctx.dirty=false;return true;},
     api:async(url,method,body)=>{
       if(url.endsWith("/import")){
         assert.equal(body.path,nextDem.path);candidates.push(nextDem);return nextDem;
@@ -380,8 +502,104 @@ async function open(id,revision=1){
   assert.ok(!dialog.open);
   assert.equal(ctx.current.reference_dem.product_id,nextDem.id);
   assert.equal($("reference-dem-selected").textContent,nextDem.path);
+  ctx.Option=priorOption;
+  await testReloadAndHistory();
   console.log("Production drafts, input changes, plan checks and result navigation passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+async function testVersionTransfer(network){
+  const trial=ctx.window.trialsUI,previous={...trial};
+  let accept,restored;
+  Object.assign(trial,{
+    restore(saved){el("trial").checked=!!saved?.trial;restored=saved;},
+    canTryBundle(o){return !o.bundle&&!o.camera_solution;},
+    compare(record,_busy,action){if(record?.id==="run")accept=(...args)=>action(record,...args);}
+  });
+  const inputIds=["0","1"],base=ctx.api;
+  let release;
+  const pause=()=>{ctx.api=async(path,...args)=>{
+    if(path.endsWith("/inputs"))await new Promise(ready=>{release=ready;});
+    return base(path,...args);
+  };};
+  await open("transfer");await mode("dem");
+  assert.equal(el("zone").value,"center");
+  assert.equal(el("size-m").value,"256");
+  await input("crop-mode","manual","change");
+  await input("left","5,6,321,300");
+  el("trial").checked=true;
+  const prompts=[];ctx.confirm=msg=>{prompts.push(msg);return true;};
+  await ui.useNetwork(inputIds,network,()=>true);
+  assert.match(prompts[0],/全幅.*关闭试匹配/);
+  assert.ok(el("adjust").hidden&&!el("trial").checked);
+  const binding=el("crop").children.find(n=>n.id==="prod-network");
+  assert.match(binding.textContent,/版本 bbbbbbbb.*不能试匹配/);
+  await binding.children[1].click();
+  assert.ok(el("trial").checked&&!el("adjust").hidden);
+  assert.equal(el("crop-mode").value,"manual");
+  assert.equal(el("left").value,"5,6,321,300");
+  pause();
+  let active=true;
+  let late=ui.useNetwork(inputIds,network,()=>active);
+  active=false;release();await assert.rejects(late,/未带入/);
+  assert.ok(binding.hidden);
+  late=ui.useNetwork(inputIds,network,()=>true);
+  await input("res","11");release();await assert.rejects(late,/未带入/);
+  assert.equal(el("res").value,"11");
+  late=ui.useSolution(inputIds,"dem",{id:"old"},[],null,null,()=>true);
+  $("workspace").dataset.view="input-panel";release();
+  await assert.rejects(late,/未载入/);
+  assert.equal(ui.pairSources().binding,"");
+  ctx.api=base;ctx.confirm=()=>false;
+  assert.equal(await ui.useSolution(inputIds,"dem",{id:"old"},[],null,null,()=>true),false);
+  assert.equal(ui.pairSources().binding,"");
+  run={id:"run",task_id:"transfer",revision:1,current_revision:1,status:"succeeded",
+    title:"试验",activity:"",count:0,completed:[],invalid_steps:{},snapshot:{images:structuredClone(files.slice(0,2)),steps:[],warnings:[],
+      options:{mode:"stereo_dom",image_ids:inputIds,matching:"asp_bm",bundle:false,auto_margin:384,
+        resolution_m:2,dem_resolution_m:4,trial:{zone:"center",methods:["asp_bm","asp_mgm"],width_m:288}}}};
+  await ui.showRun("run");
+  await accept("asp_mgm","formal");
+  assert.equal(el("mode").value,"dem","不同草稿取消后不能改目标");
+  ctx.confirm=()=>true;pause();
+  late=accept("asp_mgm","formal");
+  await input("res","12");release();await assert.rejects(late,/未带入/);
+  assert.equal(el("res").value,"12");
+  assert.equal(el("mode").value,"dem");
+  late=accept("asp_mgm","formal");
+  el("runs").value="changed";release();await assert.rejects(late,/未带入/);
+  assert.equal(el("left").value,"5,6,321,300");
+  el("runs").value="run";ctx.api=base;
+  await accept("asp_mgm","formal");
+  assert.equal(el("mode").value,"stereo_dom");
+  assert.equal(el("matching").value,"asp_mgm");
+  assert.equal(el("size-m").value,288);
+  assert.ok(el("start").disabled&&el("queue").disabled&&!el("trial").checked);
+  assert.match(el("hint").textContent,/正式生产参数.*完整研究区/);
+  assert.deepEqual(selected(),[a,b]);
+  assert.equal(starts.length,1);
+  ctx.confirm=msg=>{assert.match(msg,/勾选双景相对平差.*不会启动计算/);return false;};
+  await accept("asp_bm","adjust");
+  assert.ok(!el("trial").checked&&!el("bundle").checked);
+  ctx.confirm=()=>true;
+  await accept("asp_bm","adjust");
+  assert.ok(el("start").disabled&&el("queue").disabled&&el("trial").checked&&el("bundle").checked);
+  assert.deepEqual([...restored.methods],["asp_bm","asp_mgm"]);
+  assert.equal(el("size-m").value,288);
+  assert.equal(el("zone").value,"center");
+  assert.equal(el("margin").value,384);
+  assert.equal(Number(el("res").value),2);
+  assert.equal(Number(el("dem-res").value),4);
+  assert.equal(el("cal").checked,false);
+  assert.equal(el("spice").checked,false);
+  assert.match(el("hint").textContent,/已保留试验位置和方法.*平差/);
+  assert.doesNotMatch(el("hint").textContent,/查询授权/);
+  assert.equal(starts.length,1);
+  await accept("asp_mgm","formal");
+  assert.ok(!el("trial").checked&&!el("bundle").checked);
+  run.snapshot.options.camera_solution={id:"solution"};
+  await ui.showRun("run");
+  await assert.rejects(accept("asp_bm","adjust"),/不支持/);
+  Object.assign(trial,previous);run=null;
+}
 
 async function testBatchProgress(){
   // Mirror the order of a batched run using metadata only. No commands or files.
@@ -438,19 +656,254 @@ async function testBatchProgress(){
   await ui.load();
   assert.strictEqual(el("runs").children[0],previous);
   assert.equal(el("runs").value,"run");
+  otherRuns=[
+    {id:"a0000001",title:"双景立体 DEM",status:"succeeded",matching:"asp_bm",relative_adjustment:true},
+    {id:"a0000002",title:"双景立体 DEM",status:"succeeded",matching:"asp_bm",relative_adjustment:false},
+    {id:"a0000003",title:"高程检验",status:"succeeded",height_dem:"a0000001",height_matching:"asp_bm",height_adjustment:true}
+  ];
+  await ui.load();
+  const runOption=k=>el("runs").children.find(o=>o.value===k);
+  assert.match(runOption("a0000001").textContent,/BM · 双景平差 · a0000001/);
+  assert.match(runOption("a0000002").textContent,/BM · 未追加平差 · a0000002/);
+  assert.equal(runOption("a0000003").dataset.heightDem,"BM · 双景平差 · DEM a0000001");
+  delete otherRuns[0].relative_adjustment;
+  delete otherRuns[2].height_adjustment;
+  await ui.load();
+  assert(!runOption("a0000001").textContent.includes("平差"));
+  assert.equal(runOption("a0000003").dataset.heightDem,"BM · DEM a0000001");
   otherRuns=[];
+  steps.find(s=>s.id==="ortho-13").dependencies=["camera-13"];
   run.invalid_steps={"camera-13":"输入已变更","ortho-13":"相机失效"};
   await ui.load();
   assert.equal(el("boundary").hidden,true);
   assert.equal(el("resume").disabled,true);
+  assert.match(el("error").textContent,/1 步需先检查，另有 1 步依赖.*原任务库.*刷新记录/);
+  const locate=el("error").children.at(-1);
+  assert.equal(locate.textContent,"查看第 26 步");
+  await locate.click();
+  assert.ok($("prod-result-camera-13").focused);
+  assert.doesNotMatch(el("error").textContent,/请核对文件并重新运行/);
   await input("step-filter","invalid","change");
   assert.equal(el("timeline").children.length,2);
-  assert.match(el("stage-totals").textContent,/相机检查 23\/35 景.*地形正射 13\/35 景/);
+  assert.match(el("stage-totals").textContent,/相机检查 24\/35 景（1 景需检查）.*地形正射 14\/35 景（1 景需检查）/);
   run.invalid_steps={};
   run.status="interrupted";run.current_revision++;
   await ui.load();
+  assert.equal(el("error").children.length,0);
   assert.ok(el("boundary").hidden&&el("resume").disabled);
   run.current_revision--;run.pair_results=[];
   await ui.load();
   assert.match(el("boundary").textContent,/逐对/);
+  // 同一成图窗口保持打开，另一版检验完成或信息变化时，提示须与最新菜单一致。
+  ctx.ol={};
+  Object.defineProperty(el("runs"),"options",{get(){return this.children;}});
+  vm.runInContext(fs.readFileSync("planetary_workbench/web/result_view.js","utf8"),ctx);
+  const check={id:"residuals",kind:"height_check",label:"检验",result:{raster:{width:1,height:1}},
+    files:[{name:"result.tif",role:"product",size:64}]};
+  const basis={points:"sample",use:"comparison",algorithm:"v1"};
+  Object.assign(run,{title:"DEM 高程检验",height_dem:"source",height_diameter:0,height_sampling:"one",
+    height_basis:basis,status:"succeeded",count:1,completed:[check],snapshot:{options:{mode:"height_check"},
+      steps:[check],images:[],warnings:[]}});
+  otherRuns=[{id:"peer",title:run.title,status:"running",height_dem:"other",height_sampling:"two",
+    height_diameter:0,height_basis:{...basis,algorithm:"v2"}}];
+  await ui.load();
+  assert.doesNotMatch(el("results").textContent,/算法版本不同/);
+  otherRuns[0].status="succeeded";
+  await ui.load();
+  assert.match(el("results").textContent,/算法版本不同/);
+  const stable=el("results").children[0];
+  await ui.load();
+  assert.equal(el("results").children[0],stable);
+  delete otherRuns[0].height_basis;
+  await ui.load();
+  assert.doesNotMatch(el("results").textContent,/算法版本不同/);
+  otherRuns=[];
+  delete ctx.window.resultView;
+}
+
+async function testReloadAndHistory(){
+  const tick=()=>new Promise(setImmediate);
+  const timers=new Set(),actions=[],opened=[],reports=[];
+  ctx.setTimeout=(fn,ms)=>{if(ms===1800||ms===4000)timers.add(fn);return fn;};
+  ctx.clearTimeout=fn=>timers.delete(fn);
+  const poll=async()=>{
+    assert.equal(timers.size,1);
+    const [fn]=timers;timers.delete(fn);await fn();
+  };
+  ctx.confirm=()=>true;
+  ctx.window.webkit={messageHandlers:{openResults:{postMessage:path=>opened.push(path)}}};
+  ctx.Blob=Blob;
+  ctx.URL={createObjectURL:blob=>{reports.push(blob);return "blob:local";},revokeObjectURL(){}};
+  ctx.document.body={append(a){a.click=a.remove=()=>{};}};
+  const openFolder=trusted=>el("open").listeners.click[0]({isTrusted:trusted});
+  const steps=Array.from({length:12},(_,n)=>({id:"ortho-"+n,kind:"ortho",label:"地形正射 · "+n,batch:2,index:n}));
+  const images=steps.map((_,n)=>({product_id:"CAM-"+n,path:"/CAM-"+n+".cub"}));
+  const records=["a","b"].map(id=>({id,status:"paused",title:id,task_id:"large",attempt:1,count:steps.length,
+    created_at:"2026-12-27T00:00:00Z",completed:[],invalid_steps:{},revision:1,current_revision:1,
+    snapshot:{options:{mode:"ortho"},images,steps,warnings:[]},directory:"/out/"+id}));
+  let releaseCheck, releaseControl, releaseDetail, releaseInputs, failInputs, failedRun, stale;
+  const raster=[];
+  ctx.api=async(path,method,...args)=>{
+    if(path.endsWith("/inputs")&&failInputs)throw Error("目录读取失败");
+    if(path.endsWith("/inputs")&&releaseInputs===true)await new Promise(done=>{releaseInputs=done;});
+    if(path.endsWith("/raster")){
+      raster.push(path.split("/").at(-2));
+      if(raster.length===1)await new Promise(done=>{releaseCheck=done;});
+      return {};
+    }
+    if(path.endsWith("/production")){
+      const items=structuredClone(records);
+      if(stale)items[0].status="paused";
+      return {items};
+    }
+    if(method==="POST"){
+      actions.push(path);
+      return new Promise(done=>{releaseControl=done;});
+    }
+    const row=records.find(r=>path.endsWith("/"+r.id));
+    if(row){
+      if(failedRun===row.id)throw Error("进度读取失败");
+      if(releaseDetail===true)await new Promise(done=>{releaseDetail=done;});
+      return structuredClone(row);
+    }
+    return api(path,method,...args);
+  };
+  files.splice(0,files.length,...Array.from({length:83},(_,n)=>({
+    id:"map-"+n,path:"/map/"+n+".tif",size:100,mtime_ns:"5",selected:n<3})));
+  await open("large");
+  ui.mosaicMode();
+  await el("reload").click();
+  releaseCheck();await tick();await tick();
+  assert.deepEqual(raster,["map-0","map-1","map-2"],"刷新目录不能悄悄截断头部检查");
+  await input("filter","map/");
+  await el("next").click();
+  assert.equal(el("available").children[0].title,"/map/43.tif");
+  await el("prev").click();
+  assert.equal(el("available").children[0].title,"/map/3.tif");
+  await input("filter","map/23.tif");await add("/map/23.tif");
+  assert.match(el("available").textContent,/已.*加入/);
+  await el("clear").click();
+  assert.deepEqual(selected(),[]);
+  assert.equal(el("available").children[0].title,"/map/23.tif");
+  assert.equal(files.filter(f=>f.selected).length,3);
+  failInputs=true;await el("reload").click();assert.match(el("hint").textContent,/目录读取失败/);
+  failInputs=false;await el("reload").click();assert.doesNotMatch(el("hint").textContent,/目录读取失败/);
+  assert.deepEqual(selected(),[]);
+
+  const [first,second]=records;
+  const resuming=el("resume").click();
+  await ui.showRun(second.id);
+  first.status="running";releaseControl();await resuming;
+  await poll();
+  assert.equal(el("runs").value,second.id);
+  assert.equal(el("running").hidden,false);
+  stale=true;await ui.showRun(first.id);
+  assert.match(el("runs").children[0].textContent,/运行中/);
+  stale=false;failedRun=first.id;await poll();
+  assert.match(el("message").textContent,/进度读取失败/);
+  await el("export").click();openFolder(true);
+  assert.equal(reports.length+opened.length,0,"读取失败时不能打开或导出旧详情");
+  failedRun=null;await poll();
+  assert.doesNotMatch(el("message").textContent,/进度读取失败/);
+  assert.equal(el("detail").hidden,false);
+  const pausing=el("pause").click();
+  assert.ok(el("cancel").disabled&&el("pause").disabled);
+  first.request="pause";releaseControl();await pausing;
+  assert.ok(el("pause").disabled&&!el("cancel").disabled);
+  ctx.confirm=()=>false;await el("cancel").click();
+  assert.equal(actions.length,2);
+  ctx.confirm=()=>true;
+  const cancelling=el("cancel").click();
+  first.request="cancel";releaseControl();await cancelling;
+  assert.ok(el("pause").disabled&&el("cancel").disabled);
+  assert.deepEqual(actions,["resume","pause","cancel"].map(k=>"tasks/large/production/a/"+k));
+  releaseDetail=true;
+  const opening=ui.showRun(second.id);await tick();
+  await el("export").click();openFolder(true);
+  assert.equal(reports.length+opened.length,0);
+  releaseDetail();await opening;
+  await el("export").click();openFolder(false);openFolder(true);
+  assert.deepEqual(opened,["large/b"]);
+  assert.equal(JSON.parse(await reports[0].text()).id,second.id);
+
+  const record=(i,name)=>({...steps[i],result:{raster:{width:1,height:1,valid_pixels:1,area_pixels:1,coverage_percent:100}},
+    files:[{name,role:"product",size:64}]});
+  second.completed=[record(0,"old.tif")];await ui.showRun(second.id);
+  second.attempt++;second.completed=[record(1,"fresh.tif")];await ui.showRun(second.id);
+  assert.match(el("results").textContent,/fresh\.tif/);
+  assert.doesNotMatch(el("results").textContent,/old\.tif/);
+  // 下载成功不等于浏览器已能解码。两个阶段都不应打开空白大图。
+  const zoom=()=>el("results").children[0].children[0];
+  const image=()=>zoom().children[0];
+  let releasePreview;
+  ctx.sessionStorage={getItem:()=>"temp"};
+  ctx.fetch=()=>new Promise(resolve=>{releasePreview=resolve;});
+  el("large").showModal=()=>{el("large").open=true;};
+  second.completed[0].files.push({role:"preview",name:"fresh.png"});
+  second.attempt++;await ui.showRun(second.id);
+  image().isConnected=true;
+  assert(zoom().disabled,"不能在预览尚未返回时放大");
+  releasePreview({ok:true,blob:async()=>new Blob()});await tick();
+  assert(zoom().disabled,"图片未解码前不能放大");
+  assert.equal(image().src,"blob:local");
+  await image().fire("load");await zoom().click();
+  assert(el("large").open);assert.equal(el("large-img").src,image().src);
+  el("large").open=false;
+  second.attempt++;await ui.showRun(second.id);
+  releasePreview({ok:false});await tick();
+  assert(zoom().disabled);assert.match(image().alt,/不可用/);
+  second.attempt++;await ui.showRun(second.id);
+  image().isConnected=true;
+  releasePreview({ok:true,blob:async()=>new Blob()});await tick();
+  await image().fire("error");assert(zoom().disabled);assert.match(image().alt,/不可用/);
+  second.completed[0].files.pop();
+  second.attempt++;await ui.showRun(second.id);
+  await input("step-query","第2批");assert.equal(el("timeline").children.length,12);
+  await el("step-clear").click();
+  const pair={number:2};
+  const stereo={kind:"stereo",id:"stereo-p",pair,label:"第 2 对 · 立体匹配"};
+  const dem={kind:"dem",id:"dem-p",pair,label:"第 2 对 · DEM",dependencies:[stereo.id]};
+  second.snapshot.steps=[...steps.slice(0,10),stereo,dem];
+  second.status="partial";
+  second.branch_errors={[stereo.id]:"匹配失败",[dem.id]:"前置步骤未完成"};
+  await ui.showRun(second.id);
+  await input("step-filter","failed","change");
+  assert.equal(el("timeline").children.length,1);
+  assert.match(el("timeline").textContent,/失败.*立体匹配/);
+  await input("step-filter","blocked","change");
+  assert.match(el("timeline").textContent,/未执行.*DEM/);
+  await el("step-clear").click();
+  delete second.branch_errors;
+  const site={kind:"trial_site",id:"trial-site-p",pair,label:"第 2 对 · 确认试验区"};
+  const trial={kind:"trial",id:"trial-bm-p",method:"asp_bm",pair,label:"第 2 对 · 试匹配 · ASP BM"};
+  second.snapshot.steps=[...steps.slice(0,10),site,trial];
+  second.snapshot.options.trial={};
+  second.status="failed";
+  second.completed=[...steps.slice(0,10).map((_,i)=>record(i,"result-"+i)),
+    {...site,result:{site:{}},files:[]},{...trial,result:{trial:{success:false,failure:"没有区内落点"}},files:[]}];
+  ctx.window.trialsUI.card=()=>new Element("details");
+  await ui.showRun(second.id);
+  assert.doesNotMatch(el("timeline").textContent,/DEM/);
+  assert.match(el("timeline").textContent,/确认试验区/);
+  assert.ok(el("resume").hidden&&el("boundary").hidden);
+  await input("step-filter","failed","change");
+  assert.equal(el("timeline").children.length,1);
+  assert.match(el("timeline").textContent,/试匹配/);
+  const card=el("results").children[0];
+  assert.equal(card.id,"prod-result-"+trial.id);elements.set(card.id,card);
+  await el("timeline").children[0].click();assert.ok(card.open&&card.focused&&card.scrolled);
+  let closed=0;
+  ctx.window.terrainFusionUI.close=()=>{closed++;};
+  releaseDetail=true;const late=ui.showRun(first.id);await tick();
+  releaseInputs=true;const oldInputs=el("reload").click();await tick();
+  assert.ok(closed>0);
+  const before=closed;
+  ctx.current={id:"another",revision:1};ui.reset(ctx.current);
+  assert.ok(closed>before);
+  releaseDetail();releaseInputs();await Promise.all([late,oldInputs]);
+  assert.equal(el("filter").value,"");
+  assert.equal(ui.inputPath("map-0"),undefined);
+  assert.equal(el("detail").hidden,true);
+  assert.equal(el("timeline").children.length,0);
+  assert.equal(timers.size,0);
 }

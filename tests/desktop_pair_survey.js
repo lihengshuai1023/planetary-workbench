@@ -27,7 +27,15 @@
     await snap("review-input");
     prod("pair-review").click();
     await until(()=>$("pair-review").open,"复核窗口未打开");
-    change(el("step"),"16");change(el("spacing"),"10");change(el("rmse"),"10");
+    change(el("step"),"16");change(el("spacing"),"10");
+    change(el("min_angle"),"65");el("geometry").open=false;el("run").click();
+    check(el("geometry").open&&document.activeElement===el("max_angle")&&el("feedback").textContent.includes("交会角"),
+      "门槛收起后，错误应直接定位到交会角");
+    change(el("min_angle"),"10");change(el("mask"),"signal");change(el("rmse"),"10");
+    check(el("accuracy").open&&el("mask").disabled&&el("mask").value==="texture","高程目标未展开精度条件");
+    change(el("rmse"),"");
+    check(!el("mask").disabled&&el("mask").value==="signal","清除高程目标未恢复成像要求");
+    change(el("rmse"),"10");
     change(el("pixel_sigma"),".5");change(el("position_sigma"),".5");
     check(el("mask").disabled,"高程门槛应绑定纹理");
     await snap("review-options");
@@ -40,6 +48,7 @@
     }
     await run();await snap("review-result");
     check(el("results").scrollWidth<=el("results").clientWidth+2,"结果面板溢出");
+    check(el("pairs").tHead.textContent.includes("σ"),"已提供误差依据，应显示高程估算列");
     check(!!el("map").querySelector("canvas"),"没有结果地图");
     check(el("layers").querySelectorAll("input").length>=8,"图层或图例缺失");
     el("pairs").querySelectorAll("th button")[3].click();
@@ -55,7 +64,7 @@
       check(tr().length===3&&tr().filter(row=>row.classList.contains("pr-chosen")).length===2,"缺失合格对");
       check(tr()[0].textContent.includes("测高条件弱"),"弱角排序");
       change(tr()[1].querySelector("select"),"excluded");
-      check(el("apply").disabled,"旧估算仍可应用");
+      check(el("apply").disabled&&el("feedback").textContent.includes("上次复核结果"),"旧估算仍可应用或未标明来源");
       await run();
       check(el("feedback").textContent.includes("复用 3 景")&&tr().some(row=>row.textContent.includes("已排除")),"排除后缓存");
       change(tr().find(r=>r.classList.contains("pr-chosen")).querySelector("select"),"locked");

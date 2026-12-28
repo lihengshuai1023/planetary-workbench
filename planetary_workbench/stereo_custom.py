@@ -79,6 +79,17 @@ def freeze(store,raw):
     values=custom_library.validate(definition,{**params,left:"left",right:"right",out:"disparity.tif"})
     values.update({left:"left.tif",right:"right.tif"})
     argv,extra=command_custom.compile_plan(definition,params,values,[])
+    # Check the bundled example's own constraints before spending time on
+    # camera preparation. Other registered programs define their own rules.
+    if Path(definition["spec"]["program"])==Path(__file__).with_name("matcher_sgbm.py").resolve():
+        for flag,divisor,remainder,label in (("--radius",8,0,"搜索半径应为 8 的倍数"),("--block",2,1,"窗口边长应为奇数")):
+            if flag in argv:
+                try:
+                    valid=int(argv[argv.index(flag)+1])%divisor==remainder
+                except (IndexError,ValueError):
+                    valid=False
+                if not valid:
+                    raise ValidationError("SGBM "+label+"，请核对密集匹配参数")
     sha={path:digest(Path(path)) for path in extra["tools"]}
     return dict(name=raw["name"],title=definition["title"],argv=argv,tools=extra["tools"],sha256=sha,
                 lr_px=raw["lr_px"],prefix=definition["prefix"],spec=definition["spec"])

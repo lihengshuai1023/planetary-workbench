@@ -22,6 +22,41 @@ def polygon(x,z,lat=1):
 
 
 class Schedule(unittest.TestCase):
+    def test_bypass_connects_supported_branches_not_heldout_or_unknown_links(self):
+        # Three well-supported triangles share scene 0. There is no
+        # bridge edge, but losing that one scene splits three branches.
+        links = [[0,i] for i in range(1,7)]+[[1,2],[3,4],[5,6]]
+        evidence = {}
+        for a in range(7):
+            for b in range(a+1,7):
+                t = 30 if [a,b] in links else 8 if (a,b) in [(2,3),(4,5)] else 0
+                evidence[a,b] = dict(texture=t,nearby=t,interior=10,samples=1000)
+        def plan(mode="bypass", **kw):
+            return edges.schedule(7,dict(mode=mode,neighbors=2),{},
+                support=evidence,sensors=["nac"]*7,**kw)
+        baseline = plan("auto")
+        self.assertEqual(baseline["possible"]["articulations"],[0])
+        self.assertFalse(baseline["possible"]["weak_edges"])
+        self.assertNotIn("bypass",baseline)
+        first = plan()
+        self.assertEqual(first["bypass"]["added"],2)
+        self.assertEqual(first["bypass"]["after"]["articulations"],[])
+        self.assertEqual([(p["left"],p["right"]) for p in first["pairs"] if p.get("bypass")],
+                         [(2,3),(4,5)])
+        for e in evidence.values():
+            e["samples"]=0
+        self.assertEqual(edges.planned(first),edges.planned(plan()))
+        self.assertEqual(plan(edge_limit=baseline["count"]+1)["bypass"]["added"],1)
+        self.assertEqual(plan(eligible=set(map(tuple,links)))["bypass"]["added"],0)
+
+    def test_bypass_preserves_unsupported_manual_link_without_counting_it_as_evidence(self):
+        plan=edges.schedule(4,dict(mode="bypass",neighbors=1,links=[[3,0]]),{},
+                            textures={0:1,1:3,2:2,3:0})
+        self.assertIn([0,3],edges.planned(plan))
+        self.assertEqual(plan["possible"]["count"],1)
+        self.assertEqual(plan["bypass"]["after"]["count"],2)
+        self.assertEqual(plan["bypass"]["added"],0)
+
     def test_ortho_auto_retains_supported_cross_source_links_and_ignores_heldout_mask(self):
         sensors=["nac"]*8+["shadowcam"]*8
         support={}

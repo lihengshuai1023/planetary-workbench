@@ -25,6 +25,14 @@ window.taskDeletion=(()=>{
     try{await taskList();}
     catch(error){message($("task-feedback"),text+" 任务列表刷新失败，请重新打开工作台。"+error.message,true);}
   }
+  const identity=item=>"「"+item.name+"」（编号 "+item.task_id.slice(0,8)+"）";
+  async function checkAfterError(error){
+    // 另一窗口可能已完成操作。即使是文件系统错误，也可能只移动了部分文件。
+    let text=error.message;
+    try{await taskList();}
+    catch{ text+=" 任务列表未能刷新，请重新打开工作台核对。"; }
+    await historyList(text,true);
+  }
   function showMenu(event,task,button){
     event.preventDefault();
     const bounds=button.getBoundingClientRect();
@@ -88,14 +96,26 @@ window.taskDeletion=(()=>{
     submit.disabled=false;summarize();
     submit.onclick=async()=>{
       if(working||!dialog.open)return;
+      if(plan.task_id===current?.id){
+        submit.disabled=true;
+        message(info,"任务正在编辑，请先返回任务库再删除。",true);
+        return;
+      }
       const categories=checked().map(item=>item.id);
       lock(true);message(info,"正在复核文件和任务状态…");
       try{
         const done=await post(plan.task_id,"delete",{token:plan.token,categories,confirm:true});
         const count=done.moved_count;
-        await refresh("「"+done.name+"」已移入回收站，"+(count?"一并移入 "+count+" 个文件。":"所有文件均已保留。"));
+        await refresh(identity(plan)+"已移入回收站，"+(count?"一并移入 "+count+" 个文件。":"所有文件均已保留。"));
         dialog.close();
       }catch(error){
+        const tasks=await taskList().catch(()=>null);
+        if(tasks&&!tasks.some(task=>task.id===plan.task_id)){
+          message($("task-feedback"),identity(plan)+"已不在任务列表，请打开回收站核对。"+error.message,true);
+          dialog.close();
+          return;
+        }
+        for(const box of choices.keys())box.disabled=true;
         message(info,error.message,true);retry.hidden=false;
       }finally{
         lock(false);submit.disabled=true;
@@ -104,6 +124,7 @@ window.taskDeletion=(()=>{
   }
   async function preview(task){
     if(working||task.id===current?.id)return;
+    cancelTaskOpen();
     const ticket=++previewTicket;
     $("task-delete-title").textContent="删除任务「"+task.name+"」";
     $("task-delete-description").textContent="";
@@ -114,6 +135,10 @@ window.taskDeletion=(()=>{
     try{
       const plan=await post(task.id,"delete-preview",{});
       if(ticket!==previewTicket||!dialog.open)return;
+      if(plan.task_id===current?.id){
+        message(info,"任务正在编辑，请先返回任务库再删除。",true);
+        return;
+      }
       draw(plan);
     }catch(error){
       if(ticket!==previewTicket||!dialog.open)return;
@@ -124,15 +149,18 @@ window.taskDeletion=(()=>{
     if(working)return;
     lock(true);message(binStatus,"正在还原…");
     try{
-      const done=await post(item.task_id,"restore-deleted",{confirm:true});
-      const result=done.restored_count?"，还原 "+done.restored_count+" 个文件，使用前请重新检查文件状态。":
-        done.purged_count?"，此前永久清除的文件无法还原。":"。";
-      await refresh("已还原任务「"+done.name+"」"+result,true);trash.close();
-    }catch(error){message(binStatus,error.message,true);}
+      const done=await post(item.task_id,"restore-deleted",{confirm:true,deleted_at:item.deleted_at});
+      const result=(done.restored_count?"，还原 "+done.restored_count+" 个文件，使用前请重新检查文件状态。":"。")+
+        (done.purged_count?"此前永久清除的 "+done.purged_count+" 个文件无法还原。":"");
+      await refresh("已还原任务"+identity(item)+result,true);trash.close();
+    }catch(error){
+      await checkAfterError(error);
+    }
     finally{lock(false);}
   }
   function confirmPurge(item){
-    $("task-purge-message").textContent="将永久清除「"+item.name+"」（编号 "+item.task_id.slice(0,8)+"）在回收站中的 "+item.moved_count+
+    $("task-purge-message").textContent="将永久清除"+identity(item)+"在回收站中的 "+
+      (item.state==="purging"?"剩余文件，最多 ":"")+item.moved_count+
       " 个文件（"+humanBytes(item.moved_bytes)+"）。此操作无法撤销。任务记录仍可还原。";
     purge.showModal();
     $("task-purge-submit").onclick=async()=>{
@@ -142,25 +170,28 @@ window.taskDeletion=(()=>{
         const done=await post(item.task_id,"purge-deleted",{confirm:true,deleted_at:item.deleted_at});
         purge.close();
         await historyList("已永久清除 "+done.purged_count+" 个文件 · "+humanBytes(done.purged_bytes));
-      }catch(error){purge.close();message(binStatus,error.message,true);}
+      }catch(error){purge.close();await checkAfterError(error);}
       finally{lock(false);}
     };
   }
-  async function historyList(feedback=""){
+  async function historyList(feedback="",failed=false){
     const ticket=++binTicket;
     bin.replaceChildren();message(binStatus,"正在读取回收站…");
     try{
       const items=await api("deleted-tasks");
       if(ticket!==binTicket||!trash.open)return;
-      message(binStatus,feedback||(!items.length?"回收站是空的。":""));
+      message(binStatus,feedback||(!items.length?"回收站是空的。":""),failed);
       for(const item of items){
         const section=node("section"),label=node("div"),actions=node("div",undefined,"task-actions");
         const when=new Date(item.deleted_at).toLocaleString("zh-CN");
-        const files=item.moved_count?item.moved_count+" 个文件 · "+humanBytes(item.moved_bytes):
-          item.purged_count?"已永久清除 "+item.purged_count+" 个文件":"仅任务记录";
+        const interrupted=item.state&&item.state!=="ready";
+        const files=[item.moved_count&&(interrupted?"待核对 ":"")+item.moved_count+" 个文件 · "+humanBytes(item.moved_bytes),
+          item.purged_count&&"已永久清除 "+item.purged_count+" 个文件"].filter(Boolean).join(" · ")||"仅任务记录";
         label.append(node("strong",item.name),node("small","　编号 "+item.task_id.slice(0,8),"muted"),node("div",when+" · "+files,"muted"));
-        if(item.state&&item.state!=="ready"){
-          label.append(node("div",item.state==="purging"?"清除中断，可继续清除或还原剩余文件。":"文件移动中断，请先还原任务。","warning"));
+        if(interrupted){
+          const warning=item.state!=="purging"?"文件移动中断，请先还原任务。":
+            item.can_purge?"清除中断，可继续清除或还原剩余文件。":"清除中断，请先还原任务并核对隔离文件。";
+          label.append(node("div",warning,"warning"));
         }
         if(item.can_purge&&item.moved_count){
           const erase=node("button","永久清除文件…","task-purge task-danger");
@@ -169,7 +200,13 @@ window.taskDeletion=(()=>{
         const undo=node("button","还原任务","task-restore");undo.onclick=()=>restore(item);
         actions.append(undo);section.append(label,actions);bin.append(section);
       }
-    }catch(error){message(binStatus,error.message,true);}
+    }catch(error){
+      if(ticket!==binTicket||!trash.open)return;
+      message(binStatus,[feedback,"回收站未能刷新。"+error.message].filter(Boolean).join("。"),true);
+      const reload=node("button","重新读取回收站");
+      reload.onclick=()=>historyList(feedback,failed);
+      bin.append(reload);
+    }
   }
   $("task-trash-open").onclick=()=>{trash.showModal();historyList();};
   return {row};

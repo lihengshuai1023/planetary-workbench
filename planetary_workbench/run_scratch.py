@@ -3,6 +3,7 @@
 正常退出仍由 TemporaryDirectory 回收。清理界面只能处理有记录的新作业，
 不按目录名推测旧文件归属，也不递归删除工作目录。
 """
+import errno
 import fcntl
 import json
 import os
@@ -18,6 +19,16 @@ from .domain import ValidationError
 PLANS = {"commands": "plan.json", "production": "snapshot.json"}
 FINAL = {"interrupted", "paused", "failed", "cancelled", "partial", "succeeded"}
 STAGE = "中断遗留临时文件"
+
+
+def storage_hint(exc=None, *, tool_log=""):
+    """区分用户配额和文件系统空间。外部工具只根据明确的系统诊断提供提示。"""
+    code = exc.errno if isinstance(exc, OSError) else None
+    if code == errno.EDQUOT or "Disk quota exceeded" in tool_log:
+        return "写入达到磁盘配额上限。磁盘有剩余空间时也可能发生。请检查任务库和临时目录的配额，释放空间或增加配额后再试。"
+    if code == errno.ENOSPC or "No space left on device" in tool_log:
+        return "磁盘空间或可用文件数不足。请检查任务库和临时目录，腾出空间后再试。"
+    return ""
 
 
 def _regular(info):

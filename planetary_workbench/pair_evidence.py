@@ -20,14 +20,20 @@ def batch(snapshot,state,invalid,rows=None):
     source=review["options"]
     fields="repeat coverage spacing mask min_angle max_angle pixel_sigma position_sigma rmse visibility_m"
     opts={k:source[k] for k in fields.split()}
+    if source.get("repeat_basis")=="disjoint":
+        opts["repeat_basis"]="disjoint"
     forecast=dict(hash=review["hash"],settings=opts,block_m=review["cells"]["block_m"],
                   samples=review["cells"]["samples"],predicted=review["coverage"],
                   disjoint=review["support"]["sufficient"],unknown=review["areas"]["unknown"],
                   target_version=review["target_version"],pairs=[])
     if pre:=review.get("before"):
         forecast["preflight"]={k:pre[k] for k in ("hash","coverage","repeat","settings_equal","terrain_equal")}
+        if pre.get("repeat_basis")=="disjoint":
+            forecast["preflight"]["repeat_basis"]="disjoint"
     if p:=review.get("previous"):
         forecast["online"]={k:p.get(k) for k in ("version","mode","mask","coverage","repeat")}
+        if p.get("repeat_basis")=="disjoint":
+            forecast["online"]["repeat_basis"]="disjoint"
     if rows is None:
         rows=status(snapshot,state,invalid)
     reports={r["id"]:r["result"] for r in state["completed"] if r["id"] not in invalid}
@@ -50,6 +56,8 @@ def batch(snapshot,state,invalid,rows=None):
         # Primary-only runs keep the exact forecast shape used by older snapshots.
         if row.get("primary") is not None:
             forecast["pairs"][-1].update(primary=row["primary"],backup_below=row.get("backup_below"))
+            if row.get("spatial"):
+                forecast["pairs"][-1]["spatial"]=row["spatial"]
     return forecast
 
 
@@ -73,9 +81,23 @@ def report(snapshot,state,invalid,rows=None):
     forecast=snapshot.get("selection_forecast")
     if not forecast:
         return None
-    result={**forecast,"subset":len(forecast["pairs"])!=forecast["original_count"],
-            "rematched":bool(snapshot.get("rematch")),
-            "target_changed":forecast["target_version"]!=(snapshot.get("targets") or {}).get("version")}
+    targets=snapshot.get("targets") or {}
+    if "batches" in forecast:
+        result={"batches":[],"rematched":bool(snapshot.get("rematch"))}
+        for part in forecast["batches"]:
+            source=part.get("forecast")
+            item=dict(part)
+            if source:
+                item.update(subset=len(source["pairs"])!=source["original_count"],
+                            target_changed=source["target_version"]!=targets.get("version"))
+            result["batches"].append(item)
+        repeat=targets.get("settings",{}).get("repeat",1)
+        result["repeat"]=repeat
+    else:
+        result={**forecast,"subset":len(forecast["pairs"])!=forecast["original_count"],
+                "rematched":bool(snapshot.get("rematch")),
+                "target_changed":forecast["target_version"]!=targets.get("version")}
+        repeat=forecast["settings"]["repeat"]
     merged=next((s["result"] for s in state["completed"] if s["id"] not in invalid and
                  s["kind"]=="dem" and s["result"].get("fusion")),None)
     if not merged:
@@ -83,12 +105,24 @@ def report(snapshot,state,invalid,rows=None):
     fusion=merged["fusion"]
     stereo=fusion["stereo"]
     n=stereo["area_pixels"]
-    repeat=forecast["settings"]["repeat"]
     counts=fusion["histogram"]
     if not n or n!=merged["raster"]["area_pixels"] or any(
             sum(counts[key])!=n or sum(counts[key][1:])!=stereo["valid_pixels"]
             for key in ("pairs","disjoint")):
         raise ValidationError("融合实算的覆盖次数统计与格网不符，请复查该次运行")
+    for part in result.get("batches",()):
+        group=fusion.get("group_support",{}).get(part["run"])
+        if not group:
+            continue
+        total=group["area_pixels"]
+        if (not 0<total<=n or any(sum(group[k])!=total or any(v<0 for v in group[k])
+                for k in ("pairs","disjoint")) or group["pairs"][0]!=group["disjoint"][0]):
+            raise ValidationError("原分区的有效支撑次数与格网不符，请复查跨组融合")
+        needed=part.get("forecast",{}).get("settings",{}).get("repeat",repeat)
+        part["retained"]=dict(area_pixels=total,repeat=needed,
+             stereo_percent=_percent(total-group["pairs"][0],total),
+             repeat_percent=_percent(sum(group["pairs"][needed:]),total),
+             disjoint_percent=_percent(sum(group["disjoint"][needed:]),total))
     result["observed"]=dict(
         area_pixels=n,stereo_percent=_percent(stereo["valid_pixels"],n),
         direct_percent=_percent(fusion["direct"],n),

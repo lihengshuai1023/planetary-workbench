@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from planetary_workbench.camera_diagnostic import diagnose,parse_point
+from planetary_workbench.camera_diagnostic import diagnose, isis_scratch, parse_point
 from planetary_workbench.domain import ValidationError
 from planetary_workbench.labels import parse_label
 from planetary_workbench.service import WorkbenchService
@@ -38,6 +38,33 @@ class CameraTests(unittest.TestCase):
         self.prefix=self.root/'prefix';(self.prefix/'bin').mkdir(parents=True)
         tool=self.prefix/'bin/campt';tool.write_text('mock tool');tool.chmod(0o755)
 
+    def test_isis_scratch_alias_stays_private_on_error_and_only_remaps_local_paths(self):
+        work = self.root / "月面 10% (A) + $v"
+        (work / "isisdata").mkdir(parents=True)
+        env = dict(HOME=str(work), TMPDIR=str(work), ISISDATA=str(work / "isisdata"),
+                   SPICEROOT=str(self.root / "unrelated"), UNCHANGED=str(work))
+        original = env.copy()
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            with isis_scratch(env, work) as current:
+                alias = Path(current["TMPDIR"])
+                self.assertRegex(str(alias), r"^[/a-zA-Z0-9_.-]+$")
+                self.assertTrue(alias.samefile(work))
+                self.assertEqual(alias.parent.stat().st_mode & 0o077, 0)
+                self.assertEqual(current["HOME"], str(alias))
+                self.assertTrue(Path(current["ISISDATA"]).samefile(work / "isisdata"))
+                self.assertEqual(current["SPICEROOT"], original["SPICEROOT"])
+                self.assertEqual(current["UNCHANGED"], original["UNCHANGED"])
+                (alias / "kept").write_bytes(b"data")
+                raise RuntimeError("cancelled")
+        self.assertEqual(env, original)
+        self.assertFalse(alias.parent.exists())
+        self.assertEqual((work / "kept").read_bytes(), b"data")
+
+    def test_isis_scratch_does_not_create_an_alias_for_a_plain_working_directory(self):
+        env = {"HOME": "/tmp/example"}
+        with patch("tempfile.TemporaryDirectory", side_effect=AssertionError), isis_scratch(env, env["HOME"]) as current:
+            self.assertIs(current, env)
+
     def test_parse_center_units_unique_fields_and_hash_comments(self):
         point=parse_point(PVL,3144,83968)
         self.assertEqual(point['latitude'],-85);self.assertEqual(point['sample'],1572.5)
@@ -49,6 +76,8 @@ class CameraTests(unittest.TestCase):
     def test_real_campt_group_without_document_end_and_wrapped_filename(self):
         raw=(Path(__file__).parent/'fixtures/mgs_campt.pvl').read_text(encoding='ascii')
         point=parse_point(raw,640,768)
+        self.assertEqual(point,parse_point(raw,640,768,
+            source="/opt/planetary-workbench/.state/cache/camera-example/example.cub"))
         self.assertEqual((point['sample'],point['line']),(320.5,384.5))
         self.assertAlmostEqual(point['latitude'],22.737009820088)
         self.assertAlmostEqual(point['longitude'],-134.36576887712)
@@ -60,6 +89,66 @@ class CameraTests(unittest.TestCase):
                         raw.replace('320.5','320'),
                         raw.replace('495.99638640536 <meters/pixel>','495.99638640536 <km/pixel>')):
             with self.assertRaises(ValidationError):parse_point(content,640,768)
+
+    def test_source_path_units_extra_output_and_moon_radius(self):
+        cube=self.root/"月球 样例.cub"
+        cube.write_text(ISIS)
+        alias=self.root/"alias.cub"
+        alias.symlink_to(cube)
+        for value in (str(cube),cube.name,str(alias)):
+            raw=PVL.replace("Sample =",'Filename = "'+value+'"\n  Sample =')
+            point=parse_point(raw.replace("1572.5","1572.5 <pixels>").replace("meters/pixel","m/px"),
+                              3144,83968,source=alias if value!=cube.name else cube,moon=True)
+            self.assertEqual(point["sample_resolution_m"],2)
+        for raw in [PVL.replace("1572.5","1572.5 <m>"),PVL.replace("41984.5","41984.5 <degrees>"),
+                    PVL+PVL,PVL.replace("Sample =","Filename = /other/fixture.cub\n  Sample ="),
+                    PVL.replace("1737400","6400000")]:
+            with self.assertRaises(ValidationError):
+                parse_point(raw,3144,83968,source=self.cube,moon=True)
+        def run(args,**kwargs):
+            Path(args[args.index("--output")+1]).write_text(
+                PVL.replace("Sample =",'Filename = "'+str(cube)+'"\n  Sample ='))
+            return SimpleNamespace(returncode=0)
+        with patch('planetary_workbench.camera_diagnostic.subprocess.run',side_effect=run):
+            self.assertEqual(diagnose(cube,self.prefix,None)["status"],"passed_single_point")
+            self.assertIn("路径",diagnose(self.cube,self.prefix,None)["error"])
+
+    def test_replaced_tool_cannot_report_success(self):
+        def run(args,**kwargs):
+            (self.prefix/"bin/campt").write_text("changed")
+            Path(args[args.index("--output")+1]).write_text(PVL)
+            return SimpleNamespace(returncode=0)
+        with patch('planetary_workbench.camera_diagnostic.subprocess.run',side_effect=run):
+            report=diagnose(self.cube,self.prefix,None)
+        self.assertEqual(report["status"],"failed")
+        self.assertIsNone(report["point"])
+        self.assertIn("工具",report["error"])
+
+    def test_unicode_input_uses_a_private_readonly_handle_and_keeps_original_path(self):
+        cube=self.root/"相机 月面.cub"
+        cube.write_text(ISIS)
+        inputs=[]
+        def run(args,**kw):
+            readable=Path(args[args.index("--input")+1])
+            inputs.append(readable)
+            self.assertTrue(str(readable).isascii())
+            self.assertEqual(readable.parent,Path(kw["cwd"]))
+            self.assertTrue(readable.samefile(cube))
+            lock_fd,fd=kw["pass_fds"]
+            self.assertEqual(lock_fd,lock.fileno())
+            self.assertEqual(fcntl.fcntl(fd,fcntl.F_GETFL)&os.O_ACCMODE,os.O_RDONLY)
+            Path(args[args.index("--output")+1]).write_text(
+                PVL.replace("Sample =",'Filename = "'+str(readable)+'"\n  Sample ='))
+            return SimpleNamespace(returncode=0)
+        with self.cube.open("rb") as lock,patch.object(subprocess,"run",side_effect=run):
+            report=diagnose(cube,self.prefix,None,lock.fileno())
+        self.assertEqual(report["status"],"passed_single_point")
+        self.assertEqual(report["input_path"],str(cube))
+        self.assertFalse(inputs[0].parent.exists())
+        self.assertEqual(cube.read_text(),ISIS)
+        link=self.root/"用户链接.cub"
+        link.symlink_to(cube)
+        with self.assertRaises(ValidationError):diagnose(link,self.prefix,None)
 
     def test_label_continuation_preserves_values_and_requires_complete_document(self):
         entries,_,_=parse_label(io.BytesIO(b'NAME = /long/-\n    path/-\n    file.cub\nN = -2\nTEXT = "literal-"\nEND\n'))
@@ -77,6 +166,34 @@ class CameraTests(unittest.TestCase):
         with patch('planetary_workbench.camera_diagnostic.subprocess.run',side_effect=run):report=diagnose(self.cube,self.prefix,'/fixture/data')
         self.assertEqual(report['status'],'passed_single_point');self.assertTrue(report['moon_target_declared'])
         self.assertEqual(report['raw_pvl'],PVL);self.assertEqual(self.cube.read_bytes(),source);self.assertEqual(dict(os.environ),before)
+
+    def test_chinese_support_directory_and_plus_in_parent_remain_diagnosable(self):
+        folder = self.root / "测试 (A+B)"
+        data = folder / "辅助数据"
+        data.mkdir(parents=True)
+        source = folder / "raw.cub"
+        source.write_bytes(self.cube.read_bytes())
+        aliases = []
+
+        def run(args, **kwargs):
+            env = kwargs["env"]
+            alias = Path(env["ISISDATA"])
+            self.assertTrue(alias.samefile(data))
+            self.assertEqual(env["SPICEROOT"], str(alias))
+            self.assertRegex(str(alias), r"^[/a-zA-Z0-9_.-]+$")
+            self.assertTrue(Path(args[args.index("--input")+1]).samefile(source))
+            aliases.append(alias)
+            missing = f"Spice file does not exist [{alias}/kplo/kernels/ck/qa.bc]"
+            kwargs["stdout"].write(missing.encode())
+            return SimpleNamespace(returncode=1)
+
+        with patch("planetary_workbench.camera_diagnostic.subprocess.run", side_effect=run):
+            report = diagnose(source, self.prefix, str(data))
+        self.assertFalse(aliases[0].parent.exists())
+        self.assertEqual(report["input_path"], str(source))
+        self.assertTrue(report["missing_kernel"]["supported"])
+        self.assertIn(str(data), report["error"])
+        self.assertNotIn(str(aliases[0]), report["error"])
 
     def test_missing_kernel_failure_preserves_log_without_installing_or_initializing(self):
         def run(args,**kwargs):kwargs['stdout'].write(b'Spice file does not exist [/fixture/missing.bsp]');return SimpleNamespace(returncode=1)

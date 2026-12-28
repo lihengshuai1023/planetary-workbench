@@ -112,12 +112,21 @@ def summary(rows):
 
 def report(rows, n):
     sensors,scenes,zones = defaultdict(list),defaultdict(list),defaultdict(list)
+    envelopes = defaultdict(list)
     for row in rows:
         sensors[row["sensor"]].append(row)
         for i in row["edge"]:
             scenes[i].append(row)
         if "delta" in row:
             zones[row["zone"]].append(row)
+            first, second = row["envelopes"]
+            if first not in ("both_within","one_beyond","both_beyond") or second not in (
+                    "both_within","one_beyond","both_beyond"):
+                group = "unknown"
+            else:
+                group = ("inside" if first == "both_within" else "outside") + "_" + (
+                    "inside" if second == "both_within" else "outside")
+            envelopes[group].append(row)
 
     def examples(sign):
         matches = [r for r in rows if sign*r.get("delta",0.)>1.e-6]
@@ -126,6 +135,9 @@ def report(rows, n):
                      previous=r["first"],sensor=r["sensor"],delta=r["delta"],location="B") for r in matches[:12]]
 
     return dict(groups={"all":summary(rows),**{k:summary(v) for k,v in sensors.items()}},
+                sensitivity=diagnostics.sensitivity((r["track"],r["edge"],r["first"],r["second"])
+                                                    for r in rows if "delta" in r),
+                envelopes={k:summary(v) for k,v in envelopes.items()},
                 scenes=[summary(scenes[i]) for i in range(n)],
                 zones={k:summary(v) for k,v in zones.items()},
                 shorter=examples(-1),longer=examples(1),

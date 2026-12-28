@@ -1,7 +1,7 @@
 "use strict";
 // The diagram is an editor for the existing recipe. It never compiles or starts commands.
 (()=>{
-  const {stages,outputNames,accepts,runSources}=window.pipelinePorts;
+  const {stages,outputNames,accepts,runSources,modelInputs}=window.pipelinePorts;
   const inputs=p=>!p.blocked&&["input","file","run"].includes(p.mode);
   const via=(b,steps)=>{
     if(!b)return "未连接";
@@ -13,6 +13,7 @@
   };
   function model(steps,defs,n){
     const {split,first}=stages(steps);
+    const models=modelInputs(steps,n),scenes=n-models.size;
     const per=first<0?0:split<0?steps.length:split;
     const rows=[],edges=[];
     let unbound=false;
@@ -39,6 +40,7 @@
         const source=b.step??-1;
         edges.push({source,target:i,key,label});
         if(source<0)unbound=true;
+        if(p.persistent&&b.kind!=="input")fail("请指定原始输入序号或本地文件");
         if(b.step!=null){
           if(!(source>=0&&source<i))fail("只能使用之前的步骤");
           else{
@@ -52,15 +54,16 @@
         if(b.kind==="each"&&split>=0&&i>=split)fail("整组阶段不能重新逐景执行");
         if(b.index!=null&&(!Number.isInteger(b.index)||b.index<0||(n&&b.index>=n)))
           fail("输入顺序超出本批范围");
-        if(p.min_items>1&&n>0&&["group","all"].includes(b.kind)&&n<p.min_items)
+        else if(b.kind==="group"&&models.has(b.index))fail("该输入为半径模型，没有逐景成果");
+        if(p.min_items>1&&n>0&&["group","all"].includes(b.kind)&&scenes<p.min_items)
           fail("至少需要 "+p.min_items+" 景输入");
       }
       if(i<per&&(n>1||split>=0)&&!Object.values(s.bindings).some(b=>["each","step","run"].includes(b.kind)))
         errors.push({key:"",text:"这一步会重复处理固定输入，请改为逐景输入或先汇总。"});
       rows.push({name:s.name,outputs:names,errors,labels,
-                 phase:i<per?(n?"逐景 × "+n:"逐景"):(split===i?"整组汇总":"整组")});
+                 phase:i<per?(n?"逐景 × "+scenes:"逐景"):(split===i?"整组汇总":"整组")});
     });
-    return {rows,edges,per,split,missing:unbound&&!n,calls:per*n+steps.length-per};
+    return {rows,edges,per,split,scenes,missing:unbound&&!n||!!per&&!scenes,calls:per*scenes+steps.length-per};
   }
 
   // Offer only outputs and source modes known to the same parameter editor.
@@ -70,6 +73,7 @@
     for(const field of defs[target].parameters.filter(inputs)){
       const key=field.name;
       const add=(name,b,number=false)=>{
+        if(field.persistent&&b.kind!=="input")return;
         const variant=steps.slice();
         const step=steps[target];
         variant[target]={...step,bindings:{...step.bindings,[key]:b}};
@@ -112,14 +116,14 @@
       el("note").textContent=text;el("note").classList.toggle("error",error);
     };
     function snapshot(){
-      const {recipe,index,definitions,modified}=read();
-      return {body:JSON.stringify(recipe),index,definitions:definitions.slice(),modified};
+      const {recipe,index,definitions,modified,scope}=read();
+      return {body:JSON.stringify(recipe),index,definitions:definitions.slice(),modified,scope};
     }
     function savePoint(){
       if(relocating||!dialog.open)return;
       const current=snapshot();
       const recent=history[cursor];
-      if(!recent||recent.body!==current.body){
+      if(!recent||recent.body!==current.body||JSON.stringify(recent.scope)!==JSON.stringify(current.scope)){
         const field=document.activeElement;
         const coalesce=field?.tagName==="INPUT"&&field.type!=="checkbox"&&inspector.contains(field);
         if(cursor>0&&coalesce&&field===lastField&&cursor===history.length-1)history[cursor]=current;
@@ -130,12 +134,12 @@
           cursor=history.length-1;
         }
         lastField=coalesce?field:null;
-      }else recent.index=current.index;
+      }else{recent.index=current.index;recent.scope=current.scope;}
       el("undo").disabled=cursor===0;el("redo").disabled=cursor===history.length-1;
     }
     function backTo(record){
       relocating=true;lastField=null;source=null;
-      try{restore(JSON.parse(record.body),record.index,record.definitions.slice(),record.modified);}
+      try{restore(JSON.parse(record.body),record.index,record.definitions.slice(),record.modified,record.scope);}
       finally{relocating=false;}
     }
     function jump(delta){
@@ -187,6 +191,10 @@
     function stopLink(){
       source=null;refresh();showNote("已取消连线");
     }
+    function topologyChanged(){
+      if(source==null)return;
+      source=null;return "步骤顺序已变化，已取消待确认的连线。请重新选择来源。";
+    }
     function link(i){
       if(!read().recipe.steps.length){p("search").focus();return;}
       source=i;refresh();
@@ -230,6 +238,9 @@
         if(target.number){
           if(!number.value||!number.reportValidity())return;
           b.index=Number(number.value)-1;
+          if(b.kind==="group"&&modelInputs(steps).has(b.index)){
+            showNote("该输入为半径模型，没有逐景成果。请选择影像序号。",true);return;
+          }
         }
         const key=target.key;
         source=null;lastField=null;
@@ -344,17 +355,19 @@
     function refresh(focus=false){
       if(!dialog.open||relocating)return;
       savePoint();
-      const {recipe,definitions,index,n}=read();
+      const {recipe,definitions,index,n,scope}=read();
       const steps=recipe.steps,diagram=model(steps,definitions,n);
       if(source!=null&&source>=steps.length)source=null;
       el("name").textContent=recipe.title||"新建流程";
       const errors=diagram.rows.reduce((a,r)=>a+r.errors.length,0);
       const labels=[steps.length+" 条命令"];
+      const estimate=scope.mode!=="all"||steps.some(step=>step.when);
+      const overLimit=diagram.calls>512&&!estimate;
       if(diagram.missing)labels.push("等待选择输入");
-      else if(steps.length)labels.push("预计执行 "+diagram.calls+" 次");
+      else if(steps.length)labels.push((estimate?"全流程最多 ":"预计执行 ")+diagram.calls+" 次");
       el("stats").textContent=labels.join(" · ");
-      el("limit").textContent=diagram.calls>512?"超过 512 次，请分批":errors?errors+" 处待核对":"按编号顺序执行";
-      el("limit").className=errors||diagram.calls>512?"pg-error":"";
+      el("limit").textContent=overLimit?"超过 512 次，请分批":errors?errors+" 处待核对":"按编号顺序执行";
+      el("limit").className=errors||overLimit?"pg-error":"";
       const linked=new Set(),drawn=new Map();
       for(const edge of diagram.edges){
         const active=edge.source===index||edge.target===index;
@@ -364,7 +377,8 @@
       lines=[...drawn.values()].sort((a,b)=>a.source-b.source||a.target-b.target);
       const branches=Math.max(0,...steps.map((_,i)=>lines.filter(l=>l.target>=i&&l.source<i).length));
       path.style.setProperty("--pg-offset",Math.min(88,16+8*branches)+"px");
-      box.replaceChildren(stage(-1,{name:"原始输入",phase:n?"已选 "+n+" 景":"在流程页导入或选择"},false,linked.has(-1),!steps.length));
+      const phase=n?"已选 "+diagram.scenes+" 景"+(diagram.scenes<n?"，另 "+(n-diagram.scenes)+" 份半径模型":""):"在流程页导入或选择";
+      box.replaceChildren(stage(-1,{name:"原始输入",phase},false,linked.has(-1),!steps.length));
       diagram.rows.forEach((r,i)=>box.append(stage(i,r,i===index,linked.has(i),i===steps.length-1)));
       const errorsHere=diagram.rows[index]?.errors||[];
       const issues=el("issues");
@@ -381,7 +395,7 @@
           box.querySelector(".selected")?.scrollIntoView({block:"nearest",inline:"nearest"});
         }
       });
-      if(diagram.calls>512)showNote("预计超过 512 次命令调用，请在流程输入中减小本批景数。",true);
+      if(overLimit)showNote("预计超过 512 次命令调用，请在流程输入中减小本批景数。",true);
     }
     new ResizeObserver(draw).observe(path);
     function lock(flag){
@@ -389,6 +403,6 @@
       el("add").inert=el("chain").inert=el("editor").inert=busy;
       for(const k of ["close","cancel","done"])el(k).disabled=busy;
     }
-    return {open,close,refresh,lock,showNote,active:()=>dialog.open};
+    return {open,close,refresh,lock,showNote,topologyChanged,active:()=>dialog.open};
   };
 })();

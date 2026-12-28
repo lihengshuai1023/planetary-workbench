@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .archive_files import attrs
 from .auditstate import atomic_json, fingerprint
-from .auxiliary_files import FilePlan, MAX_FILE, camera_needed, check_relative, nac_settings
+from .auxiliary_files import FilePlan, MAX_FILE, VALID, camera_needed, check_relative, nac_settings
 from .dependencies import child_environment
 from .data_inventory import reserve_auxiliary
 from .domain import ConflictError, ValidationError
@@ -59,6 +59,20 @@ def _publish(source, target, size):
     if source.is_symlink() or not source.is_file() or source.stat().st_size != size:
         raise ValidationError("文件长度不符，未发布 " + target.name)
     os.link(source, target, follow_symlinks=False)
+
+
+def _import_relative(payload, resolved):
+    value = payload.get("relative_path")
+    if not value:
+        # Prefer the selected name even if it is a link into another collection.
+        value = next((suffix for path in (Path(payload["path"]), resolved) for depth in (4, 3)
+                      if VALID.fullmatch(suffix := "/".join(path.parts[-depth:]))), "")
+    if isinstance(value, str):
+        if value != value.strip():
+            raise ValidationError("ISISDATA 内相对路径首尾不能有空白，请核对目标路径")
+        folder, sep, name = value.rpartition("/")
+        value = folder.lower() + sep + name  # ISISDATA directories have fixed names, file names are case sensitive.
+    return check_relative(value)
 
 
 def _copy(root, path, relative):
@@ -146,6 +160,15 @@ class Auxiliary:
             raise ValidationError("辅助目录登记文件无效")
         return [_absolute(p) for p in roots]
 
+    def _source_version(self):
+        # Adding a manual file changes the containing directory even when the list
+        # of registered roots is unchanged. Only inspect supported import folders.
+        imports = self.root / "imports"
+        folders = sorted((str(p), attrs(p.stat())) for pattern in
+                         ("*/calibration", "*/calibration/nac_darks", "*/kernels/*")
+                         for p in imports.glob(pattern) if p.is_dir())
+        return fingerprint([list(map(str, self._sources())), folders])
+
     def _context(self):
         report = self.service.dependencies.report()
         current = next((v["path"] for v in report["auxiliary"] if v["name"] == "ISISDATA"), None)
@@ -192,11 +215,7 @@ class Auxiliary:
         with self._exclusive():
             path = _absolute(payload.get("path"))
             if action == "import":
-                relative = payload.get("relative_path")
-                if not relative:
-                    relative = next(("/".join(path.parts[i:]) for i, k in enumerate(path.parts[:-2])
-                                     if k in MISSIONS and path.parts[i+1] in ("kernels", "calibration")), "")
-                result = _copy(self.root, path, check_relative(relative))
+                result = _copy(self.root, path, _import_relative(payload, path))
                 return {**self.sources(), "imported": result}
             roots = self._sources()
             if action == "add":
@@ -288,14 +307,14 @@ class Auxiliary:
         return {"id": uuid.uuid4().hex, "options": options, "task_id": task_id, "prefix": str(prefix),
                 "environment": report["fingerprint"], "selection": fingerprint(images),
                 "selection_ids": fingerprint(sorted(item["id"] for item in images)),
-                "sources": fingerprint(list(map(str, self._sources()))), "image_count": len(images),
+                "sources": self._source_version(), "image_count": len(images),
                 "files": items, "kernels": kernels, "warnings": warnings, "blockers": blockers,
                 "download_count": len(missing), "bytes": sum(f["size"]-f["resumed"] for f in missing),
                 "resumed":sum(f["resumed"] for f in missing)}
 
     def _validate(self, plan):
         report, current = self._context()
-        if (report["fingerprint"] != plan["environment"] or plan["sources"] != fingerprint(list(map(str, self._sources())))
+        if (report["fingerprint"] != plan["environment"] or plan["sources"] != self._source_version()
                 or plan["selection"] != fingerprint(self._images(plan["task_id"], plan["options"]))):
             raise ConflictError("环境、辅助目录或影像选择已变化，请重新检查")
         for item in plan["files"]:
@@ -415,14 +434,15 @@ class Auxiliary:
                 return {"status":"stopping"}
             if any(j["status"] == "running" for j in self.jobs.values()):
                 raise ConflictError("已有辅助数据任务正在执行")
-            job = self.jobs.get(task_id, {})
+            # 启动失败时仍可使用原先核对过的计划。
+            job = self.jobs.get(task_id, {}).copy()
             if action in ("apply", "cache"):
                 if (job.get("status") != "ready" or payload != {"id": job["plan"]["id"], "confirm": True}
                         or payload.get("confirm") is not True):
                     raise ValidationError("请重新检查并确认本次补充计划")
                 job.update(status="running", message="正在复核并准备文件")
             elif action == "plan":
-                self.jobs[task_id] = job = {"status": "running", "message": "正在核对影像及辅助文件"}
+                job = {"status": "running", "message": "正在核对影像及辅助文件"}
             else:
                 raise ValidationError("未知辅助操作")
             job.update(run_id=uuid.uuid4().hex,stopping=False,committing=False,progress=None,completed=[],failures=[])
@@ -440,21 +460,30 @@ class Auxiliary:
                             plan = self.plan(task_id, payload,poll=poll)
                             report(plan=plan, status="ready", message="检查完成")
                         else:
+                            inventory = self.service.inventory
+                            refresh = job["plan"]["download_count"] and inventory.settings()["cache_limit_bytes"]
+                            result = {}
                             try:
                                 result = self.apply(job["plan"], lambda msg: report(message=msg), cache_only=action=="cache",
                                                     poll=poll,report=report)
                             finally:
-                                if job["plan"]["download_count"] and self.service.inventory.settings()["cache_limit_bytes"]:
-                                    self.service.inventory.refresh()
+                                if refresh:
+                                    inventory.refresh_after_commit(result)
                             message = "已核验并启用" if result["changed"] else "已复用当前数据"
                             if action=="cache":
                                 message = f"已缓存 {result['cached']} 个文件，仍有缺项，未切换辅助目录"
+                            if result.get("refresh_warning"):
+                                message += "。请更新数据索引 · " + result["refresh_warning"]
                             job.update(result=result, status="done", message=message)
                 except AuxiliaryStopped:
                     job.update(status="stopped",message="已停止。保留已缓存文件及核续传位置，重新检查可继续补齐。")
                 except Exception as exc:
                     job.update(status="failed", message=str(exc)[:1000] or "准备失败，请重新检查")
-            threading.Thread(target=run, daemon=True, name="auxiliary").start()
+            try:
+                threading.Thread(target=run, daemon=True, name="auxiliary").start()
+            except (RuntimeError, OSError) as exc:
+                raise ValidationError("无法启动辅助数据任务，请稍后重试") from exc
+            self.jobs[task_id] = job
             return {"status": "running"}
 
     def _selection_matches(self, task_id, plan):
@@ -477,6 +506,8 @@ class Auxiliary:
             if job["status"] == "running":
                 job.pop("plan", None)
             elif plan := job.get("plan"):
+                if plan["sources"] != self._source_version():
+                    return {"status": "stale", "message": "辅助来源已变化，请重新点击「检查所需文件」。"}
                 if not self._selection_matches(task_id, plan):
                     return {"status": "stale", "message": "影像勾选已变化，请重新点击「检查所需文件」。"}
                 job["plan"] = {k: plan[k] for k in ("id", "image_count", "download_count", "bytes",

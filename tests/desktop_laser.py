@@ -29,6 +29,7 @@ def main():
     with (tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,HOME=temp,WORKBENCH_RENDERER="software"),
           patch.object(Gtk.Window,"set_default_size",lambda win,w,h:size(win,args.width,args.height))):
         app=WorkbenchService(Path(temp)/"app")
+        app.basemaps.save_preferences({"source":"2k","opacity":1.0,"show_grid":True})
         task=app.store.create_task({"name":"极区轨道"})
         domain=dict(west=100,south=-89.35,east=100.25,north=-89.34)
         app.store.update_task(task["id"],dict(task=dict(name=task["name"]),revision=1,bounds=domain))
@@ -46,7 +47,17 @@ def main():
             app.store.update_task(child["id"],dict(task=dict(name=child["name"]),revision=1,
                                   bounds=dict(west=100.03,east=100.22,south=-89.348,north=-89.342)))
             ref.update(subset=child["id"])
-        result=run_window(app,ref,capture,script_name="desktop_laser.js",timeout=80)
+            single=app.store.create_task({"name":"单轨对照"})
+            app.store.update_task(single["id"],dict(task=dict(name=single["name"]),revision=1,bounds=domain))
+            isolated=Path(temp)/"单轨和缓冲轨.csv"
+            isolated.write_text("point_id,longitude,latitude,height_m,orbit,quality\n"
+                                "a,100.1,-89.345,10,7,0\nb,100.1,-89.344,11,7,0\n"
+                                "cross,100.1,-89.351,11,7,0\nc,100.1,-89.351,22,8,0\n"
+                                "d,100.1,-89.339,33,9,0\n")
+            ref.update(comparison=single["id"],isolated=str(isolated))
+        with (patch("planetary_workbench.laser_sources.request",side_effect=AssertionError("禁止联网")),
+              patch.object(app.tiles,"tile",side_effect=AssertionError("不得获取在线瓦片"))):
+            result=run_window(app,ref,capture,script_name="desktop_laser.js",timeout=80)
         print(result)
         saved=WorkbenchService(Path(temp)/"app")
         item=saved.laser.history(task["id"])["collections"][0]
@@ -56,6 +67,10 @@ def main():
             assert clipped["parent"]["reviewed"]==item["frozen"]
             assert clipped["source_hash"]==item["source_hash"]
             assert 0<clipped["stats"]["core"]<ref["count"]
+            comparison=saved.laser.history(ref["comparison"])["collections"][0]
+            assert comparison["comparison_only"] and comparison["core_by_role"]==dict(control=0,tune=2,check=0)
+            assert comparison["core_orbits_by_role"]["tune"]==1
+            assert not (saved.store.data_dir/"laser"/".inspections").exists()
         assert not failed,failed
 
 

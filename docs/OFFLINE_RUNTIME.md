@@ -49,4 +49,6 @@ sha256sum -c *.tar.gz.sha256
 
 可选 `--edition lite`、`--edition full` 或 `--stage-only`。完整版会核对清单内的 65 份月球静态辅助文件。指定 `--data` 时，轻量版也携带小型文件和时钟文件以减少对变化中的历史索引的依赖。完整的观测时段核、月度暗场、大型 DEM 与个人扩展均不在包内。
 
+两种版本都应包含 `planetary_workbench/native_camera.cpp` 和 `planetary_workbench/height_camera.cpp`。测试发行包时，在解压目录核对这两个文件并用选定的科研环境执行相机核验。只看主窗口能否启动无法发现编译文件缺失。
+
 联网补齐仅缓存已校验的包，失败重试跳过完整文件，成功后释放该批下载缓存。已有科研环境若无法通过启动验证，可在「基础配置」中重新检查并确认安装独立环境。详见[启动与使用](BASIC_SETUP.md)。

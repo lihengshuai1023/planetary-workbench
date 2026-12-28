@@ -61,6 +61,20 @@ const MoonMap = (() => {
   function boxCorners([x0,y0,x1,y1]){
     return [[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]];
   }
+  // 与 polar_rectangle.lonlat 和 production_grid.polar_projection 相同。极点经度以 0 表示。
+  function polarDegrees([x,y],pole){
+    const sign=pole==="north"?1:-1;
+    return [x||y?Math.atan2(x,-sign*y)*180/Math.PI:0,
+      sign*(90-360/Math.PI*Math.atan(Math.hypot(x,y)/(2*R)))];
+  }
+  function polarMetres([lon,lat],pole){
+    const sign=pole==="north"?1:-1;
+    if(!Number.isFinite(lon)||Math.abs(lon)>180)throw Error("经度须在 −180° 到 180° 之间");
+    if(!Number.isFinite(lat)||sign*lat<=0||sign*lat>90)
+      throw Error(sign>0?"北极投影的纬度须大于 0° 且不超过 90°":"南极投影的纬度须小于 0° 且不低于 −90°");
+    const r=2*R*Math.tan((90-sign*lat)*Math.PI/360),a=lon*Math.PI/180;
+    return [lon%180===0?0:r*Math.sin(a),Math.abs(lon)===90?0:-sign*r*Math.cos(a)];
+  }
   const geographic=view=>view==="global"||view==="seam";
   function wideCap(region){
     if(region?.kind!=="rectangle")return false;
@@ -215,6 +229,11 @@ const MoonMap = (() => {
       if(parts.length>1){
         const xs=parts.flatMap(p=>p.vertices.map(v=>v[0])),shifted=xs.map(seamLon);
         if(Math.max(...xs)-Math.min(...xs)>180&&Math.max(...shifted)-Math.min(...shifted)<=180)return "seam";
+      }
+      // 手动切到另一极再定位时，目标可能完全落在当前投影可见范围之外。
+      if(!geographic(this.viewKey)){
+        const sign=this.viewKey==="north"?1:-1;
+        if(parts.some(p=>p.vertices.some(([,lat])=>lat*sign<60)))return "global";
       }
       return this.viewKey==="seam"?"global":this.viewKey;
     }
@@ -618,9 +637,17 @@ const MoonMap = (() => {
       }
       for(const points of lines) if(points.every(p=>p.every(Number.isFinite))) this.gridSource.addFeature(new ol.Feature(new ol.geom.LineString(points)));
     }
+    // 地图留白也能收到点击。先校验原始点，避免用光标读数的截断值提交区域。
+    checkPoint([x,y]){
+      if(!Number.isFinite(x)||!Number.isFinite(y))throw Error("请在地图范围内绘制");
+      if(geographic(this.viewKey)){
+        const left=this.viewKey==="seam"?0:-180;
+        if(x<left||x>left+360||Math.abs(y)>90)throw Error("点位超出经纬网范围，请在地图内绘制");
+      }else if(Math.hypot(x,y)>=2*R)throw Error("点位超出当前半球，请在极区内绘制");
+    }
     // 拖动矩形的一个角时固定对角，编辑过程和提交时始终使用同一个投影矩形。
     polarResize(){
-      let opposite=null,extent=null;
+      let opposite=null,extent=null,feature=null;
       return new ol.interaction.Pointer({
         handleDownEvent:event=>{
           if(this.viewKey!==this.region?.pole||!ol.events.condition.primaryAction(event))return false;
@@ -630,48 +657,66 @@ const MoonMap = (() => {
             return Math.hypot(p[0]-event.pixel[0],p[1]-event.pixel[1])<=12;
           });
           if(index<0)return false;
-          opposite=corners[(index+2)%4];extent=null;return true;
+          feature=this.source.getFeatures()[0];
+          opposite=corners[(index+2)%4];extent=null;return !!feature;
         },
         handleDragEvent:event=>{
-          if(this.viewKey!==this.region?.pole)return;
+          if(feature!==this.source.getFeatures()[0]||this.viewKey!==this.region?.pole)return;
           extent=ol.extent.boundingExtent([opposite,event.coordinate]);
-          this.source.getFeatures()[0]?.getGeometry().setCoordinates([boxCorners(extent)]);
+          feature.getGeometry().setCoordinates([boxCorners(extent)]);
         },
         handleUpEvent:()=>{
+          if(feature!==this.source.getFeatures()[0])return false;
           if(extent&&this.viewKey===this.region?.pole&&extent[0]<extent[2]&&extent[1]<extent[3]){
-            this.onChange({...this.region,extent,source:this.region.source_coordinate_system?"edited_import":"map_edit"});
+            try{
+              boxCorners(extent).forEach(p=>this.checkPoint(p));
+              this.onChange({...this.region,extent,source:this.region.source_coordinate_system?"edited_import":"map_edit"});
+            }catch(error){this.renderRegion();this.onError(error);}
           }else this.renderRegion();
-          opposite=extent=null;
+          feature=opposite=extent=null;
           return false;
         }
       });
     }
     setMode(mode) {
+      if(this.draw){this.draw.abortDrawing();this.map.removeInteraction(this.draw);}
       this.mode=mode;
-      if(this.draw)this.map.removeInteraction(this.draw);
       if(this.modify)this.map.removeInteraction(this.modify);
       this.draw=null;this.modify=null;
       if(mode==="rectangle" || mode==="polygon") {
         this.draw=new ol.interaction.Draw({type:mode==="rectangle"?"Circle":"Polygon",maxPoints:512,
           geometryFunction:mode==="rectangle"?ol.interaction.Draw.createBox():undefined});
-        this.draw.on("drawend",event=>{
+        const draw=this.draw;
+        const sketch=active=>{
+          if(this.sketching===active)return;
+          this.sketching=active;
+          this.onSketch?.();
+        };
+        draw.on("drawstart",()=>{if(this.draw===draw)sketch(true);});
+        draw.on("drawabort",()=>{if(this.draw===draw)sketch(false);});
+        draw.on("drawend",event=>{
+          if(this.draw!==draw)return;
+          sketch(false);
           try {
-            if(mode==="rectangle"&&this.projection!==GEO){
-              const extent=event.feature.getGeometry().getExtent().slice();
+            const geometry=event.feature.getGeometry(),vertices=geometry.getCoordinates()[0].slice(0,-1);
+            vertices.forEach(p=>this.checkPoint(p));
+            if(mode==="rectangle"){
+              const extent=geometry.getExtent().slice();
               if(extent[0]>=extent[2]||extent[1]>=extent[3])throw new Error("请选择两个不同的对角点");
-              this.onChange({kind:"polar_rectangle",pole:this.viewKey,extent,source:"map_edit"});
+              if(this.projection!==GEO)this.onChange({kind:"polar_rectangle",pole:this.viewKey,extent,source:"map_edit"});
+              else{
+                const [x0,south,x1,north]=extent;
+                if(this.viewKey==="seam"&&x1-x0>180&&!(south>=60||north<=-60))throw new Error("非极区跨缝矩形的经度跨度不能超过 180°");
+                const [west,east]=x1-x0===360?[-180,180]:[this.toGeo([x0,0])[0],this.toGeo([x1,0])[0]];
+                this.onChange({kind:"rectangle",bounds:{west,east,south,north}});
+              }
               return;
             }
-            const vertices=event.feature.getGeometry().getCoordinates()[0].slice(0,-1);
             if(this.projection!==GEO){
               this.onChange({kind:"polar_polygon",pole:this.viewKey,parts:[{vertices,holes:[]}],source:"map_edit"});
               return;
             }
-            if(mode==="rectangle" && this.projection===GEO) {
-              const xs=vertices.map(p=>p[0]),ys=vertices.map(p=>p[1]);
-              if(this.viewKey==="seam"&&Math.max(...xs)-Math.min(...xs)>180&&!(Math.min(...ys)>=60||Math.max(...ys)<=-60))throw new Error("非极区跨缝矩形的经度跨度不能超过 180°");
-              this.onChange({kind:"rectangle",bounds:{west:this.toGeo([Math.min(...xs),0])[0],east:this.toGeo([Math.max(...xs),0])[0],south:Math.min(...ys),north:Math.max(...ys)}});
-            } else this.onChange({kind:"polygon",vertices:vertices.map(p=>this.toGeo(p)),source:"map_edit"});
+            this.onChange({kind:"polygon",vertices:vertices.map(p=>this.toGeo(p)),source:"map_edit"});
           }catch(error){this.onError(error);}
         });
         this.map.addInteraction(this.draw);
@@ -680,10 +725,15 @@ const MoonMap = (() => {
         this.map.addInteraction(this.modify);
       } else if(mode==="edit") {
         this.modify=new ol.interaction.Modify({source:this.source,deleteCondition:ol.events.condition.altKeyOnly});
-        this.modify.on("modifyend",()=>{
-          const feature=this.source.getFeatures()[0]; if(!feature)return;
+        const modify=this.modify;
+        modify.on("modifyend",event=>{
+          // 拖动期间撤销或切换任务后，迟到的抬手事件不属于重绘的区域。
+          const feature=this.source.getFeatures()[0];
+          if(this.modify!==modify||!feature||event.features&&!event.features.getArray().includes(feature))return;
           const geometry=feature.getGeometry(),polys=geometry.getType()==='MultiPolygon'?geometry.getCoordinates():[geometry.getCoordinates()];
           const pole=this.region?.pole;
+          try{for(const rings of polys)for(const ring of rings)for(const p of ring)this.checkPoint(p);}
+          catch(error){this.renderRegion();this.onError(error);return;}
           const read=ring=>ring.slice(0,-1).map(p=>pole?p:this.toGeo(p));
           const parts=polys.map(rings=>({vertices:read(rings[0]),holes:rings.slice(1).map(read)}));
           this.onChange({... (pole?{kind:"polar_polygon",parts,pole}:parts.length===1?{kind:'polygon',...parts[0]}:{kind:'multipolygon',parts}),source:this.region?.source_coordinate_system?"edited_import":"map_edit",
@@ -707,18 +757,29 @@ const MoonMap = (() => {
       this.fitFootprints(this.products.filter(item=>item.selected),this.catalogSource,"本地输入");
     }
     fitChecked(){
+      if(!this.searchProducts?.length&&this.searchCenters?.length)return this.fitCenters();
       this.fitFootprints(this.searchProducts,this.searchSource,"在线影像");
     }
-    fitFootprints(items,source,label){
-      const footprints=(items||[]).map(item=>item.metadata?.footprint).filter(Boolean);
-      const centers=source===this.searchSource?this.searchCenters||[]:[];
-      if(!footprints.length&&!centers.length)throw new Error("勾选的"+label+"暂无可定位的足迹");
-      const view=centers.length?pointView([...centers.map(c=>c.xy),...footprints.flatMap(g=>g.coordinates.flat(g.type==="Polygon"?1:2))]):footprintView(footprints);
+    fitCenters(){
+      if(!this.searchCenters?.length)throw new Error("暂无可定位的目录中心");
+      const view=pointView(this.searchCenters.map(c=>c.xy));
       if(view!==this.viewKey){
         document.getElementById("map-view").value=view;
         this.setView(view);
       }
-      const extent=source===this.searchSource&&this.searchDistribution?this.searchDistribution.extent:source.getExtent();
+      if(ol.extent.isEmpty(this.searchCenterExtent))throw new Error("当前投影无法定位目录中心");
+      this.map.updateSize();
+      this.map.getView().fit(this.searchCenterExtent,{padding:[45,45,45,45],maxZoom:14});
+    }
+    fitFootprints(items,source,label){
+      const footprints=(items||[]).map(item=>item.metadata?.footprint).filter(Boolean);
+      if(!footprints.length)throw new Error("勾选的"+label+"暂无可定位的足迹");
+      const view=footprintView(footprints);
+      if(view!==this.viewKey){
+        document.getElementById("map-view").value=view;
+        this.setView(view);
+      }
+      const extent=source===this.searchSource?(this.searchDistribution?.extent??this.searchOutlineExtent):source.getExtent();
       if(ol.extent.isEmpty(extent))throw new Error("当前投影无法定位勾选足迹");
       this.map.updateSize();
       this.map.getView().fit(extent,{padding:[45,45,45,45],maxZoom:14});
@@ -726,17 +787,26 @@ const MoonMap = (() => {
     setSearch(products,centers=[]){
       this.searchProducts=products;this.searchSource.clear();
       this.searchCenters=centers;
-      for(const {scene,xy} of centers){
-        const point=this.fromGeo(xy);
-        if(!point.every(Number.isFinite))continue;
-        const marker=new ol.Feature(new ol.geom.Point(point));
+      this.searchCenterExtent=ol.extent.createEmpty();
+      this.searchOutlineExtent=ol.extent.createEmpty();
+      const markerFor=(geometry,scene)=>{
+        const marker=new ol.Feature(geometry);
         marker.setStyle(new ol.style.Style({zIndex:3,
           image:new ol.style.Circle({radius:6,fill:new ol.style.Fill({color:"#ffbe48"}),
             stroke:new ol.style.Stroke({color:"#231703",width:2})}),
-          text:centers.length<=4?new ol.style.Text({text:scene,offsetY:-16,
+          text:scene?new ol.style.Text({text:scene,offsetY:-16,
             fill:new ol.style.Fill({color:"#fff"}),stroke:new ol.style.Stroke({color:"#161310",width:3})}):undefined}));
         this.searchSource.addFeature(marker);
+      };
+      const points=[];
+      for(const {scene,xy} of centers){
+        const point=this.fromGeo(xy);
+        if(!point.every(Number.isFinite))continue;
+        ol.extent.extendCoordinate(this.searchCenterExtent,point);
+        if(centers.length<=4)markerFor(new ol.geom.Point(point),scene);
+        else points.push(point);
       }
+      if(points.length)markerFor(new ol.geom.MultiPoint(points));
       this.estimatedCount=products.reduce((n,item)=>n+(item.metadata?.footprint_estimated?1:0),0);
       const old=this.searchImage.getSource();
       this.searchImage.setSource(null);
@@ -763,6 +833,7 @@ const MoonMap = (() => {
         const g=product.metadata?.footprint;if(!g)continue;
         const geometry=this.searchGeometry(g);
         if(!geometry)continue;
+        ol.extent.extend(this.searchOutlineExtent,geometry.getExtent());
         const feature=new ol.Feature(geometry);
         if(product.metadata.footprint_estimated)feature.setStyle(estimateStyle);
         this.searchSource.addFeature(feature);
@@ -863,8 +934,8 @@ const MoonMap = (() => {
       this.map.getView().fit(extent,{padding:[45,45,45,45],maxZoom:14});
     }
     fitSearch(footprint){
-      const rings=footprint.type==='Polygon'?footprint.coordinates:footprint.coordinates.flat();
-      const view=footprint.pole||(rings.some(crosses)?"seam":this.viewKey==="seam"?"global":this.viewKey);
+      // 与「定位勾选」使用同一投影判断，不能沿用另一半球的极区视图。
+      const view=footprint.pole||footprintView([footprint]);
       if(view!==this.viewKey){
         document.getElementById('map-view').value=view;
         this.setView(view);
@@ -1031,5 +1102,5 @@ const MoonMap = (() => {
       this.map.dispose();
     }
   }
-  return {Editor,PairMap,GEO,R,densityStops,estimateColor,partitionGrid,wideCap};
+  return {Editor,PairMap,GEO,R,densityStops,estimateColor,partitionGrid,wideCap,polarDegrees,polarMetres};
 })();

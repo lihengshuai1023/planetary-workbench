@@ -113,7 +113,7 @@ def verified_fit(prior,solution,work):
                         solution["exports"]["measurements.csv"],256*1024**2)
     accepted = solution["diagnostics"]["fit_residuals_px"]["n"]
     residuals = control_support.residuals(prior,plan["cameras"],raw,accepted)
-    return dict(groups=solution["groups"],residuals=residuals)
+    return dict(groups=solution["groups"],residuals=residuals,cameras=plan["cameras"])
 
 
 def attach(report,tracks,cameras,prior,solution,work):

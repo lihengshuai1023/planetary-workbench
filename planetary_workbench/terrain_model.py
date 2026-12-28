@@ -204,8 +204,9 @@ def difference_stats(residual):
 def registration(delta,gx,gy,blocks,resolution,max_bias,apply):
     """Robust relative shift diagnostics in map metres, not camera adjustment.
 
-    Fit moving - fixed = b - gx*dx - gy*dy. Never move horizontal coordinates
-    independently of the cameras. An optional height correction must improve a
+    Fit moving - fixed = b - gx*dx - gy*dy. This fit never moves a camera.
+    The optional point branch separately evaluates measured re-binned samples.
+    An optional height correction must improve a
     spatially separate internal comparison. This is not an accuracy holdout.
     """
     use=np.isfinite(delta)&np.isfinite(gx)&np.isfinite(gy)

@@ -20,7 +20,11 @@ else:
     import terrain_raster as tr
 
 STATUS = ("valid", "outside", "edge", "missing_cell", "missing_neighbour")
-FILL = ("stereo", "interpolation", "lola", "mixed")
+# Keep the existing per-spot CSV contract. Both mask cases are boundary
+# exclusions, not evidence of a gap at a grid centre inside the study area.
+MASK_CENTRE, MASK_NEIGHBOUR = 5, 6
+FILL = ("stereo", "interpolation", "lola", "mixed", "reviewed",
+        "reviewed_interpolation", "reviewed_lola", "reviewed_mixed")
 DTYPE = np.dtype([("col","f8"), ("row","f8"), ("height","f8"), ("lat","f8"), ("orbit","i8"),
                   ("cell","i2"), ("solar","f4"), ("slope","f4"), ("tile","i8")])
 TILE = 384
@@ -50,7 +54,7 @@ def scales(lat, grid):
     return k, k
 
 
-def interpolate(z, guard, centres_x, centres_y, sx, sy, offsets):
+def interpolate(z, guard, centres_x, centres_y, sx, sy, offsets, area=None):
     """Coordinates are relative to the upper left pixel centre, zero based.
 
     Require every positive-weight sample to have genuine support. A zero
@@ -64,6 +68,8 @@ def interpolate(z, guard, centres_x, centres_y, sx, sy, offsets):
     total = np.zeros(len(x0))
     finite = np.isfinite(z)
     status[~finite[y0,x0]] = 3
+    if area is not None:
+        status[(status==3) & ~area[y0,x0]] = MASK_CENTRE
     for dx,dy in offsets:
         x = centres_x + sx*dx
         y = centres_y + sy*dy
@@ -76,16 +82,25 @@ def interpolate(z, guard, centres_x, centres_y, sx, sy, offsets):
                 weight = wx*wy
                 use = weight > 1e-12
                 inside = (yy>=0)&(xx>=0)&(xx<w)&(yy<h)
-                status[use&~inside&(status==0)] = 2
+                # A missing centre is definitive. Otherwise report a clipped
+                # neighbourhood before an interior gap, independent of the
+                # order of quadrature points and bilinear contributors.
+                status[use&~inside&((status==0)|(status==4))] = 2
                 u = np.clip(xx,0,w-1)
                 v = np.clip(yy,0,h-1)
                 observed = finite[v,u]
-                status[use&~observed&(status==0)] = 4
+                missing = use & inside & ~observed
+                status[missing & (status==0)] = 4
+                if area is not None and missing.any():
+                    # One cause per point. A known mask cut is more specific
+                    # than running off the rectangular raster as well.
+                    clipped = missing & ((status==2)|(status==4)) & ~area[v,u]
+                    status[clipped] = MASK_NEIGHBOUR
                 ok = use & observed & inside
                 total += np.where(ok,z[v,u]*weight,0.)
                 if guard is not None:
                     flags = guard[v,u]
-                    if np.any(ok & ~np.isin(flags,[0,1,2])):
+                    if np.any(ok & ~np.isin(flags,[0,1,2,4])):
                         raise ValueError("补缺掩膜与有效 DEM 的范围不一致")
                     provenance |= np.where(ok,flags,0).astype("u1")
     total /= len(offsets)
@@ -96,6 +111,7 @@ def interpolate(z, guard, centres_x, centres_y, sx, sy, offsets):
 
 
 def slopes(z, centres_x, centres_y, sx, sy):
+    """Fallback terrain class for laser shots, not a point-survey uncertainty."""
     x = np.floor(centres_x+.5).astype(int)
     y = np.floor(centres_y+.5).astype(int)
     valid = (x>0)&(y>0)&(y<z.shape[0]-1)&(x<z.shape[1]-1)
@@ -107,13 +123,52 @@ def slopes(z, centres_x, centres_y, sx, sy):
     return slope
 
 
+def point_slopes(z, centres_x, centres_y, sx, sy):
+    """Ground gradient of the bilinear DEM used to sample external surveys.
+
+    A grid line has two incident patches, a vertex has four. Use the steepest
+    one-sided gradient. If any side lacks support, retain the point residual
+    but do not use its slope to establish eligibility for a target.
+    """
+    def incident(v):
+        k = round(v)
+        if abs(v-k) <= 1e-12:
+            return ((k-1, 1.), (k, 0.))
+        k = math.floor(v)
+        return ((k, v-k),)
+
+    def angle(x, y, scale_x, scale_y):
+        worst = 0.
+        for i, v in incident(y):
+            for j, u in incident(x):
+                if i < 0 or j < 0 or i+1 >= z.shape[0] or j+1 >= z.shape[1]:
+                    return math.nan
+                patch = z[i:i+2, j:j+2]
+                if not np.isfinite(patch).all():
+                    return math.nan
+                (a,b),(c,d) = patch
+                dx = ((1-v)*(b-a) + v*(d-c))*scale_x
+                dy = ((1-u)*(c-a) + u*(d-b))*scale_y
+                worst = max(worst, math.hypot(dx,dy))
+        return math.degrees(math.atan(worst))
+
+    # External tables are bounded to 500 points. Laser footprints retain
+    # their own reported slope or the centre-based grouping above.
+    return np.array([angle(*p) for p in zip(centres_x, centres_y, sx, sy, strict=True)])
+
+
 def load(req):
     n = req["laser"]["n"]
     grid = req["grid"]
     dx = grid["resolution_m"]
     left,_,_,top = grid["extent"]
     nx = math.ceil(grid["width"]/TILE)
-    records = np.memmap("positions.bin", mode="w+", dtype=DTYPE, shape=(n,))
+    # Keep survey slopes in double precision through the uncertainty test.
+    # Do not increase scratch space for multi-million-shot laser datasets.
+    dtype = DTYPE
+    if req["options"].get("external"):
+        dtype = np.dtype([(k,"f8" if k=="slope" else v) for k,v in DTYPE.descr])
+    records = np.memmap("positions.bin", mode="w+", dtype=dtype, shape=(n,))
     found = 0
     with open("spots.csv", newline="", encoding="utf8") as f:
         for p in csv.DictReader(f):
@@ -144,7 +199,7 @@ def metrics(data, orbit, alert=None):
                 exceeded=int((abs(z)>alert).sum()) if alert is not None else None)
 
 
-def map_products(grid, run, alert):
+def map_products(grid, run, alert,external=False):
     specs = [("product","mean-height-residual","height_residual","m"),
              ("absolute","max-absolute-residual","absolute_residual","m"),
              ("samples","valid-spots","samples",""),("candidates","all-spots","candidates","")]
@@ -155,13 +210,15 @@ def map_products(grid, run, alert):
         path = stem+".tif"
         files.append([path,role])
         ds = tr.layer(path,grid,kind,run,gdal.GDT_Float32 if unit else gdal.GDT_UInt32,unit)
-        ds.SetMetadataItem("RESIDUAL_DEFINITION", "DEM-LOLA")
+        ds.SetMetadataItem("RESIDUAL_DEFINITION", "DEM-EXTERNAL" if external else "DEM-LOLA")
         layers[role] = ds
     return files,layers
 
 
 def sample(req,p):
     grid,opts = req["grid"],req["options"]
+    if opts.get("external") and opts["diameter_m"] != 0:
+        raise ValueError("外部检核仅支持点位取样，不能按激光光斑直径折算坡度")
     n = len(p)
     m = len(req["layers"])
     paths = req["files"]
@@ -171,7 +228,7 @@ def sample(req,p):
             raise ValueError("高程检验只接受已核验的单波段米制 DEM")
     fill = tr.aligned(paths["fill"],grid) if "fill" in paths else None
     mask = geo.area_mask(grid)
-    files,layers = map_products(grid,req["run_id"],opts["alert_m"])
+    files,layers = map_products(grid,req["run_id"],opts["alert_m"],opts.get("external"))
     status = np.memmap("states.bin",mode="w+",dtype="u1",shape=(m,n))
     status[:] = 1
     errors = np.memmap("errors.bin",mode="w+",dtype="f8",shape=(m,n))
@@ -190,8 +247,9 @@ def sample(req,p):
     for i,((x,y,w,h),window,core) in enumerate(tr.tiles(grid,edge=TILE,margin=halo)):
         values = dict(product=np.zeros((h,w)),absolute=np.zeros((h,w)),samples=np.zeros((h,w),int),
                       candidates=np.zeros((h,w),int),above=np.zeros((h,w),int))
-        area = mask.ReadAsArray(x,y,w,h)>0
         if i in ranges:
+            sample_area = mask.ReadAsArray(*window)>0
+            area = sample_area[core]
             start,total = ranges[i]
             guard = fill.ReadAsArray(*window) if fill else None
             for layer_index,ds in enumerate(products):
@@ -204,16 +262,18 @@ def sample(req,p):
                     pts = p[ids]
                     xc,yc = pts["col"]-window[0],pts["row"]-window[1]
                     sx,sy = scales(pts["lat"],grid)
-                    v,tag,prov = interpolate(z, guard if not layer_index else None, xc,yc,sx/scale,sy/scale,offsets)
+                    v,tag,prov = interpolate(z, guard if not layer_index else None, xc,yc,sx/scale,sy/scale,offsets,sample_area)
                     err = v - pts["height"]
                     errors[layer_index,ids] = err
                     status[layer_index,ids] = tag
                     if layer_index:
                         continue
                     support[ids] = prov
-                    estimate = slopes(z,xc,yc,sx/scale,sy/scale)
-                    known = np.isfinite(pts["slope"])
-                    p["slope"][ids] = np.where(known,pts["slope"],estimate)
+                    if opts.get("external"):
+                        p["slope"][ids] = point_slopes(z,xc,yc,sx/scale,sy/scale)
+                    else:
+                        estimate = slopes(z,xc,yc,sx/scale,sy/scale)
+                        p["slope"][ids] = np.where(np.isfinite(pts["slope"]),pts["slope"],estimate)
                     cols = np.floor(pts["col"]+.5).astype(int)-x
                     rows = np.floor(pts["row"]+.5).astype(int)-y
                     ok = np.isfinite(err)
@@ -226,6 +286,8 @@ def sample(req,p):
                     np.maximum.at(values["absolute"],loc,abs(err[ok]))
                     if opts["alert_m"] is not None:
                         np.add.at(values["above"],loc,abs(err[ok])>opts["alert_m"])
+        else:
+            area = mask.ReadAsArray(x,y,w,h)>0
         values["product"] /= np.maximum(1,values["samples"])
         for role,ds in layers.items():
             observed = area if role in ("samples","candidates") else area & (values["samples"]>0)
@@ -258,15 +320,18 @@ def summarize(req, p, errors, states, support):
                       paired=metrics(d[overlap],orbit[overlap],alert),
                       paired_final=metrics(errors[0,overlap],orbit[overlap],alert),
                       lost=int((valid&~good[0]).sum()), gained=int((~valid&good[0]).sum()))
+        edge=dict(centre=int((reason==MASK_CENTRE).sum()),neighbour=int((reason==MASK_NEIGHBOUR).sum()))
+        record["mask_edge"]=edge
+        record["reasons"]["edge"]+=sum(edge.values())
         reports.append(record)
     valid = good[0]
     d = errors[0]
     steep = opts["steep_deg"]
-    classes = {tag:support==i for i,tag in enumerate(FILL)}
+    classes = {tag:support==i for i,tag in enumerate(FILL) if i<4 or np.any(support==i)}
     classes.update(steep=p["slope"]>=steep, gentle=p["slope"]<steep,
                    unknown_slope=~np.isfinite(p["slope"]), sunward=p["solar"]<90,
                    nightward=p["solar"]>=90, unknown_solar=~np.isfinite(p["solar"]))
-    groups = {k:dict(count=int(sel.sum()),stats=metrics(d[valid&sel],orbit[valid&sel],alert))
+    groups = {k:dict(count=int(sel.sum()),valid=int((valid&sel).sum()),stats=metrics(d[valid&sel],orbit[valid&sel],alert))
               for k,sel in classes.items()}
     cells = np.bincount(p["cell"], minlength=256)
     have = np.bincount(p["cell"][valid], minlength=256)
@@ -277,7 +342,28 @@ def summarize(req, p, errors, states, support):
     status = "not_evaluated" if not valid.any() else (
         "tuning" if opts["purpose"]=="tune" else "reused" if req["validation"]["repeated"] else
         "correlated" if req["validation"]["related"] else "held_out")
-    return dict(layers=reports,groups=groups,cells=by_cell,status=status,absolute="not_evaluated",
+    extra={}
+    if opts.get("external"):
+        ref=req["laser"]
+        if status=="held_out":
+            status="external_samples" if ref["independent"] else "correlated"
+        extra["external"]={k:ref[k] for k in ("outside","max_sigma_m","max_sigma_xy_m","independent","orbits")}
+        # Estimate the contribution of reference uncertainty, assuming equal
+        # independent horizontal axes. A missing slope cannot count as level.
+        with open("spots.csv",newline="",encoding="utf8") as f:
+            sigmas=np.array([(float(row["sigma_h_m"]),float(row["sigma_xy_m"])) for row in csv.DictReader(f)])
+        measured=valid&np.isfinite(p["slope"])&(p["slope"]<90)
+        unknown=int(np.count_nonzero(valid&~measured))
+        estimated=np.hypot(sigmas[measured,0],sigmas[measured,1]*np.tan(np.deg2rad(p["slope"][measured].astype(float))))
+        bound=float(estimated.max()) if estimated.size else None
+        extra["external"].update(max_projected_sigma_m=bound,unknown_slope=unknown,
+                                 slope_method="bilinear_max_gradient")
+        target=req["validation"].get("target_m")
+        eligible=(status=="external_samples" and target and not unknown and bound is not None
+                  and bound<target and not math.isclose(bound,target,rel_tol=1e-12)
+                  and ref["max_sigma_m"]<target)
+        extra["meets_sample_target"]=bool(reports[0]["stats"]["rmse"]<=target) if eligible else None
+    return dict(layers=reports,groups=groups,cells=by_cell,status=status,absolute="not_evaluated",**extra,
                 coverage_cells=int((have>0).sum()),n_common=int(common.sum()),
                 purpose=opts["purpose"],diameter_m=opts["diameter_m"],steep_deg=opts["steep_deg"],
                 alert_m=alert,quadrature=len(quadrature(opts["diameter_m"])),**req["validation"])
@@ -289,10 +375,16 @@ def point_table(req, p, errors, states, support):
         rows = csv.reader(f)
         writer = csv.writer(out)
         columns = next(rows)
+        external=req["options"].get("external")
+        if external:
+            columns[1:3]=["group_index","group"]
+            columns=columns[:-2]
         extra = ["pixel_row_0","pixel_col_0","slope_used_deg","source","limit_exceeded"]
+        if external:
+            extra.extend(("sigma_xy_m","sigma_h_m"))
         for layer in req["layers"]:
             role = layer["role"]
-            extra.extend([role+"_status",role+"_height_m",role+"_dem_minus_lola_m"])
+            extra.extend([role+"_status",role+"_height_m",role+("_dem_minus_external_m" if external else "_dem_minus_lola_m")])
         writer.writerow(columns+extra)
         alert = req["options"]["alert_m"]
         for i,row in enumerate(rows):
@@ -301,10 +393,14 @@ def point_table(req, p, errors, states, support):
                       float(a["slope"]) if np.isfinite(a["slope"]) else "",
                       FILL[support[i]] if not states[0,i] else "",
                       int(abs(errors[0,i])>alert) if not states[0,i] and alert is not None else ""]
+            if external:
+                fields.extend(row[-2:])
+                row=row[:-2]
             for j,layer in enumerate(req["layers"]):
                 reason = states[j,i]
                 delta = float(errors[j,i])
-                fields.extend((STATUS[reason], "" if reason else float(a["height"]+delta), "" if reason else delta))
+                label="edge" if reason in (MASK_CENTRE,MASK_NEIGHBOUR) else STATUS[reason]
+                fields.extend((label, "" if reason else float(a["height"]+delta), "" if reason else delta))
             writer.writerow(row+fields)
 
 
@@ -312,7 +408,7 @@ def tables(report):
     with open("height-statistics.csv","w",newline="",encoding="utf-8-sig") as out:
         writer = csv.writer(out)
         keys = ("n","orbits","bias","rmse","mae","median","nmad","p90","p95","minimum","maximum","exceeded")
-        writer.writerow(["layer","subset",*keys])
+        writer.writerow(["layer","subset",*("groups" if k=="orbits" and report.get("external") else k for k in keys)])
         for layer in report["layers"]:
             for subset in ("stats","all_common","paired","paired_final"):
                 writer.writerow([layer["role"],subset,*[(layer[subset] or {}).get(k) for k in keys]])

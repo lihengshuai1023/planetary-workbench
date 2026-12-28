@@ -88,6 +88,17 @@ class SameMeasurements(unittest.TestCase):
         self.assertEqual(f["longer"][0]["delta"],5.)
         self.assertEqual(r["shorter"][0]["delta"],-5.)
 
+    def test_common_points_grouped_by_support_in_both_solves(self):
+        self.a[self.identity]["envelope"]="both_within"
+        self.b[self.identity]["envelope"]="one_beyond"
+        for d in [self.a,self.b]:
+            d["old",1,2]=dict(d[self.identity],envelope="")
+        result=contrast.report(list(contrast.match(self.a,self.b)),3)
+        self.assertEqual(set(result["envelopes"]),{"inside_outside","unknown"})
+        self.assertEqual(result["envelopes"]["inside_outside"]["common"],1)
+        self.assertEqual(result["sensitivity"]["tracks"],2)
+        self.assertEqual(result["sensitivity"]["no_sample"],[1])
+
     def test_duplicate_moved_out_of_order_or_wrong_role(self):
         for field,value in (("sensor","nac"),("positions",(0.,1.,0.,2.)),("before",(1.,1.))):
             other = deepcopy(self.b)

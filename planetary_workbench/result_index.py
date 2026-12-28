@@ -1,5 +1,6 @@
 """Read-only map index based solely on frozen, registered production records."""
 from collections import OrderedDict
+from pathlib import Path
 from threading import Lock
 import time
 
@@ -14,6 +15,9 @@ KINDS={"geometry","ortho","mosaic","dem","reference","terrain_pair","height_chec
 HEIGHT_ROLES={"nac","shadowcam","stereo"}
 QUANTITATIVE={"nac-iof":"NAC I/F","nac-radiance":"NAC 辐亮度","shadowcam-radiance":"ShadowCam 辐亮度"}
 TITLES={
+    "contributors":"镶嵌实际来源",
+    "edit_index":"上次重匹配 · 历史修改序号","edit_review":"上次重匹配 · 修改复核",
+    "cloud_heights":"逐对配准后高程","cloud_counts":"逐对配准后落点数",
     "match_generation":"匹配版本 · 0 为原版","interpolation":"正射用外扩地形","error":"交会误差","count":"有值景数","accepted":"筛后落点数",
     "mean-ray":"平均射线差","mean-lr":"平均左右差","angle":"局部交会角","sigma":"估计高程标准差",
     "quality":"相对质量","risks":"风险标记","risk":"显示风险","scatter":"格内高程离散",
@@ -21,7 +25,7 @@ TITLES={
     "candidate":"高差冲突候选 · 仅复核","decision":"跨源权重及冲突判定","nac_share":"NAC 实际权重",
     "nac_reason":"NAC 复核依据","shadowcam_reason":"ShadowCam 复核依据",
     "spread":"重叠高差","valid_pairs":"有效像对数","observations":"不同观测次数","disjoint":"无共景像对数",
-    "possible":"候选像对数","points":"点数","weights":"贡献权重","source":"来源","fill":"补缺类型",
+    "possible":"候选像对数","points":"点数","weights":"贡献权重","source":"来源","fill":"补缺及人工采纳",
     "partner":"接缝相邻景","seam_code":"两景接缝复核","seam_shift":"两景相对位移",
     "seam_gradient":"两景梯度方向一致性","all_views":"全窗口配准判定",
     "unadjusted":"过渡前判读图","tone_shift":"亮度改变量","tone_guard":"过渡保护原因",
@@ -40,18 +44,21 @@ CODES={"seam_code":{0:"接缝带外或交点",1:"通过 · 两景参与",2:"局�
                     5:"相邻景无有效支撑",6:"显示差异大",7:"人工锁定",8:"该对原窗口位移超限",9:"过渡边缘 · 保留主景",10:"明暗不符或光照不明"},
        "all_views":{0:"无竞争",1:"全窗口通过",2:"部分未核验",3:"存在位移超限"},
        "decision":{0:"单源或无共区",1:"局部调权",2:"沿用默认权重",3:"冲突未决",
-                    4:"NAC 候选 · 未采用",5:"ShadowCam 候选 · 未采用",
+                    4:"NAC 原候选 · 查最终来源",5:"ShadowCam 原候选 · 查最终来源",
                     6:"复核 NAC · 未采用",7:"复核 ShadowCam · 未采用"},
-       "fill":{0:"未补缺",1:"局部插值",2:"LOLA 补缺"},
+       "fill":{0:"未补缺",1:"局部插值",2:"LOLA 补缺",4:"人工采纳冲突格"},
+       "edit_review":{0:"没有修改",1:"核验后沿用",2:"新立体量测",3:"新增冲突或风险",4:"本格依据变化",
+                      5:"邻域依据变化",6:"内洞边界或插值变化",7:"候选已改变",8:"参考高程不符"},
        "illumination":{1:"局部无遮挡",2:"阴影候选",3:"光照未知",4:"明暗交界"},
        "visibility":{0:"无高程",1:"局部通视",2:"可能遮挡",3:"未知"},
        "registration":{0:"无重叠",1:"窗口一致",2:"待核验",3:"测得位移超限"},
        "fallback":{0:"未回退",1:"低质量显示回退"}}
 SUPPORT_BITS={"no_height":1,"incomplete":2,"projected_missing":4,"interpolation":8,"lola":16,
               "terrain_risk":32,"kernel_unknown":64,"outside_dem":128,"contradictory":256,
-              "local_blocked":512,"sight_unknown":1024,"support_unknown":2048}
+              "local_blocked":512,"sight_unknown":1024,"support_unknown":2048,"reviewed_height":4096}
 BIT_LABELS=dict(no_height="中心缺高程",incomplete="插值邻域不全",projected_missing="正射缺测",
     interpolation="使用插值",lola="使用 LOLA",terrain_risk="地形风险",kernel_unknown="插值邻域未知",
+    reviewed_height="涉及人工采纳地形",
     outside_dem="超出地形",contradictory="邻域与投影不一致",local_blocked="局部遮挡风险",
     sight_unknown="通视未知",support_unknown="无支撑记录",fallback="低质量回退",
     displacement="窗口位移超限",registration_unknown="配准未知",disagreement="亮度差异大",
@@ -59,7 +66,7 @@ BIT_LABELS=dict(no_height="中心缺高程",incomplete="插值邻域不全",proj
     mixed="多源显示融合",weak_texture="低纹理",no_direct="无直接落点",unknown_geometry="射线几何未知",
     angle="交会角不足",ray_or_lr="射线差或左右差超限",isolated_spike="局部突变",point_count="点数不足",
     dispersion="格内离散",no_raster="无栅格值",sigma="模型误差超限",lr_unknown="左右差未知",
-    nac_conflict="NAC 内部冲突",shadowcam_conflict="ShadowCam 内部冲突",cross_conflict="跨源冲突",
+    robust_reject="格内孤立点已剔除",nac_conflict="NAC 内部冲突",shadowcam_conflict="ShadowCam 内部冲突",cross_conflict="跨源冲突",
     outlier="离群",review="待复核",unknown_model="测高模型未知",conflict="高差冲突",shared="共景相关",registration="配准风险",single="单对支持")
 
 
@@ -77,6 +84,8 @@ def grid_shape(g):
 
 def _meaning(kind,role,result):
     """Semantic type and units constrain styling and numerical comparisons."""
+    if role=="contributors":
+        return "flags","bits"
     if role=="product":
         if kind in ("dem","reference","terrain_pair"):
             return "elevation","m"
@@ -91,7 +100,7 @@ def _meaning(kind,role,result):
         return "residual","display"
     if role in ("baseline","coarse","unadjusted"):
         return "visual","display"
-    if role in HEIGHT_ROLES and kind=="dem":
+    if (role in HEIGHT_ROLES or role=="cloud_heights") and kind=="dem":
         return "elevation","m"
     if role=="interpolation":
         return "terrain","m"
@@ -99,10 +108,10 @@ def _meaning(kind,role,result):
         return "image",role.split("-")[1]
     if role in ("risks","risk","tone_guard","tone_review","source_review","nac_reason","shadowcam_reason") or (role=="support" and kind!="dem"):
         return "flags","bits"
-    if role.endswith("_source") or role in ("source","eligible","support","match_generation","partner",*CODES):
+    if role.endswith("_source") or role in ("source","eligible","support","match_generation","edit_index","partner",*CODES):
         return "category","code"
     if role in ("valid_pairs","observations","disjoint","possible","points","count","samples",
-                "candidates","above","direct_count","accepted"):
+                "candidates","above","direct_count","accepted","cloud_counts"):
         return "count","count"
     if role in ("angle","mean-lr","quality","weights","nac_share","source_signal"):
         return "metric",{"angle":"degree","mean-lr":"px"}.get(role,"relative")
@@ -111,6 +120,11 @@ def _meaning(kind,role,result):
     if role=="difference":
         return "residual","m"
     return "metric","m"
+
+
+def mosaic_name(index, image):
+    label=image.get("product_id") or image.get("name") or image.get("id") or "未命名"
+    return f"{index+1} · {Path(label).name}"
 
 
 def _description(snap,step,rec,item):
@@ -134,14 +148,22 @@ def _description(snap,step,rec,item):
         series=role.split("-")[0]
     title=({"product":name,"support":"立体支撑来源" if kind=="dem" else "正射地形支撑"}
            .get(role,TITLES.get(role,role)))
+    # 步骤名可以同时提到多个文件。产品图层只标自己实际承载的数据。
+    if role=="product":
+        if kind=="dem" and name=="DEM 与交会误差栅格":
+            title="DEM · 立体高程"
+        elif kind=="mosaic" and name=="正射镶嵌与重叠统计":
+            title="DOM · 正射镶嵌"
     codes=CODES.get(role,{})
     bits={}
     bit_counts={}
     attention=0
     bands=1
-    if role=="weights":
+    if role in ("weights","cloud_heights","cloud_counts"):
         bands=len(snap.get("groups",[])) if kind=="dem" else 3*len(snap.get("scenes",[]))
-    if layer_type=="flags":
+    if role=="contributors":
+        bands=(len(snap["images"])+14)//15
+    elif layer_type=="flags":
         raw=SUPPORT_BITS if role=="support" else (rr.get("screening") or rr.get("fusion") or rr.get("display") or {}).get("flags",{})
         labels=BIT_LABELS
         if role=="tone_guard":
@@ -175,7 +197,8 @@ def _description(snap,step,rec,item):
                 labels.update(propagated="接缝附近同主景",crest="限制了剖面峰谷",quantized="限制了 8 位取整变化",
                               reverted="调整量已归零",unverified="无逐景光照，需核查阴影",conflict="相邻约束待核对",
                               existing_peak="原有峰谷增强超过 2 级",new_peak="新增峰谷超过 2 级",
-                              round_turn="取整后新增峰谷超过 2 级",rollback="局部复核后回退",seam_check="换景边跳变待核对")
+                              round_turn="取整后新增峰谷超过 2 级",rollback="局部复核后回退",seam_check="换景边跳变待核对",
+                              peak_limited="为保护原有峰谷收紧亮度改变量")
         if role in ("nac_reason","shadowcam_reason"):
             raw=rr["fusion"]["weighting"]["reasons"]
             labels=WEIGHT_BITS
@@ -184,6 +207,7 @@ def _description(snap,step,rec,item):
         codes={v["id"]:v["product"] for v in rr["display"]["sources"]}
     elif layer_type=="category" and role in ("source","support") and kind=="dem":
         names=dict(missing="缺测",nac="NAC",shadowcam="ShadowCam",both="两源",interpolation="局部插值",lola="LOLA 补缺")
+        names.update(reviewed_nac="人工采纳 NAC",reviewed_shadowcam="人工采纳 ShadowCam")
         codes={v:names.get(k,k) for k,v in rr.get("fusion",{}).get("source_codes",{}).items()}
     stats=rr.get("raster",{}) if role=="product" else {}
     stretch=stats.get("preview") or {}
@@ -252,10 +276,10 @@ class Book:
             raise ValidationError("图层不属于该任务的已核验成果，请重新打开")
         return self.layers[key]
 
-    def file(self,key,*,full=False):
+    def file(self,key,*,full=False,poll=lambda:None):
         layer=self.layer(key)
         folder=directory(directory(self.path,"results"),layer["step"])
-        return artifact(folder,self.records[key],full=full)
+        return artifact(folder,self.records[key],full=full,poll=poll)
 
     def entry(self,key,band=1,*,mask=False):
         layer=self.layer(key)
@@ -263,6 +287,20 @@ class Book:
             raise ValidationError("所选波段超出范围")
         path=self.file(key)
         g=self.grids[layer["grid"]]
+        if layer["role"]=="decision":
+            fusion=self.steps[layer["step"]]["result"].get("fusion") or {}
+            layer=dict(layer,decisions=(fusion.get("weighting") or {}).get("decisions",{}))
+        if layer["role"]=="contributors":
+            info=self.steps[layer["step"]]["result"]["raster"].get("contributors") or {}
+            images=self.snap["images"]
+            if (info.get("encoding")!="lsb15_v1" or info.get("bands")!=layer["bands"]
+                    or len(info.get("used",[]))!=len(images)
+                    or info.get("blend")!=self.snap["options"].get("blend")):
+                raise ValidationError("镶嵌来源编码与方案不一致，请核对运行记录")
+            start=(band-1)*15
+            slots=range(start,min(start+15,len(images)))
+            layer=dict(layer,bits={str(1<<(i-start)):mosaic_name(i,images[i]) for i in slots},
+                       bit_counts={str(1<<(i-start)):info["used"][i] for i in slots})
         return dict(layer=layer,path=str(path),attrs=self.records[key]["attrs"],band=band,
                     grid=g if mask else grid_shape(g))
 
@@ -281,10 +319,12 @@ class Book:
         s=self.snap
         return dict(version=self.version,run=self.rid,revision=s["revision"],title=s["title"],
                     mode=s["options"]["mode"],blend=s["options"].get("blend"),
-                    display_options={k:bool(s["options"].get(k)) for k in ("sun_guided","transition","halo_guard","seam_tone","seam_pairs","guard_edges","source_review")}
+                    display_options={k:bool(s["options"].get(k)) for k in ("sun_guided","transition","halo_guard","seam_tone","protect_peaks","seam_pairs","guard_edges","source_review")}
                     if s["options"]["mode"]=="dom_fusion" else None,
                     created=self.state.get("created_at"),grids=self.grids,layers=list(self.layers.values()),
                     invalid=list(self.invalid),camera=(s.get("camera_solution") or {}).get("binding") or s.get("binding"),
+                    camera_ids=[c["binding"]["id"] for c in (s.get("camera_solution") or {}).get("components",[])]
+                                or list(dict.fromkeys(b["id"] for b in s.get("ortho_bindings",[]))),
                     parent=(s.get("upstream") or {}).get("id"),target=s.get("targets",{}).get("settings"))
 
 

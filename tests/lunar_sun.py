@@ -80,14 +80,17 @@ def stereo_layers(base,control,lit):
 
 
 def solar_checks(frozen,all_layers,grid):
-    for step in frozen["steps"]:
-        if step["kind"]!="ortho":
-            continue
+    steps=[step for step in frozen["steps"] if step["kind"]=="ortho"]
+    assert steps and (frozen["options"].get("sun_m") or frozen["options"].get("trace_m"))
+    for step in steps:
         key=step["id"]+"/"
         directory=Path(all_layers[key+"product"]).parent
         report=json.loads((directory/"step.json").read_text())
         support=report["result"]["terrain_support"]
         solar=support.get("solar")
+        traced=bool(frozen["options"].get("trace_m"))
+        assert traced==bool(support.get("trace"))==(key+"visibility" in all_layers)
+        assert bool(frozen["options"].get("sun_m"))==bool(solar)
         if support.get("terrain_source")=="reference" and not frozen.get("camera_solution"):
             assert not report["result"].get("camera_binding")
         for f in report["files"]:
@@ -121,21 +124,28 @@ def solar_checks(frozen,all_layers,grid):
         sun=np.array([[float(p["sun_"+k+"_m"]) for k in "xyz"] for p in knots])
         radius=np.degrees(np.arcsin(695700000./np.linalg.norm(sun,axis=1)))
         assert ((radius>.24)&(radius<.30)).all()
-        layers=[tr.aligned(all_layers[key+k],grid) for k in ("product","illumination","sun_margin","visibility","support")]
+        layers=[tr.aligned(all_layers[key+k],grid) for k in ("product","illumination","sun_margin","support")]
         nums=np.zeros(5,"i8")
         blocked=0
         for win,_,_ in tr.tiles(grid,edge=319):
-            (_,valid),(label,seen),(angle,known),(sight,_),(flags,_)=map(lambda q:geo.pixels(q,win),layers)
+            (_,valid),(label,seen),(angle,known),(flags,recorded)=map(lambda q:geo.pixels(q,win),layers)
             np.testing.assert_array_equal(valid,seen)
+            assert not np.any(valid & ~recorded)
+            assert np.all(np.isin(label[valid],list(solar["codes"].values())))
             np.testing.assert_array_equal(valid&(label!=3),known)
             assert not np.any(known&(flags&(1|2|8|16|32|64|128|256)>0))
             assert np.all(angle[label==1]>radius.min()-.0001)
             assert np.all(angle[label==2]<-radius.min()+.0001)
             assert np.all(np.abs(angle[label==4])<radius.max()+.0001)
             nums+=np.bincount(label[valid].astype(int),minlength=5)
-            blocked+=np.count_nonzero((label==2)&(sight==1))
+            if traced:
+                view,inside=geo.pixels(sight,win)
+                blocked+=np.count_nonzero(valid & inside & (label==2) & (view==1))
+            else:
+                assert not np.any(recorded & ((flags & (512|1024))!=0))
+        assert nums.sum()==support["available"]
         assert nums[0]==0 and solar["counts"]=={k:int(nums[v]) for k,v in solar["codes"].items()}
-        print(frozen["images"][step["index"]]["product_id"],solar["counts"],"shadow/clear_view",blocked)
+        print(frozen["images"][step["index"]]["product_id"],solar["counts"],"shadow/clear_view",blocked if traced else "not evaluated")
 
 
 def change(base,before,after):

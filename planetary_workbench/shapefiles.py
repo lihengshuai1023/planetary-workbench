@@ -12,8 +12,8 @@ from pathlib import PurePosixPath
 
 from .domain import ValidationError, MOON_CRS,MOON_PROJECTED_INPUT,validate_region
 from .importers import import_geojson
-from .projected_regions import SUPPORTED_METHODS,ROUNDTRIP_TOLERANCE_M,convert_ring
-from .complex_regions import group_shapefile_rings,MAX_VERTICES,MAX_RINGS
+from .projected_regions import SUPPORTED_METHODS,ROUNDTRIP_TOLERANCE_M,convert_ring,preview_vertices,transformers
+from .complex_regions import checked_shape,group_shapefile_rings,MAX_VERTICES,MAX_RINGS
 
 MAX_TOTAL=4*1024**2
 MAX_FILE=2*1024**2
@@ -22,6 +22,10 @@ POLAR_SHAPE_KIND='polar_rectangle_v1'
 POLAR_POLYGON_KIND='polar_polygon_v1'
 WRAPPED_RECT='wrapped_rectangle_v1'
 WRAPPED_POLY='wrapped_polygon_v1'
+WIDE_RECT='wide_rectangle_v1'
+GEOGRAPHIC_RECT='geographic_rectangle_v1'
+GEOGRAPHIC_POLY='geographic_polygon_v1'
+NATIVE_KINDS=(POLAR_SHAPE_KIND,POLAR_POLYGON_KIND,WRAPPED_RECT,WRAPPED_POLY,WIDE_RECT,GEOGRAPHIC_RECT,GEOGRAPHIC_POLY)
 
 
 def dependencies():
@@ -59,7 +63,7 @@ def unpack_files(files):
         if len(name)>240 or path.is_absolute() or '..' in path.parts or '\\' in name or '\x00' in name:raise ValidationError('区域文件名含无效路径')
         ext=path.suffix.lower()
         if ext not in EXTENSIONS or ext in result:raise ValidationError('仅允许一套不重复的 SHP/SHX/DBF/PRJ/CPG 文件')
-        key=str(path.with_suffix('')).casefold()
+        key=(path.parent,path.stem.casefold())
         if stem is not None and key!=stem:raise ValidationError('所有配套文件必须同目录、同名')
         stem=key
         if len(data)>MAX_FILE:raise ValidationError('单个区域组件超过 2 MiB')
@@ -118,6 +122,8 @@ def validate_binary(shp,shx,dbf):
     if len(dbf)<33:raise ValidationError('DBF 头部不完整')
     count=struct.unpack_from('<I',dbf,4)[0];header,length=struct.unpack_from('<HH',dbf,8)
     if count!=len(records) or not 33<=header<=2081 or (header-33)%32 or length<1 or header+length*count>len(dbf):raise ValidationError('DBF 字段、记录数或长度与 SHP 不一致')
+    if dbf[header-1]!=13 or 1+sum(dbf[48:header-1:32])!=length:
+        raise ValidationError('DBF 字段宽度与记录长度不一致，请核对属性文件')
     return records
 
 
@@ -128,9 +134,11 @@ def open_upload(files):
     encoding='utf-8'
     if '.cpg' in components:
         if len(components['.cpg'][1])>64:raise ValidationError('CPG 编码声明超过 64 字节')
-        try:code=components['.cpg'][1].decode('ascii').strip().lower().replace('_','-')
+        try:code=components['.cpg'][1].decode('utf-8-sig').strip().lower().replace('_','-')
         except UnicodeError:raise ValidationError('CPG 编码声明无效')
-        encoding={'utf-8':'utf-8','utf8':'utf-8','65001':'utf-8','gbk':'gbk','936':'gbk','gb18030':'gb18030','1252':'cp1252','ascii':'ascii'}.get(code)
+        encoding={'utf-8':'utf-8','utf8':'utf-8','65001':'utf-8','cp65001':'utf-8',
+                  'gbk':'gbk','936':'gbk','cp936':'gbk','windows-936':'gbk','gb18030':'gb18030',
+                  '1252':'cp1252','cp1252':'cp1252','windows-1252':'cp1252','ascii':'ascii'}.get(code)
         if not encoding:raise ValidationError('暂不支持此 CPG，请转换为 UTF-8 或 GB18030')
     try:
         reader=shapefile.Reader(**{ext[1:]:io.BytesIO(components[ext][1]) for ext in ('.shp','.shx','.dbf')},encoding=encoding)
@@ -140,9 +148,72 @@ def open_upload(files):
 
 def attributes(reader,index):
     try:record=reader.record(index)
-    except Exception as exc:raise ValidationError('DBF 属性读取失败，请核对 CPG 编码和字段：'+str(exc)) from exc
+    except Exception as exc:raise ValidationError(f'要素 {index+1} 的 DBF 属性读取失败，请核对 CPG 编码和字段') from exc
     if record is None:return None
-    return {str(key)[:64]:str(value)[:128] for key,value in list(record.as_dict().items())[:8]}
+    fields=record.as_dict()
+    # GIS 可能在导出字段前插入属性。保留预览上限，但不能截掉工作台的边界定义。
+    names=list(fields)
+    if fields.get("PW_KIND") in NATIVE_KINDS and len(names)>8:
+        names.sort(key=lambda k:k not in ("PW_KIND","GEOM_SHA","PW_POLE"))
+    return {str(key)[:64]:str(fields[key])[:128] for key in names[:8]}
+
+
+def _topology_rings(rings):
+    """在实际连边的平面判断包含关系，原始经纬值和顶点顺序仍用于导入。"""
+    lo=min(x for r in rings for x,y in r)
+    hi=max(x for r in rings for x,y in r)
+    if lo < -180 or hi > 360 or lo<0 and hi>180 or any(abs(y)>90 for r in rings for x,y in r):
+        raise ValidationError("经纬坐标超出同一套 −180…180° 或 0…360° 东经、−90…90° 纬度范围")
+    if hi-lo<=180:
+        return rings
+    turns=[[int(b[0]-a[0]<-180)-int(b[0]-a[0]>180) for a,b in zip(r,r[1:])] for r in rings]
+    if not any(any(t) for t in turns):
+        return rings
+    if any(sum(t) for t in turns):
+        from .production_grid import polar_projection
+        ys=[y for r in rings for x,y in r]
+        if min(ys)<=0<=max(ys):
+            raise ValidationError("环极区域须完全位于同一半球")
+        project=polar_projection("north" if min(ys)>0 else "south")[3]
+        return [[project(x-360 if x>180 else x,y) for x,y in r] for r in rings]
+    # 有符号经度跨 ±180° 时展开到正经度，0…360° 跨零时则反向展开。
+    if lo<0:
+        return [[[x+360 if x<0 else x,y] for x,y in r] for r in rings]
+    return [[[x-360 if x>180 else x,y] for x,y in r] for r in rings]
+
+
+def _shape_parts(raw_rings,crs,*,preview=False):
+    rings=[];removed=0
+    for original in raw_rings:
+        ring=[]
+        for point in original:
+            if not all(math.isfinite(v) for v in point):
+                raise ValidationError("区域坐标必须为有限数字")
+            if not ring or point!=ring[-1]:ring.append(point)
+            else:removed+=1
+        if len(ring)<4 or ring[0]!=ring[-1]:
+            raise ValidationError("SHP 多边形环需要三个不同顶点并闭合")
+        rings.append(ring)
+    if len(rings)==1 and not preview:
+        return [{"vertices":rings[0],"holes":[]}],removed
+    plane=rings if crs.is_projected else _topology_rings(rings)
+    if len(plane)==1:
+        # 普通单环仍可以在没有可选复杂拓扑库的环境中导入。
+        try:
+            from shapely.geometry import Polygon
+        except ImportError:
+            return [{"vertices":rings[0],"holes":[]}],removed
+        obj=Polygon(plane[0])
+        if not obj.is_valid or obj.area==0:
+            raise ValidationError("多边形存在自相交或面积为零")
+        return [{"vertices":rings[0],"holes":[]}],removed
+    parts=group_shapefile_rings(plane)
+    if preview:
+        checked_shape(parts)
+    if plane is not rings:
+        source={id(r):original for r,original in zip(plane,rings)}
+        parts=[{"vertices":source[id(p["vertices"])],"holes":[source[id(h)] for h in p["holes"]]} for p in parts]
+    return parts,removed
 
 
 def _polar_rectangle(rings, attrs, crs):
@@ -168,6 +239,46 @@ def _polar_rectangle(rings, attrs, crs):
     return region
 
 
+def _geographic_rectangle(rings,kind):
+    """按标记还原经纬矩形，避免把长弧误读为跨缝的短弧。"""
+    from .meridian_regions import wide_polar_rectangle
+    def bounds(ring):
+        if (len(ring)!=5 or ring[0]!=ring[-1] or len(set(map(tuple,ring)))!=4
+                or any(a[0]!=b[0] and a[1]!=b[1] for a,b in zip(ring,ring[1:]))):
+            raise ValidationError("经纬矩形须有四个不同的角点并沿经纬线闭合")
+        xs,ys=zip(*ring)
+        return min(xs),max(xs),min(ys),max(ys)
+
+    source=dict(MOON_CRS)
+    if kind==WRAPPED_RECT:
+        # 旧版将东界加 360° 后直接写入同一个环，宽扇区可超出 0…360°。
+        if len(rings)!=1:
+            raise ValidationError("跨缝矩形应只有一个展开的环")
+        west,east,south,north=bounds(rings[0])
+        if not west<180<east or east-west>=360:
+            raise ValidationError("跨缝矩形边界不符合声明")
+        if west>=0 and east<=360:
+            source["longitude_range"]=[0,360]
+        east-=360
+    elif len(rings)==1:
+        west,east,south,north=bounds(rings[0])
+        if kind==GEOGRAPHIC_RECT and east-west>180:
+            raise ValidationError("普通经纬矩形的跨度与标记不符")
+    elif kind==GEOGRAPHIC_RECT:
+        raise ValidationError("普通经纬矩形应只有一个环")
+    elif len(rings)==2:
+        left,right=sorted(map(bounds,rings))
+        if left[0]!=-180 or right[1]!=180 or left[2:]!=right[2:] or left[1]>=right[0]:
+            raise ValidationError("高纬矩形的两部分须在 ±180° 接缝相连，南北界相同")
+        west,east,south,north=right[0],left[1],left[2],left[3]
+    else:
+        raise ValidationError("高纬矩形最多可有两个跨缝部分")
+    region=validate_region({"kind":"rectangle","bounds":dict(west=west,east=east,south=south,north=north)})
+    if kind==WIDE_RECT and not wide_polar_rectangle(region):
+        raise ValidationError("高纬矩形范围与标记不符")
+    return region|{"source_coordinate_system":source}
+
+
 def _native_region(rings, attrs, crs):
     from pyproj import CRS
     from .production_grid import polar_projection
@@ -175,9 +286,16 @@ def _native_region(rings, attrs, crs):
     kind=attrs.get('PW_KIND')
     if kind==POLAR_SHAPE_KIND:
         return _polar_rectangle(rings,attrs,crs)
-    if attrs.get("GEOM_SHA")!=geometry_hash(rings):
+    if not all(math.isfinite(v) for ring in rings for point in ring for v in point):
+        raise ValidationError("区域坐标必须为有限数字")
+    plain=kind in (GEOGRAPHIC_RECT,GEOGRAPHIC_POLY)
+    if attrs.get("GEOM_SHA")!=geometry_hash({"kind":kind,"rings":rings} if plain else rings):
         raise ValidationError("区域与导出时的边界摘要不符，请核对 SHP 配套文件")
-    parts=group_shapefile_rings(rings)
+    if plain and crs.is_projected:
+        raise ValidationError("经纬区域须使用月球经纬度")
+    if kind==GEOGRAPHIC_RECT:
+        return _geographic_rectangle(rings,kind)
+    parts=group_shapefile_rings(rings) if len(rings)>1 else [{"vertices":rings[0],"holes":[]}]
     if kind==POLAR_POLYGON_KIND:
         pole=attrs.get("PW_POLE")
         if pole not in ("north","south") or not crs.equals(CRS.from_wkt(polar_projection(pole)[2])):
@@ -185,16 +303,14 @@ def _native_region(rings, attrs, crs):
         return validate_region({"kind":"polar_polygon","pole":pole,"parts":parts})
     if crs.is_projected:
         raise ValidationError("跨缝区域须使用月球经纬度")
+    if kind in (WRAPPED_RECT,WIDE_RECT):
+        return _geographic_rectangle(rings,kind)
     coordinates=[[p["vertices"],*p["holes"]] for p in parts]
+    if kind==GEOGRAPHIC_POLY:
+        return import_geojson({"type":"MultiPolygon","coordinates":coordinates},MOON_CRS)
     region=import_geojson({"type":"MultiPolygon","coordinates":coordinates},MOON_CRS|{"longitude_range":[0,360]})
     if not region.get("wraps"):
         raise ValidationError("跨缝区域与标记不符")
-    if kind==WRAPPED_RECT:
-        rect=validate_region({"kind":"rectangle","bounds":region["bounds"]})
-        from shapely.geometry import shape
-        if not shape(rect['unwrapped']).equals(shape(region['unwrapped'])):
-            raise ValidationError("跨缝矩形边界不符合声明")
-        return rect|{"source_coordinate_system":region["source_coordinate_system"]}
     return region
 
 
@@ -224,23 +340,50 @@ def _polar_conversion(rings, crs, polygon=False):
 def inspect(files):
     reader,components,records,wkt,name,version,crs=open_upload(files)
     with reader:
-        features=[]
+        features=[];projection=None
         for i,record in enumerate(records):
-            attrs=attributes(reader,i)
-            eligible=not record['null'] and record['parts']<=MAX_RINGS and 4<=record['points']<=MAX_VERTICES+record['parts'] and attrs is not None
+            attrs=None
             reason=None
-            if eligible and attrs.get('PW_KIND') in (POLAR_SHAPE_KIND,POLAR_POLYGON_KIND,WRAPPED_RECT,WRAPPED_POLY):
-                try:_native_region(shape_rings(reader.shape(i)),attrs,crs)
-                except ValidationError as exc:eligible=False;reason=str(exc)
-            elif eligible and record['parts']>1:
-                try:group_shapefile_rings(shape_rings(reader.shape(i)))
-                except ValidationError as exc:eligible=False;reason=str(exc)
-            features.append({'index':i,'attributes':attrs,'parts':record['parts'],'points':record['points'],'eligible':eligible,'reason':reason})
+            longitude=None
+            try:
+                attrs=attributes(reader,i)
+                if record['null'] or attrs is None:
+                    reason="空要素或已删除的属性记录"
+                elif record['parts']>MAX_RINGS or not 4<=record['points']<=MAX_VERTICES+record['parts']:
+                    reason="该要素超过 2048 顶点或 32 环限制"
+                else:
+                    rings=shape_rings(reader.shape(i))
+                    if attrs.get('PW_KIND') in NATIVE_KINDS:
+                        _native_region(rings,attrs,crs)
+                    else:
+                        if crs.is_projected:
+                            projection=projection or transformers(crs)
+                            preview_vertices(rings,projection[0])
+                        _shape_parts(rings,crs,preview=True)
+                    if not crs.is_projected:
+                        # Only supply a default when the file distinguishes the conventions.
+                        kind=attrs.get("PW_KIND")
+                        if kind in (WRAPPED_RECT,WRAPPED_POLY):
+                            longitude=360
+                        elif kind in (GEOGRAPHIC_RECT,GEOGRAPHIC_POLY,WIDE_RECT):
+                            longitude=180
+                        elif any(x>180 for ring in rings for x,y in ring):
+                            longitude=360
+                        elif any(x<0 for ring in rings for x,y in ring):
+                            longitude=180
+            except ValidationError as exc:
+                reason=str(exc)
+            features.append({'index':i,'attributes':attrs,'parts':record['parts'],'points':record['points'],
+                             'eligible':reason is None,'reason':reason,'longitude_range_end':longitude})
     notice='选择一个完整要素，保留各部分与空洞。每个要素限 2048 顶点、32 环。'
     if any((f['attributes'] or {}).get('PW_KIND') in (POLAR_SHAPE_KIND,POLAR_POLYGON_KIND) for f in features):
         notice+=' 工作台极区图形保留米制直边，可跨接缝或包含极点。'
     if any((f['attributes'] or {}).get('PW_KIND') in (WRAPPED_RECT,WRAPPED_POLY) for f in features):
-        notice+=' 工作台跨缝要素使用 0…360° 东经，将自动还原原始边界。'
+        notice+=' 工作台跨缝要素使用连续东经，将自动还原原始边界。'
+    if any((f['attributes'] or {}).get('PW_KIND')==WIDE_RECT for f in features):
+        notice+=' 高纬矩形保留大于 180° 的经度范围，跨缝的两部分将一并还原。'
+    if any((f['attributes'] or {}).get('PW_KIND') in (GEOGRAPHIC_RECT,GEOGRAPHIC_POLY) for f in features):
+        notice+=' 工作台普通经纬区域请选择 −180…180° 东经。'
     return {'crs_name':name,'prj_wkt':wkt,'input_kind':'projected' if crs.is_projected else 'geographic',
             'input_coordinate_system':dict(MOON_PROJECTED_INPUT if crs.is_projected else MOON_CRS),
             'features':features,'components':[{'name':name,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()} for name,data in components.values()],
@@ -260,26 +403,23 @@ def import_shape(files,feature_index,coordinate_system):
             raise ValidationError('请选择未删除的 Polygon 要素，整体最多 2048 顶点/32 环；不自动丢弃空洞或其他部分')
         try:raw_rings=shape_rings(reader.shape(feature_index))
         except Exception as exc:raise ValidationError('读取多边形失败：'+str(exc)) from exc
-    rings=[];removed=0
-    for original in raw_rings:
-        ring=[]
-        for point in original:
-            if not ring or point!=ring[-1]:ring.append(point)
-            else:removed+=1
-        rings.append(ring)
-    parts=group_shapefile_rings(rings) if len(rings)>1 else [{'vertices':rings[0],'holes':[]}]
-    if any(ring[0]!=ring[-1] for ring in rings):raise ValidationError('SHP 多边形环没有闭合')
+    removed=0
     conversion=region=None
-    if attrs.get('PW_KIND') in (POLAR_SHAPE_KIND,POLAR_POLYGON_KIND,WRAPPED_RECT,WRAPPED_POLY):
+    if attrs.get('PW_KIND') in NATIVE_KINDS:
+        if attrs["PW_KIND"] in (GEOGRAPHIC_RECT,GEOGRAPHIC_POLY) and coordinate_system!=MOON_CRS:
+            raise ValidationError("该工作台导出使用 −180…180° 东经，请核对经度范围")
         region=_native_region(raw_rings,attrs,crs)
         if crs.is_projected:
             conversion=_polar_conversion(raw_rings,crs,region["kind"]=="polar_polygon")
-    elif crs.is_projected:
+    else:
+        parts,removed=_shape_parts(raw_rings,crs)
+    if region is None and crs.is_projected:
         converted=[];records=[];total=0
+        projection=transformers(crs)
         for part in parts:
             output=[]
             for ring in [part['vertices']]+part['holes']:
-                points,info=convert_ring(ring,crs);total+=len(points)-1
+                points,info=convert_ring(ring,crs,transforms=projection);total+=len(points)-1
                 if total>MAX_VERTICES:raise ValidationError('转换后整体超过 2048 顶点，未简化；请分区')
                 output.append(points);records.append(info)
             converted.append({'vertices':output[0],'holes':output[1:]})

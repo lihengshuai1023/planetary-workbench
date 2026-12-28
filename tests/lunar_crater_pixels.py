@@ -84,6 +84,9 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root",type=Path)
     args=parser.parse_args()
-    for case in sorted(args.root.glob("实例_R*/result.json")):
+    cases=sorted(args.root.glob("实例_R*/result.json"))
+    if not cases:
+        parser.error("没有找到可核验的 实例_R*/result.json")
+    for case in cases:
         replay(case,Path(os.environ["PLANETARY_TEST_GDAL_PREFIX"]))
 

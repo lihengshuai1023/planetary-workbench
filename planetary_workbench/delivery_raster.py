@@ -65,8 +65,11 @@ def validate_copy(src,path,cog,generated=None):
         if errors:
             raise ValueError("COG 分块与概览层结构未通过 GDAL 完整核对")
     total=0
+    samples=[]
     for k in range(1,ds.RasterCount+1):
         a,b=src.GetRasterBand(k),ds.GetRasterBand(k)
+        nd=b.GetNoDataValue()
+        sample=None
         if (a.DataType!=b.DataType or not same(a.GetNoDataValue(),b.GetNoDataValue())
                 or a.GetUnitType()!=b.GetUnitType()):
             raise ValueError("原始数据类型、单位或 NoData 未能完整保留")
@@ -78,8 +81,17 @@ def validate_copy(src,path,cog,generated=None):
             if (not np.array_equal(aa,bb,equal_nan=True) or not np.array_equal(ma,mb)
                     or generated is not None and not np.array_equal(generated(sl),bb)):
                 raise ValueError("导出回读存在原值或掩膜差异，未交付此目录")
+            # 为稀疏图层保留一个回读位置，避免 QGIS 抽查只碰到缺测格后再扫描全图。
+            if sample is None:
+                valid=(mb!=0)&np.isfinite(bb)&(np.abs(bb.astype("f8"))<1.e29)
+                if nd is not None:
+                    valid&=bb!=nd
+                if valid.any():
+                    row,col=divmod(int(valid.argmax()),win[2])
+                    sample=[win[0]+col,win[1]+row]
             total+=aa.size
-    return {"values_checked":total,"overviews":ds.GetRasterBand(1).GetOverviewCount()}
+        samples.append(sample)
+    return {"values_checked":total,"overviews":ds.GetRasterBand(1).GetOverviewCount(),"samples":samples}
 
 
 def copy_map(e,dest,tmp,cog):
@@ -226,10 +238,9 @@ def preview(entry,dest,work,largest=(),reasons=None):
     values=np.zeros((h,w),"f8")
     valid=np.zeros((h,w),"i8")
     area=np.zeros_like(valid)
-    flagged=np.zeros_like(valid)
     sampled=entry["layer"]["kind"]=="height_check"
-    if sampled:
-        rejected=np.zeros_like(valid)
+    flagged=np.zeros((h,w),"u1") if sampled else np.zeros_like(valid)
+    reasons=reasons or {}
     extent=(0,0,g["width"],g["height"])
     if work:
         shape=(g["height"],g["width"])
@@ -247,8 +258,17 @@ def preview(entry,dest,work,largest=(),reasons=None):
         np.add.at(area,loc,a)
         if work:
             if sampled:
-                np.add.at(rejected,loc,(flags[sl]&reasons["spot_failed"])!=0)
-                np.add.at(flagged,loc,(flags[sl]&reasons["over"])!=0)
+                # Only an explicit, unambiguous diagnosis establishes sample support.
+                # Reduce in legend priority order, including across block boundaries.
+                mask=flags[sl]
+                state=np.ones(mask.shape,"u1")  # missing / conflicting evidence
+                for key,rank in (("untested",0),("spot_failed",3)):
+                    if bit:=reasons.get(key):
+                        state[mask==bit]=rank
+                state[ok]=2
+                state[ok&((mask&(reasons.get("over") or 0))!=0)]=4
+                state[~a]=0
+                np.maximum.at(flagged,loc,state)
             else:
                 np.add.at(flagged,loc,ok&(flags[sl]!=0))
     rgb=rr.colour(values/np.maximum(1,valid),valid>0,info["palette"],info["range"])
@@ -258,10 +278,8 @@ def preview(entry,dest,work,largest=(),reasons=None):
     label_ids=[]
     if work:
         if sampled:
-            rgb[area>0]=[197,209,225]
-            rgb[valid>0]=[45,146,138]
-            rgb[rejected>0]=[246,185,62]
-            rgb[flagged>0]=[195,71,67]
+            palette=np.array([[197,209,225],[145,99,175],[45,146,138],[246,185,62],[195,71,67]],"u1")
+            rgb[area>0]=palette[flagged[area>0]]
         else:
             rgb[valid>0]=[45,146,138]
             rgb[flagged>0]=[246,185,62]
@@ -278,7 +296,11 @@ def preview(entry,dest,work,largest=(),reasons=None):
         east=math.degrees(math.atan2(x1-x,y1-y))
     factor=(1+(x*x+y*y)/(4*rr.R**2)) if "Polar" in g["name"] else (
         math.cos(math.radians(g["center_lonlat"][1]))/max(1.e-12,math.cos(math.radians(lat))))
-    return dict(width=w,height=h,step=scale,range=info["range"],palette=info["palette"],
-                colors=info["colors"],resolution_m=g["resolution_m"],valid=int(valid.sum()),
+    count=int(valid.sum())
+    result=dict(width=w,height=h,step=scale,range=info["range"] if count else [None,None],palette=info["palette"],
+                colors=info["colors"] if count else None,resolution_m=g["resolution_m"],valid=count,
                 area=int(area.sum()),m_per_px=float(g["resolution_m"]*scale/factor),
                 north_deg=east,centre=[lon,lat],label_ids=label_ids)
+    if sampled and work:
+        result["sample_legend"]="separate_unknown"
+    return result

@@ -67,6 +67,7 @@ y,x=np.indices((grid["height"],grid["width"]))
 v=ndi.gaussian_filter(np.random.default_rng(23).normal(size=x.shape),1.7).astype("f4")-.5
 base=Path.cwd()
 data=[]
+grouped=req.pop("grouped",False)
 for i,series in enumerate(("nac-iof","shadowcam-radiance","shadowcam-radiance")):
     sensor,unit=series.split("-")
     z=v.copy()
@@ -84,12 +85,13 @@ for i,series in enumerate(("nac-iof","shadowcam-radiance","shadowcam-radiance"))
         ok&=~((x>182)&(x<214))
     data.append(np.where(ok,z,np.nan))
     path=base/("scene%d.tif"%i)
-    ds=tr.layer(str(path),grid,"ortho","parent",unit=unit)
+    run_id="b"*32 if grouped and i==1 else "parent"
+    ds=tr.layer(str(path),grid,"ortho",run_id,unit=unit)
     ds.SetMetadataItem("SOURCE_PRODUCT_ID","P%d"%i)
     tr.write(ds,0,0,z,ok)
     ds=None
     support=base/("flags%d.tif"%i)
-    ds=tr.layer(str(support),grid,"terrain_flags","parent",gdal.GDT_UInt32)
+    ds=tr.layer(str(support),grid,"support_flags",run_id,gdal.GDT_UInt32)
     flags=np.zeros_like(x)
     flags[40:50,120:130]=8
     flags[52:54,120:130]=512
@@ -98,10 +100,13 @@ for i,series in enumerate(("nac-iof","shadowcam-radiance","shadowcam-radiance"))
     # Two ShadowCam entries share one observation.
     req["scenes"].append(dict(step="ortho-%d"%i,product="P%d"%i,sensor=sensor,observation="same",
                             unit=unit,series=series,files=dict(product=str(path),support=str(support))))
+    if grouped:
+        step="ortho-0" if i==1 else "ortho-%d"%i
+        req["scenes"][-1].update(source_run=run_id,source_step=step,step=(run_id+":" if i==1 else "")+step)
 
     if req["options"].get("sun_guided"):
         solar=base/("sun%d.tif"%i)
-        ds=tr.layer(str(solar),grid,"illumination","parent",gdal.GDT_UInt32)
+        ds=tr.layer(str(solar),grid,"illumination",run_id,gdal.GDT_UInt32)
         light=np.where(y<118,1,2)
         light[32:48,:]=4
         light[50:60,:]=3
@@ -128,6 +133,15 @@ def run(name,edge,**kw):
     return result["display"],layers
 
 report,a=run("large",512)
+if grouped:
+    assert report["sources"][1]["step"]=="b"*32+":ortho-0"
+    bad=dict(req["scenes"][1],source_run="parent")
+    try:
+        model.Image(bad,req)
+    except ValueError as e:
+        assert "所属运行" in str(e)
+    else:
+        raise AssertionError("a different source run was accepted")
 parent=run.records
 report2,b=run("small",79)
 assert report["counts"]==report2["counts"]
@@ -383,6 +397,9 @@ class DisplayTest(unittest.TestCase):
     def test_real_geo_tiffs(self):
         self.compare("multiscale")
 
+    def test_two_runs_with_same_step_and_distinct_original_tiffs(self):
+        self.compare("multiscale",grouped=True)
+
     def test_adaptive_full_tiles_locks_and_rework(self):
         self.compare("adaptive")
 
@@ -412,14 +429,14 @@ class DisplayTest(unittest.TestCase):
         self.compare("adaptive",source_review=True)
 
     def compare(self,blend,transition=False,seam_pairs=False,sun_guided=False,guard_edges=False,
-                halo_guard=False,seam_tone=False,source_review=False):
+                halo_guard=False,seam_tone=False,source_review=False,grouped=False):
         name,proj,wkt,_=polar_projection("south")
         def ring(x,y,w,h):
             return [[u-256,128-v] for u,v in [(x,y),(x+w,y),(x+w,y+h),(x,y+h),(x,y)]]
         grid=dict(width=512,height=256,wkt=wkt,proj=proj,name=name,radius_m=1737400,
                   extent=[-256,-128,256,128],resolution_m=1,
                   mask=dict(coordinates=[[ring(1,1,510,254),ring(100,70,10,10)]]))
-        req=dict(grid=grid,science=str(SCIENCE),run_id="fixture",scenes=[],
+        req=dict(grid=grid,science=str(SCIENCE),run_id="fixture",scenes=[],grouped=grouped,
                  options=dict(dom_fusion.DEFAULTS,blend=blend,rules=[],transition=transition,seam_pairs=seam_pairs,
                               sun_guided=sun_guided,guard_edges=guard_edges,halo_guard=halo_guard,seam_tone=seam_tone,
                               source_review=source_review,parent_id="parent"))

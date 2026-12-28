@@ -19,6 +19,19 @@ def opts():
 
 
 class Choice(unittest.TestCase):
+    def test_incompatible_plan_stops_before_resolving_withheld_points(self):
+        from types import SimpleNamespace as NS
+        record=dict(id="dem",kind="dem",result=dict(unit="m",height_reference="sphere_1737400"))
+        source=dict(grids=dict(output=dict(resolution_m=8)),laser_preflight=dict(
+                    compatible=False,collection=None,reviewed=None,message="分组冲突"))
+        args=(NS(store=NS(data_dir=Path())),dict(id="t",region={}),{})
+        with patch.object(check,"_proof",side_effect=AssertionError("不应读取检查点")) as proof:
+            for compatible in (False,True):
+                source["laser_preflight"]["compatible"]=compatible
+                with self.assertRaisesRegex(ValidationError,"分组冲突"):
+                    check.prepare(*args,derived.options(opts()),Path(),dict(completed=[record]),source,{})
+            proof.assert_not_called()
+
     def test_tuning_is_default(self):
         self.assertEqual(derived.options(opts())["purpose"],"tune")
         for change in [dict(confirm_final=True),dict(purpose="check"),dict(purpose="control"),
@@ -114,6 +127,8 @@ assert a["reasons"]==dict(valid=5,outside=0,edge=1,missing_cell=1,missing_neighb
 assert b["gained"]==1 and b["lost"]==0
 assert r["groups"]["interpolation"]["stats"]["n"]==1
 assert r["groups"]["steep"]["stats"]["n"]==5
+assert r["groups"]["steep"]["valid"]==5 and r["groups"]["steep"]["count"]==len(pts)
+assert r["groups"]["gentle"]["valid"]==0
 assert r["absolute"]=="not_evaluated" and r["status"]=="correlated"
 assert result["raster"]["valid_pixels"]==4
 assert gdal.Open("valid-spots.tif").ReadAsArray()[6,384]==2
@@ -135,6 +150,51 @@ for k in ("product","stereo"):
     ds=None
 r=h.evaluate(req)["validation"]
 assert r["status"]=="not_evaluated" and not r["layers"][0]["stats"]
+# Polygon cuts through column 384 before its centre, just past a tile edge.
+# The actual point at x=3841 is in the AOI, the corresponding centre is not.
+ring=[[0,0],[3842,0],[3842,200],[0,200],[0,0]]
+grid["mask"]["coordinates"]=[[ring]]
+for k,observed in (("product",whole),("stereo",pure)):
+    ds=h.tr.layer(k+".tif",grid,"dem","test")
+    h.tr.write(ds,0,0,z,observed & (x<384))
+    ds=None
+pts=[(383.6,5),(383.25,5),(383,5),(3,8),(2.25,8),(-.1,5)]
+with open("spots.csv","w",newline="") as f:
+    w=csv.writer(f)
+    w.writerow(["id","x","y","height","cell","lat","orbit","solar","slope"])
+    for i,(c,r) in enumerate(pts):
+        w.writerow([i,(c+.5)*10,200-(r+.5)*10, -.25*c+.5*r+9.,i,-89,1+i%2,92,25])
+req["laser"]["n"]=len(pts)
+req["options"]["diameter_m"]=0.
+r=h.evaluate(req)["validation"]
+for layer in r["layers"]:
+    assert layer["reasons"]==dict(valid=1,outside=0,edge=3,missing_cell=1,missing_neighbour=1),layer
+    assert layer["mask_edge"]==dict(centre=1,neighbour=1)
+    assert layer["stats"]["n"]==1 and abs(layer["stats"]["bias"]-3.)<1.e-8
+    assert sum(layer["reasons"].values())==len(pts)
+with open("spot-residuals.csv",encoding="utf-8-sig") as f:
+    rows=list(csv.DictReader(f))
+    assert [r["product_status"] for r in rows]==["edge","edge","valid","missing_cell","missing_neighbour","edge"]
+    assert not any(r["product_height_m"] for r in rows if r["product_status"]!="valid")
+req["options"]["diameter_m"]=5.
+r=h.evaluate(req)["validation"]
+for layer in r["layers"]:
+    assert layer["mask_edge"]==dict(centre=1,neighbour=2)
+    assert layer["valid"]==0
+# A positive-weight footprint meets both a real void and a clipped edge.
+# Reversing the offsets must not change its reported cause.
+zz=np.ones((3,3))
+zz[1,0]=zz[1,2]=np.nan
+inside=np.ones_like(zz,dtype=bool)
+inside[:,2]=False
+p=np.array([1.])
+for dx,why in ((.25,h.MASK_NEIGHBOUR),(2.,2)):
+    ab=[(-.25,0),(dx,0)]
+    for order in (ab,ab[::-1]):
+        d,s,flags=h.interpolate(zz,None,p,p,p,p,order,inside)
+        assert s[0]==why and np.isnan(d[0]) and flags[0]==255
+zz[1,1]=np.nan
+assert h.interpolate(zz,None,p,p,p,p,ab,inside)[1][0]==3
 print("ok")
 """
 

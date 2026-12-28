@@ -47,6 +47,22 @@ class SourceAuthorization(unittest.TestCase):
         self.args = dict(layer="display/source_review",version="edition",primary=1,alternative=2,
                          row=10,column=18,radius=32)
 
+    def test_second_run_can_reuse_local_step_number_but_not_the_first_raster(self):
+        b=Mock(state={"hash":"y"},grids={"g":dict(self.parent.grids["g"],tiling=dict(edge=256))})
+        second=self.display.snap["scenes"][1]
+        second.update(source_run="extra",source_step="1",step="extra:1",files={"product":"extra/1/product"})
+        self.display.snap["upstream"]["files"].pop()
+        self.display.snap["additional_parents"]=[dict(id="extra",hash="y",files=[dict(id="1/product",sha256="2")])]
+        layer=dict(self.layers["2/product"],id="1/product",step="1")
+        b.entry.return_value=dict(layer=layer)
+        self.view.books.get.side_effect=lambda tid,rid,*args:{"parent":self.parent,"extra":b,"run":self.display}[rid]
+        request(self.view,"task","run",self.args)
+        b.file.assert_called_once_with("1/product")
+        self.parent.file.assert_called_once_with("1/product")
+        b.entry.return_value=dict(layer=self.layers["1/product"])
+        with self.assertRaisesRegex(ValidationError,"原正射"):
+            request(self.view,"task","run",self.args)
+
     def test_scene_window_uses_registered_inputs_and_checks_full_polygon(self):
         self.display.layer.return_value["role"]="product"
         self.display.snap["options"]["mode"]="dom_fusion"

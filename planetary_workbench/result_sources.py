@@ -24,46 +24,52 @@ def request(view, tid, rid, data):
     if {scenes[n-1]["sensor"] for n in ids} != {"nac", "shadowcam"}:
         raise ValidationError("所选主景和备选需分别来自 NAC 与 ShadowCam")
 
-    parent, refs = _originals(view, tid, display, step, grid, ids)
+    parents, refs = _originals(view, tid, display, step, grid, ids)
     for ref, role in zip(refs, ("source", "alternative_source"), strict=True):
         ref["labels"] = display.entry(step+"/"+role)
     req = dict(action="source_pair", row=row, column=col, radius=radius, sources=refs,
                entry=display.entry(data["layer"], mask=True))
     result = view.reader.run(view.prefix(), req)
-    for book in (display, parent):
+    for book in (display, *parents.values()):
         book.verify()
     display.file(data["layer"])
-    for ref in refs:
+    for ref,n in zip(refs,ids,strict=True):
         display.file(ref["labels"]["layer"]["id"])
-        parent.file(ref["entry"]["layer"]["id"])
+        parents[scenes[n-1].get("source_run",display.snap["upstream"]["id"])].file(ref["entry"]["layer"]["id"])
     return result
 
 
 def _originals(view, tid, display, step, grid, ids):
+    from .dom_groups import origin
     scenes = display.snap["scenes"]
-    link = display.snap["upstream"]
-    parent = view.books.get(tid, link["id"])
-    if parent.state["hash"] != link["hash"]:
-        raise ValidationError("原正射运行版本有变化，请重新核验")
-    frozen = {item["id"]: item for item in link["files"]}
+    parents={}
+    def native(g):
+        return {k:v for k,v in g.items() if k!="tiling"}
     refs = []
     records = display.steps[step]["result"]["display"]["sources"]
     if len(records) != len(scenes):
         raise ValidationError("主来源与原正射影像数量不一致，请核对原版")
     for n in ids:
         scene = scenes[n-1]
-        key = scene["files"]["product"]
+        link,local=origin(display.snap,scene)
+        if link["id"] not in parents:
+            parents[link["id"]]=view.books.get(tid,link["id"])
+        parent=parents[link["id"]]
+        if parent.state["hash"] != link["hash"]:
+            raise ValidationError("原正射运行版本有变化，请重新核验")
+        frozen = {item["id"]: item for item in link["files"]}
+        key = local+"/product"
         raster = parent.entry(key)
         layer = raster["layer"]
         record = records[n-1]
         if (record["id"] != n or record["step"] != scene["step"] or record["product"] != scene["product"]
-                or layer["step"] != scene["step"] or layer["kind"] != "ortho" or layer["role"] != "product"
+                or layer["step"] != local or layer["kind"] != "ortho" or layer["role"] != "product"
                 or layer["sha256"] != frozen.get(key, {}).get("sha256")
                 or layer["sensor"] != scene["sensor"] or layer["unit"] != scene["unit"]
-                or parent.grids[layer["grid"]] != grid):
+                or native(parent.grids[layer["grid"]]) != native(grid)):
             raise ValidationError("原正射影像的身份、网格、单位或摘要与融合记录不符")
         refs.append(dict(index=n, product=record["product"], entry=raster))
-    return parent, refs
+    return parents, refs
 
 
 def window(view, tid, rid, data):
@@ -86,7 +92,7 @@ def window(view, tid, rid, data):
     if w*h > 1024**2 or w*h*len(scenes) > 16*1024**2:
         raise ValidationError("逐景对比的范围过大，请缩小到接缝附近再查看")
     step = selected["step"]
-    parent, refs = _originals(view, tid, display, step, grid, range(1, len(scenes)+1))
+    parents, refs = _originals(view, tid, display, step, grid, range(1, len(scenes)+1))
     layers = {}
     for role in ("product", "source", "count", "weights"):
         link = step + "/" + role
@@ -101,9 +107,10 @@ def window(view, tid, rid, data):
                layers=layers, inputs=inputs)
     result = view.analysis.run(view.prefix(), req, seconds=60)
     display.verify()
-    parent.verify()
+    for parent in parents.values():
+        parent.verify()
     for role in layers:
         display.file(step + "/" + role)
-    for ref in refs:
-        parent.file(ref["entry"]["layer"]["id"])
+    for scene,ref in zip(scenes,refs,strict=True):
+        parents[scene.get("source_run",display.snap["upstream"]["id"])].file(ref["entry"]["layer"]["id"])
     return result

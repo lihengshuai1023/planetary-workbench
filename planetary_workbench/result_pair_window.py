@@ -1,8 +1,20 @@
 """Compare the evidence for all registered stereo pairs on one original grid window."""
 
 CONFLICTS = ("cross", "nac", "shadowcam")
+DECISION_CLASSES = ("unknown","unresolved","review_nac","review_shadowcam","candidate_nac","candidate_shadowcam")
 RISK_FIELDS = ("no_raster", "angle", "sigma", "unknown_geometry", "isolated_spike",
                "dispersion", "ray_or_lr")
+
+
+def classify(raw,valid,codes):
+    """Index frozen classes without guessing missing or ambiguous codes."""
+    import numpy as np
+    out=np.zeros(valid.shape,dtype="u1")
+    for i,name in enumerate(DECISION_CLASSES[1:],1):
+        code=codes.get(name)
+        if type(code) is int and 0<code<2**31 and list(codes.values()).count(code)==1:
+            out[valid&(raw==code)]=i
+    return out
 
 
 def request(view, tid, rid, data):
@@ -144,17 +156,12 @@ def _conflicts(req, active):
 
     if "decision" in evidence:
         decisions, ok = rr.read(evidence["decision"], win)
-        codes = req.get("decisions", {})
-        remaining = active.copy()
-        for name in ("unresolved","review_nac","review_shadowcam","candidate_nac","candidate_shadowcam"):
-            code = codes.get(name)
-            if type(code) is not int or list(codes.values()).count(code) != 1:
-                continue
-            mask = active & ok & (decisions == code)
+        classes=classify(decisions,ok&active,req.get("decisions", {}))
+        for i,name in enumerate(DECISION_CLASSES[1:],1):
+            mask = classes==i
             if mask.any():
                 out["decisions"].append(dict(kind=name, **describe(mask)))
-                remaining &= ~mask
-        out["unknown"] = int(remaining.sum())
+        out["unknown"] = int((active&(classes==0)).sum())
     for sensor in ("nac","shadowcam"):
         item = evidence.get(sensor+"_reason")
         if item is None:

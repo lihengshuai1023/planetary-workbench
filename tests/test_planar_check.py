@@ -1,7 +1,11 @@
 """Synthetic, independently prescribed offsets. These are not lunar truth."""
+import csv
+from io import StringIO
+import json
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +18,92 @@ ROW="E01,0.005,0.005,0.5,1,1,shadow\n"
 
 
 class RecordTest(unittest.TestCase):
+    def test_draft_restores_incomplete_fields_only_on_original_image(self):
+        book=SimpleNamespace(tid="t",rid="a",version="v1")
+        meta=dict(task_id="t",run="a",version="v1",layer="image",purpose="check",peer=None,
+                  source='参照,"样本"',source_version="2026",limit_m=0,index=1)
+        def draft(context,relative=False):
+            out=StringIO()
+            writer=csv.writer(out)
+            writer.writerow([*(xy.REL_HEADER if relative else xy.CSV_HEADER),xy.DRAFT_COLUMN])
+            writer.writerow(["P1",0,1,*([] if relative else [.5]),0,1,"light",json.dumps(context,ensure_ascii=False)])
+            writer.writerow(["",0,None,*([] if relative else [None]),1,None,"unknown",""])
+            return out.getvalue()
+        data=xy._parse(book,"image",draft(meta),False)
+        self.assertEqual(data["draft"],meta)
+        self.assertEqual(data["rows"][1]["column"],1)
+        self.assertIsNone(data["rows"][1]["row"])
+        self.assertEqual(data["rows"][0]["lon_deg"],0)
+        self.assertEqual(xy._parse(book,"image",HEADER+ROW,False),dict(rows=xy.records(HEADER+ROW,False)))
+        for changes in (dict(task_id="other"),dict(run="b"),dict(version="v2"),dict(layer="B"),
+                        dict(confirm=True),dict(index=2),dict(limit_m=math.inf)):
+            with self.subTest(changes=changes),self.assertRaises(ValidationError):
+                xy._parse(book,"image",draft(meta|changes),False)
+        for raw in (draft(meta),data["rows"]):
+            with self.assertRaises(ValidationError):
+                xy.records(raw,False)
+        relative=dict(meta,purpose="relative",peer=dict(run="b",version="v2",layer="other",band=1))
+        self.assertEqual(xy._parse(book,"image",draft(relative,True),True)["draft"],relative)
+        with self.assertRaises(ValidationError):
+            xy._parse(book,"image",draft(dict(relative,peer=None),True),True)
+
+    def test_unmeasured_points_do_not_consume_holdout(self):
+        with tempfile.TemporaryDirectory() as root,patch.object(xy,"_network",side_effect=lambda *a:({},[])):
+            layer=dict(kind="mosaic",id="layer",type="image",grid="g",sha256="sha")
+            book=SimpleNamespace(path=Path(root)/"run",rid="a",tid="t",snap={},layer=lambda k:layer,
+                state=dict(hash="h",status="succeeded",updated_at="2025-01-01T00:00:00+00:00"),
+                grids={"g":dict(extent=[0,0,2,2])})
+            rows=xy.records(HEADER+ROW+"E02,-0.004,0,.2,,,",False)
+            data=dict(layer="layer",purpose="check",source="参照",source_version="1",confirm=True,frame=xy.survey.FRAME)
+            with self.assertRaisesRegex(ValidationError,"没有量测点"):
+                xy.run(None,book,dict(data,rows=rows[1:]))
+            samples=[dict(status="ok",image={},ref={"xy":[1,1]},east_m=0,north_m=0,radial_m=0),
+                     dict(status="unmeasured",image={},ref={})]
+            settings=xy._validate_request(book,data)
+            with xy._connect(book,True) as db:
+                report=xy._report(db,book,settings,rows,samples,layer,"one")
+                self.assertEqual(report["stats"]["statuses"],{"ok":1,"unmeasured":1})
+                second=[dict(rows[1],column=0,row=0)]
+                self.assertFalse(xy._audit(db,book,settings,second)[1])
+                self.assertTrue(xy._audit(db,book,settings,rows[:1])[1])
+                with self.assertRaisesRegex(ValidationError,"不能用于调参"):
+                    xy._audit(db,book,dict(settings,purpose="tune"),rows[:1])
+
+    def test_cross_group_dom_checks_secondary_ground_controls_and_order(self):
+        from planetary_workbench import control_network as control, joint_adjustment as joint
+        def camera(k):
+            return dict(id=k,run_id=k,solution_sha256=k,version=1)
+        snap=dict(ortho_bindings=[camera("a"),camera("b")],upstream=dict(id="run1"),
+                  additional_parents=[dict(id="run2")],
+                  scenes=[dict(source_run="run2",camera_id="b"),dict(source_run="run1",camera_id="a")])
+        pts=[dict(id="point",lon_deg=10,lat_deg=-82)]
+        ref=dict(ground=dict(id="other-id",source="experiment",lon_deg=10,lat_deg=-82),status="fit")
+        def record(run):
+            return dict(network_sha256=run,solution_sha256=run,version=1),{}
+        def version(run,*args):
+            return dict(overrides={"1":ref} if run=="b" else {}),run
+        with (patch.object(control,"_run",side_effect=lambda root,tid,k:k),
+              patch.object(control,"_state"),patch.object(control,"_version",side_effect=version),
+              patch.object(joint,"_work",side_effect=lambda run,k:run),patch.object(joint,"_read",side_effect=record)):
+            proof,issues=xy.network_history(None,"t",snap,"external",pts)
+            self.assertEqual([p["network_sha256"] for p in proof["components"]],["a","b"])
+            self.assertIn("存在拟合用地控点。",issues)
+            snap["ortho_bindings"].reverse()
+            proof,issues=xy.network_history(None,"t",snap,"external",pts)
+            self.assertIsNone(proof)
+            self.assertIn("未逐组对应",issues[0])
+
+    def test_distribution_excludes_hole_and_indexes_original_rows(self):
+        g=dict(extent=[0,0,4,4],mask=dict(type="Polygon",coordinates=[
+            [[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[1,2],[2,2],[2,1],[1,1]]]))
+        a=dict(status="ok",ref=dict(xy=[.5,3.5]),radial_m=3.)
+        cells=xy._distribution(g,[a,{"status":"void"},dict(a,radial_m=4.)],3.5)
+        self.assertEqual(len(cells),16)
+        self.assertEqual(cells[0],dict(in_region=True,n=2,rmse_m=math.sqrt(12.5),over=1,worst=2))
+        self.assertEqual(cells[1],dict(in_region=True,n=0,rmse_m=None,over=0,worst=None))
+        self.assertFalse(cells[9]["in_region"])
+        self.assertIsNone(xy._distribution(dict(extent=g["extent"]),[],None)[0]["in_region"])
+
     def test_parse_incomplete_location_and_aliases(self):
         rows=xy.records("\ufeff"+HEADER+ROW+"E02,-0.004,0,.2,,,",False)
         self.assertIsNone(rows[1]["column"])
@@ -104,7 +194,7 @@ class RegisteredTest(unittest.TestCase):
         q=dict(id="test",lon_deg=ref,lat_deg=ref,sigma_xy_m=.5,column=c+.1,row=r-4/30,light="light")
         rows=[q,dict(q,id="hole",lon_deg=0,lat_deg=0,column=c+1),
               dict(q,id="missing",lon_deg=-ref,column=None,row=None),dict(q,id="off",lat_deg=-ref,row=-12)]
-        spec=dict(purpose="dependent",source="模拟已知差",rows=rows,limit_m=4,frame=xy.survey.FRAME)
+        spec=dict(purpose="dependent",source="模拟已知差",source_version="v1",rows=rows,limit_m=4,frame=xy.survey.FRAME)
         self.assertEqual(self.call("setup")["history"],[])
         one=self.call("run",**spec)
         p=one["rows"][0]
@@ -113,6 +203,44 @@ class RegisteredTest(unittest.TestCase):
         self.assertEqual(one["stats"]["over"],1)
         self.assertEqual([p["status"] for p in one["rows"]],["ok","ref_outside","unmeasured","off_image"])
         self.assertEqual(one["evidence"],"dependent")
+        view=self.reader.books.get(self.tid,self.a["run"])
+        inspected=self.reader.request(self.tid,self.a["run"],"quality",{"hash":view.state["hash"]})
+        self.assertEqual(inspected["version"],view.version)
+        self.assertEqual(inspected["vertical"],[])
+        evidence=inspected["planar"][0]
+        self.assertEqual((evidence["id"],evidence["status"]),(one["id"],"dependent"))
+        self.assertAlmostEqual(evidence["rmse"],5,places=5)
+        with self.assertRaises(ValidationError):
+            self.reader.request(self.tid,self.a["run"],"quality",{"hash":"stale"})
+        self.assertEqual(sum(z["n"] for z in one["distribution"]),one["stats"]["n"])
+        from planetary_workbench import result_report,delivery_present
+        report=result_report.planar_data(one,False)
+        self.assertNotIn("rows",report)
+        self.assertTrue(all("worst" not in z for z in report["distribution"]))
+        with tempfile.TemporaryDirectory() as out:
+            from planetary_workbench import production_delivery
+            doc=dict(files=[],executions=[],planar=report,primary=dict(run=self.a["run"]),
+                     issues=None,inputs_included=[],output=dict(gpkg=False,qgis=False,pdf=False))
+            folder=Path(out)
+            (folder/"quality").mkdir()
+            for name in ("report.json","report.html","quality/overview.png"):
+                (folder/name).write_bytes(b"fixture")
+            delivery_present.csv_report(folder,doc)
+            with (Path(out)/"planar-regions.csv").open(encoding="utf-8-sig") as f:
+                regions=list(csv.DictReader(f))
+            self.assertEqual(len(regions),16)
+            self.assertEqual(sum(int(z["valid"]) for z in regions),report["stats"]["n"])
+            self.assertEqual(sum(int(z["over"]) for z in regions),report["stats"]["over"])
+            self.assertFalse((Path(out)/"quality"/"planar-points.csv").exists())
+            unexpected=folder/"quality"/"planar-points.csv"
+            unexpected.write_bytes(b"unapproved detail")
+            with self.assertRaisesRegex(ValidationError,"未登记"):
+                production_delivery.manifest(folder,doc,lambda:None)
+            unexpected.unlink()
+            with self.assertRaisesRegex(ValidationError,"缺少文件"):
+                production_delivery.manifest(folder,dict(doc,planar=dict(report,rows=rows)),lambda:None)
+            production_delivery.manifest(folder,doc,lambda:None)
+            self.assertIn("  planar-regions.csv",(folder/"SHA256SUMS").read_text())
         self.assertEqual(self.call("run",**spec)["id"],one["id"])
         self.assertEqual(self.call("read",id=one["id"]),one)
         for extra in [dict(confirm=True),dict(purpose="check"),dict(frame="Earth"),dict(version="wrong"),
@@ -128,12 +256,17 @@ class RegisteredTest(unittest.TestCase):
             held=self.call("run",**untouched)
             self.assertEqual(held["evidence"],"external_samples")
             self.assertEqual(held["area_accuracy"],"not_evaluated")
+            self.assertEqual(held["reference_sigma_max_m"],.5)
+            unknown=self.call("run",**(check|dict(source_version="",rows=[dict(q,id="formerly",lat_deg=ref*.9)])))
+            self.assertEqual(unknown["evidence"],"dependent")
+            with self.assertRaises(ValidationError):
+                xy.compare(held,unknown)
             repeat=self.call("run",**(untouched|dict(limit_m=3)))
             self.assertEqual(repeat["evidence"],"dependent")
             with self.assertRaises(ValidationError):
                 self.call("run",**(untouched|dict(purpose="tune",confirm=False)))
         self.assertEqual(self.call("compare",id=other["id"],previous=one["id"])["count"],1)
-        self.assertEqual(len(self.call("setup")["history"]),4)
+        self.assertEqual(len(self.call("setup")["history"]),5)
 
     def test_relative_reads_both_versions(self):
         b=self.build("mean")

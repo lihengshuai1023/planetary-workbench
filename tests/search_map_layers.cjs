@@ -143,6 +143,25 @@ editor.setSearch([]);
 assert.equal(editor.searchImage.getSource(),null);
 assert.equal(editor.searchDistribution,null);
 assert.equal(editor.estimatedCount,0);
+// An off-scene catalog center cannot shrink the real footprints in either rendering mode.
+for(const size of [200,201]){
+  const centers=[{scene:"M0",xy:[85,18]}];
+  editor.setSearch(Array(size).fill(item([ring(178,-2,-178,2)])),centers);
+  editor.fitChecked();
+  assert.equal(editor.viewKey,"seam");
+  assert(ol.extent.getWidth(editor.view.calculateExtent())<12);
+  editor.fitCenters();
+  assert.equal(editor.viewKey,"global");
+  assert(ol.extent.containsCoordinate(editor.view.calculateExtent(),centers[0].xy));
+}
+const centers=Array.from({length:500},(_,i)=>({scene:"M"+i,xy:[i%50,-85]}));
+editor.setSearch([],centers);
+editor.fitChecked();
+assert.equal(editor.viewKey,"south");
+assert.equal(editor.searchSource.getFeatures().length,1);
+assert.equal(editor.searchSource.getFeatures()[0].getGeometry().getCoordinates().length,500);
+editor.setSearch([]);
+assert.throws(()=>editor.fitCenters());
 // An official bounding box can move the camera without generating an outline.
 editor.fitSearchBounds({west:178,east:-179,south:-1,north:1});
 assert.equal(editor.viewKey,'seam');

@@ -6,6 +6,7 @@ import re
 import sys
 
 from .asp_schema import opt
+from .auditstate import fingerprint
 from .catalog import EXTENSIONS
 from .command_library import _LOCKED, _value
 from .domain import ConflictError, ValidationError
@@ -177,7 +178,10 @@ def _init(db):
 
 
 def _load(name, data):
-    entry = _definition(json.loads(data))
+    try:
+        entry = _definition(json.loads(data))
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise ValidationError("自定义程序定义损坏或不兼容，原记录已保留。请核对备份并使用新标识重新导入") from exc
     if entry["name"] != name:
         raise ValidationError("自定义程序记录与名称不一致")
     return entry
@@ -188,8 +192,21 @@ def commands(store):
         _init(db)
         rows = db.execute("SELECT name,spec FROM custom_commands ORDER BY name").fetchall()
     keys = ("name", "title", "brief", "category", "engine", "runnable", "reason")
-    return [{**{key: entry[key] for key in keys}, **({"stereo":True} if entry["spec"].get("stereo") else {})}
-            for entry in (_load(*row) for row in rows)]
+    result = []
+    for name, data in rows:
+        try:
+            entry = _load(name, data)
+        except ValidationError as error:
+            # 单条旧定义异常不能阻止其余命令和匹配器加载，也不自动删除用户的定义和预设。
+            if isinstance(name, str) and name.startswith("custom_"):
+                result.append(dict(name=name, title="程序定义不可用", brief="", category="自定义程序",
+                                   engine="custom", runnable=False, reason=str(error)))
+            continue
+        summary = {key: entry[key] for key in keys}
+        if entry["spec"].get("stereo"):
+            summary["stereo"] = True
+        result.append(summary)
+    return result
 
 
 def detail(store, name):
@@ -203,8 +220,16 @@ def detail(store, name):
     return _load(*row)
 
 
+def _check_revision(db, name, body):
+    if "expected_revision" not in body:  # 兼容未发送版本的旧调用方。
+        return
+    row = db.execute("SELECT spec FROM custom_commands WHERE name=?", (name,)).fetchone()
+    if not row or fingerprint(json.loads(row[0])) != body["expected_revision"]:
+        raise ConflictError("此程序定义已更新或移除，请刷新命令库后重新核对")
+
+
 def save(store, body):
-    if (not isinstance(body, dict) or set(body) != {"spec", "replace"}
+    if (not isinstance(body, dict) or set(body) - {"expected_revision"} != {"spec", "replace"}
             or not isinstance(body["replace"], bool)):
         raise ValidationError("请指定自定义程序定义和是否覆盖")
     entry = _definition(body["spec"])
@@ -215,6 +240,7 @@ def save(store, body):
     with store.connection() as db:
         _init(db)
         db.execute("BEGIN IMMEDIATE")
+        _check_revision(db, name, body)
         if not body["replace"] and db.execute("SELECT 1 FROM custom_commands WHERE name=?", (name,)).fetchone():
             raise ConflictError("已有同名自定义程序，请更改标识或明确选择覆盖")
         db.execute("INSERT OR REPLACE INTO custom_commands VALUES (?,?)", (name, data))
@@ -222,11 +248,12 @@ def save(store, body):
 
 
 def remove(store, body):
-    if not isinstance(body, dict) or set(body) != {"name"} or not isinstance(body["name"], str):
+    if not isinstance(body, dict) or set(body) - {"expected_revision"} != {"name"} or not isinstance(body["name"], str):
         raise ValidationError("请指定已登记的自定义程序")
     with store.connection() as db:
         _init(db)
         db.execute("BEGIN IMMEDIATE")
+        _check_revision(db, body["name"], body)
         args = (body["name"],)
         if not db.execute("DELETE FROM custom_commands WHERE name=?", args).rowcount:
             raise ValidationError("找不到此自定义程序")

@@ -7,12 +7,12 @@ import os
 import re
 import stat
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from .archive_files import MAX_LABEL, attrs
 from .domain import MOON_CRS, ValidationError
+from .observation_time import observation_utc
 
 CORE = "http://pds.nasa.gov/pds4/pds/v1"
 GEOM = "http://pds.nasa.gov/pds4/geom/v1"
@@ -152,8 +152,13 @@ class Observation:
                     raise ValidationError("PDS4 文件记录重复 " + key)
                 values[key] = _value(field[0]) if field else None
             name = _file_name(values["file_name"])
-            if name != file.find(ns+"file_name").text.strip():
+            raw_name = file.find(ns+"file_name").text
+            if name != raw_name.strip():
                 raise ValidationError("PDS4 文件名包含不明确的空白")
+            # 标签排版可带首尾空白，但原文也对应本地文件时不能据此改指另一景。
+            if (name != raw_name and os.path.lexists(self.source.parent / raw_name)
+                    and os.path.lexists(self.source.parent / name)):
+                raise ValidationError("PDS4 文件名保留和去掉首尾空白时分别指向不同文件，请核对标签和文件名")
             if name in self.index:
                 raise ValidationError("PDS4 重复声明影像文件 " + name)
             size = values["file_size"]
@@ -197,13 +202,15 @@ class Observation:
             raise ValidationError("PDS4 标签未声明工作台支持的影像文件")
         return files
 
-    def label(self,path):
+    def label(self,path,*,verified_link=False):
         path = Path(path)
         if attrs(self.source.lstat()) != self.identity:
             raise ValidationError("读取过程中 PDS4 标签已变化")
-        if path.parent!=self.source.parent or path.name not in self.index:
+        if (path.parent!=self.source.parent and not verified_link) or path.name not in self.index:
             raise ValidationError("PDS4 文件记录与当前影像不匹配")
         area, size, digest = self.index[path.name]
+        if path.parent!=self.source.parent and not digest:
+            raise ValidationError("跨目录关联需要 PDS4 对原始文件声明的 MD5，请核对原始产品和标签")
         stat_info = path.lstat()
         if not stat.S_ISREG(stat_info.st_mode):
             raise ValidationError("PDS4 影像必须是当前目录下的普通文件")
@@ -270,11 +277,8 @@ class Metadata:
                           ("processing_level","Primary_Result_Summary/processing_level")):
             self.put(key,self.observation(route))
         for key in ("observed_at","stop_time"):
-            if key in self.fields:
-                try:
-                    datetime.fromisoformat(self.fields[key])
-                except ValueError:
-                    self.warnings.append(key+" 时间格式未识别，保留标签原值")
+            if key in self.fields and observation_utc(self.fields[key]) is None:
+                self.warnings.append(key+" 时间格式未识别，保留标签原值")
         systems = defaultdict(list)
         for item in self.observation("Observing_System/Observing_System_Component"):
             for type_node in core(item,"type"):

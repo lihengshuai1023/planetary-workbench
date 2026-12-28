@@ -132,6 +132,19 @@ class Fake(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError,"版本"):
                 src.fetch(link,self.job,3,byte_range=(0,2),expect=dict(bytes=14,etag=None,modified=None))
 
+    def test_missing_reviewed_cache_never_starts_unplanned_download(self):
+        version=dict(bytes=128,modified="date",etag="a")
+        url=src.PGDA.format(80)
+        plan=dict(kind="pgda80",version=version,url=url,key=fingerprint([url,version]),cached=1,download=0)
+        key=fingerprint(["gds_point_v1",BOX,TAG])
+        tiles=dict(release=TAG,parts=[dict(key=key,box=BOX,count=1,cached=True)])
+        with patch.object(src,"fetch",side_effect=AssertionError("整包不应自动重下")), \
+                patch.object(src,"gds",side_effect=AssertionError("缓存分片不应自动重下")):
+            with self.assertRaisesRegex(ValidationError,"重新估算"):
+                src.acquire_pgda(self.root,plan,self.job)
+            with self.assertRaisesRegex(ValidationError,"重新估算"):
+                src.acquire_ode(self.root,tiles,self.job)
+
     def test_whole_cloud_resume_only_verified_ranges(self):
         data=bytes(range(128));calls=[]
         version=dict(bytes=128,modified="date",etag="a")
@@ -155,6 +168,21 @@ class Fake(unittest.TestCase):
             self.assertEqual(src.acquire_pgda(self.root,plan,self.job),(saved,info))
             self.assertEqual(src.cache_hash(saved,info),digest(saved))
             self.assertEqual(len(calls),6)
+
+    def test_unreadable_partial_journal_does_not_break_explicit_pgda_retry(self):
+        version=dict(bytes=32,modified="date",etag="a")
+        url=src.PGDA.format(80)
+        key=fingerprint([url,version])
+        plan=dict(kind="pgda80",version=version,url=url,key=key,cached=0,download=32)
+        folder=self.root/key
+        folder.mkdir()
+        (folder/"cloud.part").write_bytes(b"x"*32)
+        (folder/"cloud.json").write_text(json.dumps(dict(key=key,blocks=None)))
+        data=bytes(range(32))
+        with patch.object(src,"fetch",return_value=(data,version)) as fetch:
+            target,_=src.acquire_pgda(self.root,plan,self.job)
+        self.assertEqual(target.read_bytes(),data)
+        fetch.assert_called_once()
 
 
 @unittest.skipUnless(AVAILABLE,"optional spatial dependencies")
@@ -188,6 +216,12 @@ class Geography(unittest.TestCase):
         self.assertEqual(parts[0][0][0],0)
         self.assertEqual(parts[-1][0][2],360)
         for box,_ in parts:self.assertLess(box[1],-.004)
+
+    def test_pgda_projection_checked_before_download(self):
+        region=rectangle(dict(west=-.1,east=.1,south=-60.01,north=-59.95))
+        with patch.object(src,"fetch",side_effect=AssertionError("不适合的投影不应获取整包")), \
+                self.assertRaisesRegex(ValidationError,"南极投影"):
+            src.plan_pgda(self.root,region,"pgda60",self.job)
 
     def test_distinct_channels_metres_and_flags(self):
         f=self.root/"spots.csv"
@@ -243,6 +277,84 @@ class Frozen(unittest.TestCase):
             x=self.l.status(self.tid)
         self.assertIn("result",x,x.get("error"))
         return x["result"]
+
+    def test_failed_start_preserves_last_result_and_allows_retry(self):
+        self.run_op("estimate",self.config)
+        before=self.l.status(self.tid)
+        with patch("threading.Thread.start",side_effect=RuntimeError("no threads")):
+            with self.assertRaisesRegex(ValidationError,"启动"):
+                self.l.submit(self.tid,"estimate",self.config)
+        self.assertEqual(self.l.status(self.tid),before)
+        self.run_op("estimate",self.config)
+        self.assertNotEqual(self.l.status(self.tid)["id"],before["id"])
+
+    def test_local_suffixes_do_not_allow_trailing_spaces(self):
+        fields = dict(self.config,nrb=str(self.root/"轨道.nrb"),index=str(self.root/"产品.tab"))
+        for key in ("nrb","index"):
+            Path(fields[key]).write_bytes(b"sample")
+        for key in ("path","nrb","index"):
+            wrong = fields[key] + " "
+            Path(wrong).write_bytes(b"other")
+            with self.subTest(key=key), self.assertRaisesRegex(ValidationError,"空白"):
+                laser.settings({**fields,key:wrong})
+
+    def test_empty_local_sources_rejected_without_publishing(self):
+        root=self.l._root(self.tid,True)
+        cloud=self.root/"short.xyzi"
+        for size in (0,6,33):
+            cloud.write_bytes(b"x"*size)
+            with self.subTest(size=size),self.assertRaises(ValidationError):
+                laser.estimate(self.t,dict(self.config,path=str(cloud),kind="xyzi"),root,self.job)
+        cloud.write_bytes(b"x"*32)
+        with self.assertRaisesRegex(ValidationError,"南极投影"):
+            laser.estimate(self.t,dict(self.config,path=str(cloud),kind="xyzi"),root,self.job)
+        self.file.write_text("point_id,longitude,latitude,height_m,quality\n\n")
+        with self.assertRaisesRegex(ValidationError,"没有光斑记录"):
+            laser.estimate(self.t,self.config,root,self.job)
+        self.file.write_text("point_id,longitude,latitude,height_m,longitude\na,0,0,1,0\n")
+        with self.assertRaisesRegex(ValidationError,"唯一列名"):
+            laser.estimate(self.t,self.config,root,self.job)
+        self.assertFalse(self.l.history(self.tid)["collections"])
+        self.file.write_text("point_id,longitude,latitude,height_m,quality\na,0,0,1,1\n")
+        plan=laser.estimate(self.t,self.config,root,self.job)
+        item=laser.acquire(self.t,dict(reviewed=plan["reviewed"]),root,self.job)
+        self.assertEqual(item["stats"]["bad_quality"],1)
+
+    def test_estimate_history_does_not_restore_foreign_or_inconsistent_source(self):
+        from planetary_workbench.auditstate import atomic_json
+        self.run_op("estimate",self.config)
+        file=self.l._root(self.tid)/"estimate.json"
+        other=self.app.store.create_task(dict(name="副本"))["id"]
+        self.app.store.update_task(other,dict(task=dict(name="副本"),revision=1,bounds=DOMAIN))
+        (self.l._root(other,True)/"estimate.json").write_bytes(file.read_bytes())
+        self.assertIsNone(self.l.history(other)["estimate"])
+        record=json.loads(file.read_text())
+        record["public"]["options"]["path"]=str(self.root/"other.csv")
+        atomic_json(file,record)
+        self.assertIsNone(self.l.history(self.tid)["estimate"])
+        self.assertTrue(self.l.history(self.tid)["issues"])
+
+    def test_reuse_skips_unreadable_neighbors_and_incomplete_freeze(self):
+        from planetary_workbench.auditstate import atomic_json
+        plan=self.run_op("estimate",self.config)
+        item=self.run_op("acquire",dict(reviewed=plan["reviewed"]))
+        body=dict(collection=item["id"],options=dict(seed=37))
+        split=self.run_op("partition",body)
+        self.assertEqual(self.l.status(self.tid)["collection"],item["id"])
+        frozen=self.run_op("freeze",dict(body,reviewed=split["reviewed"]))
+        source=self.l._root(self.tid)/"datasets"
+        other=self.app.store.create_task(dict(name="无效邻接记录"))["id"]
+        (self.l._root(other,True)/"datasets").symlink_to(source)
+        request=dict(revision=2,buffer_m=0)
+        found=self.run_op("find-local",request)
+        self.assertEqual([row["collection"] for row in found["items"]],[item["id"]])
+        self.assertEqual(found["skipped"],1)
+        frozen.pop("created")
+        atomic_json(source/item["id"]/"frozen.json",frozen)
+        found=self.run_op("find-local",request)
+        self.assertFalse(found["items"])
+        self.assertEqual(found["skipped"],2)
+        self.assertTrue(self.l.history(self.tid)["issues"])
 
     def test_subset_preserves_orbits_source_and_earlier_final_use(self):
         from planetary_workbench import laser_reuse,height_check

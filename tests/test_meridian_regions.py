@@ -18,7 +18,7 @@ from planetary_workbench.stereo_windows import ground_points
 from planetary_workbench.store import TaskStore
 from test_search_batches import Portal, shadowcam_rows
 from test_polar_export import encoded
-from test_shapefiles import AVAILABLE
+from test_shapefiles import AVAILABLE, fixture
 
 BOX = {"kind":"rectangle", "bounds":dict(west=179,east=-178,south=-1,north=1)}
 POLY = {"kind":"polygon", "vertices":[[179,-1],[-178,-1],[-178,1],[179,1]],
@@ -37,6 +37,32 @@ def outline(vertices):
 
 @skipUnless(AVAILABLE and importlib.util.find_spec("shapely"), "需要区域依赖")
 class MeridianTests(TestCase):
+    def test_shp_hole_and_island_use_the_same_continuous_longitudes_as_the_grid(self):
+        from shapely.geometry import shape
+        for start,end,system in [(179,-179,MOON_CRS),(359,1,MOON_CRS|{"longitude_range":[0,360]})]:
+            with self.subTest(start=start):
+                outer=[[start,-2],[start,2],[end,2],[end,-2],[start,-2]]
+                hole=[[start+.1,-1],[start+.8,-1],[start+.8,1],[start+.1,1],[start+.1,-1]]
+                island=[[start+.25,-.4],[start+.25,.4],[start+.55,.4],[start+.55,-.4],[start+.25,-.4]]
+                # 破坏顺序以确保按真实包含关系归组，不依赖“外环后紧跟洞”的排列。
+                files=fixture([[hole,outer,island]])
+                self.assertTrue(inspect(files)["features"][0]["eligible"])
+                imported=import_shape(files,0,system)
+                expected=import_geojson(dict(type="MultiPolygon",coordinates=[[outer,hole],[island]]),system)
+                self.assertEqual(imported["source_coordinate_system"],system)
+                self.assertEqual(imported["geometry"],expected["geometry"])
+                self.assertEqual(validate_region(imported),imported)
+                mask=shape(make_grid(imported,100)["mask"])
+                self.assertEqual([len(p.interiors) for p in mask.geoms],[1,0])
+                task=dict(name="缝边与洞中岛",id="demo",revision=1,region=imported)
+                for restored in (import_geojson(json.loads(export_region(task,"json")),MOON_CRS),
+                                 import_shape(encoded({"a.zip":export_region(task,"shp")}),0,MOON_CRS)):
+                    self.assertTrue(mask.equals(shape(make_grid(restored,100)["mask"])))
+                bad=fixture([[outer,hole[::-1],island]])
+                self.assertFalse(inspect(bad)["features"][0]["eligible"])
+                with self.assertRaises(ValidationError):
+                    import_shape(bad,0,system)
+
     def test_continuous_grid_has_correct_center_and_no_false_world_segment(self):
         from shapely.geometry import shape
         from pyproj import CRS, Transformer
@@ -111,6 +137,14 @@ class MeridianTests(TestCase):
             r=import_geojson(outline(vertices)["footprint"],MOON_CRS)
             self.assertEqual((r["kind"],r["pole"]),("polar_polygon",pole))
             self.assertEqual(r["bounds"][pole],sign*90)
+            outer=vertices[::-1] if sign==1 else vertices
+            inner=[[lon,sign*89.5] for lon,lat in outer[::-1]]
+            files=fixture([[outer+outer[:1],inner+inner[:1]]])
+            self.assertTrue(inspect(files)["features"][0]["eligible"])
+            imported=import_shape(files,0,MOON_CRS)
+            self.assertEqual((imported["kind"],imported["pole"]),("polar_polygon",pole))
+            self.assertEqual(len(imported["parts"][0]["holes"]),1)
+            self.assertLess(abs(imported["bounds"][pole]),90)
         converted=import_geojson(outline([[179,1],[181,1],[181,2],[179,2]])["footprint"],
                                  MOON_CRS|{"longitude_range":[0,360]})
         self.assertTrue(converted["wraps"])

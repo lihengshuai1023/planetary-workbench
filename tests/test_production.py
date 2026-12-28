@@ -10,10 +10,11 @@ import time
 import unittest
 from pathlib import Path
 
-from planetary_workbench.auditstate import atomic_json
+from planetary_workbench import PRODUCTION_VERSION, __version__
+from planetary_workbench.auditstate import atomic_json, fingerprint
 from planetary_workbench.domain import ConflictError, ValidationError, rectangle
 from planetary_workbench.labels import parse_label
-from planetary_workbench.production import ACTIVE, locked, read_status
+from planetary_workbench.production import ACTIVE, _height_parent, _height_sample, locked, read_status, summary
 from planetary_workbench.production_grid import (
     interpolation_grid,
     make_grid,
@@ -21,7 +22,7 @@ from planetary_workbench.production_grid import (
 )
 from planetary_workbench.production_inputs import describe_camera, shadow_kernels
 from planetary_workbench.production_plan import build_steps, options
-from planetary_workbench.production_worker import progress_label
+from planetary_workbench.production_worker import progress_activity, progress_label
 from planetary_workbench.service import WorkbenchService
 
 BOUNDS = {"west": 8, "east": 9.5, "south": -89.331, "north": -89.316}
@@ -101,6 +102,93 @@ def wait_for(job, tid, rid, *, terminal=True, timeout=12):
     raise AssertionError(f"后台任务超时 {state['status']} {state.get('error')}")
 
 
+class RunMenuTests(unittest.TestCase):
+    def test_height_menu_sampling_hint_from_current_or_legacy_snapshot(self):
+        source = dict(id="1" * 32, hash="d" * 64)
+        laser = dict(collection="survey", reviewed="partition", source="source", sha256="hash",
+                     purpose="tune", frame="ME", orbit_version="id", n=15, orbits=2)
+        snap = dict(task_id="task", revision=2, steps=[{"kind": "height_check"}],
+                    upstream=source, options=dict(mode="height_check", parent_id=source["id"], diameter_m=0),
+                    laser=laser, algorithm={"height_residuals.py": "previous"})
+        tag = _height_sample(snap)
+        self.assertEqual(tag["height_diameter"], 0)
+        self.assertEqual(_height_sample(dict(snap, options={"diameter_m": 0.0})), tag)
+        for item in (dict(options={"diameter_m": 5}), dict(laser=dict(laser, comparison_only=True)),
+                     dict(algorithm={"height_residuals.py": "current"}), dict(laser=dict(laser, reviewed="other"))):
+            self.assertNotEqual(_height_sample({**snap, **item})["height_sampling"], tag["height_sampling"])
+        def by_kind(kind):
+            return _height_sample(dict(snap, laser=dict(laser, kind=kind)))["height_sampling"]
+        self.assertNotEqual(by_kind("csv"), by_kind("rdr"))
+        for diameter in (None, True, -1, math.nan, "5", 201):
+            self.assertFalse(_height_sample(dict(snap, options={"diameter_m": diameter})))
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder) / "task" / ("3" * 32)
+            run.mkdir(parents=True)
+            state = dict(task_id="task", id=run.name, revision=2, completed=snap["steps"],
+                         count=1, hash=fingerprint(snap))
+            now, old, stale = {}, {}, {}
+            _height_parent(run, dict(state, height_parent=source, **tag), now)
+            self.assertEqual(now, dict(tag, height_sampling_source="snapshot"))
+            atomic_json(run / "snapshot.json", snap)
+            _height_parent(run, state, old)
+            self.assertEqual(old, dict(tag, height_sampling_source="snapshot"))
+            for diameter in (0, 5, None, False, "0", 201):
+                menu = {}
+                step = dict(kind="height_check", result={"validation":{"diameter_m":diameter}})
+                _height_parent(run, dict(state, completed=[step]), menu)
+                if diameter is False or diameter != 0:
+                    self.assertEqual(menu, {"height_sampling_source":"conflict"})
+                else:
+                    self.assertEqual(menu, dict(tag, height_sampling_source="matched"))
+            _height_parent(run, dict(state, height_parent=source, hash="stale"), stale)
+            self.assertFalse(stale)
+
+    def test_validated_height_source_remains_a_display_hint_only(self):
+        source = dict(id="1" * 32, hash="c" * 64)
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder) / "task" / ("2" * 32)
+            run.mkdir(parents=True)
+            snap = dict(task_id="task", revision=2, steps=[{"kind": "height_check"}],
+                        upstream=source, options=dict(mode="height_check", parent_id=source["id"]))
+            state = dict(task_id="task", id=run.name, revision=2, completed=snap["steps"],
+                         count=1, hash=fingerprint(snap))
+            self.assertIsNone(_height_parent(run, state))
+            atomic_json(run / "snapshot.json", snap)
+            expected = (source["id"], source["hash"])
+            self.assertEqual(_height_parent(run, state), expected)
+            self.assertIsNone(_height_parent(run, dict(state, completed=[{"kind": "dem"}])))
+            snap["options"]["parent_id"] = "4" * 32
+            atomic_json(run / "snapshot.json", snap)
+            self.assertIsNone(_height_parent(run, state))
+            self.assertIsNone(_height_parent(run, dict(state, hash=fingerprint(snap))))
+            # 新状态不依赖逐份打开快照。对照本身由结果模块独立核验真实来源。
+            self.assertEqual(_height_parent(run, dict(state, height_parent=source)), expected)
+            for bad in ([], dict(source, id=run.name), dict(source, hash="bad"), dict(source, id=1)):
+                self.assertIsNone(_height_parent(run, dict(state, height_parent=bad)))
+
+    def test_method_in_old_runs_without_opening_the_snapshot(self):
+        def stereo(algorithm, alignment):
+            return dict(kind="stereo", result=dict(algorithm=algorithm, alignment=alignment))
+
+        bm = stereo("asp_bm", "affineepipolar")
+        mgm = stereo("asp_mgm", "local_epipolar")
+        self.assertEqual(summary(dict(completed=[bm]))["matching"], "asp_bm")
+        self.assertEqual(summary(dict(completed=[mgm]))["matching"], "local_mgm")
+        self.assertEqual(summary(dict(completed=[stereo("asp_mgm", "none")]))["matching"], "map_mgm")
+        self.assertEqual(summary(dict(completed=[], matching="asp_mgm"))["matching"], "asp_mgm")
+        self.assertNotIn("relative_adjustment",summary(dict(completed=[bm])))
+        for enabled in (True,False):
+            current=dict(bm,result=dict(bm["result"],relative_adjustment=enabled))
+            self.assertIs(summary(dict(completed=[current],matching="asp_bm"))["relative_adjustment"],enabled)
+            self.assertIs(summary(dict(completed=[current]))["relative_adjustment"],enabled)
+            self.assertNotIn("relative_adjustment",summary(dict(completed=[current,mgm])))
+        stale=dict(bm,result=dict(bm["result"],relative_adjustment=1))
+        self.assertNotIn("relative_adjustment",summary(dict(completed=[stale])))
+        for steps in ([], [bm,mgm], [dict(kind="trial",result=bm["result"])],
+                      [dict(kind="stereo")], [stereo("invalid", "none")]):
+            self.assertNotIn("matching", summary(dict(completed=steps)))
+
+
 class GridTests(unittest.TestCase):
     def test_polar_grid_matches_camera_location_and_tap(self):
         region = rectangle(BOUNDS)
@@ -131,8 +219,24 @@ class GridTests(unittest.TestCase):
                 make_grid(rectangle(BOUNDS), size)
         with self.assertRaises(ValidationError):
             make_grid(rectangle({"west": 0, "east": 45, "south": -15, "north": 15}), 1)
-        with self.assertRaises(ValidationError):
-            make_grid(rectangle({"west": -155, "east": 157, "south": -80, "north": -75}), 400)
+        bounds = {"west": -155, "east": 157, "south": -80, "north": -75}
+        ambiguous = rectangle(bounds)
+        ambiguous["geometry"]["coordinates"][0].insert(1, [0, -78])
+        with self.assertRaisesRegex(ValidationError, "跨越半周"):
+            make_grid(ambiguous, 400)
+        with self.assertRaisesRegex(ValidationError, "无法统一投影"):
+            make_grid(rectangle(bounds | {"north": -59}), 400)
+
+    def test_legacy_high_latitude_rectangle_preserves_the_312_degree_sector(self):
+        region = rectangle({"west": -155, "east": 157, "south": -80, "north": -75})
+        grid = make_grid(region, 400)
+        self.assertEqual(grid, make_grid(region | {"kind": "rectangle"}, 400))
+        # 独立按极地立体投影圆环扇区的解析面积核对，不能取互补的 48°。
+        ((ring,),) = grid["mask"]["coordinates"]
+        area = abs(math.fsum(x*v - y*u for (x,y),(u,v) in zip(ring, ring[1:]))) / 2
+        outer, inner = (2 * 1737400 * math.tan(math.radians(angle)/2) for angle in (15, 10))
+        expected = math.radians(312) * (outer**2 - inner**2) / 2
+        self.assertAlmostEqual(area / expected, 1, delta=0.0001)
 
     def test_projection_matches_independent_proj(self):
         try:
@@ -214,6 +318,10 @@ class Inputs(unittest.TestCase):
         self.assertEqual(shadow_kernels(self.root, image), {})
         (base / "spk" / "kplo_d_20230104_20230105_v01.bsp").write_bytes(b"dummy")
         self.assertTrue(shadow_kernels(self.root, image)["ck"]["path"].endswith("v03.bc"))
+        moved = self.root / "相机和轨道 (A+B)"
+        moved.mkdir()
+        (self.root / "kplo").rename(moved / "kplo")
+        self.assertTrue(shadow_kernels(moved, image)["ck"]["path"].endswith("v03.bc"))
 
 
 class PlansAndRuns(unittest.TestCase):
@@ -461,6 +569,27 @@ Path('calibrated.cub').write_bytes(label+bytes(4*3072*8))""",
         with self.assertRaises(ValidationError):
             self.jobs.register(self.tid, run["id"], step["id"])
 
+    def test_replaced_file_same_size_and_time_is_not_accepted_as_original(self):
+        self.fixtures()
+        run = self.jobs.start(self.tid, self.payload())
+        state = wait_for(self.jobs, self.tid, run["id"])
+        step = state["completed"][0]
+        entry = step["files"][0]
+        path = Path(state["directory"]) / step["id"] / entry["name"]
+        saved = path.stat()
+        # Even a byte-identical copy is a different object. Do not claim changed
+        # image content, automatically approve it, or propagate that result.
+        copy = path.with_name("replacement")
+        copy.write_bytes(path.read_bytes())
+        os.utime(copy, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        copy.replace(path)
+        issue = self.jobs.detail(self.tid, run["id"])["invalid_steps"][step["id"]]
+        self.assertIn("文件标识或状态时间", issue)
+        self.assertIn("原任务库", issue)
+        self.assertNotIn("重新运行", issue)
+        with self.assertRaises(ValidationError):
+            self.jobs.register(self.tid, run["id"], step["id"])
+
     def test_damaged_step_report_does_not_invalidate_independent_products(self):
         self.fixtures()
         other = self.add_input(shadow(self.root / "other.cub", product="M013142802SE"))
@@ -515,6 +644,12 @@ subprocess.run([sys.executable,"-c",{code!r}],process_group=0,check=True)""",
         time.sleep(1.5)
         self.assertFalse(late.exists())
 
+    def test_progress_does_not_repeat_stage_while_preserving_substeps(self):
+        label = "立体匹配与三角交会 · parallel_stereo · 2/5 · 密集匹配"
+        self.assertEqual(progress_activity(label, "密集匹配 · 已完成 3/4 块"), label + " · 已完成 3/4 块")
+        self.assertEqual(progress_activity(label, "密集匹配"), label)
+        self.assertEqual(progress_activity(label, "低分辨率匹配"), label + " · 低分辨率匹配")
+
     def test_only_known_progress_markers_are_exposed(self):
         self.assertEqual(
             progress_label("stereo", "Stage 1 --> CORRELATION\nStage 4 --> FILTERING\n"), "视差过滤"
@@ -545,6 +680,8 @@ subprocess.run([sys.executable,"-c",{code!r}],process_group=0,check=True)""",
 
     def test_pause_resume_reopens_and_reuses_verified_step(self):
         paused = self.pause_run()
+        self.assertEqual(paused["workbench_version"], __version__)
+        self.assertEqual(paused["snapshot"]["version"], PRODUCTION_VERSION)
         reopened = WorkbenchService(self.path).production
         reopened.control(self.tid, paused["id"], "resume")
         end = wait_for(reopened, self.tid, paused["id"])

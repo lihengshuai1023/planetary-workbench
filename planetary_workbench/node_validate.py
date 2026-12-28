@@ -182,7 +182,12 @@ def check_transition(req,layers,display,sources):
     direct=req["options"].get("seam_tone",False)
     filtered=direct or req["options"].get("halo_guard",False)
     if direct:
-        from planetary_workbench import dom_seam_tone as dp
+        from planetary_workbench import dom_seam_tone
+        dp=dom_seam_tone.engine(req["options"])
+        if req["options"].get("protect_peaks"):
+            require(all(layers[role].GetMetadataItem("PEAK_PROTECTION_MAX_SHIFT")==
+                        str(dp.PARAMETERS["protected_offset"]) for role in ("product","tone_shift","tone_review")),
+                    "接缝引导的峰谷保护标记或幅度限制与方案不一致")
     elif filtered:
         from planetary_workbench import dom_profiles as dp
     rule=dp if filtered else dt
@@ -281,19 +286,31 @@ def verify():
     for role,name in names.items():
         if not name.endswith(".tif"):
             continue
-        if role=="weights":
+        if role in ("weights","contributors"):
             ds=gdal.OpenEx(name,gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
-            count=len(req.get("scenes",()))*3 or len(req["groups"])
+            count=(geo.contributor_bands(len(req["sources"])) if role=="contributors"
+                   else len(req.get("scenes",()))*3 or len(req["groups"]))
             require(ds.RasterCount==count and ds.RasterXSize==grid["width"] and ds.RasterYSize==grid["height"]
                     and (ds.GetSpatialRef().IsSame(required_srs) or
                          geo._projection_parameters(ds.GetSpatialRef())==geo._projection_parameters(required_srs))
                     and np.allclose(ds.GetGeoTransform(),geo.geotransform(grid),rtol=0,atol=1e-7),
-                    "权重波段数、投影或网格不一致")
+                    "来源或权重层的波段数、投影或网格不一致")
+            if role=="contributors":
+                require(ds.GetMetadataItem("BIT_ENCODING")=="lsb15_v1"
+                        and ds.GetMetadataItem("INPUT_COUNT")==str(len(req["sources"]))
+                        and ds.GetMetadataItem("BLEND")==req["blend"]
+                        and all(ds.GetRasterBand(i+1).DataType==gdal.GDT_UInt16
+                                and ds.GetRasterBand(i+1).GetNoDataValue()==65535
+                                for i in range(count)), "镶嵌来源编码或顺序不符")
         else:
             ds=tr.aligned(name,grid)
         require(ds.GetMetadataItem("WORKBENCH_RUN")==req["run_id"]
                 and ds.GetMetadataItem("WORKBENCH_PRODUCT") is not None
                 and ds.GetRasterBand(1).GetNoDataValue() is not None, "运行、角色或无效值标记不一致")
+        if mode=="mosaic":
+            require(ds.GetMetadataItem("WORKBENCH_PRODUCT")==("mosaic" if role=="product" else role)
+                    and (role!="product" or (ds.GetMetadataItem("SURFACE")==req["surface"] and
+                         ds.GetMetadataItem("PIXEL_VALUES")==req["unit"])), "镶嵌地形来源或辐射单位不一致")
         if mode=="terrain_fusion" and role in ("product","nac","shadowcam","stereo","candidate"):
             require(ds.GetMetadataItem("HEIGHT_REFERENCE")=="sphere_1737400"
                     and ds.GetRasterBand(1).GetUnitType()=="m", "地形单位或高程参考不一致")
@@ -303,6 +320,10 @@ def verify():
         layers[role]=ds
     area=geo.area_mask(grid)
     terrain=mode=="terrain_fusion"
+    if goal:=req.get("support_goal"):
+        role="disjoint" if goal["basis"]=="disjoint" else "valid_pairs" if terrain else "observations" if mode=="dom_fusion" else "count"
+        target=record["fusion"]["stereo"] if terrain else record["display"]["eligible"] if mode=="dom_fusion" else record
+        require(target.get("support_gap")==geo.support_gap(req,area,layers[role]),"连续支撑缺口与本地回读不符")
     stats_close(record if mode=="mosaic" else record["raster"],
                 tr.stats_for(names["product"],grid,area,terrain,allow_empty=True))
     weighted=terrain and bool(req["options"].get("weighting"))
@@ -341,6 +362,7 @@ def verify():
             require(dom_render.seam_changes(grid)==display.get("refinement"),"接缝精修统计与本机实读不符")
     n=len(req.get("groups") or req.get("scenes") or req.get("sources"))
     hist=np.zeros(n+1,dtype="i8")
+    used=np.zeros(n,dtype="i8")
     fills=np.zeros(3,dtype="i8")
     for win in geo.windows(area):
         mask=area.ReadAsArray(*win)>0
@@ -372,6 +394,25 @@ def verify():
                     and (req["options"]["fallback"] or not np.any(fallback)), "有效观测与回退标记不符")
         else:
             require(np.array_equal(good[mask],count>0),"镶嵌来源计数与有效像元不符")
+            actual=np.zeros(int(good.sum()),dtype="u2")
+            for b in range(geo.contributor_bands(n)):
+                packed=layers["contributors"].GetRasterBand(b+1).ReadAsArray(*win)
+                width=min(15,n-b*15)
+                codes=packed[good]
+                require(np.all(packed[~good]==65535) and np.all(codes<1<<width),
+                        "镶嵌来源有越界编号或缺测标记不符")
+                for i in range(width):
+                    on=(codes>>i)&1
+                    used[b*15+i]+=int(on.sum())
+                    actual+=on
+            require(np.all(actual==1) if req["blend"]=="first" else
+                    np.array_equal(actual,count[count>0]),"镶嵌贡献数与合成方式不符")
+    if mode=="mosaic":
+        require(record.get("contributors")==dict(encoding="lsb15_v1",blend=req["blend"],
+                bands=geo.contributor_bands(n),used=used.tolist())
+                and len(record["input_pixels"])==n and all(0<=a<=b<=hist.sum() for a,b in
+                zip(used,record["input_pixels"])) and (req["blend"]=="first" or
+                used.tolist()==record["input_pixels"]), "实际来源与逐景贡献统计不一致")
     if terrain:
         summary=record["fusion"]
         if weighted:

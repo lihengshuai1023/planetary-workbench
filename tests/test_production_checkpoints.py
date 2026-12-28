@@ -294,7 +294,7 @@ class MosaicTests(unittest.TestCase):
         check = """from osgeo import gdal
 import sys, pathlib, hashlib
 gdal.UseExceptions()
-for name in ['DOM.tif', 'coverage-count.tif']:
+for name in ['DOM.tif', 'coverage-count.tif', 'mosaic-contributors.tif']:
     image = gdal.Open(str(pathlib.Path(sys.argv[1]) / 'mosaic' / name))
     print(hashlib.sha256(image.ReadRaster()).hexdigest())
 """

@@ -12,6 +12,19 @@
     const split=kinds.findIndex(row=>row.includes("group"));
     return {split,first:kinds.findIndex(row=>row.includes("each"))};
   }
+  // 和 Flow.compile 一致，原输入序号保留，逐景及汇总跳过半径模型。
+  function modelInputs(steps,n=256){
+    const models=new Set();
+    for(const step of steps){
+      const b=step.name==="spiceinit"&&step.bindings.MODEL;
+      if(b?.kind==="input"&&Number.isInteger(b.index)&&b.index>=0&&b.index<n)models.add(b.index);
+    }
+    return models;
+  }
+  function sceneIndex(steps,index){
+    for(const pos of [...modelInputs(steps)].sort((a,b)=>a-b))if(pos<=index)index++;
+    return index;
+  }
   const preset=p=>String(p.preset??"");
   const suffixes=p=>p.suffixes?.length?p.suffixes:p.type==="cube"?[".cub"]:
     (p.filter||"").match(/\.[a-z0-9_]+/ig)||[];
@@ -79,7 +92,7 @@
     if(images&&["all","group"].includes(images.kind)){
       const run={kind:"run",step:i};
       if(["stereo","parallel_stereo"].includes(step.name)&&runSources.ADJUSTMENTS.includes(prior.name)){
-        const scene=index=>images.kind==="group"?{...images,index}:{kind:"input",index};
+        const scene=i=>({...(images.kind==="group"?images:{kind:"input"}),index:sceneIndex(steps,i)});
         bindings.LEFT=scene(0);bindings.RIGHT=scene(1);bindings.ADJUSTMENTS=run;
       }
       if(step.name==="ipmatch"&&prior.name==="ipfind"){
@@ -99,7 +112,7 @@
       }
     }
   }
-  window.pipelinePorts={stages,outputNames,accepts,runSources};
+  window.pipelinePorts={stages,outputNames,accepts,runSources,modelInputs};
   window.newPipelineStep=(definition,index,steps,definitions)=>{
     const step={name:definition.name,params:{},bindings:{}};
     const fields=definition.parameters.filter(p=>!p.blocked);
@@ -119,12 +132,12 @@
       if(p.persistent)continue;
       if(perImage&&output&&(p.multiple||pair)){
         step.bindings[p.name]={kind:"group",step:index-1,output};
-        if(!p.multiple)step.bindings[p.name].index=i;
+        if(!p.multiple)step.bindings[p.name].index=sceneIndex(steps,i);
       }else if(inputs.length===1&&output&&!(p.min_items>1))
         step.bindings[p.name]={kind:"step",step:index-1,output};
       else if(p.multiple)step.bindings[p.name]={kind:"all"};
       else if(inputs.length===1&&split<0)step.bindings[p.name]={kind:"each"};
-      else step.bindings[p.name]={kind:"input",index:i};
+      else step.bindings[p.name]={kind:"input",index:sceneIndex(steps,i)};
     }
     connect(step,steps,previous);
     return step;
@@ -151,7 +164,8 @@
     };
     const clearedOutputs=new Map();
     function setValue(p,raw){
-      const value=raw.trim(),old=clearedOutputs.get(p.name)||outputNames(step,definition);
+      const value=p.mode==="file"||p.mode==="directory"?raw:raw.trim();
+      const old=clearedOutputs.get(p.name)||outputNames(step,definition);
       // 在键入新文件名前先清空输入框时，也保留原有的下游引用。
       if(!value&&p.mode==="output")clearedOutputs.set(p.name,old);
       else clearedOutputs.delete(p.name);
@@ -172,6 +186,7 @@
     }
     function localPath(p,box){
       const input=node("input"),directory=p.mode==="directory";
+      input.dataset.localPath="true";
       input.placeholder=directory?"留空自动查找，或填写目录":"本机配套文件绝对路径";
       input.value=params[p.name]||"";
       input.setAttribute("aria-label",p.name+" 路径");
@@ -230,7 +245,7 @@
           const pos=node("input");
           pos.type="number";pos.step="1";pos.min="1";pos.max="256";
           const position=kind==="group"?"成果对应的输入序号":"输入序号";
-          if(reset)bindings[name].index=0;
+          if(reset)bindings[name].index=kind==="group"?sceneIndex(steps,0):0;
           pos.value=String(bindings[name].index+1);
           pos.setAttribute("aria-label",name+" "+position);
           const row=node("div",undefined,"pf-position");
@@ -333,7 +348,16 @@
     search.type="search";search.placeholder="查找参数名、命令行选项或说明";
     search.setAttribute("aria-label","查找本步参数");
     search.onkeydown=event=>{if(event.key==="Enter")event.preventDefault();};
-    bar.append(search,count);
+    const find=button("查找参数",()=>{
+      search.hidden=!search.hidden;
+      if(search.hidden){search.value="";filter();}
+      else search.focus();
+      find.setAttribute("aria-expanded",String(!search.hidden));
+      find.textContent=search.hidden?"查找参数":"收起查找";
+    });
+    search.hidden=true;
+    find.setAttribute("aria-expanded","false");
+    bar.append(find,search,count);
     root.append(bar);
     const files=p=>p.mode!=="value";
     for(const p of [...fields].sort((a,b)=>Number(files(b))-Number(files(a)))){

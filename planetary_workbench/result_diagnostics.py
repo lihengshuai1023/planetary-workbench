@@ -12,17 +12,21 @@ from osgeo import gdal
 
 if __package__:
     from . import result_raster as rr, production_raster as geo, ortho_support as support
+    from .result_pair_window import classify,DECISION_CLASSES
 else:
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     import result_raster as rr
     import production_raster as geo
     import ortho_support as support
+    from result_pair_window import classify,DECISION_CLASSES
 
 
 CROSS=ndi.generate_binary_structure(2,1)
 PAGE=50
 TABLE=np.dtype([("n","i8"),("left","i4"),("top","i4"),("right","i4"),("bottom","i4"),
+                ("boundary","i4"),("potential","i4"),
                 ("first","i8"),("edge","?"),("bits","u4"),("surface_m2","f8")])
+POTENTIAL=1<<24  # Internal, not a cause or a layer visible to the user.
 
 
 def windows(win,edge=512):
@@ -45,10 +49,12 @@ def area_weight(grid,win):
     return np.broadcast_to(r*r*np.cos(yg/rr.R)/math.cos(lat0),(h,w))
 
 
-def raw_support(desc,grid,scope):
+def raw_support(desc,grid,scope,*,observe=None,shape=None):
     """Reconstruct direct support from an older registered four-band ASP cloud."""
     rr._check(desc)
     ds=gdal.OpenEx(desc["path"],gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
+    if shape is not None and [ds.RasterYSize,ds.RasterXSize]!=shape:
+        return None
     if ds.RasterCount!=4 or ds.RasterXSize*ds.RasterYSize>720_000_000:
         return None
     offset=np.fromstring(ds.GetMetadataItem("POINT_OFFSET") or "0 0 0",sep=" ")
@@ -62,11 +68,60 @@ def raw_support(desc,grid,scope):
         xyz=data[:3,valid]+offset[:,None]
         radii=np.linalg.norm(xyz,axis=0)
         moon=np.abs(radii-rr.R)<=25000
-        r,c=geo.point_cells(xyz[:,moon],radii[moon],grid)
+        r,c,keep=geo.point_cells(xyz[:,moon],radii[moon],grid,indices=True)
+        if observe is not None:
+            observe(r,c,data[3,valid][moon][keep])
         m=(r>=t)&(r<t+h)&(c>=l)&(c<l+w)
         np.add.at(hit,(r[m]-t,c[m]-l),1)
     rr._check(desc)
     return hit
+
+
+def screening(req):
+    entry,counts,cutoff=req["entry"],req["direct"],req["cutoff"]
+    grid=entry["grid"]
+    w,h=grid["width"],grid["height"]
+    if (w*h>1024**2 or not rr.gridsame(grid,counts["grid"]) or
+            (cutoff is not None and (type(cutoff) not in (int,float) or not 0<cutoff<math.inf)) or
+            not 0<req["shape"][0]*req["shape"][1]<=12*1024**2):
+        raise ValueError("无法在相同的小格网上核实点云。")
+    win=0,0,w,h
+    area=rr.area_for(grid,win)
+    _,ok=rr.read(entry,win)
+    value,known=rr.read(counts,win)
+    if (area&~known).any():
+        raise ValueError("部分原始落点计数缺失，无法逐点核对。")
+    missing=area&~ok
+    above=np.zeros((h,w),dtype="u4")
+    stats=dict(minimum=math.inf,maximum=0.,near=0)
+    # The program writes a rounded limit to its log. Do not classify a
+    # measurement indistinguishably close to that printed value as rejected.
+    tolerance=max(1.e-8,cutoff*1.e-5) if cutoff is not None else None
+    def note(r,c,errors):
+        in_gap=missing[r,c]
+        if not in_gap.any():
+            return
+        z=errors[in_gap]
+        stats["minimum"]=min(stats["minimum"],float(z.min()))
+        stats["maximum"]=max(stats["maximum"],float(z.max()))
+        if cutoff is None:
+            return
+        stats["near"]+=int(np.count_nonzero(np.abs(z-cutoff)<=tolerance))
+        np.add.at(above,(r[in_gap],c[in_gap]),z>cutoff+tolerance)
+    hit=raw_support(req["cloud"],grid,win,observe=note,shape=req["shape"])
+    if (hit is None or not np.array_equal(hit[area],value[area]) or
+            int(hit[area].sum())!=req["inside"]):
+        raise ValueError("点云落点与本版登记计数不符，未给出筛选判断。")
+    used=missing&(hit>0)
+    if not used.any():
+        raise ValueError("没有可核对的带落点空格。")
+    # Some earlier DEMs did not register the cutoff. Recount direct points
+    # and show the range, but never infer a threshold from an editable log.
+    return dict(cells=int(used.sum()),points=int(hit[used].sum()),
+                all_above=int(np.count_nonzero(used&(above==hit))) if cutoff is not None else None,
+                above=int(above[used].sum()) if cutoff is not None else None,
+                near=stats["near"] if cutoff is not None else None,cutoff=cutoff,
+                tolerance=tolerance,minimum=stats["minimum"],maximum=stats["maximum"])
 
 
 def old_kernel(entry,terrain,scope):
@@ -92,6 +147,29 @@ def old_kernel(entry,terrain,scope):
             errors[k]+=int((((tag&131==0)!=ok)&inside).sum())
     choices=[k for k in errors if not errors[k]]
     return (choices[0] if len(choices)==1 and measured else None),errors
+
+
+def nearby_missing_height(grid, terrain, win, unexplained):
+    """Count proximity only. A 5×5 search window is not a sampling kernel."""
+    iy,ix=np.nonzero(unexplained)
+    if not ix.size:
+        return 0
+    dem=terrain["grid"]
+    col,row=support.offsets(grid,dem,win)
+    col=np.floor(col[ix]).astype(int)
+    row=np.floor(row[iy]).astype(int)
+    # Skip cells outside the actual surface, including padding beyond a crop.
+    inside=(row>=0)&(col>=0)&(row<dem["height"])&(col<dem["width"])
+    if not inside.any():
+        return 0
+    row,col=row[inside],col[inside]
+    x,y=max(0,int(col.min())-2),max(0,int(row.min())-2)
+    w=min(dem["width"],int(col.max())+3)-x
+    h=min(dem["height"],int(row.max())+3)-y
+    _,valid=geo.pixels(rr.dataset(terrain),(x,y,w,h))
+    near=ndi.maximum_filter(~valid,size=5,mode="constant",cval=False)
+    sample=(row-y,col-x)
+    return int(np.count_nonzero(valid[sample]&near[sample]))
 
 
 def inner_holes(terrain):
@@ -142,6 +220,7 @@ def benefit(grid,dem,win,holes,kernel,blocked):
     holes["combined"]+=int(possible.sum())
     names,n=np.unique(low[alone],return_counts=True)
     holes["independent"].update(dict(zip(map(int,names),map(int,n))))
+    return yy[possible],xx[possible]
 
 
 def gradients(entry,win,valid):
@@ -169,6 +248,7 @@ PUBLIC_BITS = (1 << 21) - 1
 REVIEW_EDGE = 64
 REVIEW_PAGE = 12
 REVIEW_TYPES = {
+    "rejected": ("rejected", "有落点但缺高程", "点"),
     "cross": ("conflict", "跨传感器高差冲突", "m"),
     "nac": ("conflict", "NAC 内部冲突", ""),
     "shadowcam": ("conflict", "ShadowCam 内部冲突", ""),
@@ -177,6 +257,8 @@ REVIEW_TYPES = {
     "weak": ("weak", "立体支撑薄弱", ""),
 }
 SITES = np.dtype([("row","i4"),("col","i4"),("n","i4"),("metric","f8"),("code","i4")])
+CROSS_SITES=np.dtype(SITES.descr+[("counts","u2",(len(DECISION_CLASSES),)),("accepted","u2"),
+                                ("manual","?"),("representative","u1")])
 
 
 class ReviewIndex:
@@ -184,8 +266,9 @@ class ReviewIndex:
 
     def __init__(self):
         self.cells = {}
+        self.decisions={}
 
-    def collect(self, kind, win, affected, metric=None, code=None):
+    def collect(self, kind, win, affected, metric=None, code=None,classes=None,accepted=None):
         if not affected.any():
             return
         x, y, width, height = win
@@ -212,8 +295,20 @@ class ReviewIndex:
                 row, col = int(top+r), int(left+c)
                 rank = (abs(value) if value is not None else -1., -y-row, -x-col)
                 key = y+j, x+i
+                if kind=="cross":
+                    # A clipped window may split a 64-cell group across processing
+                    # tiles. Keep every affected cell, independently of the peak.
+                    counts=self.decisions.setdefault(key,np.zeros(len(DECISION_CLASSES)+1,"i4"))
+                    if classes is None:
+                        counts[0]+=n
+                    else:
+                        counts[:-1]+=np.bincount(classes[window][block],minlength=len(DECISION_CLASSES))
+                    if accepted is not None:
+                        counts[-1]+=int((accepted[window]&block).sum())
                 previous = by_cell.get(key)
-                cell = (rank, y+row, x+col, value, int(code[row,col]) if code is not None else -1)
+                selected=accepted is not None and bool(accepted[row,col])
+                representative=int(classes[row,col]) if classes is not None else 0
+                cell = (rank, y+row, x+col, value, int(code[row,col]) if code is not None else -1,key,selected,representative)
                 if previous and previous[1][0] > rank:
                     cell = previous[1]
                 by_cell[key] = (n + (previous[0] if previous else 0), cell)
@@ -223,14 +318,23 @@ class ReviewIndex:
         for kind, group in self.cells.items():
             reason, title, unit = REVIEW_TYPES[kind]
             entries = sorted(group.values(), key=lambda item:(item[1][0][0], item[0], *item[1][0][1:]), reverse=True)
-            table = np.empty(len(entries), SITES)
-            for i, (n, (_, row, col, metric, code)) in enumerate(entries):
-                table[i] = row, col, n, metric if metric is not None else np.nan, code
+            table = np.empty(len(entries), CROSS_SITES if kind=="cross" else SITES)
+            for i, (n, (_, row, col, metric, code,key,selected,representative)) in enumerate(entries):
+                values=(row, col, n, metric if metric is not None else np.nan, code)
+                if kind=="cross":
+                    counts=self.decisions[key]
+                    if counts[:-1].sum()!=n or counts[-1]>n:
+                        raise ValueError("跨源高差分类与整窗冲突数不一致")
+                    values+=(counts[:-1],counts[-1],selected,representative)
+                table[i]=values
             np.save(path/("review-"+kind+".npy"),table,allow_pickle=False)
             out[kind] = dict(title=title,reason=reason,unit=unit,windows=len(entries),
                              pixels=sum(n for n,_ in entries),edge=REVIEW_EDGE,page_size=REVIEW_PAGE)
             if kind in CONFLICT_OVERLAY:
                 out[kind]["overlay_bit"] = CONFLICT_OVERLAY[kind]
+            if kind=="cross":
+                out[kind]["decisions"]=dict(zip(DECISION_CLASSES,table["counts"].sum(axis=0).tolist()))
+                out[kind]["accepted"]=int(table["accepted"].sum())
         return out
 
 
@@ -248,9 +352,14 @@ def review_items(table,win,start=0,limit=None):
         x,y = c//REVIEW_EDGE*REVIEW_EDGE, r//REVIEW_EDGE*REVIEW_EDGE
         x0,y0 = max(x,l),max(y,t)
         metric = float(rec["metric"])
+        extra={}
+        if "counts" in table.dtype.names:
+            extra=dict(decisions=dict(zip(DECISION_CLASSES,rec["counts"].tolist())),
+                       accepted=int(rec["accepted"]),manual=bool(rec["manual"]),
+                       representative=DECISION_CLASSES[int(rec["representative"])] if "representative" in table.dtype.names else "unknown")
         yield dict(number=i,row=r,col=c,pixels=int(rec["n"]),code=int(rec["code"]),
                    metric=metric if math.isfinite(metric) else None,
-                   bounds=[x0,y0,min(l+w,x+REVIEW_EDGE)-x0,min(t+h,y+REVIEW_EDGE)-y0])
+                   bounds=[x0,y0,min(l+w,x+REVIEW_EDGE)-x0,min(t+h,y+REVIEW_EDGE)-y0],**extra)
 
 
 def review_page(req):
@@ -287,6 +396,23 @@ def seam_jump(entry,source,win):
     return peak[y-top:y-top+h,x-left:x-left+w]
 
 
+def equivalent_width(n,perimeter):
+    """Short side of a rectangle matching the mask area and grid-edge perimeter."""
+    p=np.asarray(perimeter,dtype="f8")
+    return 4*n/(p+np.sqrt(np.maximum(0,p*p-16*n)))
+
+
+def gap_metrics(component,res,*,sampled=False):
+    """Use the same full-component dimensions in the map, report and GIS layers."""
+    n=int(component["n"])
+    perimeter=int(component["boundary"])
+    width=int(component["right"]-component["left"])+1
+    height=int(component["bottom"]-component["top"])+1
+    return dict(perimeter_m=perimeter*res,equivalent_width_m=float(equivalent_width(n,perimeter))*res,
+                compactness=16*n/(perimeter*perimeter),box_fraction=n/(width*height),
+                potential=None if sampled else int(component["potential"]))
+
+
 def label_stats(grid,scope,inside,missing,bits,path):
     l,t,w,h=scope
     labels=np.memmap(path/"labels",mode="w+",dtype="i4",shape=(h,w))
@@ -312,28 +438,42 @@ def label_stats(grid,scope,inside,missing,bits,path):
         edge=~ndi.binary_erosion(area,structure=CROSS)
         border=edge[rr0+(b>0),cc0+(a>0)]
         r,c=rr0+b,cc0+a
+        # Count exposed sides in the full mask, not the individual scan tile.
+        boundary=np.full(len(r),4,"i1")
+        for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+            nr,nc=r+dy,c+dx
+            hit=(nr>=0)&(nc>=0)&(nr<h)&(nc<w)
+            boundary[hit]-=missing[nr[hit],nc[hit]]
+        np.add.at(table["boundary"],key,boundary)
+        np.add.at(table["potential"],key,(bits[sl][rr0,cc0]&POTENTIAL)!=0)
         for method,field,value in ((np.add,"n",1),(np.minimum,"left",c),(np.maximum,"right",c),
                       (np.minimum,"top",r),(np.maximum,"bottom",r),(np.minimum,"first",r*w+c),
                       (np.logical_or,"edge",border),(np.bitwise_or,"bits",bits[sl][rr0,cc0]&PUBLIC_BITS),
                       (np.add,"surface_m2",area_weight(grid,window)[rr0,cc0])):
             method.at(table[field],key,value)
-    order=np.argsort(-table["n"][1:],kind="stable")+1
-    np.save(path/"order.npy",order)
-    rank=np.zeros(len(order)+1,"i4")
-    rank[order]=np.arange(len(order),dtype="i4")
-    np.save(path/"rank.npy",rank)
+    def save_order(suffix,order):
+        np.save(path/("order"+suffix+".npy"),order)
+        rank=np.zeros(len(order)+1,"i4")
+        rank[order]=np.arange(len(order),dtype="i4")
+        np.save(path/("rank"+suffix+".npy"),rank)
+    order=np.argsort(-table["n"][1:],kind="stable").astype("i4")+1
+    save_order("",order)
+    save_order("-gain",order[np.argsort(-table["potential"][order],kind="stable")])
+    widths=equivalent_width(table["n"][order],table["boundary"][order])
+    save_order("-width",order[np.argsort(-widths,kind="stable")])
     labels.flush()
     table.flush()
     inner=table["n"][1:][~table["edge"][1:]]
     return dict(count=int(count),interior=int(len(inner)),interior_cells=int(inner.sum()),
-                largest=int(table["n"].max()),surface_m2=float(table["surface_m2"].sum()))
+                largest=int(table["n"].max()),surface_m2=float(table["surface_m2"].sum()),
+                potential=int(table["potential"].sum()))
 
 
 def diagnose(req):
     entry,ctx,work=req["entry"],req["context"],req["work"]
     l,t,w,h=scope=work["win"]
     path=Path(work["path"])
-    if w*h>400_000_000 or shutil.disk_usage(path).free<256*1024**2+18*w*h:
+    if w*h>400_000_000 or shutil.disk_usage(path).free<320*1024**2+18*w*h:
         raise ValueError("临时诊断空间不足，请框选较小范围，原成果保持不变")
     grid=entry["grid"]
     reasons=req["bits"]
@@ -367,6 +507,10 @@ def diagnose(req):
     bits=np.memmap(path/"bits",mode="w+",dtype="u4",shape=(h,w))
     totals=dict.fromkeys(reasons,0)
     flagged=area_total=missing_conflicts=0
+    direct_unknown=0
+    nearby=0
+    void_error_n=0
+    void_min,void_max=float("inf"),0.
     risks=[]
     sites=ReviewIndex()
     source_risks=req["flags"]
@@ -406,11 +550,30 @@ def diagnose(req):
                         continue
                     risks.append((float(jump[row,col]),y+row,x+col))
                 risks=sorted(risks,reverse=True)[:16]
-            direct=points[sl] if points is not None else values("direct_count") if "direct_count" in ctx else None
+            direct=points[sl] if points is not None else metric("direct_count")
             if direct is not None:
-                mark("indirect",valid&(direct==0))
-                mark("rejected",void&(direct>0))
-                mark("no_points",void&(direct==0))
+                # A missing count is not zero. A direct hit also does not
+                # establish why the subsequent gridding left a hole.
+                if req.get("restore_v2") and points is None:
+                    direct=values("direct_count")
+                known=np.isfinite(direct)&(direct>=0)&(direct==np.floor(direct))
+                direct_unknown+=int(np.count_nonzero(area&~known))
+                no_hit=known&(direct==0)
+                ungridded=void&known&(direct>0)
+                mark("indirect",valid&no_hit)
+                mark("rejected",ungridded)
+                mark("no_points",void&no_hit)
+                sites.collect("rejected",win,ungridded,direct)
+                # One value is a mean over the original hits in this cell.
+                # This is evidence for investigation, not a rejection mask.
+                if ("ray_error" in ctx and points is None and ungridded.any()
+                        and not req.get("restore_v2")):
+                    ray=metric("ray_error")
+                    measured=ray[ungridded&np.isfinite(ray)&(ray>=0)]
+                    if measured.size:
+                        void_error_n+=int(measured.size)
+                        void_min=min(void_min,float(measured.min()))
+                        void_max=max(void_max,float(measured.max()))
             if "risks" in ctx:
                 risk=values("risks").astype("u4")
                 def has(*names):
@@ -430,26 +593,42 @@ def diagnose(req):
                                 continue
                             flags[affected]|=selector
                             if sensor=="cross":
-                                sites.collect(sensor,win,affected,metric("difference"),
-                                              values("decision") if "decision" in ctx else None)
+                                code=classes=None
+                                if "decision" in ctx:
+                                    source=ctx["decision"]
+                                    data,known=rr.read(source,win)
+                                    known&=(data>=0)&(data<2**31)&(data==np.floor(data))
+                                    code=np.where(known,data,-1)
+                                    classes=classify(code,known,source["layer"].get("decisions",{}))
+                                accepted=valid&(values("fill")==4) if "fill" in ctx else None
+                                sites.collect(sensor,win,affected,metric("difference"),code,classes,accepted)
                             else:
                                 sites.collect(sensor,win,affected)
                     mark("unverified",valid&has("unknown_model"))
                     mark("support",valid&has("review","outlier"))
                     mark("indirect",valid&has("no_direct"))
             if "fill" in ctx:
-                mark("fill",valid&(values("fill")>0))
+                mark("fill",valid&np.isin(values("fill"),[1,2]))
             if "valid_pairs" in ctx:
                 minimum=req["targets"].get("repeat",1)
-                mark("weak",valid&(values("valid_pairs")<minimum))
-                mark("screened",void&(values("possible")>0)&((flags&reasons["conflict"])==0))
+                basis="disjoint" if req["targets"].get("repeat_basis")=="disjoint" else "valid_pairs"
+                count=values("valid_pairs") if req.get("restore_v2") else metric(basis)
+                if count is not None:
+                    mark("weak",valid&(count<minimum))
+                    mark("unverified",valid&~np.isfinite(count))
+                else:
+                    mark("unverified",valid)
+                if "possible" in ctx:
+                    mark("screened",void&(values("possible")>0)&((flags&reasons["conflict"])==0))
         if terrain:
             tag,_=support.evidence(grid,dem,win,kernel,rr.dataset(terrain))
             for bit,k in ((1,"centre"),(2,"neighbour"),(128,"outside")):
                 mark(k,void&(tag&bit!=0))
             mark("inconsistent",valid&((tag&131)!=0))
             if holes is not None:
-                benefit(grid,dem,win,holes,kernel,void&((tag&3)>0))
+                possible=benefit(grid,dem,win,holes,kernel,void&((tag&3)>0))
+                if possible is not None:
+                    flags[possible]|=POTENTIAL
         if not elevation and "support" in ctx:
             tag=values("support").astype("u4")
             mark("fill",valid&((tag&24)>0))
@@ -475,13 +654,26 @@ def diagnose(req):
                 mark("unverified",valid)
             else:
                 mark("unverified",valid&((risk&source_risks["registration_unknown"])>0))
-        if "above" in ctx:
-            mark("over",valid&(values("above")>0))
-            mark("untested",void&(values("candidates")==0))
-            mark("spot_failed",void&(values("candidates")>0))
+        if kind=="height_check":
+            # The optional alert threshold has no bearing on sample availability.
+            # metric keeps masked counts as NaN. Only a recorded zero means no sample.
+            above=metric("above")
+            if above is not None:
+                mark("over",valid&(above>0)&(above==np.floor(above)))
+            count=metric("candidates")
+            if count is not None:
+                mark("untested",void&(count==0))
+                mark("spot_failed",void&(count>0)&(count==np.floor(count)))
         if elevation:
             sites.collect("weak",win,(flags&reasons["weak"])!=0)
-        mark("unknown",void&(flags==0))
+        unexplained=void&(flags==0)
+        if terrain and not kernel and kind in ("ortho","mosaic") and w*h<=20_000_000:
+            nearby+=nearby_missing_height(grid,terrain,win,unexplained)
+        mark("unknown",unexplained)
+        # Count a missing cell only once even if multiple upstream causes overlap.
+        if kind!="height_check":
+            candidates=reasons["conflict"]|reasons["screened"]|reasons["rejected"]|reasons["display"]
+            flags[void&((flags&candidates)!=0)]|=POTENTIAL
         for k,bit in reasons.items():
             totals[k]+=int(np.count_nonzero(flags&bit))
         flagged+=int(np.count_nonzero(valid&(flags!=0)))
@@ -498,6 +690,12 @@ def diagnose(req):
                 spike_step_m=3*grid["resolution_m"] if elevation else None,
                 peaks=[dict(delta=d,row=r,col=c) for d,r,c in risks],
                 clipped=scope!=[0,0,grid["width"],grid["height"]])
+    if nearby:
+        result["near_missing_height"]=nearby
+    if result["direct"]:
+        result["direct_unknown"]=direct_unknown
+        if void_error_n:
+            result["ungridded_ray_m"]=dict(n=void_error_n,minimum=void_min,maximum=void_max)
     if kind=="dom_fusion":
         if "source" in ctx:
             result["seam_step"]=48
@@ -518,7 +716,9 @@ def page(req):
     g=req["entry"]["grid"]
     res=g["resolution_m"]
     table=np.load(path/"components.npy",mmap_mode="r")
-    order=np.load(path/"order.npy",mmap_mode="r")
+    suffix={"area":"","width":"-width","gain":"-gain"}[req.get("sort","area")]
+    order=np.load(path/("order"+suffix+".npy"),mmap_mode="r")
+    ranks=np.load(path/("rank"+suffix+".npy"),mmap_mode="r")
     def item(i):
         v=table[i]
         x,y=l+int(v["left"]),t+int(v["top"])
@@ -526,6 +726,7 @@ def page(req):
         height=int(v["bottom"]-v["top"])+1
         r,c=divmod(int(v["first"]),w)
         return dict(id=int(i),pixels=int(v["n"]),touches=bool(v["edge"]),bits=int(v["bits"]),
+                    **gap_metrics(v,res),
                     bounds=[x,y,width,height],surface_m2=float(v["surface_m2"]),
                     area_m2=res*res*int(v["n"]),row=r+t,col=c+l)
     count=len(order)
@@ -535,7 +736,7 @@ def page(req):
         i=req["gap_id"]
         if not 1<=i<=count:
             raise ValueError("缺口编号不在本次全区诊断中")
-        p=int(np.load(path/"rank.npy",mmap_mode="r")[i])//PAGE
+        p=int(ranks[i])//PAGE
         result.update(hit=item(i),hit_page=p,page=p,items=[item(j) for j in order[p*PAGE:p*PAGE+PAGE]])
     elif req["point"]:
         x,y=map(int,rr.pixels(g,*req["point"]))
@@ -547,9 +748,9 @@ def page(req):
             if (path/"points.npy").exists():
                 result["direct_count"]=int(np.load(path/"points.npy",mmap_mode="r")[index])
             if i:
-                # Locate the component in area order when the user clicked
+                # Locate the component in the selected order when the user clicked
                 # the raster rather than an item on the current list page.
-                rank=int(np.load(path/"rank.npy",mmap_mode="r")[i])
+                rank=int(ranks[i])
                 p=rank//PAGE
                 result.update(hit_page=p,page=p,items=[item(j) for j in order[p*PAGE:p*PAGE+PAGE]])
             result.update(hit=item(i) if i else None,hit_bits=read("bits","u4")&PUBLIC_BITS,
@@ -607,7 +808,7 @@ def transfer(req):
     samples a target. This covers both fine and coarse original rasters without
     interpolating across an AOI boundary or manufacturing a new valid pixel.
     """
-    import base64
+    import base64,zlib
     from pyproj import Transformer
     entry=req["entry"]
     src,dst=entry["grid"],req["destination"]
@@ -617,6 +818,9 @@ def transfer(req):
     step=dst["spacing"]
     left,_,_,top=dst["extent"]
     out=np.zeros((dh,dw),bool)
+    # Preserve multiplicity of forward-mapped *original centres*. A reverse
+    # sample can enlarge the search footprint but cannot add a second pixel.
+    population=np.zeros((dh,dw),"u8") if req.get("population") else None
     sample=out.copy()
     iy,ix=np.indices(sample.shape)
     c,r=rr.pixels(src,*inv.transform(left+(ix+.5)*step,top-(iy+.5)*step))
@@ -628,6 +832,11 @@ def transfer(req):
         bins.setdefault(int(index[y,x]),[]).append((y,x))
     total=0
     target=req.get("target")
+    causes={}
+    if target and (req.get("reasons") or target.get("require")):
+        x0,y0,tw,th=target["work"]["win"]
+        bits=np.memmap(Path(target["work"]["path"])/"bits",mode="r",dtype="u4",shape=(th,tw))
+        causes=dict.fromkeys(req.get("reasons",{}),0)
     if target and "risk" not in target:
         x0,y0,tw,th=target["work"]["win"]
         gap="gap" in target
@@ -643,12 +852,18 @@ def transfer(req):
             else:
                 block=mask[y-y0:y-y0+m,x-x0:x-x0+n]
                 chosen&=(block==target["gap"]) if gap else ((block&target["bit"])!=0)
+                if target.get("require"):
+                    chosen&=(bits[y-y0:y-y0+m,x-x0:x-x0+n]&target["require"])!=0
         elif req["voids"]:
             _,ok=rr.read(entry,win)
             chosen&=~ok
         if not chosen.any():
             continue
         total+=int(chosen.sum())
+        if causes:
+            selected=bits[y-y0:y-y0+m,x-x0:x-x0+n][chosen]
+            for name,bit in req["reasons"].items():
+                causes[name]+=int(np.count_nonzero(selected&bit))
         if i in bins:
             yy,xx=np.asarray(bins[i]).T
             sample[yy,xx]=chosen[r[yy,xx]-y,c[yy,xx]-x]
@@ -657,7 +872,17 @@ def transfer(req):
         u,v=np.floor((ex-left)/step).astype(int),np.floor((top-ey)/step).astype(int)
         hit=(u>=0)&(u<dw)&(v>=0)&(v<dh)
         out[v[hit],u[hit]]=True
+        if population is not None:
+            np.add.at(population,(v[hit],u[hit]),1)
     def encoded(mask):
         return base64.b64encode(np.packbits(mask,bitorder="little").tobytes()).decode("ascii")
-    return dict(centres=encoded(sample),mapped=encoded(out),pixels=total)
+    result=dict(centres=encoded(sample),mapped=encoded(out),pixels=total)
+    if population is not None:
+        # The largest search lattice (1536²) still fits the reader's 16 MiB
+        # response bound with uint32 counts. Never truncate extreme counts.
+        if population.max()<=2**32-1:
+            payload=zlib.compress(population.astype("<u4").tobytes(),1)
+            result["population"]=base64.b64encode(payload).decode("ascii")
+        result["causes"]={k:v for k,v in causes.items() if v}
+    return result
 

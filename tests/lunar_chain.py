@@ -33,14 +33,14 @@ def run(args):
             default["coverage"]=args.minimum
             review=q.request(tid,"chain_check",dict(id=key,recipe=default))
             print(review)
-            q.request(tid,"chain_save",dict(id=key,recipe=default,hash=review["hash"]))
+            approved=q.request(tid,"chain_save",dict(id=key,recipe=default,hash=review["hash"]))
             if not args.start:
                 return
             atomic_json(store,dict(order=key,task=tid))
         finally:
             if not store.is_file():
                 q.update(tid,dict(id=key,action="remove"))
-        q.update(tid,dict(id=key,action="start"))
+        q.update(tid,dict(id=key,action="start",chain_approval=approved["chain_approval"]))
     svc.results.close()
     svc=WorkbenchService(path)
     q=svc.compute

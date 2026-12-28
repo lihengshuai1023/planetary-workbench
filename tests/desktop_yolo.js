@@ -39,6 +39,7 @@
     await until(()=>q("#cmd-history article h3")?.textContent===name,"等待提交 "+name);
     await until(()=>!first().querySelector(".running,.queued"),"等待运行 "+name,100000);
     check(first().querySelector(".succeeded"),"运行失败 "+name);
+    check(!el("message").textContent.includes("已提交"),"运行完成后仍显示提交提示");
     return first();
   }
   try{
@@ -94,6 +95,7 @@
     await preview();
     const matched=await launch("matchcrater");
     check(matched.textContent.includes("crater-matches.csv"),"没有输出匹配点表");
+    check(matched.textContent.includes("随机步骤"),"自动引导结果应提示重复匹配可能变化");
     await capture("yolo-matched");
     click(matched,"复用参数");
     await until(()=>q("#cmd-param-DETECTIONS input:checked"),"复用匹配没有保留检测记录");

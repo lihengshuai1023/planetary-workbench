@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import zlib
 
 from . import asp_schema, matchcrater
 from .asp_schema import inp, opt, out
@@ -123,11 +124,24 @@ def _regular(path, limit):
 
 def check_png(path):
     _regular(path, 24*1024**2)
-    with path.open("rb") as f:
-        head = f.read(24)
-    if (not head.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or len(head)!=24
-            or not all(0 < v <= 2048 for v in struct.unpack(">II", head[16:24]))):
-        raise ValidationError("检测框预览不是有效的 PNG 缩略图")
+    # 工作台主环境不依赖 Pillow。逐块核对完整性，不解压像素。
+    data = memoryview(path.read_bytes())
+    if (data[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" and len(data) >= 33
+            and all(0 < v <= 2048 for v in struct.unpack_from(">II", data, 16))):
+        pos, image = 8, False
+        while pos+12 <= len(data):
+            length, kind = struct.unpack_from(">I4s", data, pos)
+            end = pos+8+length
+            if end+4 > len(data) or zlib.crc32(data[pos+4:end]) != struct.unpack_from(">I", data, end)[0]:
+                break
+            if kind == b"IDAT" and length:
+                image = True
+            if kind == b"IEND":
+                if not length and image and end+4 == len(data):
+                    return
+                break
+            pos = end+4
+    raise ValidationError("检测框预览不是完整有效的 PNG 缩略图")
 
 
 def finish(files, job, poll):
@@ -141,11 +155,16 @@ def finish(files, job, poll):
             stem = Path(record["local"]).stem
             status = files/("."+stem+".json")
             _regular(status, 65536)
-            info = json.loads(status.read_bytes())
-            size, count = info["size"], info["count"]
+            try:
+                info = json.loads(status.read_bytes())
+                size, count, device = info["size"], info["count"], info["device"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValidationError("检测运行报告缺失或无效 " + record["name"]) from exc
+            before = info.get("before_nms", count)
             if (not isinstance(size, list) or len(size)!=2 or not all(type(v) is int and v>0 for v in size)
-                    or type(count) is not int or count<0):
-                raise ValidationError("检测结果尺寸或数量无效")
+                    or type(count) is not int or type(before) is not int or not 0 <= count <= before
+                    or device not in ("cpu","cuda:0")):
+                raise ValidationError("检测结果尺寸、数量或设备无效 " + record["name"])
             raw = files/(stem+".csv")
             _regular(raw, 64*1024**2)
             actual = matchcrater.write_table(raw, files/record["csv"], size, record["name"])
@@ -159,6 +178,6 @@ def finish(files, job, poll):
             label = record["name"]
             if label.lstrip().startswith(("=", "+", "-", "@")):
                 label = "'" + label
-            writer.writerow([label, record["csv"], count, *size, info["device"], record["png"]])
-            records.append({**record, "count": count, "device":info["device"]})
+            writer.writerow([label, record["csv"], count, *size, device, record["png"]])
+            records.append({**record, "count": count, "device":device})
     return records

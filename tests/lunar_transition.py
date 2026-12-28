@@ -28,6 +28,18 @@ def profile(values,width):
     return np.minimum(centre-blocks[:,:-2],centre-blocks[:,2:]),blocks
 
 
+def check_edges(stats,counts,original,adjusted,valid):
+    """A region can contain both cameras but have no adjacent cross-camera pixels."""
+    assert counts["edges"]==stats["edges"]
+    assert counts["worse"]==stats["increased"]
+    if counts["edges"]:
+        assert counts["over32"]==stats["after"]["over32"]
+    else:
+        assert stats["before"] is None and stats["after"] is None
+        assert not any((counts["worse"],counts["over32"],stats["reduced"],stats["changed"]))
+        np.testing.assert_array_equal(original[valid],adjusted[valid])
+
+
 def inspect(root,label,edge):
     plan,stats,ds=read_run(root,label)
     g=plan["grids"]["output"]
@@ -36,7 +48,7 @@ def inspect(root,label,edge):
     layers=[ds[k] for k in ("unadjusted","baseline","source","risk")]
     second=stats["transition"].get("profile_filter")
     direct=plan["options"].get("seam_tone",False)
-    engine=tone if direct else dp
+    engine=tone.engine(plan["options"]) if direct else dp
     if direct:assert second["parent"]=="unadjusted" and "tone_initial" not in ds
     for win,outer,core in tr.tiles(g,edge=edge,margin=dt.HALO):
         z,d,reasons,ok=dt.tile(*layers,outer,inputs,render.FLAGS,guard_only=direct)
@@ -113,9 +125,7 @@ def inspect(root,label,edge):
                         risks.append(dict(column0=int(cx),row0=int(cy),axis=axis,radius=width,
                                           bin_index=int(idx+1),before=(v0[row]*sign).round(2).tolist(),
                                           after=(v1[row]*sign).round(2).tolist()))
-    assert counts["edges"]==stats["transition"]["edges"]
-    assert counts["worse"]==stats["transition"]["increased"]
-    assert counts["over32"]==stats["transition"]["after"]["over32"]
+    check_edges(stats["transition"],counts,original,adjusted,ok)
     # Check orthogonal gradient vectors on an unchanged, valid primary label.
     s=src[:-1,:-1]
     mask=(s!=0)&(s==src[1:,:-1])&(s==src[:-1,1:])

@@ -19,7 +19,7 @@ else:
 
 FLAGS = dict(no_height=1, incomplete=2, projected_missing=4, interpolation=8,
              lola=16, terrain_risk=32, kernel_unknown=64, outside_dem=128,
-             contradictory=256, local_blocked=512, sight_unknown=1024)
+             contradictory=256, local_blocked=512, sight_unknown=1024,reviewed_height=4096)
 KERNELS = (1,2,4,6,8)
 
 
@@ -210,6 +210,7 @@ def evidence(grid,dem,win,kernel,terrain,fill=None,risks=None,sight=None):
             if fill:
                 tag[good&(codes[idx]==1)]|=FLAGS["interpolation"]
                 tag[good&(codes[idx]==2)]|=FLAGS["lola"]
+                tag[good&(codes[idx]==4)]|=FLAGS["reviewed_height"]|FLAGS["terrain_risk"]
             if risks:
                 tag[good&(flags[idx]&(1|2|4|8|128)>0)]|=FLAGS["terrain_risk"]
     tag[direct&~complete]|=FLAGS["incomplete"]

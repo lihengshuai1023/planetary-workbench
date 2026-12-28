@@ -201,6 +201,137 @@ def summarize(rows,n):
     return result
 
 
+def fit_statistics(measurements):
+    """Retain the pooled result and expose per-camera fits, including fixed anchors."""
+    retained=[]
+    by_scene=defaultdict(list)
+    for m in measurements:
+        if m["rejected"]:
+            continue
+        vector=(m["dx"],m["dy"])
+        retained.append(vector)
+        by_scene[m["index"]].append(vector)
+    return dict(fit_residuals_px=stats(retained),
+                fit_by_scene_px={str(i):stats(rows) for i,rows in sorted(by_scene.items())})
+
+
+def _ray_intersection(left,right):
+    """Closest points on two forward camera rays in lunar body-fixed metres."""
+    def cross(a,b):
+        return (a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0])
+
+    def dot(a,b):
+        return math.fsum(x*y for x,y in zip(a,b))
+
+    origins=[]
+    directions=[]
+    for ray in (left,right):
+        surface,origin=ray[2:5],ray[5:8]
+        length=math.dist(surface,origin)
+        if not (0<length<math.inf and math.hypot(*origin)>math.hypot(*surface)):
+            return None
+        origins.append(origin)
+        directions.append(tuple((x-c)/length for x,c in zip(surface,origin)))
+    a,b=origins
+    u,v=directions
+    # Same conditioning and lunar range guards as height_solver.triangulate.
+    # The two-ray normal matrix has condition number 2 / (1 - |u · v|).
+    if 1-abs(dot(u,v))<=2.e-10:
+        return None
+    normal=cross(u,v)
+    denom=dot(normal,normal)
+    delta=tuple(y-x for x,y in zip(a,b))
+    t=dot(cross(delta,v),normal)/denom
+    s=dot(cross(delta,u),normal)/denom
+    if not (0<t<math.inf and 0<s<math.inf):
+        return None
+    p=tuple(x+t*d for x,d in zip(a,u))
+    q=tuple(x+s*d for x,d in zip(b,v))
+    height=math.hypot(*((x+y)/2 for x,y in zip(p,q)))-RADIUS
+    gap=math.dist(p,q)
+    if abs(height)<25000 and math.isfinite(gap):
+        return height,gap
+    return None
+
+
+def fit_geometry(plan,tracks,groups,before,after,measurements):
+    """Paired Jigsaw fit diagnostics only. Never use held-out or projected XY."""
+    return _paired_geometry(plan,tracks,groups,before,after,measurements,"fit")
+
+
+def _paired_geometry(plan,tracks,groups,before,after,measurements,purpose):
+    """Two-view Jigsaw only. Keep fit and unused tuning rays strictly separate."""
+    if purpose not in ("fit","tune"):
+        return None
+    fit=purpose=="fit"
+    opts=plan.get("options")
+    cameras=plan["cameras"]
+    if (not isinstance(opts,dict) or "height" in opts or len(cameras)!=2 or
+            len(groups)!=1 or sorted(groups[0]["ids"])!=[0,1]):
+        return None
+    limit=opts.get("roundtrip_px")
+    if type(limit) not in (int,float) or not 0<limit<math.inf:
+        return None
+    products=[c.get("product_id") for c in cameras]
+    if not all(products) or products[0]==products[1]:
+        return None
+
+    # validate_solution and read_rays both bind to the original zero-based
+    # pixel, independently, with this tolerance. Missing is never retained.
+    def same_pixel(xy,expected):
+        return (len(xy)==len(expected)==2 and all(type(x) in (int,float) for x in xy)
+                and math.dist(xy,expected)<=1.e-5)
+
+    def valid(ray,expected):
+        return (ray and len(ray)==12 and all(type(v) in (int,float) and math.isfinite(v) for v in ray)
+                and 0<=ray[-1]<=limit and same_pixel(ray[:2],expected)
+                and .95*RADIUS<math.hypot(*ray[2:5])<1.05*RADIUS)
+
+    rows={}
+    for m in measurements:
+        key=m["id"],m["index"]
+        rows[key]=m if key not in rows else None
+    old_gaps,new_gaps,changes=[],[],[]
+    rejected=unmatched=degenerate=0
+    submitted=groups[0]["tracks"]
+    for key in (submitted if fit else tracks):
+        track=tracks[key]
+        ids=submitted[key] if fit else track["sl"]
+        if (track["purpose"]!=purpose or sorted(ids)!=[0,1] or
+                not any({a,b}=={0,1} for a,b in track["edges"])):
+            continue
+        pair=[rows.get((key,i)) for i in (0,1)]
+        if fit and any(m and m.get("rejected") for m in pair):
+            rejected+=1
+            continue
+        if not fit and (key in submitted or any((key,i) in rows for i in (0,1))):
+            unmatched+=1
+            continue
+        xy=track["sl"]
+        rays=[[stage.get((key,i)) for i in (0,1)] for stage in (before,after)]
+        if (any(i not in xy or not all(valid(epoch[i],xy[i]) for epoch in rays) for i in (0,1)) or
+                fit and any(not m or m.get("rejected") is not False or
+                            not same_pixel((m.get("sample"),m.get("line")),xy[i]) for i,m in enumerate(pair))):
+            unmatched+=1
+            continue
+        old,new=(_ray_intersection(*epoch) for epoch in rays)
+        if old is None or new is None:
+            degenerate+=1
+            continue
+        old_gaps.append(old[1])
+        new_gaps.append(new[1])
+        changes.append(new[0]-old[0])
+    total=len(changes)+rejected+unmatched+degenerate
+    if not total:
+        return None
+    result=dict(products=products,total=total,n=len(changes),rejected=rejected,
+                unmatched=unmatched,degenerate=degenerate)
+    if changes:
+        result.update(before_gap_median_m=median(old_gaps),after_gap_median_m=median(new_gaps),
+                      height_change_median_m=median(changes),abs_height_change_median_m=median(map(abs,changes)))
+    return result
+
+
 def evaluate(folder,plan,tracks,groups,before,after,measurements,projection_info,project,baselines):
     scenes=plan["cameras"]
     offsets={name:{k:v for base in baselines for k,v in base[name]["offsets"].items()} for name in ("shift","balanced")}
@@ -261,10 +392,53 @@ def evaluate(folder,plan,tracks,groups,before,after,measurements,projection_info
                     if not ray:
                         missing[label]+=1
                     writer.writerow([key,t["purpose"],scenes[i]["product_id"],label,*(ray or [*xy]+[""]*10),bool(ray)])
-    return dict(relative=summarize(rows,len(scenes)),projection=projection_info,
-                shared_holdout_endpoints=sum(n>1 for n in endpoints.values()),missing_rays=dict(missing),
-                unused_edges=sum(r["purpose"]=="unused" for r in rows),absolute_accuracy="not_evaluated",
-                fit_residuals_px=stats([(m["dx"],m["dy"]) for m in measurements if not m["rejected"]]))
+    result=dict(relative=summarize(rows,len(scenes)),projection=projection_info,
+               shared_holdout_endpoints=sum(n>1 for n in endpoints.values()),missing_rays=dict(missing),
+               unused_edges=sum(r["purpose"]=="unused" for r in rows),absolute_accuracy="not_evaluated",
+               **fit_statistics(measurements))
+    geometry=fit_geometry(plan,tracks,groups,before,after,measurements)
+    if geometry is not None:
+        result["fit_geometry"]=geometry
+        if any(t["purpose"]=="tune" for t in tracks.values()):
+            tune=_paired_geometry(plan,tracks,groups,before,after,measurements,"tune")
+            if tune is not None:
+                result["tune_geometry"]=tune
+    return result
+
+
+def sensitivity(samples):
+    """Rescore paired tune errors with equal weight per landmark.
+
+    Drop all tracks touching one scene at a time, including their other
+    edges. Cameras stay fixed. This probes the composition of the sample,
+    not the effect of removing observations from the normal equations.
+    """
+    tracks = defaultdict(list)
+    seen = defaultdict(set)
+    for key, edge, a, b in samples:
+        tracks[key].append((math.hypot(*a)**2, math.hypot(*b)**2))
+        for image in edge:
+            seen[image].add(key)
+    if not tracks:
+        return None
+    squares = {key: tuple(math.fsum(component)/len(rows) for component in zip(*rows))
+               for key,rows in tracks.items()}
+
+    def score(values):
+        first, second = (math.sqrt(math.fsum(v[i] for v in values)/len(values)) for i in (0,1))
+        return dict(first=first,second=second,delta=second-first,tracks=len(values))
+
+    result = score(squares.values())
+    available, absent = [], []
+    for image, lost in sorted(seen.items()):
+        left = [v for k,v in squares.items() if k not in lost]
+        if not left:
+            absent.append(image)
+            continue
+        available.append(dict(scene=image, **score(left)))
+    return dict(result, without=available, no_sample=absent,
+                reversed=[v["scene"] for v in available
+                          if min(abs(v["delta"]),abs(result["delta"]))>1.e-6 and v["delta"]*result["delta"]<0])
 
 
 def compare(first,second,sources):
@@ -284,7 +458,13 @@ def compare(first,second,sources):
             key=tuple(r[k] for k in ("purpose","sensor","point_id","scene_a","scene_b"))
             if key in rows:
                 raise ValidationError("留出对编号重复，无法可靠配对")
-            rows[key]={m:(float(r[m+"_dx_m"]),float(r[m+"_dy_m"])) if r[m+"_dx_m"] else None for m in METHODS}
+            try:
+                values={m:(float(r[m+"_dx_m"]),float(r[m+"_dy_m"])) if r[m+"_dx_m"] else None for m in METHODS}
+                if any(not math.isfinite(math.hypot(*v)) for v in values.values() if v):
+                    raise ValueError()
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValidationError("无法核对留出对的平面差，请检查两个版本的逐点表") from exc
+            rows[key]=values
         return rows
     a,b=map(collect,sources)
     if set(a)!=set(b):
@@ -301,4 +481,7 @@ def compare(first,second,sources):
                 scenes=len({i for k in common for i in k[3:]}),pairs=len({k[3:] for k in common}),
                 first=stats([a[k]["adjusted"] for k in common]),second=stats([b[k]["adjusted"] for k in common]),
                 baseline=stats([a[k]["balanced"] for k in common if a[k]["balanced"]])))
+            if purpose=="tune":
+                result[-1]["sensitivity"]=sensitivity((k[2], k[3:], a[k]["adjusted"], b[k]["adjusted"])
+                                                       for k in common)
     return result

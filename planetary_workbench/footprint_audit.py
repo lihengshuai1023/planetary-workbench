@@ -37,7 +37,11 @@ def _decode(raw):
 
 def _source(row):
     """保留经过拓扑检查的原始轮廓。已估算的四角不能在重试时升级成来源轮廓。"""
-    status = row.get("footprint_audit", {}).get("status")
+    evidence = row.get("footprint_audit", {})
+    if evidence.get("local_product_id"):
+        # 原记录保留当时的证据。再次核验须走 _local_matches，重查任务引用、文件和标签。
+        return None
+    status = evidence.get("status")
     if status not in ("estimated", "pending") and row.get("footprint") and geometry.check(row["footprint"]):
         return row["footprint"]
     raw = _decode(row.get("raw_metadata") or {})
@@ -102,7 +106,9 @@ def _refresh(row):
     from . import online_search as online
 
     source = "shadowcam" if row["instrument"] == "ShadowCam" else "lroc_nac"
-    criteria = online.criteria(dict(source=source, text=row["product_id"], use_region=False), {})
+    # 旧检索有独立 CDR 行。复核必须精确查原产品，不能换成同景 EDR。
+    level = "CDR" if source=="lroc_nac" and row["product_id"].endswith(("LC","RC")) else ""
+    criteria = online.criteria(dict(source=source, text=row["product_id"], use_region=False, product_type=level), {})
     data, digest = online.fetch(online.query_url(criteria))
     rows, _ = online._unpack(data, criteria)
     matches = [v for v in rows if v["identifier"] == row["product_id"]
@@ -116,11 +122,16 @@ def _refresh(row):
 
 class Audit:
     def __init__(self, searches, document, report, original=None):
+        from .online_search import _NAC_ID
         self.searches = searches
         self.task_id = document["task_id"]
         self.original = original
         self.report = report
         self.window = None
+        # SER 关键词匹配可能同时返回左右相机，完整编号只接受对应的那一景。
+        self.nac_scene = None
+        if document.get("nac_metadata")=="EDR" and (match := _NAC_ID.fullmatch(document["criteria"]["text"])):
+            self.nac_scene = match[1].upper()
         if document["criteria"].get("bounds"):
             self.window = search_window.Window(document["criteria"]["bounds"])
         self.total = document.get("total_loaded")
@@ -129,7 +140,7 @@ class Audit:
         self.unavailable = set()
         self.removed = {"shadowcam": 0, "lroc_nac": 0}
         self.counts = dict.fromkeys(("checked", "excluded", "calibration", "earth", "star", "recovered",
-                                    "estimated", "remaining", "bounds_only", "outside", "errors"), 0)
+                                    "estimated", "remaining", "bounds_only", "multiple_targets", "outside", "errors"), 0)
         if original:
             self.counts["original_search_id"] = original
             previous = document.get("footprint_audit") or {}
@@ -181,6 +192,9 @@ class Audit:
                     self.unavailable.add("pds")
                 except footprint_labels.MissingLabel:
                     reason += "，官方未提供可用的足迹或投影范围"
+                except footprint_labels.MultipleTargets as exc:
+                    return None, dict(status="pending", source="ShadowCam 官方原片标签",
+                                      reason=str(exc), multiple_targets=True)
                 except ValidationError as exc:
                     reason += "，" + str(exc)[:120]
                     failed = True
@@ -236,6 +250,9 @@ class Audit:
             if index % 100 == 0:
                 self.progress()
             row = group[0]
+            if self.nac_scene and row["instrument"]=="LROC NAC" and row["product_id"][:-1]!=self.nac_scene:
+                self.removed["lroc_nac"] += len(group)
+                continue
             if target := non_lunar(row):
                 self.counts["checked"] += 1
                 self.counts["excluded"] += 1
@@ -282,6 +299,7 @@ class Audit:
         if status == "pending":
             self.counts["remaining"] += 1
             self.counts["bounds_only"] += int("bounds" in note)
+            self.counts["multiple_targets"] += int(bool(note.get("multiple_targets")))
         else:
             self.counts[status] += 1
         for item in group:
@@ -319,10 +337,16 @@ class DirectoryAudit(Audit):
         key=hashlib.sha256(b"xml-outline-v1"+json.dumps(row["raw_metadata"],sort_keys=True).encode()).digest()
         saved=db.execute("SELECT result FROM proofs WHERE signature=?",(key,)).fetchone()
         if saved:
-            self.counts["reused"]+=1
-            return json.loads(zlib.decompress(saved[0]))
+            shape, note = json.loads(zlib.decompress(saved[0]))
+            if shape:
+                self.counts["reused"]+=1
+                return shape, note
+            if self.offline:
+                # 仅供定位和说明，不作为有效足迹，也不能阻止下次联网补查。
+                return None, note
         outline,note=super()._unresolved(row)
-        if outline and note.get("source")=="ShadowCam 官方原片标签":
+        if ((outline and note.get("source")=="ShadowCam 官方原片标签") or
+                (not outline and ("bounds" in note or note.get("multiple_targets")))):
             blob=zlib.compress(json.dumps([outline,note]).encode())
             db.execute("INSERT OR REPLACE INTO proofs VALUES(?,?)",(key,blob))
         return outline,note

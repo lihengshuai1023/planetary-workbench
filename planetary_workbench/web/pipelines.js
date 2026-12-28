@@ -5,10 +5,24 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
   const clone=o=>JSON.parse(JSON.stringify(o));
   const blank=()=>({title:"",steps:[]});
   let task,available=[],templates=[],recipe=blank(),definitions=[],id="",version=0;
-  let index=-1,preview=null,modified=false,busy=false,ticket=0,removing=false;
-  let lastRemoval=null;
+  let index=-1,preview=null,modified=false,busy=false,ticket=0,editVersion=0;
+  let lastRemoval=null,writing=null;
   let origin=null,items=[];
   const editor=el("editor"),review=el("review");
+  const manage=el("manage"),actions=el("actions"),defaultHelp=el("help").textContent;
+  function templateActions(open){
+    actions.hidden=!open;
+    manage.setAttribute("aria-expanded",String(open));
+  }
+  manage.onclick=()=>templateActions(actions.hidden);
+  editor.addEventListener("keydown",e=>{
+    if(e.key!=="Escape"||actions.hidden||e.isComposing)return;
+    e.preventDefault();templateActions(false);manage.focus();
+  });
+  actions.addEventListener("click",e=>{
+    if(!e.target.closest("button"))return;
+    templateActions(false);manage.focus({preventScroll:true});
+  },true);
   const files=window.createPipelineInputs({root:el("inputs"),request,button,changed:()=>{
     change(false);scope.history(getRuns());
   },refreshInputs,
@@ -24,10 +38,10 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     return true;
   }
   const diagram=window.createPipelineDiagram({button,option,focusField,
-    read:()=>({recipe,definitions,index,modified,n:files.ids().length}),
-    restore:(original,i,defs,dirty)=>{
-      recipe=original;index=i;definitions=defs;modified=dirty;scope.reset();
-      change(false);redraw();
+    read:()=>({recipe,definitions,index,modified,n:files.ids().length,scope:scope.snapshot()}),
+    restore:(original,i,defs,dirty,selection)=>{
+      recipe=original;index=i;definitions=defs;modified=dirty;
+      restoreSelection(selection);
     },
     select:i=>{index=i;scope.switchIndex();redraw();},
     order:selectOrder,
@@ -44,7 +58,13 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     el("note").textContent=text;el("note").classList.toggle("error",error);
     if(diagram.active())diagram.showNote(text,error);
   }
-  const locked=()=>busy||removing||files.busy();
+  function dedicated(wanted){
+    return definitions.findIndex((def,i)=>def?.controlOnly&&(!wanted||wanted.includes(i)));
+  }
+  function guidance(i){
+    return "第 "+(i+1)+" 步 "+recipe.steps[i].name+" 需在「控制网」中单独核对";
+  }
+  const locked=()=>busy||!!writing||files.busy();
   const scope=window.createPipelineScope({
     read:()=>({steps:recipe.steps,index,definitions,ids:files.ids(),recipe}),
     changed:()=>change(false),
@@ -52,15 +72,27 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
   });
   function controls(){
     const disabled=locked();
+    const blankCatalog=!available.length&&!recipe.steps.length;
     editor.inert=disabled;diagram.lock(disabled);
     el("list").inert=disabled;
-    el("graph").disabled=disabled;
+    el("graph").disabled=disabled||blankCatalog;
+    el("search").disabled=!available.length;
+    el("command").disabled=!el("command").value;
     const wanted=scope.update();
-    files.setQuickAllowed(!wanted&&!!id&&!modified&&recipe.steps.every((s,i)=>definitions[i]?.runnable));
+    const quickIssue=blankCatalog?"未接入可运行命令，可先「导入并添加」文件。":
+      !recipe.steps.length?"添加可运行的步骤后，才能导入并运行。":
+      recipe.steps.some((s,i)=>!definitions[i]?.runnable)?"含不可用步骤，当前仅能导入并添加。":
+      wanted?"要导入并运行，请将执行范围切回「全部步骤」。":"";
+    files.setQuickAllowed(!quickIssue&&!!id&&!modified,quickIssue);
     el("new").disabled=disabled;
-    el("save").disabled=disabled||!recipe.steps.length;
+    const controlOnly=dedicated(null)>=0;
+    el("save").disabled=disabled||!recipe.steps.length||controlOnly;
+    el("help").textContent=blankCatalog?"暂无可运行命令。请在「基础配置」接入科研工具，或在「自定义」添加程序。":
+      controlOnly?"含控制网专用步骤，不能保存为通用模板。可用「模板操作 → 导出流程」保留 JSON。":defaultHelp;
     el("copy").hidden=el("delete").hidden=!id;
     el("discard").hidden=!modified;
+    manage.disabled=disabled||(!id&&!modified&&!recipe.steps.length);
+    if(manage.disabled)templateActions(false);
     el("undo-remove").hidden=!lastRemoval;
     el("discard").textContent=id?"放弃更改":"丢弃草稿";
     el("state").textContent=modified?(id?"更改未保存":"未保存草稿"):id?"已保存":"新流程";
@@ -73,11 +105,15 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     el("queue").disabled=el("start").disabled=disabled||files.pending()||!preview;
     el("up").disabled=index<=0;
     el("down").disabled=index===recipe.steps.length-1;
-    el("save").textContent=modified&&id?"保存更改":"保存流程";
-    const steps=recipe.steps.length;
-    el("next").textContent=!steps?"选择命令后点击「添加步骤」，也可以从命令库点击「加入流程」。":
+    el("save").textContent=modified&&id?"保存流程更改":"保存流程";
+    const steps=recipe.steps.length,issue=files.issue();
+    el("next").textContent=dedicated(wanted)>=0?(steps===1?"":"不依赖控制网的步骤可单独检查。"):
+      blankCatalog?"也可以先查看内置模板，或导入已有流程文件。":
+      !steps&&!el("command").value?"请修改或清空命令搜索。":
+      !steps?"选择命令后点击「添加步骤」，也可以从命令库点击「加入流程」。":
       !recipe.title.trim()?"请填写流程名称。点击步骤可调参，点击 × 可移除。":
       wanted?.length===0?"请勾选步骤，或将执行范围切回「全部步骤」。":
+      issue?issue:
       preview?"检查通过。可运行或加入计算队列，输出可在「运行记录」查看。":
       wanted?"仅执行所选步骤及必要的上游依赖。请先检查，核对复用与补跑清单。":
       files.pending()?"请确认本次输入，或关闭输入选择后继续。":
@@ -91,20 +127,26 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     busy=value;files.setBusy(value);controls();
   }
   function change(structure=true){
+    editVersion++;
     if(structure){
       lastRemoval=null;
-      const dirty=!!id||!!recipe.title.trim()||!!recipe.steps.length;
+      const dirty=!!(id||recipe.title.trim()||recipe.steps.length||recipe.variables||recipe.cases);
       if(dirty!==modified){modified=dirty;list();}
     }
     preview=null;review.hidden=true;review.querySelector("div").replaceChildren();
     const uses=kind=>s=>Object.values(s.bindings).some(b=>b.kind===kind);
     const each=recipe.steps.some(uses("each")),group=recipe.steps.findIndex(uses("group"));
     const count=files.ids().length,n=recipe.steps.length,wanted=scope.indices();
-    const summary=wanted?"输入 "+count+" 景 · 已选 "+wanted.length+" / "+n+" 步，检查时核对上游":
-      !count&&each?"请导入或选择影像 · "+n+" 步":group>0?
-      count+" 景 × "+group+" 步，再整组执行 "+(n-group)+" 步":each?"逐景执行 · "+count+" 景 × "+n+" 步":"整组执行 · "+count+" 景 · "+n+" 步";
-    note(files.pending()?"请先确认或取消输入选择，再检查流程。":n?summary+
-      (modified?" · 流程未保存":""):"请先添加处理命令");
+    const models=window.pipelinePorts.modelInputs(recipe.steps,count).size;
+    const batch=(count-models)+" 景"+(models?"（另 "+models+" 份半径模型）":"");
+    const summary=wanted?"输入 "+batch+" · 已选 "+wanted.length+" / "+n+" 步，检查时核对上游":
+      count===models&&each?"请导入或选择影像 · "+n+" 步":group>0?
+      batch+" × "+group+" 步，再整组执行 "+(n-group)+" 步":each?"逐景执行 · "+batch+" × "+n+" 步":"整组执行 · "+batch+" · "+n+" 步";
+    const special=dedicated(wanted);
+    if(special>=0)note(guidance(special));
+    else if(files.issue())note("本次输入待调整",true);
+    else note(files.pending()?"请先确认或取消输入选择，再检查流程。":n?summary+
+      (modified?" · 流程未保存":""):available.length?"请先添加处理命令":"0 步");
     controls();scope.display();
     if(diagram.active())diagram.refresh();
   }
@@ -126,9 +168,13 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
       const b=button("",fn,"pipeline-open");
       b.append(node("strong",name),node("small",caption));
       b.title="编辑「"+name+"」 · "+caption;b.setAttribute("aria-current",String(active));
-      const clear=button(action,remove,"pipeline-clear");
-      clear.title=action+"「"+name+"」";clear.setAttribute("aria-label",clear.title);
-      row.append(b,clear);root.append(row);
+      row.append(b);
+      if(!active){
+        const clear=button(action,remove,"pipeline-clear");
+        clear.title=action+"「"+name+"」";clear.setAttribute("aria-label",clear.title);
+        row.append(clear);
+      }
+      root.append(row);
     };
     const summary=steps=>steps.length+" 步 · "+(steps.map(s=>s.name).join(" → ")||"尚未添加命令");
     if(modified)item(recipe.title.trim()||"未命名流程",(id?"修改未保存":"草稿")+" · "+summary(recipe.steps),
@@ -138,7 +184,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
       item(t.recipe.title,summary(t.recipe.steps),visible()&&id===t.id,
         ()=>{if(id===t.id)resume();else open(t);},"删除",()=>removeTemplate(t));
     }
-    if(!root.children.length)root.append(node("p","新建流程，或在可运行的命令中点击「加入流程」。","muted"));
+    if(!root.children.length)root.append(node("p",available.length?"新建流程，或在可运行的命令中点击「加入流程」。":"暂无已保存的流程。","muted"));
   }
   function commands(){
     const q=el("search").value.trim().toLowerCase(),combo=el("command");
@@ -172,7 +218,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     if(s){
       el("heading").textContent="第 "+(index+1)+" 步 · "+s.name;
       el("description").textContent=(def?.title||def?.brief||"")+(s.when?"　·　执行条件 "+s.when:"");
-      window.drawPipelineFields({root:el("fields"),definition:def,step:s,index,steps,definitions,button,option,
+      if(!def?.controlOnly)window.drawPipelineFields({root:el("fields"),definition:def,step:s,index,steps,definitions,button,option,
         changed:()=>change()});
     }
     exchange.repair(s,def);
@@ -192,14 +238,16 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
       }
     }
     if(lost.length&&!confirm("移除后，以下步骤需要重新选择输入。\n"+lost.join("\n")+"\n\n仍要移除这一步吗？"))return;
+    const cancelled=diagram.topologyChanged();scope.remap(order);
     recipe.steps=order.map(i=>recipe.steps[i]);definitions=order.map(i=>definitions[i]);
     for(const s of recipe.steps)for(const [key,b] of Object.entries(s.bindings)){
       if(b.step==null)continue;
       if(positions.has(b.step))b.step=positions.get(b.step);
       else delete s.bindings[key];
     }
-    index=next;scope.reset();change();redraw();
+    index=next;change();redraw();
     if(lost.length)note("已移除步骤。请重新设置下游输入，再检查流程。",true);
+    if(cancelled)diagram.showNote(cancelled);
     return true;
   }
   function removeStep(i){
@@ -207,19 +255,23 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     const order=recipe.steps.map((_,j)=>j).filter(j=>j!==i);
     const next=i===index?Math.min(i,order.length-1):order.indexOf(index);
     // 流程图已有自己的撤销栈。列表只保留最近一次移除前的步骤和全部输入连线。
-    const before=diagram.active()?null:{steps:clone(recipe.steps),definitions,index,modified};
+    const before=diagram.active()?null:{steps:clone(recipe.steps),definitions,index,modified,scope:scope.snapshot()};
     if(selectOrder(order,next)&&before){
       lastRemoval=before;
       el("undo-remove").title="恢复第 "+(i+1)+" 步 "+before.steps[i].name+"、参数和输入连接";
       controls();
     }
   }
+  function restoreSelection(selection){
+    scope.restore(selection);
+    change(false);redraw();scope.history(getRuns());
+  }
   el("undo-remove").onclick=()=>{
     if(!lastRemoval||locked())return;
     recipe.steps=lastRemoval.steps;
     ({definitions,index,modified}=lastRemoval);
-    lastRemoval=null;scope.reset();
-    change(false);redraw();
+    const selection=lastRemoval.scope;
+    lastRemoval=null;restoreSelection(selection);
     note("已恢复步骤、参数和输入连接。运行前请重新检查流程。");
   };
   function move(delta){
@@ -229,6 +281,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     }
   }
   function enter(){
+    templateActions(false);
     activate();editor.hidden=el("bar").hidden=false;
     el("title").value=recipe.title;el("search").value="";
     commands();change(false);redraw();
@@ -247,10 +300,16 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
         loaded.set(s.name,await request("detail/"+encodeURIComponent(s.name)).catch(()=>null));
       }
       if(!valid(t))return;
-      definitions=recipe.steps.map(s=>loaded.get(s.name));
+      definitions=recipe.steps.map(s=>{
+        const def=loaded.get(s.name);
+        if(def?.runnable||!exchange.controlOnly(s.name))return def;
+        return {...def,name:s.name,runnable:false,parameters:[],controlOnly:true,
+          reason:s.name==="jigsaw"?"联合平差需要已保存的量测版本。只能带入适用参数，不能在流程中直接运行。":
+            "此步骤不能在流程中直接运行，请到控制网核对量测和版本。"};
+      });
       redraw();change(false);
-      const missing=recipe.steps.filter((s,i)=>!definitions[i]?.runnable);
-      if(missing.length)note("请在基础配置中检查或移除不可用命令 · "+missing.map(s=>s.name).join("、"),true);
+      const missing=recipe.steps.filter((s,i)=>!definitions[i]?.runnable&&!definitions[i]?.controlOnly);
+      if(missing.length&&dedicated(scope.indices())<0)note("请在基础配置中检查或移除不可用命令 · "+missing.map(s=>s.name).join("、"),true);
     }finally{if(valid(t))lock(false);}
   }
   async function open(row=null,ids=[],confirmed=false,source=null,chosen=null){
@@ -262,7 +321,9 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     definitions=[];index=recipe.steps.length?0:-1;
     files.reset(getInputs(),ids);enter();
     if(!row){el("title").focus();return true;}
+    const t=ticket;
     await readDefinitions();
+    if(!valid(t))return false;
     scope.history(getRuns());
     return true;
   }
@@ -277,9 +338,12 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     if(middle)for(const old of recipe.steps)for(const ref of Object.values(old.bindings)){
       if(ref.step>=pos)ref.step++;
     }
+    const order=recipe.steps.map((_,i)=>i);order.splice(pos,0,-1);
+    const cancelled=diagram.topologyChanged();scope.remap(order);
     recipe.steps.splice(pos,0,s);definitions.splice(pos,0,def);index=pos;
-    scope.reset();change();redraw();
+    change();redraw();
     if(middle)note("已插入第 "+(pos+1)+" 步，后续原有连线已保留。如需使用新输出，请在下一步或流程图中接入。");
+    if(cancelled)diagram.showNote(cancelled);
     return true;
   }
   function locateError(message){
@@ -310,15 +374,32 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     }
     finally{if(valid(t))lock(false);}
   }
+  function reconcile(rows,write){
+    if(write?.removed)return rows.filter(r=>r.id!==write.removed);
+    const row=write?.row;
+    if(!row||rows.some(r=>r.id===row.id&&r.version>=row.version))return rows;
+    return [row,...rows.filter(r=>r.id!==row.id)];
+  }
   function save(){
+    if(!visible()||task!==current?.id)return;
     action(async live=>{
       note("正在保存流程…");
-      const row=await request("pipelines/save",{id,version,recipe});
-      if(!live())return;
-      id=row.id;version=row.version;modified=false;lastRemoval=null;
-      recipe.title=el("title").value=row.recipe.title;
-      templates=[row,...templates.filter(r=>r.id!==id)];
-      list();change(false);note("流程已保存 · 可换一批输入再次运行");
+      // 切换模块会结束预览，但同一任务的模板写入仍要接收编号和版本。
+      const write=writing={};
+      try{
+        const row=await request("pipelines/save",{id,version,recipe});
+        if(write!==writing||task!==current?.id)return;
+        write.row=row;
+        id=row.id;version=row.version;modified=false;lastRemoval=null;
+        recipe.title=el("title").value=row.recipe.title;
+        templates=reconcile(templates,write);
+        list();change(false);note("流程已保存 · 可换一批输入再次运行");
+      }catch(error){
+        if(live())throw error;
+        if(write===writing&&task===current?.id)status("流程未保存 · "+error.message,true);
+      }finally{
+        if(write===writing){writing=null;if(!live())controls();}
+      }
     });
   }
   function reviewPlan(data){
@@ -355,14 +436,24 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
   }
   function run(start,automatic=false){
     if(files.pending())return;
+    const special=dedicated(scope.indices());
+    if(!start&&!locked()&&special>=0){
+      if(diagram.active())return note(guidance(special));
+      if(index!==special){scope.freezeSelection();index=special;redraw();}
+      note(guidance(index));exchange.focusRepair();return;
+    }
     action(async live=>{
       const body=payload(),snapshot=JSON.stringify(body);
       if(automatic&&body.steps)return;
       if(body.steps&&!body.steps.length)throw Error("请选择要执行的步骤。");
       if(!start||automatic){
         note("正在检查命令和输入…");
+        const checked=editVersion;
         const result=await request("pipelines/preview",body);
         if(!live())return;
+        if(checked!==editVersion||files.pending()||snapshot!==JSON.stringify(payload())){
+          change(false);note("输入或流程已变化，旧检查已失效。请核对输入后重新检查。",true);return;
+        }
         const extra=result.steps.filter(r=>r.role==="dependency").length;
         const reuse=result.steps.filter(r=>r.role==="reuse").length;
         preview={snapshot,token:result.token,extra};reviewPlan(result);
@@ -395,12 +486,11 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
   el("add").onclick=()=>addAt(recipe.steps.length);
   el("insert").onclick=()=>addAt(index+1);
   el("up").onclick=()=>move(-1);el("down").onclick=()=>move(1);
-  el("remove").onclick=()=>removeStep(index);
   el("save").onclick=save;
-  function copyTitle(title){
+  function copyTitle(title,rows=templates){
     const base=title.slice(0,54).trimEnd()+" 副本";
     let n=1,next=base;
-    while(templates.some(t=>t.recipe.title===next))next=base+" "+(++n);
+    while(rows.some(t=>t.recipe.title===next))next=base+" "+(++n);
     return next;
   }
   el("copy").onclick=()=>{
@@ -439,19 +529,20 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     const warning=key===id&&modified?"当前未保存的更改也会丢失。":"";
     if(!confirm("从所有任务的「我的流程」中删除模板「"+title+"」？\n"+warning+
                 "输入文件、运行记录和已有成果都会保留。"))return;
-    removing=true;controls();
+    const write=writing={};controls();
     try{
       await request("pipelines/remove",{id:key,version:key===id?version:row.version});
-      if(owner!==task||owner!==current?.id)return;
-      templates=templates.filter(t=>t.id!==key);
+      if(write!==writing||owner!==current?.id)return;
+      write.removed=key;
+      templates=reconcile(templates,write);
       // 从侧栏删除另一个模板时，正在编辑的草稿、输入顺序和已检查方案不受影响。
       if(key===id)clearRecipe();
       else list();
       report("已删除模板「"+title+"」");
     }catch(error){
-      if(owner===task&&owner===current?.id)report(error.message,true);
+      if(write===writing&&owner===current?.id)report(error.message,true);
     }finally{
-      removing=false;controls();
+      if(write===writing){writing=null;controls();}
     }
   }
   el("discard").onclick=discard;
@@ -466,6 +557,22 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
   function refreshFiles(){
     files.reset(getInputs(),files.ids());change(false);
   }
+  function refreshTemplate(rows){
+    if(!id||writing)return;
+    const latest=rows.find(t=>t.id===id);
+    if(latest?.version===version)return;
+    // 模板跨任务共享。不能把旧参数标为已保存，也不能把本地选步和输入套在新版上。
+    if(modified||files.ids().length||scope.indices()){
+      origin={caption:(latest?"原模板已更新":"原模板已删除")+"，已保留当前配置为独立草稿。"};
+      if(rows.some(t=>t.recipe.title===recipe.title))recipe.title=copyTitle(recipe.title,rows);
+      id="";version=0;modified=true;
+    }else{
+      origin=null;scope.reset();definitions=[];
+      recipe=latest?clone(latest.recipe):blank();id=latest?.id||"";version=latest?.version||0;
+      index=recipe.steps.length?0:-1;
+    }
+    lastRemoval=null;exchange.origin(origin);el("title").value=recipe.title;
+  }
   const exchange=window.createPipelineExchange({
     request,button,option,register,notice,locked,open,
     read:()=>({recipe,definitions,origin,items,index,task}),
@@ -475,11 +582,11 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     },
     applyVariables:updated=>{recipe=updated;change();redraw();},
     replace:step=>{
-      recipe.steps[index]=step;definitions[index]=null;scope.reset();change();redraw();readDefinitions();
+      recipe.steps[index]=step;definitions[index]=null;change();redraw();readDefinitions();
     }
   });
   return {visible,hide,refreshFiles,close:exchange.close,
-    inputIDs:()=>task===current?.id?files.ids():[],
+    inputIDs:()=>task===current?.id?files.available():[],
     history:runs=>{if(visible())scope.history(runs);},
     unsaved:()=>task===current?.id&&(modified||exchange.unsaved()),
     resumeCurrent({allowBlank=false}={}){
@@ -489,13 +596,21 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
       enter();
       if(recipe.steps.length)readDefinitions();
     },
-    reset(owner,catalog,saved){
+    writing:()=>writing,
+    reset(owner,catalog,saved,write){
       diagram.close(true,true);
       if(task!==owner){
+        writing=null;
         scope.reset();origin=null;exchange.reset();
         recipe=blank();id="";version=0;index=-1;modified=false;definitions=[];
         files.reset(getInputs());
-      }else refreshFiles();
+        el("title").value="";el("steps").replaceChildren();el("fields").replaceChildren();
+        controls();
+      }else{
+        // 目录读取和写入并行时，旧目录不能覆盖刚收到的版本。
+        saved=reconcile(saved,write);
+        refreshTemplate(saved);refreshFiles();
+      }
       task=owner;items=catalog;available=items.filter(o=>o.runnable&&o.engine!=="workflow");templates=saved;list();
     },
     reuse(run){

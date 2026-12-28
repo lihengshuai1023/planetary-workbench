@@ -1,8 +1,10 @@
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from planetary_workbench import local_files
 from planetary_workbench.domain import ConflictError, ValidationError
+from planetary_workbench.server import Handler
 from planetary_workbench.service import WorkbenchService
 from test_transfers import Body, RAW, RAW_NAME, TransferFixture
 
@@ -109,6 +111,53 @@ class LocalFilesTests(TransferFixture):
         self.choose(updated, updated["candidates"][self.fid][0]["id"])
         with self.assertRaises(ConflictError):
             self.choose(updated, None)
+
+    def test_import_uses_displayed_revision_and_supports_older_clients(self):
+        self.add(self.first)
+        self.add(self.second)
+        (self.second / RAW_NAME).write_bytes(RAW)
+        report = self.scan()
+        first, second = report["candidates"][self.fid]
+        seen = self.choose(report, first["id"])
+        changed = self.choose(seen, second["id"])
+
+        handler = object.__new__(Handler)
+        handler.server = SimpleNamespace(service=self.service)
+        handler.command = "POST"
+        handler.path = f"/api/tasks/{self.tid}/searches/{self.sid}/import-local"
+        handler.send_payload = Mock()
+
+        def request(**options):
+            handler.read_json = lambda: {"manifest_id": self.mid, **options}
+            handler.dispatch_api(handler.path)
+            return handler.send_payload.call_args.args[1]
+
+        with self.assertRaises(ConflictError):
+            request(expected_revision=seen["revision"])
+        with self.assertRaises(ValidationError):
+            request(expected_revision=None)
+        self.assertFalse(self.service.catalog.list(self.tid))
+        self.assertEqual(request(expected_revision=changed["revision"])["linked"], 1)
+        self.assertEqual(self.service.catalog.list(self.tid)[0]["path"], second["path"])
+        self.assertEqual(request()["linked"], 0)
+
+    def test_new_manifest_size_conflict_preserves_previous_binding_without_import(self):
+        self.add(self.first)
+        report = self.scan()
+        saved = self.choose(report, report["candidates"][self.fid][0]["id"])
+        with patch("planetary_workbench.download_manifest.check_file", return_value={"bytes": len(RAW)+10}):
+            cart = self.service.downloads.check(self.tid, self.sid)
+        newer = self.service.downloads.create(self.tid, self.sid, {
+            "target_directory": "", "expected_revision": cart["revision"]})
+        with self.assertRaisesRegex(ValidationError, "大小"):
+            self.client.import_images(self.tid, self.sid, newer["id"])
+        self.assertFalse(self.service.catalog.list(self.tid))
+        for load in (self.client.report, self.client.scan):
+            current = load(self.tid, self.sid, newer["id"])
+            self.assertEqual(current["bindings"], saved["bindings"])
+            self.assertEqual(current["binding_conflicts"], {self.fid: "size_mismatch"})
+        self.assertEqual(self.client.report(self.tid, self.sid, self.mid), saved)
+        self.assertEqual(self.client.import_images(self.tid, self.sid, self.mid)["linked"], 1)
 
     def test_size_conflicts_scope_limits_and_links(self):
         self.add(self.first)

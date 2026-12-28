@@ -14,7 +14,6 @@ from .catalog import EXTENSIONS
 from .domain import ValidationError
 from .production import MAX_DOCUMENT, digest, directory, document
 from .production_plan import RESERVE
-from .store import now
 
 MAX_OUTPUTS = 5000
 
@@ -127,8 +126,8 @@ def run_pipeline(worker, plan, work):
     completed, restored = _restore(worker, plan, staging, records)
     count = len(plan["steps"])
     if moved:
-        worker.save(status="succeeded", outputs=list(completed.values()), checkpoint_bytes=0,
-                    finished_at=now(), message=f"已复核全部 {count} 步并恢复发布记录")
+        worker.state["checkpoint_bytes"] = 0
+        worker.complete(list(completed.values()), f"已复核全部 {count} 步并恢复发布记录")
         return
     for number, step in enumerate(plan["steps"], 1):
         if number <= restored:

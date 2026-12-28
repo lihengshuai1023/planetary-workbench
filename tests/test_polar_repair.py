@@ -2,11 +2,13 @@
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from planetary_workbench import online_search as search
-from planetary_workbench.domain import ValidationError
+from planetary_workbench.domain import ConflictError, ValidationError
+from planetary_workbench.server import Handler
 from planetary_workbench.store import TaskStore
 from test_search_batches import Portal
 from test_search_window import box
@@ -50,7 +52,10 @@ class PolarRepairTests(unittest.TestCase):
         rows = [image(2, 179, -82,"LC"), image(11, 179, -82,"RE")]
         payload = dict(source="lroc_nac", region=dict(kind="rectangle", bounds=CAP | {"east":15}),
                        rim_m=100000, **DAY)
-        with patch.object(search.search_window, "needs_local", return_value=False), \
+        # 升级前的快照只有 CDR 的左片，补查时应按景迁移到 EDR。
+        old_url = search.query_url
+        with patch.object(search, "query_url", side_effect=lambda c,*a:old_url(c|{"_legacy_mixed":True},*a)), \
+             patch.object(search.search_window, "needs_local", return_value=False), \
              patch.object(search,"fetch",side_effect=Portal(rows,limit=1)):
             old = self.client.search(self.task,payload)
         self.assertEqual(old["storage"],"scenes")
@@ -69,7 +74,7 @@ class PolarRepairTests(unittest.TestCase):
         self.assertEqual(page["criteria"],old["criteria"])
         self.assertEqual(page["region_snapshot"],old["region_snapshot"])
         self.assertEqual((page["previous_count"],page["added_count"],page["missing_count"]),(2,2,0))
-        self.assertEqual((page["selected_count"],page["total_loaded"],page["received"]),(2,4,6))
+        self.assertEqual((page["selected_count"],page["total_loaded"],page["received"]),(2,4,4))
         self.assertFalse(page["truncated"])
         self.assertEqual(page["completed_from"],sid)
         self.assertEqual(self.client.history(self.task)[0]["added_count"],2)
@@ -82,6 +87,41 @@ class PolarRepairTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.client.select_additions(self.task,sid)
 
+    def test_select_additions_rejects_stale_checkmarks_without_touching_history(self):
+        rows=[image(i,80,-81) for i in (1,2,3)]
+        with patch.object(search.search_window,"needs_local",return_value=False), \
+                patch.object(search,"fetch",side_effect=Portal(rows[:2])):
+            old=self.client.search(self.task,self.payload)
+        for limit in (1,100):
+            with patch.object(search,"fetch",side_effect=Portal(rows,limit=limit)):
+                page=self.client.complete(self.task,old["id"])
+            sid=page["id"]
+            handler=object.__new__(Handler)
+            handler.server=SimpleNamespace(service=SimpleNamespace(store=self.store,searches=self.client))
+            handler.command="POST"
+            handler.path=f"/api/tasks/{self.task}/searches/{sid}/additions"
+            handler.send_payload=Mock()
+            def submit(**payload):
+                handler.read_json=lambda:payload
+                handler.dispatch_api(handler.path)
+                return handler.send_payload.call_args.args[1]
+            with self.assertRaises(ValidationError):
+                submit(expected_selection_key=None)
+            stale=page["selection_key"]
+            for i in (0,1):
+                self.client.select_matching(self.task,sid,dict(operation="replace",filters=dict(q=rows[i]["identifier"])))
+                with self.assertRaisesRegex(ConflictError,"未替换"):
+                    submit(expected_selection_key=stale)
+                actual=self.client.page(self.task,sid)
+                self.assertEqual([r["product_id"] for r in actual["items"] if r["selected"]],[rows[i]["identifier"]])
+                stale=actual["selection_key"]
+            report=submit(expected_selection_key=stale)
+            actual=self.client.page(self.task,sid)
+            self.assertEqual(report,dict(selected_count=1,selection_key=actual["selection_key"]))
+            self.assertEqual([r["product_id"] for r in actual["items"] if r["selected"]],[rows[2]["identifier"]])
+            self.assertEqual(submit(),{"selected_count":1})
+            self.assertEqual(self.client.page(self.task,old["id"])["selected_count"],0)
+
     def test_combined_uses_only_date_windows_and_counts_before_scene_merge(self):
         portals = {"shadowcam":Portal([image(1,121,-84),image(4,11,70)],limit=1),
                    "lroc_nac":Portal([image(6,25,-83,"LE"),image(6,25,-83,"LC"),image(3,61,66,"RE")],limit=2)}
@@ -90,8 +130,11 @@ class PolarRepairTests(unittest.TestCase):
             return portals["shadowcam" if dataset==search.DATASETS["shadowcam"][0] else "lroc_nac"](url)
         with patch.object(search,"fetch",side_effect=fetch):
             page=self.client.search(self.task,self.payload | dict(source="combined"))
-        self.assertEqual(page["source_counts"],{"shadowcam":1,"lroc_nac":2})
-        self.assertEqual((page["catalog_total"],page["catalog_received"],page["total_loaded"]),(5,5,2))
+        self.assertEqual(page["source_counts"],{"shadowcam":1,"lroc_nac":1})
+        self.assertEqual((page["catalog_total"],page["catalog_received"],page["total_loaded"]),(4,4,2))
+        key="luna_lroc_pds_nac_edrcdr-selectval-edr_cdr_indicator"
+        self.assertTrue(all(q.get(key)=="EDR" for q in portals["lroc_nac"].queries))
+        self.assertTrue(all(not any("edr_cdr" in k for k in q) for q in portals["shadowcam"].queries))
         self.assertTrue(all("common-geography-pgg_search" not in q for p in portals.values() for q in p.queries))
 
     def test_truncation_even_when_all_initial_records_outside_and_cancel_before_publish(self):

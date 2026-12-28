@@ -3,13 +3,14 @@
 (() => {
   const el = id => $("cmd-" + id);
   const active = run => ["queued","running"].includes(run.status);
-  const states = {queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",cancelled:"已取消",interrupted:"已中断",paused:"已暂停"};
+  const states = {queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",cancelled:"已取消",interrupted:"已中断",paused:"已暂停",invalid:"无法核对"};
   const typeNames = {integer:"整数",double:"数值",float:"数值",boolean:"开关",string:"文本",cube:"影像立方体",filename:"文件名",integers:"整数组",doubles:"数值组",srs:"投影定义"};
   const engineOf = item => item.engine||(item.category==="工作台流程"?"workflow":"ISIS");
   const engineLabel = engine => engine==="pipeline"?"自定义流程":engine==="workflow"?"工作台流程":engine==="custom"?"自定义":engine;
   let generation=0, detailTicket=0, historyTicket=0, task=null, timer=null;
   let items=[], inputs=[], byId=new Map(), definition=null, selected=null, sets=[], runs=[];
   let controls=new Map(), preview=null, pending=false, showHistory=false, draft=null;
+  const customDrafts=new Map();
   let engine="", groups=[];
   let restorePipeline=false;
   let picker=null, chooserPage=0, checked=new Set(), importing=new Set(), requested=null;
@@ -25,12 +26,22 @@
   }
   function message(text="",error=false){
     delete el("message").dataset.handoff;
+    delete el("message").dataset.submitted;
+    delete el("message").dataset.historyError;
     el("message").hidden=!text;el("message").textContent=text;
     el("message").classList.toggle("error",error);
   }
+  function showSubmitted(run){
+    queueRun=run.id;
+    tab(true);
+    message("已提交 "+run.name+"，正在读取运行记录…");
+    el("message").dataset.submitted=run.id;
+  }
   const report = error => message(error.message||String(error),true);
   const custom=window.createCustomEditor({request,button,option,report,refresh(name){
+    const previous=definition?.name;
     clearDetail();draft=null;selected=name;
+    if(!name)customDrafts.delete(previous);
     resetFilters();setEngine("custom");
     open();
   }});
@@ -43,9 +54,9 @@
     request,button,option,formatArgs,getInputs:()=>inputs,getRuns:()=>runs,notice:message,
     register(spec,after){
       custom.prepare(spec,async name=>{
-        const owner=task;
-        await open();
-        if(owner!==current?.id||!live(generation))return;
+        const loading=open(),ticket=generation;
+        await loading;
+        if(!live(ticket)||el("browser").inert)return;
         message("已登记 "+name+"。请在流程中核对命令、参数及影像输入，再检查流程。");
         after?.(name);
       });
@@ -59,10 +70,7 @@
       setInputs(files);
       loadCatalog({notifyProduction:false}).catch(report);
     },
-    started(run){
-      tab(true);
-      message("已提交 "+run.name+"，各步骤将自动依次执行。");
-    }
+    started:showSubmitted
   });
 
   function updateActions(){
@@ -81,7 +89,17 @@
     detectionSource()?.sync();
     updateActions();
   }
+  // 自定义程序的运行取值只在本任务、本次会话保留。仅修改介绍不影响参数的含义。
+  const customKey=info=>JSON.stringify([info.argv_prefix,info.prefix,info.parameters.map(({brief,...p})=>p)]);
+  function rememberCustom(){
+    if(task!==current?.id||!definition?.spec||!definition.runnable)return;
+    const params=readParams(false,true);
+    if(definition.parameters.some(p=>(params[p.name]??"")!==suggestedValue(p)))
+      customDrafts.set(definition.name,{params,key:customKey(definition)});
+    else customDrafts.delete(definition.name);
+  }
   function clearDetail(){
+    custom.cancelImport();rememberCustom();
     pipeline.hide();
     detailTicket++;definition=null;pending=false;controls.clear();invalidate();
     el("actions").hidden=el("form").hidden=true;
@@ -89,8 +107,12 @@
     el("fields").replaceChildren();el("detail").replaceChildren();
   }
   function setEngine(value){
+    if(value!==engine)custom.cancelImport();
     engine=value;
     $("pipeline-library").hidden=engine!=="workflow";
+    el("filters").hidden=engine==="workflow";
+    const list=el("list"),parent=engine==="workflow"?el("reference"):el("filters").parentElement;
+    if(list.parentElement!==parent)parent.append(list);
     el("custom-actions").hidden=engine!=="custom";
     for(const b of el("engine").children)b.setAttribute("aria-pressed",String(b.dataset.engine===engine));
     const scoped=items.filter(item=>!engine||engineOf(item)===engine);
@@ -103,10 +125,12 @@
     el("search").value=el("category").value="";el("runnable").checked=false;setEngine("");
   }
   function filterList(){
+    custom.cancelImport();
     const q=el("search").value.trim().toLocaleLowerCase(),category=el("category").value;
     const scoped=items.filter(c=>!engine||engineOf(c)===engine);
-    const matches=scoped.filter(c=>(!category||c.category===category)&&(!el("runnable").checked||c.runnable)&&
+    const filtered=engine==="workflow"?scoped:scoped.filter(c=>(!category||c.category===category)&&
       (!q||[c.name,c.title,c.brief,c.category,engineLabel(engineOf(c))].join(" ").toLocaleLowerCase().includes(q)));
+    const matches=engine!=="workflow"&&el("runnable").checked?filtered.filter(c=>c.runnable):filtered;
     // 精确命令名排在包含该名称的脚本和帮助文字之前。
     const rank=c=>c.name===q?0:c.name.startsWith(q)?1:c.name.includes(q)?2:3;
     if(q)matches.sort((a,b)=>rank(a)-rank(b));
@@ -131,7 +155,13 @@
       return;
     }
     if(!matches.length){
-      list.append(node("p","没有匹配的命令。","muted"),button("清空筛选",()=>{resetFilters();filterList();}));
+      const readOnly=filtered.length>0;
+      list.append(node("p",readOnly?"匹配的命令目前仅供查阅。":"没有匹配的命令。","muted"),
+        button(readOnly?"查看命令说明":"清空筛选",()=>{
+          if(!readOnly)el("search").value=el("category").value="";
+          el("runnable").checked=false;
+          filterList();el(readOnly?"runnable":"search").focus();
+        }));
       clearDetail();
     }else if(!matches.some(i=>i.name===selected)||matches[0].name===q&&q!==selected){
       select(matches[0].name);
@@ -144,7 +174,21 @@
     filterList();tab(false);select(name,params,notice);
     el("list").querySelector("[aria-current=true]")?.scrollIntoView({block:"nearest"});
   }
-  async function select(name,initial=null,notice=""){
+  function reuseIssue(info,params,run){
+    if(run&&!info.argv_prefix.every((v,i)=>run.argv?.[i]===v))
+      return "同名命令的程序或解释器与该次运行不一致，未套用历史参数。请核对「运行程序与环境」。";
+    if(run?.command_schema&&info.command_schema&&run.command_schema!==info.command_schema)
+      return "该次运行后程序定义已变更，未套用历史参数。请按当前定义核对选项。";
+    for(const [key,value] of Object.entries(params||{})){
+      const p=info.parameters.find(item=>item.name===key);
+      if(!p||!!p.multiple!==Array.isArray(value)||p.options?.length&&!p.options.includes(value))
+        return "参数 "+key+" 与当前定义不匹配，未载入原参数。请重新核对。";
+      if(p.mode==="input"&&[].concat(value).some(id=>!byId.has(id)))
+        return "原参数 "+key+" 中有影像已移除，未载入原参数。请重新选择。";
+    }
+    return "";
+  }
+  async function select(name,initial=null,notice="",run=null){
     const owner=generation;
     clearDetail();message();selected=name;
     const ticket=detailTicket;
@@ -219,8 +263,20 @@
         const defaults=Object.fromEntries(info.parameters.filter(p=>suggestedValue(p)).map(p=>[p.name,p.preset]));
         initial={...defaults,...initial};
       }
-      drawFields(initial||(draft?.name===name?draft.params:null));draft=null;
-      if(initial)message(notice||"已载入该次运行的参数。请重新核对输入文件与命令预览。");
+      const saved=info.spec&&customDrafts.get(name);
+      let issue=info.spec&&initial?reuseIssue(info,initial,run):"";
+      if(issue)initial=null;
+      let restored=null;
+      if(!initial&&saved){
+        const mismatch=saved.key!==customKey(info)?"程序或参数定义已更改，未载入原参数。请按当前定义重新填写。":
+          reuseIssue(info,saved.params);
+        if(mismatch){customDrafts.delete(name);issue=issue||mismatch;}
+        else restored=saved.params;
+      }
+      drawFields(initial||restored||(draft?.name===name?draft.params:null));draft=null;
+      if(issue)message(issue,true);
+      else if(initial)message(notice||"已载入该次运行的参数。请重新核对输入文件与命令预览。");
+      else if(restored)message("已恢复本任务中 "+name+" 的参数，运行前请重新预览。");
       if(notice&&info.runnable){
         el("message").dataset.handoff="1";
         const field=el("param-DETECTIONS")||el("param-IMAGES");
@@ -230,7 +286,7 @@
     }catch(error){if(live(owner)&&ticket===detailTicket){el("detail").replaceChildren();report(error);}}
   }
 
-  const suggestedValue = p => p.preset!=null&&p.preset!==""?String(p.preset):"";
+  const suggestedValue = p => definition?.spec?custom.displayValue(p.type,p.preset):p.preset!=null?String(p.preset):"";
   const suffixes = p => (p.suffixes||[]).map(s=>s.startsWith(".")?s:"."+s);
   function parameterDocs(p){
     const limits=[];
@@ -323,11 +379,14 @@
     const options=new Map((p.option_details||[]).map(o=>[o.value,o]));
     const photos=()=>controls.get("IMAGES");
     const source={p,input,ids,issue:"",coverage:new Map()};
+    const availableIds=()=>[...source.coverage.keys()].filter(id=>byId.has(id));
     const setImages=()=>{
       const images=photos();
-      const available=[...source.coverage.keys()].filter(id=>byId.has(id));
+      const available=availableIds();
       if(available.length>images.p.max_items){choose(images);return;}
-      images.ids.splice(0,images.ids.length,...available);
+      // 先保留用户调整过的左右顺序，再按批次补入新影像。
+      const kept=images.ids.filter(id=>byId.has(id)&&source.coverage.has(id));
+      images.ids.splice(0,images.ids.length,...new Set([...kept,...available]));
       images.render();invalidate();
     };
     const fill=button("带入影像",setImages);
@@ -352,7 +411,7 @@
       }
       box.onchange=()=>{
         const selectedIds=photos().ids;
-        const auto=!selectedIds.length||(selectedIds.length===source.coverage.size&&
+        const auto=!selectedIds.length||(selectedIds.length===availableIds().length&&
           selectedIds.every(id=>source.coverage.has(id)));
         if(box.checked)ids.push(key);else ids.splice(ids.indexOf(key),1);
         invalidate();
@@ -366,7 +425,7 @@
       const dir=controls.get("CSV_DIR")?.input;
       if(!dir||!photos())return;
       const images=photos().ids,disabled=!definition.runnable;
-      const usingDir=!!dir.value.trim();
+      const usingDir=!!dir.value;
       dir.disabled=disabled||!!ids.length;
       dir.placeholder=ids.length?"清除检测记录后可指定目录":"留空自动查找，或指定本机目录";
       const browse=dir.parentNode.querySelector("button");
@@ -374,17 +433,21 @@
       for(const box of list.querySelectorAll("input"))box.disabled=disabled||usingDir&&!box.checked;
       const counts=source.coverage;counts.clear();
       for(const key of ids)for(const id of options.get(key)?.images||[])counts.set(id,(counts.get(id)||0)+1);
-      source.limitExceeded=counts.size>photos().p.max_items;
+      const available=availableIds().length;
+      source.limitExceeded=available>photos().p.max_items;
       fill.textContent=source.limitExceeded?"选择部分影像":"带入影像";
       clear.hidden=fill.hidden=!ids.length;
-      clear.disabled=fill.disabled=disabled;
+      clear.disabled=disabled;fill.disabled=disabled||!available;
       source.issue=!ids.length?"":ids.some(id=>!options.has(id))?"原检测记录不可用，请取消勾选。":
+        !available?"所选批次的原图已从本任务移除，请先恢复本地输入或改选批次。":
+        ids.length>12?"最多合并 12 批检测记录，请取消多余的批次。":
         images.some(id=>!counts.has(id))?"有影像缺少检测记录，请补选批次或移除影像。":
         images.some(id=>counts.get(id)>1)?"有影像对应多份检测表，请取消重复批次或移除重复影像。":
         !images.length?"请在 IMAGES 中选择 2–12 景已检测影像。":
         images.length<2?"请再选一景有检测结果的影像，可合并多个检测批次。":"";
       note.classList.toggle("error",!!source.issue);
-      note.textContent=source.issue||(ids.length?"已选 "+ids.length+" 批，覆盖 "+counts.size+" 景。按所选影像的顺序匹配。":
+      note.textContent=source.issue||(ids.length?"已选 "+ids.length+" 批，覆盖 "+available+" 景。"+
+        (available<counts.size?"另有 "+(counts.size-available)+" 景已从本任务移除。":"")+"按所选影像的顺序匹配。":
         usingDir?"使用指定目录。清空 CSV_DIR 后可选择检测记录。":
         list.hidden?"本任务暂无检测记录，可先运行 YOLO 或使用本机检测表。":
         "可合并多个检测批次。留空使用本机检测表。");
@@ -426,7 +489,8 @@
       const id="cmd-param-"+name.replace(/[^A-Za-z0-9_-]/g,"_");label.htmlFor=id;field.append(label);
       const noRuns=p.mode==="run"&&!p.options?.length;
       const disabled=!!p.blocked||!definition.runnable||noRuns;
-      const value=values?values[name]??"":suggestedValue(p);
+      let value=values?values[name]??"":suggestedValue(p);
+      if(definition.spec&&p.mode==="value")value=custom.displayValue(p.type,value);
       let input;
       if(definition.name==="matchcrater"&&name==="DETECTIONS"){
         const source=detectionChoices(p,value);
@@ -495,6 +559,7 @@
         input.oninput=input.onchange=invalidate;
         if(p.mode==="file"||p.mode==="directory"){
           const directory=p.mode==="directory";
+          input.dataset.localPath="true";
           input.placeholder=p.placeholder||(directory?"留空自动查找，或指定本机目录":"输入本机配套文件绝对路径");
           const box=line(),target=el(directory?"custom-directory":"custom-aux");
           const chooser=window.webkit?.messageHandlers?.chooseDirectory;
@@ -540,12 +605,16 @@
           const input=el("param-"+p.name);
           reveal(input);input.focus();throw Error("请为 "+p.name+" 选择任务输入。");
         }
-      }else if(input.value.trim())params[p.name]=input.value.trim();
+      }else{
+        const value=p.mode==="file"||p.mode==="directory"?input.value:input.value.trim();
+        if(value)params[p.name]=value;
+      }
     }
     return params;
   }
 
   function choose(control){
+    custom.cancelImport();
     picker=control;checked=new Set(control.ids);chooserPage=0;
     const kinds=suffixes(control.p);
     el("picker-title").textContent=control.p.name+" · "+(control.p.multiple?"按勾选顺序加入文件":"选择任务输入")+
@@ -608,26 +677,32 @@
   };
 
   // 预设仅包含非文件参数。应用前根据当前环境的定义过滤并校验。
+  const definitionGuard=()=>definition?.definition_revision?{expected_revision:definition.definition_revision}:{};
   function checkPreset(item){
     if(item?.name!==selected||!item.params||typeof item.params!=="object"||Array.isArray(item.params))
       throw Error("预设与当前命令不匹配。");
     const params=Object.create(null);
-    for(const [key,value] of Object.entries(item.params)){
+    for(const [key,raw] of Object.entries(item.params)){
       const entry=controls.get(key);
-      if(entry?.p.mode!=="value"||entry.p.blocked||typeof value!=="string")
+      if(entry?.p.mode!=="value"||entry.p.blocked||typeof raw!=="string")
         throw Error("预设中含有无法复用的参数 "+key);
+      const value=definition?.spec?custom.displayValue(entry.p.type,raw):raw;
+      if(!value.trim())continue;
       const test=entry.input.cloneNode(true);test.value=value;
       if(test.value!==value||value&&!test.checkValidity())throw Error("请核对 "+key+" 的取值。");
       params[key]=value;
     }
+    if(!Object.keys(params).length)throw Error("预设中没有参数值。请先填写至少一项非文件参数。");
     return params;
   }
+  let presetLoad;
   function presetAction(fn){
     return async()=>{
-      const owner=generation,ticket=detailTicket;
+      const owner=generation,ticket=detailTicket,load=presetLoad;
+      const valid=()=>live(owner)&&ticket===detailTicket&&load===presetLoad&&el("preset-dialog").open;
       el("preset-error").textContent="";
-      try{await fn(()=>live(owner)&&ticket===detailTicket);}
-      catch(error){if(live(owner)&&ticket===detailTicket)el("preset-error").textContent=error.message;}
+      try{await fn(valid);}
+      catch(error){if(valid())el("preset-error").textContent=error.message;}
     };
   }
   function drawPresets(){
@@ -637,65 +712,96 @@
       title.title=Object.entries(item.params).map(([k,v])=>k+"="+v).join("\n");
       row.append(title,button("应用",presetAction(()=>{
         const values=checkPreset(item);
-        for(const {p,input} of controls.values())if(p.mode==="value"&&!p.blocked)input.value=values[p.name]||"";
-        invalidate();el("preset-dialog").close();message("已应用预设「"+item.title+"」，请核对文件和参数。");
+        for(const [name,value] of Object.entries(values))controls.get(name).input.value=value;
+        invalidate();el("preset-dialog").close();
+        message(`已应用「${item.title}」的 ${Object.keys(values).length} 项参数，其余设置保留。请重新预览。`);
       })),button("导出",()=>{
         const url=URL.createObjectURL(new Blob([JSON.stringify(item,null,2)],{type:"application/json"}));
         const a=node("a");a.href=url;a.download="command-preset.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),20000);
       }),button("删除",presetAction(async valid=>{
         if(!confirm("删除预设「"+item.title+"」？"))return;
-        const result=await request("remove-preset",{name:selected,title:item.title});
+        const result=await request("remove-preset",{name:selected,title:item.title,expected_params:item.params,...definitionGuard()});
         if(valid()){sets=result;drawPresets();}
       })));
       list.append(row);
     }
     if(!list.children.length)list.append(node("p","此命令还没有保存的预设。","muted"));
   }
-  async function savePreset(title,params,valid){
+  async function savePreset(title,params,valid,same){
     title=typeof title==="string"?title.trim():"";
     if(!title||title.length>48)throw Error("请输入 1–48 个字符的预设名称。");
-    if(sets.some(s=>s.name===selected&&s.title===title)&&!confirm("覆盖已有预设「"+title+"」？"))return;
-    const result=await request("presets",{name:selected,title,params});
-    if(valid()){sets=result;el("preset-name").value="";drawPresets();}
+    // 允许打开即保存，先等本次窗口的列表到达，避免未核对同名预设就覆盖。
+    await presetLoad;
+    if(!same())return;
+    const seen=sets.find(s=>s.name===selected&&s.title===title);
+    if(seen&&!confirm("覆盖已有预设「"+title+"」？"))return;
+    const result=await request("presets",{name:selected,title,params,expected_params:seen?.params??null,...definitionGuard()});
+    if(valid()){sets=result;if(same())el("preset-name").value="";drawPresets();}
   }
-  el("presets").onclick=presetAction(async valid=>{
+  el("presets").onclick=()=>{
+    custom.cancelImport();
     el("preset-name").value=el("preset-file").value="";
+    el("preset-file").onchange?.();
     el("preset-list").textContent="正在读取预设…";el("preset-dialog").showModal();
-    const result=await request("presets");
-    if(valid()){sets=result;drawPresets();}
-  });
+    presetLoad=request("presets");
+    return presetAction(async valid=>{
+      try{
+        const result=await presetLoad;
+        if(valid()){sets=result;drawPresets();}
+      }catch(error){
+        if(valid())el("preset-list").textContent="预设未加载，请关闭后重新打开。";
+        throw error;
+      }
+    })();
+  };
   el("preset-close").onclick=()=>el("preset-dialog").close();
-  el("preset-save").onclick=presetAction(valid=>savePreset(el("preset-name").value,checkPreset({name:selected,params:readParams(true)}),valid));
+  el("preset-file").addEventListener("change",()=>{el("preset-error").textContent="";});
+  el("preset-name").oninput=()=>{el("preset-error").textContent="";};
+  el("preset-save").onclick=presetAction(valid=>{
+    const title=el("preset-name").value;
+    return savePreset(title,checkPreset({name:selected,params:readParams(true)}),valid,()=>valid()&&title===el("preset-name").value);
+  });
   el("preset-import").onclick=presetAction(async valid=>{
     const file=el("preset-file").files[0];
     if(!file||file.size>128*1024)throw Error("请选择 128 KiB 以内的 JSON 预设。");
-    const item=JSON.parse(await file.text());if(!valid())return;
-    await savePreset(el("preset-name").value||item.title,checkPreset(item),valid);
+    const title=el("preset-name").value;
+    const same=()=>valid()&&file===el("preset-file").files[0]&&title===el("preset-name").value;
+    let item;
+    try{item=await readJsonFile(file);}
+    catch(e){if(same())throw e;return;}
+    if(!same())return;
+    await savePreset(title||item?.title,checkPreset(item),valid,same);
   });
 
   async function submit(start){
     if(pending||!definition?.runnable||start&&!preview||!start&&el("preview").disabled)return;
     const owner=generation,ticket=detailTicket;
+    let ready=false;
     pending=true;message();updateActions();
     try{
       const body={name:selected,params:readParams()};
       if(start&&JSON.stringify(body)!==preview.snapshot)throw Error("参数已变更，请重新预览。");
       const snapshot=JSON.stringify(body);
-      const result=await request(start?"start":"preview",start?{...body,token:preview.token}:body);
+      const result=await request(start?"start":"preview",start?{...body,token:preview.token}:{...body,...definitionGuard()});
       if(!live(owner))return;
       if(start){
         if(ticket!==detailTicket){refreshHistory();return;}
         invalidate();
-        tab(true);message("已提交 "+result.name+"，可在运行记录中查看进度。");
+        showSubmitted(result);
       }else if(ticket===detailTicket&&snapshot===JSON.stringify({name:selected,params:readParams()})){
         preview={...result,snapshot};
         el("preview-summary").textContent=result.summary;el("argv").textContent=commandLines(result);
         el("preview-summary").hidden=el("argv").hidden=false;
         el("review").scrollTop=0;
-        el("start").focus();
+        ready=true;
       }
     }catch(error){if(live(owner)&&ticket===detailTicket){invalidate();report(error);}}
-    finally{if(live(owner)&&ticket===detailTicket){pending=false;updateActions();}}
+    finally{
+      if(live(owner)&&ticket===detailTicket){
+        pending=false;updateActions();
+        if(ready&&!showHistory&&!el("start").disabled)el("start").focus();
+      }
+    }
   }
   el("form").onsubmit=event=>{event.preventDefault();submit(false);};
   el("queue").onclick=()=>{
@@ -709,21 +815,26 @@
   el("restore").onclick=()=>{drawFields();message();};
 
   async function runAction(run,action,name){
-    const owner=generation,key=run.id+"/"+(name||action);
+    const owner=generation,opened=taskTicket,origin=task,key=run.id+"/"+(name||action);
     if(importing.has(key))return;
     importing.add(key);drawHistory();message();
     try{
       const result=await request(encodeURIComponent(run.id)+"/"+action,name?{name}:{});
+      // 登记过程中可以先去本地输入，刷新同一次打开的任务，不强制返回命令库。
+      if(name&&opened===taskTicket&&origin===current?.id)await loadCatalog();
       if(!live(owner))return;
       message(result.message||(name?"已登记到本地输入。":"正在停止命令。"));
       if(name){
-        await loadCatalog();
-        if(!live(owner))return;
         const catalog=await request("");
         if(live(owner)){setInputs(catalog.inputs);pipeline.refreshFiles();}
       }
       if(live(owner))await refreshHistory();
-    }catch(error){if(live(owner))report(error);}
+    }catch(error){
+      if(live(owner)){
+        report(error);
+        if(name)await refreshHistory();
+      }
+    }
     finally{if(live(owner)){importing.delete(key);drawHistory();}}
   }
   let tableTicket=0;
@@ -785,6 +896,20 @@
       content.append(table);content.hidden=false;content.scrollLeft=content.scrollTop=0;
     }catch(error){if(valid()){note.className="error";note.textContent=error.message||String(error);}}
   }
+  function historyEntry(run){
+    // 一条中断或残缺的运行记录不应阻塞其他成果，也不能据此还原可执行的流程。
+    const outputs=run.outputs??[],calls=run.argvs??[],steps=run.recipe?.steps;
+    if(Array.isArray(run.argv??[])&&Array.isArray(calls)&&calls.every(Array.isArray)&&
+       Array.isArray(outputs)&&outputs.every(file=>typeof file?.name==="string")&&
+       (run.engine!=="pipeline"||(
+         Array.isArray(steps)&&steps.every(step=>typeof step?.name==="string")&&
+         Array.isArray(run.input_names)&&Array.isArray(run.step_names)&&run.step_names.every(s=>typeof s==="string")&&
+         Array.isArray(run.step_numbers??[])&&Array.isArray(run.requested_steps??[])&&
+         Array.isArray(run.skipped??[])&&(run.skipped??[]).every(row=>row?.step_no!=null)&&
+         outputs.every(file=>!file.step_no||steps[file.step_no-1]))))return run;
+    return {id:run.id,name:run.name,status:"invalid",created_at:run.created_at,log:run.log,log_path:run.log_path,
+      message:"运行记录不完整，无法核对成果。请查看日志。"};
+  }
   function drawHistory(){
     const container=el("history");
     const expanded=new Set([...container.querySelectorAll("details[open]")].map(d=>d.dataset.key));
@@ -796,7 +921,10 @@
       const item=items.find(i=>i.name===run.name);
       head.append(node("h3",run.name));
       if(item||run.engine)head.append(node("span",engineLabel(run.engine||engineOf(item)),"cmd-tag"));
-      head.append(node("span",run.cancelling?"正在停止":states[run.status]||run.status,"cmd-tag "+run.status),
+      const files=run.outputs||[],changed=files.filter(file=>file.issue).length;
+      const warning=run.directory_issue?"成果目录不可用":changed?changed+" 个成果需核对":"";
+      head.append(node("span",warning||(run.cancelling?"正在停止":states[run.status]||run.status),
+        "cmd-tag "+(warning?"needs-review":run.status)),
         node("time",new Date(run.created_at).toLocaleString("zh-CN"),"muted"),node("span",undefined,"spacer"));
       const flow=run.engine==="pipeline";
       const open=button(flow?"复用流程":"复用参数",()=>{
@@ -806,23 +934,29 @@
           return;
         }
         resetFilters();
-        selected=run.name;filterList();tab(false);select(run.name,run.params);
+        selected=run.name;filterList();tab(false);select(run.name,run.params,"",run);
         el("list").querySelector("[aria-current=true]")?.scrollIntoView({block:"nearest"});
       });
-      open.disabled=flow?!run.recipe:!item?.runnable;head.append(open);
-      const detections=run.name==="yolo_crater"&&run.status==="succeeded"?run.detections||[]:[];
-      if(detections.length){
+      open.disabled=run.status==="invalid"||(flow?!run.recipe:!item?.runnable);head.append(open);
+      const detector=run.name==="yolo_crater"&&run.status==="succeeded",images=run.params?.IMAGES;
+      const detections=detector&&Array.isArray(images)&&run.params.OUTPUT&&Array.isArray(run.detections)&&
+        images.length===run.detections.length&&images.every((id,i)=>typeof id==="string"&&id&&run.detections[i]?.id===id)
+        ?run.detections:[];
+      const tables=new Set(files.filter(file=>!file.issue).map(file=>file.name));
+      const available=detections.filter(row=>!run.directory_issue&&(!run.outputs||tables.has(row.csv)));
+      if(available.length){
         const next=button("用于撞击坑匹配",()=>{
-          const ids=run.params.IMAGES.filter(id=>byId.has(id));
+          const ids=available.map(row=>row.id).filter(id=>byId.has(id));
           const notice=ids.length>12?"已选中本次 YOLO 检测，请从中选择 2–12 景进行匹配。":
             ids.length<2?"请再勾选其他批次，至少使用两景检测结果。":
             "已载入 "+ids.length+" 景原始正射影像及对应的 YOLO 检测表。请核对影像顺序与匹配参数。";
           openCrater("matchcrater",{IMAGES:ids.length>12?[]:ids,DETECTIONS:[run.id]},notice);
         },"primary");
+        if(available.length!==detections.length)next.textContent+="（"+available.length+" 景可用）";
         next.disabled=!items.find(i=>i.name==="matchcrater")?.runnable;
         head.append(next);
       }
-      if(run.status==="succeeded"&&run.outputs?.length&&window.webkit?.messageHandlers?.openResults){
+      if(run.status==="succeeded"&&run.outputs?.length&&!run.directory_issue&&window.webkit?.messageHandlers?.openResults){
         head.append(button("打开成果目录",event=>{
           if(event.isTrusted)window.webkit.messageHandlers.openResults.postMessage("commands/"+task+"/"+run.id);
         }));
@@ -837,6 +971,9 @@
         head.append(resume);
       }
       card.append(head);
+      if(detector&&!detections.length)card.append(node("p","检测记录与原图对应关系不完整，请重新检测后再匹配。","error"));
+      else if(!run.directory_issue&&available.length!==detections.length)
+        card.append(node("p","缺失或变化的检测表已排除，需重新检测对应影像。","error"));
       if(flow){
         const progress=node("progress");
         progress.max=run.step_count;
@@ -857,12 +994,17 @@
         }
         card.append(names);
       }
-      if(run.message)card.append(node("p",run.message,run.status==="failed"?"error":"muted"));
+      if(run.message){
+        const automatic=run.name==="matchcrater"&&run.status==="succeeded"&&!run.params?.OFFSET;
+        const note=automatic?"。自动引导含随机步骤，重复匹配时数量可能变化。":"";
+        card.append(node("p",(warning?"原运行记录 · ":"")+run.message+note,run.status==="failed"?"error":"muted"));
+      }
       const details=fold("命令与日志");details.dataset.key=run.id;details.open=expanded.has(run.id);
       details.append(node("pre",commandLines(run)));
       if(run.log)details.append(node("pre",run.log));
       if(run.log_path)details.append(node("p","完整日志 · "+run.log_path,"muted"));
       card.append(details);
+      if(run.directory_issue)card.append(node("p",run.directory_issue,"error"));
       for(const file of run.outputs||[]){
         const row=line();row.classList.add("cmd-output");
         const title=node("span",file.name);title.title=file.path;
@@ -876,6 +1018,10 @@
         const record=detections.find(o=>o.csv===file.name||o.png===file.name);
         if(record)title.append(node("small",record.name+" · "+record.count+" 个候选坑","muted"));
         row.append(title,node("small",humanBytes(file.size),"muted"));
+        if(file.issue||run.directory_issue){
+          if(file.issue)row.append(node("small",file.issue,"error"));
+          card.append(row);continue;
+        }
         if(record&&file.name===record.png)
           row.append(button("查看标注图",()=>showDetection(run,file,record)));
         if((run.engine==="custom"||flow)&&run.status==="succeeded"&&/\.csv$/i.test(file.name))
@@ -900,15 +1046,25 @@
     try{
       const result=await request("history");
       if(!live(owner)||historyTicket!==ticket)return;
-      runs=result;
-      pipeline.history(runs);
+      runs=result.map(historyEntry);
+      const submitted=el("message").dataset.submitted;
+      if(el("message").dataset.historyError||submitted&&runs.some(run=>run.id===submitted))message();
+      pipeline.history(runs.filter(run=>run.status!=="invalid"));
       const count=runs.filter(active).length;
       el("active").textContent=count?" · "+count:"";
       if(showHistory)drawHistory();
       if(count)timer=setTimeout(refreshHistory,1800);
-    }catch(error){if(live(owner)&&historyTicket===ticket&&showHistory)report(error);}
+    }catch(error){
+      if(!live(owner)||historyTicket!==ticket)return;
+      if(showHistory){
+        message("读取运行记录失败，稍后自动重试。"+error.message,true);
+        el("message").dataset.historyError="1";
+      }
+      if(showHistory||runs.some(active))timer=setTimeout(refreshHistory,5000);
+    }
   }
   function tab(history){
+    if(history)custom.cancelImport();
     showHistory=history;
     el("history").hidden=!history;el("browser").hidden=history;
     el("runs").setAttribute("aria-pressed",String(history));
@@ -923,12 +1079,22 @@
   function close(){
     if(pipeline.visible())restorePipeline=true;
     pipeline.close();
-    if(task!==current?.id)draft=null;
-    else if(definition?.runnable)draft={name:selected,params:readParams(false,true)};
+    if(task!==current?.id){draft=null;customDrafts.clear();}
+    else if(definition?.runnable&&!definition.spec)draft={name:selected,params:readParams(false,true)};
     generation++;clearTimeout(timer);clearDetail();
     el("picker").close();el("preset-dialog").close();el("table-dialog").close();imageDialog.close();custom.close();
   }
   let returnToGround=null,detectRequest=null;
+  // 只在成功切换任务后丢弃草稿，离开命令库再返回原任务时继续编辑。
+  function resetTask(){
+    close();
+    task=selected=draft=picker=requested=queueRun=returnToGround=detectRequest=null;
+    restorePipeline=goPipeline=showHistory=false;
+    checked.clear();customDrafts.clear();items=[];runs=[];sets=[];setInputs([]);
+    pipeline.reset(null,[],[]);
+    el("browser").inert=true;
+    el("list").replaceChildren();el("history").replaceChildren();
+  }
   el("ground-back").onclick=()=>{
     const origin=returnToGround;
     if(!origin||origin.task!==current?.id)return;
@@ -942,6 +1108,7 @@
     const detect=detectRequest;detectRequest=null;
     close();task=current.id;
     const owner=generation;
+    el("browser").inert=true;
     if(changed||requested){
       restorePipeline=false;
       selected=requested;requested=null;showHistory=false;
@@ -956,10 +1123,12 @@
     el("list").replaceChildren();el("history").replaceChildren();
     tab(showHistory||!!queueRun);message("正在读取本机命令和任务输入…");
     try{
+      const write=pipeline.writing();
       const catalog=await request("");
       if(!live(owner))return;
       message();items=catalog.items;setInputs(catalog.inputs);
-      pipeline.reset(task,items,catalog.pipelines||[]);
+      pipeline.reset(task,items,catalog.pipelines||[],write);
+      el("browser").inert=false;
       if(!items.length)message("没有可用的命令说明。请检查本机环境后刷新。");
       el("prefix").textContent=el("prefix").title=catalog.prefix||"未检测到科研环境";
       setEngine(engine);
@@ -996,7 +1165,7 @@
   el("refresh").onclick=()=>showHistory?refreshHistory():open();
   el("environment").onclick=()=>$("environment").click();
   let queueRun=null,goPipeline=false;
-  window.commandsUI={open,close,unsaved:pipeline.unsaved,pipelineInputs:pipeline.inputIDs,
+  window.commandsUI={open,close,resetTask,unsaved:()=>custom.unsaved()||pipeline.unsaved(),pipelineInputs:pipeline.inputIDs,
     openPipeline(){
       queueRun=null;requested=null;goPipeline=true;
       window.workbenchView.show("commands-panel");

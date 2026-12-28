@@ -26,6 +26,58 @@ class ExposureProof(unittest.TestCase):
     def compare(self):
         return tr.correspond((self.prior,*self.provenance),(self.current,*self.provenance),self.cameras)
 
+    def test_readback_preserves_split_and_excludes_isolated_tracks(self):
+        plan=dict(options={"mode":"sensor"},groups=[dict(ids=[0,1]),dict(ids=[2,3])],
+                  cameras=[dict(index=i,group=i//2,correction="embedded_jigsaw") for i in range(4)],
+                  excluded=[4],benchmark=[{},{}])
+        summary,lookup=tr.components(plan,5)
+        mapping=[dict(prior=i,target=j) for j,i in enumerate((3,1,2,0,4))]
+        track=dict(sl={0:[],1:[],2:[],3:[]},edges=[(0,1),(0,2),(1,3)])
+        isolated=dict(sl={0:[],2:[],4:[]},edges=[(0,2),(2,4)])
+        kept=tr.independent_edges(dict(a=track,b=isolated),mapping,lookup,summary)
+        self.assertEqual(kept,{"a":dict(track,edges=[(0,2),(1,3)])})
+        self.assertEqual((summary["cross_edges"],summary["isolated_tracks"]),(1,1))
+        with self.assertRaises(ValidationError):
+            tr.independent_edges({"a":dict(track,edges=[(0,1)])},mapping,lookup,summary)
+        plan["cameras"][1]["group"]=1
+        with self.assertRaises(ValidationError):
+            tr.components(plan,5)
+
+    def test_verified_translation_is_applied_only_to_corrected_readback(self):
+        from planetary_workbench.archive_files import attrs
+        replay=tr.joint_replay
+        with TemporaryDirectory() as work:
+            path=Path(work)/"target.adjust"
+            path.write_text("1 2 3\n1 0 0 0\n")
+            data=dict(attrs=attrs(path.stat()),sha256=tr.digest(path),translation_m=[1,2,3])
+            image=dict(product_id="product",sensor="nac",level="calibrated",instrument="nac_l",shape="s")
+            record=dict(image,prior_pointing="x",updated_pointing="x",correction="asp_translation",
+                        adjustment=data,adjust_path=str(path))
+            calls=[]
+            def query(p,pts,key,**opts):
+                calls.append(opts)
+                return [(2,3,1737400,0,0,1,2,3,4,0,0,0)]
+            runtime=SimpleNamespace(work=work,query=query,config=dict(data="library"))
+            tracks={"x":dict(sl={0:(2,3)},purpose="tune")}
+            def project():
+                return replay.reproject(runtime,tracks,[image],[record],{"path":None},1,lambda *args:None)
+            with patch.object(replay,"check_source",return_value=path),patch.object(replay.camera_native,"camera",return_value=image), \
+                    patch.object(replay.camera_native,"pointing_hash",return_value="x"), \
+                    patch.object(replay.camera_native,"surface",return_value={"path":None}):
+                before,after=project()
+                self.assertEqual((len(before),len(after)),(1,1))
+                self.assertEqual(calls,[dict(read_only=True),dict(read_only=True,translation=[1,2,3])])
+                with self.assertRaises(ValidationError):
+                    replay.correction(dict(record,updated_pointing="changed"))
+                data["translation_m"]=[0,0,0]
+                with self.assertRaises(ValidationError):
+                    project()
+                data["translation_m"]=[1,2,3]
+                path.write_text("2 2 3\n1 0 0 0\n")
+                with self.assertRaises(ValidationError):
+                    project()
+                self.assertEqual(len(calls),2)
+
     def test_reordered_inputs_changes_in_provenance_and_duplicates(self):
         self.assertEqual([(r["prior"],r["target"]) for r in self.compare()],[(1,0),(0,1)])
         saved = self.current["B"]

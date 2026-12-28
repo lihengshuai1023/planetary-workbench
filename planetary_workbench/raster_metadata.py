@@ -2,15 +2,20 @@
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 from .dependencies import child_environment
-from .domain import ValidationError
+from .domain import MOON_CRS, ValidationError
 from .filechecks import inspect_reference
 from .shapefiles import dependencies,validate_crs
 from .store import now
+
+
+class RasterReadError(ValidationError):
+    """只在驱动可用且确实无法打开该栅格时抛出。"""
 
 
 def probe_raster(path,prefix,lock_fd=None):
@@ -26,7 +31,11 @@ def probe_raster(path,prefix,lock_fd=None):
         output.seek(0);raw=output.read().decode(errors='replace')
         try:document=json.loads(raw)
         except ValueError:raise ValidationError('处理环境没有可用的 GDAL 检查器，或检查输出无效：'+raw[-1000:])
-        if result.returncode or not document.get('ok'):raise ValidationError('栅格头部检查失败：'+str(document.get('error','解释器异常退出')))
+        if result.returncode or not document.get('ok'):
+            detail=str(document.get('error','解释器异常退出'))
+            if document.get('read_error') is True:
+                raise RasterReadError('栅格头部检查失败：'+detail)
+            raise ValidationError('未完成栅格检查，请核对 GDAL 环境和检查限制：'+detail)
         return document['raster']
 
 
@@ -56,6 +65,21 @@ def assess_header(header):
             'notice':'仅检查栅格头部；未读取像元、计算统计或校验内容。高程单位/基准须单独声明，覆盖、空值和科学质量仍待核验。'}
 
 
+def height_conflict(header):
+    """仅用于参考地形。空白、旧头部和未知标注仍由用户确认，不推算或改写像元值。"""
+    bands = header.get("bands") or []
+    for value in (bands[0].get("unit") if bands else None, header.get("workbench_unit")):
+        unit = str(value or "").strip().casefold()
+        if (unit in {"km", "cm", "mm", "ft", "foot", "feet", "us survey foot", "千米", "公里", "厘米", "毫米", "英尺"}
+                or re.fullmatch(r"(kilo|centi|milli)met(er|re)s?", unit)):
+            return f"栅格标注的像元单位为 {value}，请先转换为米制高程，再重新导入。"
+    reference = str(header.get("height_reference") or "").strip().casefold()
+    sphere = re.fullmatch(r"sphere_([0-9]+(?:\.[0-9]+)?)", reference)
+    if (sphere and float(sphere[1]) != MOON_CRS["radius_m"]) or reference in {"radius", "absolute_radius", "geocentric_radius"}:
+        return f"栅格高程基准为 {reference}，请先转换为相对 1737400 米月球参考球的高程。"
+    return None
+
+
 def reference_status(task,product):
     config=task.get('reference_dem')
     result={'configured':bool(config),'metadata_ready':False,'blockers':[]}
@@ -68,6 +92,8 @@ def reference_status(task,product):
     if product['metadata'].get('raster_failure'):result['blockers'].append('上次栅格检查失败，请重新检查参考 DEM')
     if not record:result['blockers'].append('参考 DEM 尚未读取栅格空间信息')
     elif not record.get('candidate'):result['blockers'].extend(c['detail'] for c in record.get('checks',[]) if c['status']!='passed')
+    elif conflict := height_conflict(record):
+        result['blockers'].append(conflict)
     if config.get('height_reference')!='sphere_1737400' or config.get('height_units')!='m':result['blockers'].append('尚未明确声明高程为相对 1737400 m 月球球体的米制高程')
     result['metadata_ready']=not result['blockers']
     from .dem_coverage import boundary_coverage

@@ -65,6 +65,40 @@ class BasemapTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["resumed_bytes"],0)
         self.assertEqual((directory/"source.original").read_bytes(),self.body)
 
+    def test_old_source_does_not_authorize_splicing_after_migration(self):
+        directory=self.manager.directory("4k");directory.mkdir()
+        (directory/"source.part").write_bytes(self.body[:50])
+        atomic_json(directory/"state.json",{"etag":'"fixture-v1"',"source_url":"https://svs.gsfc.nasa.gov/old.tif"})
+        result,request=self.prepare()
+        self.assertIsNone(request.get_header("Range"))
+        self.assertEqual(result["metadata"]["source_url"],self.url)
+        self.assertEqual(result["metadata"]["resumed_bytes"],0)
+        self.assertTrue(result["metadata"]["source_page"].startswith("https://science.nasa.gov/"))
+
+    def test_inconsistent_lengths_and_unrequested_partial_content_are_not_written(self):
+        directory=self.manager.directory("4k");directory.mkdir()
+        n=len(self.body)
+        with self.assertRaises(ValidationError):self.prepare(self.body,{"Content-Range":f"bytes 0-{n-1}/{n}"},206)
+        self.assertFalse((directory/"source.part").exists())
+        partial=self.body[:32]
+        (directory/"source.part").write_bytes(partial)
+        for extra in ({"Content-Range":f"bytes 32-{n-2}/{n}"},
+                      {"Content-Range":f"bytes 32-{n-1}/{n}","Content-Length":"1"},
+                      {"Content-Range":f"bytes 32-{n}/{n+1}","Content-Length":str(n-31)},
+                      {"Content-Range":f"bytes 32-{n-1}/{n}","ETag":'"v2"'}):
+            with self.subTest(extra=extra):
+                atomic_json(directory/"state.json",{"etag":'"fixture-v1"',"source_url":self.url,"total_bytes":n})
+                with self.assertRaises(ValidationError):self.prepare(self.body[32:],extra,206)
+                self.assertEqual((directory/"source.part").read_bytes(),partial)
+                self.assertFalse(self.manager.status("4k")["available"])
+
+    def test_redirect_is_still_rejected_before_writing(self):
+        reply=Response(self.body,"https://other.invalid/image.tif")
+        with patch("planetary_workbench.basemap.urllib.request.urlopen",return_value=reply):
+            with self.assertRaisesRegex(ValidationError,"重定向"):
+                self.manager.prepare("4k")
+        self.assertFalse((self.manager.directory("4k")/"source.part").exists())
+
     def test_bad_range_or_changed_etag_never_joins_partial_data(self):
         directory=self.manager.directory("4k");directory.mkdir();(directory/"source.part").write_bytes(self.body[:50])
         atomic_json(directory/"state.json",{"etag":'"fixture-v1"',"source_url":self.url})
@@ -129,6 +163,19 @@ class BasemapTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=6) as pool:list(pool.map(self.manager.save_preferences,values))
         self.assertIn(self.manager.preferences(),values)
         self.assertEqual(list(Path(self.tmp.name).glob("*.tmp")),[])
+
+    def test_invalid_json_shapes_do_not_block_loading_the_catalog(self):
+        directory = self.manager.directory("4k")
+        directory.mkdir()
+        default = self.manager.preferences()
+        for value in (None, [], "旧记录"):
+            with self.subTest(value=value):
+                atomic_json(Path(self.tmp.name)/"preferences.json", value)
+                atomic_json(directory/"state.json", value)
+                self.assertEqual(self.manager.preferences(), default)
+                record = next(item for item in self.manager.catalog() if item["key"] == "4k")
+                self.assertEqual(record["state"], "invalid")
+                self.assertFalse(record["available"])
 
 
 if __name__=="__main__":unittest.main()

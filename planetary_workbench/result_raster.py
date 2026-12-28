@@ -4,6 +4,7 @@ Identifiers, paths, fingerprints and grids are resolved by result_index. There
 is no arbitrary remote or local dataset opening interface.
 """
 from collections import OrderedDict
+import csv
 from functools import lru_cache
 import json
 import math
@@ -15,12 +16,13 @@ import numpy as np
 from osgeo import gdal, ogr, osr
 
 if __package__:
-    from . import production_raster as geo,result_seams,result_spots
+    from . import production_raster as geo,result_seams,result_spots,result_alignment
 else:
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     import production_raster as geo
     import result_seams
     import result_spots
+    import result_alignment
 
 
 R=1737400.
@@ -460,6 +462,17 @@ def probe(req):
             item["flags"]=[t for bit,t in layer["bits"].items() if int(value)&int(bit)]
         data.append(item)
     result=dict(inside=inside,row=row,column=col,x=x,y=y,lon=float(lon),lat=float(lat),values=data)
+    if req.get("alignment","").startswith("projected_"):
+        u,v=result_alignment.projected_xy(grid,req["peer"]["grid"],row,col)
+        if math.isfinite(u) and math.isfinite(v):
+            result["peer_point"]=[u,v]
+    if req.get("alignment"):
+        aligned,ok,common_area=result_alignment.aligned(req,(col,row,1,1),read,area_for)
+        result.update(in_common_area=bool(common_area[0,0]),peer_supported=bool(ok[0,0]))
+        if req.get("numeric"):
+            value=data[0]["value"]
+            b=float(aligned[0,0]) if ok[0,0] else None
+            result.update(aligned_b=b,delta=b-value if b is not None and value is not None else None)
     primary=req["entry"]["layer"]
     if inside and primary.get("kind")=="dom_fusion" and primary["role"]=="product":
         result["seam_neighbours"]=seam_neighbours(req["entry"],req.get("context",{}),col,row)
@@ -523,6 +536,37 @@ def png(rgb,valid):
         gdal.Unlink(path)
 
 
+def _height_peak(entry,w,h):
+    """Never infer an extremum from display samples or overviews."""
+    if w*h>4*1024**2:
+        table=entry.get("spot_table")
+        if not table or table["attrs"][2]>16*1024**2:
+            return None
+        try:
+            _check(table)
+            best=result_spots.peak_cell(table["path"])
+            _check(table)
+        except (OSError,ValueError,IndexError,KeyError,csv.Error):
+            return None
+        if not best or not (0<=best["row"]<h and 0<=best["column"]<w):
+            return None
+        z,ok=read(entry,(best["column"],best["row"],1,1))
+        if ok[0,0] and z[0,0]>=0 and math.isclose(float(z[0,0]),best["value"],rel_tol=2e-6,abs_tol=1e-7):
+            return best
+        return None
+    found=None
+    for y in range(0,h,512):
+        for x in range(0,w,512):
+            z,ok=read(entry,(x,y,min(w-x,512),min(h-y,512)))
+            if not ok.any():
+                continue
+            r,c=np.unravel_index(np.argmax(np.where(ok,z,-np.inf)),z.shape)
+            value=float(z[r,c])
+            if value>=0 and (found is None or value>found["value"]):
+                found=dict(row=y+int(r),column=x+int(c),value=value)
+    return found
+
+
 def inspect(entry):
     ds=dataset(entry)
     band=band_for(entry)
@@ -561,7 +605,14 @@ def inspect(entry):
     if cls=="residual":
         top=max(abs(lo),abs(hi),1.e-6)
         lo,hi=-top,top
-    return dict(label=band.GetDescription()[:150],number=entry["band"],nodata=band.GetNoDataValue(),
+    extra={}
+    if layer.get("kind")=="height_check" and layer.get("role")=="absolute":
+        extra["peak"]=_height_peak(entry,ds.RasterXSize,ds.RasterYSize)
+        if extra["peak"] and extra["peak"]["value"]>0:
+            # This layer is a maximum per cell. A percentile stretch can
+            # otherwise clip the very cell the user has just asked to see.
+            lo,hi=0.,extra["peak"]["value"]
+    return dict(label=band.GetDescription()[:150],number=entry["band"],nodata=band.GetNoDataValue(),**extra,
                 unit=band.GetUnitType() or layer["unit"],palette=palette,range=[lo,hi],
                 colors=PALETTE.tolist() if palette=="codes" else RAMPS.get(palette),
                 bands=[ds.GetRasterBand(i+1).GetDescription()[:150] or str(i+1) for i in range(ds.RasterCount)])
@@ -576,12 +627,19 @@ def get_grid(req,win):
         return result_seams.switch_overlay(req,win,read,area_for)
     if mode=="seams":
         return result_seams.overlay(req,win,read,area_for)
+    if mode=="mapped":
+        vals,valid,_=result_alignment.aligned(req,win,read,area_for)
+        return vals,valid
     a,known=read(entry,win)
     if mode in ("difference","changes"):
-        b,other=read(req["peer"],win)
+        if req.get("alignment"):
+            b,other,area=result_alignment.aligned(req,win,read,area_for)
+        else:
+            b,other=read(req["peer"],win)
+            area=area_for(entry["grid"],win)
         if mode=="changes":
-            return known.astype("u1")+other.astype("u1")*2,area_for(entry["grid"],win)
-        return b.astype("f8")-a,known&other
+            return known.astype("u1")+other.astype("u1")*2,area
+        return b.astype("f8")-a,known&other&area
     if entry["layer"]["type"] in ("count","category","flags") or entry["layer"]["role"]=="weights":
         known&=area_for(entry["grid"],win)
     return a,known
@@ -632,6 +690,8 @@ def tile(req):
     z=np.zeros((TILE,TILE),float)
     visible=np.zeros_like(z,bool)
     cls=req["entry"]["layer"]["type"] if req["mode"]=="values" else req["mode"]
+    if cls=="mapped" and not req["numeric"]:
+        cls="category"
     size=max(LIMIT,scale)
     # Bounded source reads even for a single overview of a large product.
     for y0 in range(0,h,size):
@@ -668,33 +728,276 @@ def tile(req):
     return png(rgb,visible)
 
 
+class _Difference:
+    """Streaming aggregates for one part of A's frame, without rereading either raster."""
+    def __init__(self):
+        self.counts=np.zeros(4,"i8")
+        self.squares=self.total=self.absolute=0.
+        self.minimum,self.maximum=math.inf,-math.inf
+        self.peak=None
+        self.higher=self.lower=0
+
+    def update(self,g,x,y,classes,a,b,numeric):
+        self.counts+=np.bincount(classes.ravel(),minlength=5)[:4]
+        common=classes==3
+        if not numeric or not common.any():
+            return
+        z=b[common].astype("f8")-a[common]
+        self.total+=float(z.sum())
+        self.squares+=float(z@z)
+        self.absolute+=float(np.abs(z).sum())
+        self.higher+=int(np.count_nonzero(z>0))
+        self.lower+=int(np.count_nonzero(z<0))
+        k=int(np.argmax(np.abs(z)))
+        if self.peak is None or abs(z[k])>abs(self.peak["delta"]):
+            j,i=divmod(int(np.flatnonzero(common)[k]),common.shape[1])
+            xy=list(map(float,coordinates(g,x+i,y+j)))
+            self.peak=dict(row=y+j,column=x+i,point=xy,delta=float(z[k]))
+        self.minimum=min(self.minimum,float(z.min()))
+        self.maximum=max(self.maximum,float(z.max()))
+
+    def summary(self):
+        empty,lost,gained,common=map(int,self.counts)
+        data=dict(neither=empty,lost=lost,gained=gained,common=common,area=int(self.counts.sum()))
+        if self.peak:
+            data.update(bias=self.total/common,rmse=math.sqrt(self.squares/common),mae=self.absolute/common,
+                        min=self.minimum,max=self.maximum,peak=self.peak,higher=self.higher,lower=self.lower)
+        return data
+
+
+def _partitions(start,n,total):
+    parts=min(4,total)
+    for i in range(parts):
+        lo,hi=total*i//parts,total*(i+1)//parts
+        if lo<start+n and hi>start:
+            yield i,lo,hi,slice(max(0,lo-start),min(n,hi-start))
+
+
+def _fill_markers(spec,win,aligned=None):
+    """Trace all contributors to an aligned height, never average mask codes."""
+    if spec is None:
+        return None
+    shape=win[3],win[2]
+    # 8 denotes a standalone reference, 16 a missing or invalid record.
+    if spec["kind"]!="mask":
+        return np.full(shape,{"stereo":0,"reference":8,"unknown":16}[spec["kind"]],"u1")
+    layer=spec["entry"]
+    def codes(box):
+        values,ok=read(layer,box)
+        return np.where(ok&np.isin(values,(0,1,2,4)),values,16).astype("u1")
+    if not aligned or gridsame(aligned["entry"]["grid"],aligned["peer"]["grid"]):
+        return codes(win)
+    # The same support test as for B's height requires all positive-weight
+    # contributors. Its complement detects even a tiny filled overlap.
+    seen=set()
+    def complete(_,box):
+        v=codes(box)
+        seen.update(np.unique(v))
+        return np.zeros_like(v),v!=16
+    _,known,_=result_alignment.aligned(aligned,win,complete,area_for)
+    result=np.where(known,0,16).astype("u1")
+    seen.discard(16)
+    for code in seen-{0}:
+        if len(seen)==1:
+            result[known]=code
+            break
+        def absent(_,box):
+            v=codes(box)
+            return np.zeros_like(v),v!=code
+        _,without,_=result_alignment.aligned(aligned,win,absent,area_for)
+        result[known&~without]|=code
+    return result
+
+
+class _PairChange:
+    """B compared to A, independently of holes or clipped extents in other peers."""
+    def __init__(self,heights):
+        self.values=_Difference()
+        self.outside=self.unsupported=0
+        self.sites={}
+        self.clean=_Difference() if heights else None
+        self.sources={k:np.zeros(17,"i8") for k in ("a","b","lost","gained")} if heights else {}
+
+    def add(self,g,win,inside,overlap,a,av,b,bv,aligned,af,bf):
+        x,y=win[:2]
+        eligible=inside&overlap
+        if aligned and aligned["peer"]["grid"]["proj"]==g["proj"]:
+            # AOI polygons can extend past a clipped source raster.
+            left,bottom,right,top=aligned["peer"]["grid"]["extent"]
+            px,py=coordinates(g,np.arange(win[2])+x,np.arange(win[3])+y)
+            eligible&=((px>=left)&(px<right))[None,:]&((py>bottom)&(py<=top))[:,None]
+        self.outside+=int((inside&~eligible).sum())
+        if aligned and (eligible&~bv).any():
+            # A failed bilinear/area sample can mean an out-of-bounds
+            # neighbour, partial support or an entirely empty B footprint.
+            # Only the last is proof of a missing value in B.
+            def missing(e,box):
+                z,ok=read(e,box)
+                return np.zeros_like(z),~ok
+            _,empty,_=result_alignment.aligned(aligned,win,missing,area_for)
+            incomplete=eligible&~bv&~empty
+            self.unsupported+=int(incomplete.sum())
+            eligible&=~incomplete
+        classes=np.where(eligible,av.astype("u1")+2*bv.astype("u1"),4)
+        self.values.update(g,x,y,classes,a,b,True)
+        def sample(name,mask):
+            previous=self.sites.get(name)
+            if (previous and previous["row"]<=y) or not mask.any():
+                return
+            row,col=divmod(int(np.argmax(mask)),mask.shape[1])
+            if previous and previous["row"]<=y+row:
+                return
+            self.sites[name]=dict(row=y+row,column=x+col,point=list(map(float,coordinates(g,x+col,y+row))))
+        sample("gained",classes==2)
+        sample("lost",classes==1)
+        sample("neither",classes==0)
+        sample("unassessed",inside&~eligible)
+        if self.clean is None:
+            return
+        for name,mask,flags in (("a",eligible&av,af),("b",eligible&bv,bf),
+                                ("lost",classes==1,af),("gained",classes==2,bf)):
+            self.sources[name]+=np.bincount(flags[mask],minlength=17)
+        sample("lola_a",eligible&av&((af&2)>0))
+        sample("lola_b",eligible&bv&((bf&2)>0))
+        clean=(classes==3)&(af==0)&(bf==0)
+        self.clean.update(g,x,y,np.where(clean,3,4),a,b,True)
+
+    def summary(self):
+        row=dict(self.values.summary(),unassessed=self.outside+self.unsupported,
+                 outside_b=self.outside,unsupported=self.unsupported,sites=self.sites)
+        if self.clean is not None:
+            # 'lola', 'interpolation' and 'reviewed' can overlap when the
+            # resampling footprint crosses a source boundary.
+            row["unfilled"]=self.clean.summary()
+            row["sources"]={k:dict(unfilled=int(v[0]),interpolation=int(v[1:8:2].sum()),
+                lola=int(v[2]+v[3]+v[6]+v[7]),reviewed=int(v[4:8].sum()),
+                mixed=int(v[3]+v[5:8].sum()),reference=int(v[8]),unknown=int(v[16]))
+                for k,v in self.sources.items()}
+        return row
+
+
+def series(req):
+    """Preserve the fixed intersection and add a separate A-to-each comparison."""
+    entry=req["entry"]
+    g=entry["grid"]
+    peers=req["groups"]
+    weights=req.get("weights",[])
+    totals=np.zeros(len(weights),"f8")
+    supported=0
+    stats=[_Difference() for _ in peers]
+    fills=req.get("fills") or [None]*(1+len(peers))
+    if len(fills)!=1+len(peers) or any(fills) and not all(fills):
+        raise ValueError("对照版本与补缺记录数量不一致")
+    pairs=[_PairChange(bool(fills[0])) for _ in peers]
+    step=min(256,LIMIT)
+    area=valid=anchor_area=0
+    for y in range(0,g["height"],step):
+        for x in range(0,g["width"],step):
+            win=x,y,min(step,g["width"]-x),min(step,g["height"]-y)
+            inside=area_for(g,win)
+            if not inside.any():
+                continue
+            anchor_area+=int(inside.sum())
+            a,av=read(entry,win)
+            af=_fill_markers(fills[0],win)
+            shared=inside.copy()
+            common=inside&av
+            values=[]
+            for i,item in enumerate(peers):
+                aligned=dict(entry=entry,**item) if item.get("alignment") else None
+                if aligned:
+                    b,bv,overlap=result_alignment.aligned(aligned,win,read,area_for)
+                    shared&=overlap
+                else:
+                    b,bv=read(item["peer"],win)
+                    overlap=inside
+                bf=_fill_markers(fills[i+1],win,aligned)
+                pairs[i].add(g,win,inside,overlap,a,av,b,bv,aligned,af,bf)
+                common&=bv
+                values.append(b)
+            area+=int(shared.sum())
+            common&=shared
+            valid+=int(common.sum())
+            if common.any():
+                classes=np.where(common,3,4)
+                for record,b in zip(stats,values):
+                    record.update(g,x,y,classes,a,b,True)
+                # Compare only the subset where every recorded stereo weight
+                # stack sums to one. Fills and conflict adoptions have zero sum.
+                if any(weights):
+                    subset=common.copy()
+                    shares={}
+                    for index,stack in enumerate(weights):
+                        if not stack:
+                            continue
+                        total=np.zeros(common.shape,"f8")
+                        nac=np.zeros_like(total)
+                        for band,sensor in enumerate(stack["sensors"],1):
+                            z,ok=read(dict(stack["entry"],band=band),win)
+                            subset&=ok&(z>=0)&(z<=1)
+                            total+=z
+                            if sensor=="nac":
+                                nac+=z
+                        subset&=np.abs(total-1)<=1.e-5
+                        shares[index]=np.divide(nac,total,out=nac,where=subset)
+                    supported+=int(subset.sum())
+                    for index,nac in shares.items():
+                        totals[index]+=nac[subset].sum()
+    means=[float(v/supported) if stack and supported else None for stack,v in zip(weights,totals)]
+    contributions=[None if value is None else dict(nac=value,shadowcam=1-value,
+                   nac_delta_vs_a=value-means[0] if means[0] is not None else None,
+                   shadowcam_delta_vs_a=means[0]-value if means[0] is not None else None) for value in means]
+    return dict(area=area,common=valid,results=[item.summary() for item in stats],
+                anchor_area=anchor_area,pairs=[item.summary() for item in pairs],
+                weights=dict(sample="common_unit_sum_stereo_same_grid",cells=supported,contributions=contributions))
+
+
 def compare(req):
-    """Always compute B minus A at the same grid and AOI. No raster rescaling."""
+    """Compare on A with the same support, AOI and sampling as the map."""
     if req.get("seams"):
         return result_seams.compare(req,read,area_for,LIMIT)
     entry,other=req["entry"],req["peer"]
     g=entry["grid"]
-    counts=np.zeros(4,"i8")
-    squares=total=absolute=0.
-    minimum,maximum=math.inf,-math.inf
+    regions={}
     for y in range(0,g["height"],LIMIT):
         for x in range(0,g["width"],LIMIT):
             win=(x,y,min(LIMIT,g["width"]-x),min(LIMIT,g["height"]-y))
-            area=area_for(g,win)
+            if req.get("alignment"):
+                b,bv,area=result_alignment.aligned(req,win,read,area_for)
+                if not area.any():
+                    continue
+            else:
+                area=area_for(g,win)
+                b,bv=read(other,win)
             a,av=read(entry,win)
-            b,bv=read(other,win)
-            common=area&av&bv
-            counts+=np.bincount((av.astype("u1")+2*bv.astype("u1"))[area],minlength=4)
-            if common.any() and req["numeric"]:
-                z=b[common].astype("f8")-a[common]
-                total+=float(z.sum())
-                squares+=float(z@z)
-                absolute+=float(np.abs(z).sum())
-                minimum=min(minimum,float(z.min()))
-                maximum=max(maximum,float(z.max()))
-    empty,lost,gained,common=map(int,counts)
-    result=dict(neither=empty,lost=lost,gained=gained,common=common,area=int(counts.sum()),
-                numeric=req["numeric"])
+            classes=np.where(area,av.astype("u1")+2*bv.astype("u1"),4)
+            for row,y0,y1,ys in _partitions(y,win[3],g["height"]):
+                for col,x0,x1,xs in _partitions(x,win[2],g["width"]):
+                    key=row,col,x0,y0,x1,y1
+                    if key not in regions:
+                        regions[key]=_Difference()
+                    regions[key].update(g,x+xs.start,y+ys.start,classes[ys,xs],a[ys,xs],b[ys,xs],req["numeric"])
+    total=_Difference()
+    details=[]
+    for (row,col,x0,y0,x1,y1),part in sorted(regions.items()):
+        if not part.counts.any():
+            continue
+        total.counts+=part.counts
+        if part.peak:
+            total.total+=part.total
+            total.absolute+=part.absolute
+            total.squares+=part.squares
+            total.higher+=part.higher
+            total.lower+=part.lower
+            total.minimum=min(total.minimum,part.minimum)
+            total.maximum=max(total.maximum,part.maximum)
+            if total.peak is None or abs(part.peak["delta"])>abs(total.peak["delta"]):
+                total.peak=part.peak
+        details.append(dict(row=row,column=col,bounds=[x0,y0,x1,y1],**part.summary()))
+    result=dict(total.summary(),numeric=req["numeric"],regions=details)
+    if req.get("alignment"):
+        result.update(alignment=req["alignment"],resolution_a=g["resolution_m"],
+                      resolution_b=other["grid"]["resolution_m"])
     if req.get("spot_warning"):
         result["spot_warning"]=req["spot_warning"]
     if req.get("spots"):
@@ -703,8 +1006,5 @@ def compare(req):
         result["spots"]=result_spots.compare(req["spots"])
         for table in req["spots"]["tables"]:
             _check(table)
-    if common and req["numeric"]:
-        result.update(bias=total/common,rmse=math.sqrt(squares/common),mae=absolute/common,
-                      min=minimum,max=maximum)
     return result
 

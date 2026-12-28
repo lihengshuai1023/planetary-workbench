@@ -2,14 +2,83 @@
 
 import hashlib
 import json
+import os
 from unittest.mock import patch
 
 from planetary_workbench import archive_files, online_search, transfer_worker
+from planetary_workbench.domain import ValidationError
 from planetary_workbench.service import WorkbenchService
 from test_transfers import Body, FIXTURES, RAW, RAW_NAME, TransferFixture, xml_for
 
 
 class ReuseTests(TransferFixture):
+    def _paused_before_reuse(self):
+        self.plan((RAW_NAME, "M013049982SE_hist.csv"))
+
+        def pause(url, **kwargs):
+            self.manager.action(self.tid, self.manager.list(self.tid)[0]["id"], "pause")
+            return Body(url, RAW[:12000], total=len(RAW))
+
+        paused = self.run_transfer(pause)
+        self.assertEqual(paused["status"], "paused")
+        part = next(self.output.parent.glob("*.part"))
+        self.plan()
+        other = self.run_transfer(lambda url, **kw: Body(url))
+        self.assertEqual(other["status"], "completed")
+        failed = self.run_transfer(lambda url, **kw: Body(url, b""), paused)
+        self.assertEqual((failed["status"], failed["reused_count"]), ("failed", 1))
+        self.assertEqual(failed["files"][0]["retained_bytes"], 12000)
+        self.assertNotIn("retained_checkpoint", failed["files"][0])
+        self.assertEqual(part.read_bytes(), RAW[:12000])
+        return failed, part
+
+    def test_reused_copy_moved_before_retry_keeps_own_checkpoint(self):
+        failed, part = self._paused_before_reuse()
+        self.service.inventory.refresh()
+        rows = self.service.inventory.page(stage="复用前断点")["items"]
+        self.assertEqual([(x["path"], x["protected"]) for x in rows], [(str(part), True)])
+        self.assertEqual(self.service.inventory.page(stage="下载中")["matched"], 0)
+        self.output.rename(self.root / "moved")
+
+        def retry(url, headers, **kwargs):
+            if url.endswith(".cub"):
+                self.assertEqual(headers.get("Range"), "bytes=12000-")
+                return Body(url, RAW[12000:], offset=12000)
+            return Body(url, b"ID,COUNT\n1,1")
+
+        done = self.run_transfer(retry, failed, "retry")
+        self.assertEqual((done["status"], done["reused_count"]), ("completed", 0))
+        self.assertNotIn("retained_bytes", done["files"][0])
+        self.assertEqual(done["files"][0]["resumed_bytes"], 12000)
+        self.assertFalse(part.exists())
+        self.assertEqual(self.output.read_bytes(), RAW)
+        self.assertEqual((self.root / "moved").read_bytes(), RAW)
+
+    def test_reused_copy_moved_does_not_authorize_changed_checkpoint(self):
+        failed, part = self._paused_before_reuse()
+        self.output.rename(self.root / "moved")
+        part.write_bytes(b"X" * 12000)
+        retried = self.run_transfer(lambda url, **kw: Body(url, b"ID,COUNT\n1,1"), failed, "retry")
+        self.assertEqual(retried["status"], "failed")
+        self.assertIn("断点摘要不符", retried["error"])
+        self.assertTrue(all(not call.args[0].endswith(".cub") for call in self.http.call_args_list))
+        self.assertEqual(part.read_bytes(), b"X" * 12000)
+        self.assertFalse(self.output.exists())
+
+    def test_offline_verification_after_reuse_leaves_checkpoint_alone(self):
+        failed, part = self._paused_before_reuse()
+        done = self.run_transfer(lambda url, **kw: Body(url, b"ID,COUNT\n1,1"), failed, "retry")
+        self.assertEqual(done["status"], "completed")
+        self.output.rename(self.root / "moved")
+        verified = self.run_transfer(AssertionError("离线复核不应补取"), done, "verify")
+        self.assertEqual(verified["status"], "failed")
+        self.http.assert_not_called()
+        self.assertEqual(verified["files"][0]["retained_bytes"], 12000)
+        self.assertEqual(part.read_bytes(), RAW[:12000])
+        part.rename(self.root / "old-part")
+        fresh = self.manager.get(self.tid, done["id"])
+        self.assertNotIn("retained_bytes", fresh["files"][0])
+
     def switch_search(self, source):
         name = "ser_lroc.json" if source == "lroc_nac" else "ser_shadowcam.json"
         response = json.loads((FIXTURES / name).read_text())
@@ -145,6 +214,35 @@ class ReuseTests(TransferFixture):
         self.assertEqual((conflict["status"], conflict["reused_count"]), ("failed", 0))
         self.assertTrue(self.output.is_symlink())
 
+    def test_retry_of_older_batch_provides_the_latest_verified_version(self):
+        self.plan()
+        failed = self.run_transfer(lambda url, **k: Body(url, b"<html>error</html>"))
+        self.assertEqual(failed["status"], "failed")
+        newer = self.run_transfer(lambda url, **k: Body(url))
+        self.assertEqual(newer["status"], "completed")
+        self.output.rename(self.root / "first-version")
+        changed = RAW[:-1] + b"!"
+        recovered = self.run_transfer(lambda url, **k: Body(url, changed, etag='"second"'), failed, "retry")
+        self.assertEqual(recovered["status"], "completed")
+        report = self.service.local_files.scan(self.tid, self.sid, self.manifest["id"])
+        self.assertEqual(report["candidates"][self.file["id"]][0]["basis"], "download_record")
+        reused = self.run_transfer(AssertionError("复用刚刚成功重试的文件，不应联网"))
+        self.http.assert_not_called()
+        self.assertEqual((reused["status"], reused["reused_count"]), ("completed", 1))
+        self.assertEqual(reused["files"][0]["sha256"], recovered["files"][0]["sha256"])
+        self.assertEqual(self.output.read_bytes(), changed)
+
+    def test_reuse_does_not_reset_smart_network_backoff(self):
+        self.plan(labels=True)
+        first = self.run_transfer(lambda url, **k: Body(url, xml_for() if url.endswith(".xml") else RAW))
+        self.assertEqual(first["status"], "completed")
+        with patch.object(transfer_worker.shutil, "which", return_value="aria2c"), \
+                patch.object(transfer_worker.download_tuning.Tuning, "result") as tune:
+            reused = self.run_transfer(AssertionError("只读复用"), payload=self.payload | {"engine": "aria2-auto"})
+        self.assertEqual((reused["status"], reused["reused_count"]), ("completed", 2))
+        tune.assert_not_called()
+        self.http.assert_not_called()
+
     def test_replacement_during_hash_does_not_publish_success(self):
         self.plan()
         self.run_transfer(lambda url, **k: Body(url))
@@ -160,3 +258,58 @@ class ReuseTests(TransferFixture):
             conflict = self.run_transfer(AssertionError("复核期间发生替换"))
         self.http.assert_not_called()
         self.assertEqual((conflict["status"], conflict["reused_count"]), ("failed", 0))
+
+    def test_change_after_hash_cannot_be_registered_as_verified_content(self):
+        self.plan()
+        publish = archive_files.publish
+
+        def sync_after_publish(*args):
+            publish(*args)
+            self.output.write_bytes(RAW + b"changed")
+
+        with patch.object(archive_files, "publish", sync_after_publish):
+            failed = self.run_transfer(lambda url, **kw: Body(url))
+        self.assertEqual((failed["status"], failed["completed_count"]), ("failed", 0))
+        self.assertNotIn("registration", failed["files"][0])
+        with self.assertRaises(ValidationError):
+            self.manager.import_images(self.tid, failed["id"], self.service.catalog)
+        self.assertEqual(self.output.read_bytes(), RAW + b"changed")
+
+        self.output.write_bytes(RAW)
+        restored = self.run_transfer(AssertionError("核对恢复的文件时不联网"), failed)
+        self.assertEqual(restored["status"], "completed")
+        verify = transfer_worker.Transfer.verify
+
+        def sync_after_check(*args):
+            result = verify(*args)
+            before = self.output.stat()
+            self.output.write_bytes(RAW[:-1] + b"!")
+            os.utime(self.output, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+            return result
+
+        with patch.object(transfer_worker.Transfer, "verify", sync_after_check):
+            checked = self.run_transfer(AssertionError("离线复核不联网"), restored, "verify")
+        self.http.assert_not_called()
+        self.assertEqual(checked["status"], "failed")
+        self.assertNotIn("registration", checked["files"][0])
+        self.output.write_bytes(RAW)
+        recovered = self.run_transfer(AssertionError("重试离线复核不联网"), checked, "retry")
+        self.assertEqual((recovered["status"], recovered["files"][0]["registration"]), ("completed", "ready"))
+
+    def test_metadata_change_allows_recheck_but_identical_size_replacement_does_not(self):
+        self.plan()
+        job = self.run_transfer(lambda url, **kw: Body(url))
+        before = self.output.stat()
+        os.utime(self.output, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(self.manager.get(self.tid, job["id"])["files"][0]["registration"], "changed")
+        checked = self.run_transfer(AssertionError("仅修改时间变化，离线复核可恢复"), job, "verify")
+        self.assertEqual((checked["status"], checked["files"][0]["registration"]), ("completed", "ready"))
+        old = self.output.rename(self.root / "old")
+        self.output.write_bytes(RAW)
+        replacement = self.run_transfer(AssertionError("替换文件时不能联网"), checked, "verify")
+        self.assertEqual(replacement["status"], "failed")
+        self.assertNotIn("registration", replacement["files"][0])
+        self.output.rename(self.root / "new")
+        old.rename(self.output)
+        fixed = self.run_transfer(AssertionError("恢复原文件后可以重试离线复核"), replacement, "retry")
+        self.assertEqual(fixed["status"], "completed")

@@ -3,6 +3,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import stat
@@ -12,7 +13,7 @@ import threading
 
 from . import archive_files as archive,delivery_plan as plans,delivery_present as present
 from . import production,result_report as report
-from .auditstate import atomic_json
+from .auditstate import atomic_json, fingerprint
 from .dependencies import child_environment
 from .domain import ValidationError
 from .result_view import check_keys
@@ -53,7 +54,7 @@ def extra(record,root,poll):
         fd=os.open(path.name,archive.READ_FLAGS,dir_fd=parent)
         with os.fdopen(fd,"rb") as src,dest.open("xb") as out:
             st=os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or archive.attrs(st)!=record["attrs"]:
+            if not stat.S_ISREG(st.st_mode) or archive.attrs(st)!=record["attrs"] or st.st_size!=record["size"]:
                 raise ValidationError("输入附件已变化")
             while chunk:=src.read(4*1024**2):
                 poll()
@@ -72,10 +73,25 @@ def sync(path):
         os.close(fd)
 
 
-def manifest(folder,doc,poll):
+def manifest(folder,doc,poll,stamps=None):
     registered={a["file"] for a in doc["files"]}
-    registered.update(a["file"] for a in doc["inputs_included"])
-    registered.update(("report.json","report.html","layers.csv","coverage.csv","quality/overview.png"))
+    if len(registered)!=len(doc["files"]):
+        raise ValidationError("交付图层文件名重复，请重新检查")
+    attachments={}
+    digests=set()
+    roles={role for role,_ in plans.ATTACHMENTS.values()}
+    for item in doc["inputs_included"]:
+        name=item["file"]
+        if (name in registered or not name.startswith("inputs/") or item.get("role") not in roles
+                or item["sha256"] in digests or not item.get("run") or not item.get("id")
+                or type(item.get("size"))!=int or item["size"]<=0):
+            raise ValidationError("交付附件重复或来源、类型、文件大小不完整，请重新检查")
+        registered.add(name)
+        attachments[name]=item
+        digests.add(item["sha256"])
+    registered.update(("report.json","report.html","quality/overview.png"))
+    # Recompute the set from the report, independently of files found on disk.
+    registered.update(present.csv_report(None,doc))
     if doc["output"]["gpkg"]:
         registered.add("quality/quality.gpkg")
     if doc["output"]["qgis"]:
@@ -83,22 +99,9 @@ def manifest(folder,doc,poll):
     if doc["output"]["pdf"]:
         registered.add("report.pdf")
     if doc["issues"]:
-        registered.update(("quality/gaps.csv","quality/reasons.csv","quality/issues.png"))
+        registered.update(("quality/gaps.csv","quality/issues.png"))
         if doc["issues"].get("review"):
             registered.add("quality/review-sites.csv")
-    if doc.get("planar"):
-        registered.add("planar.csv")
-        if doc["planar"].get("rows"):
-            registered.add("quality/planar-points.csv")
-    for run in doc["executions"]:
-        if any(step["results"].get("display",{}).get("refinement") for step in run["history"]):
-            registered.add("seams.csv")
-        if review:=run.get("selection_evidence"):
-            registered.add("selection.csv")
-            if "original_count" not in review and review["pairs"]:
-                registered.add("pair-estimates.csv")
-    if any(s["mode"]=="height_check" for s in doc["executions"]):
-        registered.add("height.csv")
     dirs=[folder]
     entries=[]
     for path in sorted(folder.rglob("*")):
@@ -118,9 +121,11 @@ def manifest(folder,doc,poll):
         checksum=production.digest(path,poll)
         if archive.attrs(path.stat())!=before:
             raise ValidationError("交付期间文件有变")
-        for item in doc["inputs_included"]:
-            if item["file"]==name and item["sha256"]!=checksum:
-                raise ValidationError("附件副本摘要与来源不符")
+        item=attachments.get(name)
+        if item and (item["sha256"]!=checksum or item["size"]!=before[2]):
+            raise ValidationError("附件副本大小或摘要与来源不符")
+        if stamps is not None:
+            stamps[name]=before
         sync(path)
         entries.append(dict(file=name,bytes=before[2],sha256=checksum))
     if registered:
@@ -131,9 +136,32 @@ def manifest(folder,doc,poll):
     sums=folder/"SHA256SUMS"
     sums.write_text("".join(f"{item['sha256']}  {item['file']}\n" for item in entries),"utf8")
     sync(sums)
+    if stamps is not None:
+        for special in (path,sums):
+            stamps[special.name]=archive.attrs(special.stat())
     for path in reversed(dirs):
         sync(path)
     return len(entries)+1,sum(a["bytes"] for a in entries)+sums.stat().st_size
+
+
+def output_current(folder,stamps,count,total):
+    """Compare attributes of known files only, without rehashing large rasters."""
+    if not stamps or len(stamps)!=count or sum(a[2] for a in stamps.values())!=total:
+        return False
+    groups={}
+    for name,expected in stamps.items():
+        path=Path(name)
+        groups.setdefault(path.parent,[]).append((path.name,expected))
+    try:
+        for parent,items in groups.items():
+            with archive.directory(folder/parent) as fd:
+                for name,expected in items:
+                    info=archive.regular_stat(fd,name)
+                    if info is None or archive.attrs(info)!=expected:
+                        return False
+    except (OSError,ValidationError):
+        return False
+    return True
 
 
 def child(script,base,env,cmd,poll,update,begin,end):
@@ -179,6 +207,16 @@ def child(script,base,env,cmd,poll,update,begin,end):
         raise ValidationError(hint+(" · "+error if error else ""))
 
 
+def paired_products(records,run,key):
+    """Only switch between two final layers from the selected run."""
+    roles={"dem/product":"DEM","mosaic/product":"DOM"}
+    if key not in roles:
+        return {}
+    picked={name:roles[rec["id"]] for name,rec in records.items()
+            if rec["run"]==run and rec["id"] in roles}
+    return picked if len(picked)==2 and set(picked.values())=={"DEM","DOM"} else {}
+
+
 def assemble(plan,base,poll,update):
     package=base/"product"
     package.mkdir(mode=0o700)
@@ -186,6 +224,9 @@ def assemble(plan,base,poll,update):
     for i,b in enumerate(books):
         update(2+16*i/len(books),"核验生产步骤与原始摘要 · "+b.rid[:8])
         verify(b,poll)
+    if plan.series:
+        update(18,"核验对照版本与权重摘要")
+        plan.series.verify(poll,already_checked={b.rid for b in books})
     poll()
     update(18,"核对原格与坐标")
     atomic_json(base/"request.json",plan.request())
@@ -209,7 +250,8 @@ def assemble(plan,base,poll,update):
             limits=None
         if primary:
             focus=rec
-        layers[name]=dict(title=rec["title"]+" · "+rec["run"][:8],primary=primary,range=limits)
+        layers[name]=dict(title=rec["title"]+" · "+rec["run"][:8],primary=primary,range=limits,
+                          samples=proof.pop("samples",None))
     if plan.opts["format"]!="none" and not focus:
         raise ValidationError("缺少主产品交付记录")
     if set(plan.records)-set(quality["rasters"]):
@@ -217,7 +259,9 @@ def assemble(plan,base,poll,update):
     qgis=None
     if plan.opts["qgis"]:
         update(71,"移动至临时中文路径，重开 QGIS 工程并核对各层")
-        atomic_json(base/"qgis.json",dict(items=layers,vectors=quality["vectors"]))
+        products=paired_products(plan.records,books[0].rid,plan.key)
+        atomic_json(base/"qgis.json",dict(items=layers,vectors=quality["vectors"],
+                                          products=products,run=books[0].rid))
         env=dict(PATH="/usr/bin:/bin",LANG="C.UTF-8",QT_QPA_PLATFORM="offscreen",QGIS_DISABLE_MESSAGE_HOOKS="1",
             QGIS_CUSTOM_CONFIG_PATH=str(base/"qgis-data"),XDG_CONFIG_HOME=str(base/"configuration"),
             XDG_CACHE_HOME=str(base/"cache"),XDG_DATA_HOME=str(base/"data"))
@@ -229,6 +273,8 @@ def assemble(plan,base,poll,update):
         assets.append(extra(item,package,poll))
     update(87,"生成可离线查看的质检报告和明细")
     doc=report.make(books,plan.key,plan.opts,items,quality,assets)
+    if plan.series:
+        doc["comparison"]=plan.series.report(quality["series"])
     if plan.planar:
         doc["planar"]=plan.planar
         doc["status"]["planar"]=plan.planar["evidence"]
@@ -236,11 +282,71 @@ def assemble(plan,base,poll,update):
     poll()
     present.write(package,doc,plan.opts["pdf"])
     update(91,"复读文件与清单，核对父版")
-    count,total=manifest(package,doc,poll)
+    stamps={}
+    count,total=manifest(package,doc,poll,stamps)
     for b in books:
         poll()
         verify(b,poll,full=False)
-    return dict(count=count,bytes=total,proof=doc["proof"],status_flags=doc["status"],facts=present.facts(doc))
+    if plan.series:
+        plan.series.verify(poll)
+    if not output_current(package,stamps,count,total):
+        raise ValidationError("交付目录在核验后发生变化，已停止保存。请重新检查")
+    return dict(count=count,bytes=total,assets=len(assets),asset_bytes=sum(r["size"] for r in assets),stamps=stamps,
+                proof=doc["proof"],status_flags=doc["status"],facts=present.facts(doc))
+
+
+# Only a finished batch survives a restart. Keep it with the run so a deleted
+# or copied task cannot revive another task's batch or grant attachment consent.
+RECEIPT = "last-delivery.json"
+
+
+def _save_receipt(run, data, stamps):
+    body = dict(schema=1, task_id=run.parent.name, receipt=data, stamps=stamps)
+    atomic_json(run / RECEIPT, {**body, "digest": fingerprint(body)})
+
+
+def _checked_status(data, stamps):
+    if data["status"]=="succeeded" and not output_current(
+            Path(data["path"]),stamps,data["count"],data["bytes"]):
+        return dict(data,status="stale",activity="原批次已完成。交付目录不可读、文件缺失或属性已变，请核对原目录或重新导出。")
+    return data
+
+
+def _last_receipt(production_jobs, tid, rid):
+    run = production_jobs._run(tid,rid)
+    path = run / RECEIPT
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return {"status":"none"}
+        saved = production.document(path)
+        digest = saved.pop("digest")
+        data, stamps = saved["receipt"], saved["stamps"]
+        opts = data["choices"]
+        if (saved["schema"]!=1 or saved["task_id"]!=tid or data["run"]!=rid or "task_id" in data
+                or digest!=fingerprint(saved) or data["status"]!="succeeded"
+                or not re.fullmatch("[a-f0-9]{32}",data["id"])
+                or not re.fullmatch("[a-f0-9]{64}",data["plan_hash"])
+                or not opts["groups"] or opts["groups"][0]["run"]!=rid
+                or opts["groups"][0]["version"]!=opts["version"]
+                or not isinstance(opts["options"],dict) or opts["options"].get("extras_ack") is not False
+                or data["cancellable"] is not False or data["percent"]!=100
+                or not isinstance(stamps,dict) or not {"manifest.json","SHA256SUMS","report.json"}<=stamps.keys()):
+            raise ValueError
+        parent = Path(archive.target_path(opts["directory"]))
+        expected = parent / f"Moon-{rid[:8]}-{data['id'][:8]}"
+        if data["path"]!=str(expected) or parent.is_relative_to(production_jobs.store.data_dir):
+            raise ValueError
+        for name, attrs in stamps.items():
+            if (not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*",name)
+                    or ".." in name.split("/") or str(Path(name))!=name
+                    or not isinstance(attrs,list) or len(attrs)!=5 or not all(type(n) is int for n in attrs)):
+                raise ValueError
+        return _checked_status(data,stamps)
+    except (OSError,ValueError,KeyError,AttributeError,IndexError,TypeError,RecursionError):
+        # A damaged old receipt must not prevent a fresh user-confirmed export.
+        return {"status":"none","history_unavailable":True}
 
 
 class Job:
@@ -248,14 +354,16 @@ class Job:
         self.plan=plan
         self.guard=threading.Lock()
         self.stop=threading.Event()
+        self.stamps={}
         self.key=secrets.token_hex(16)
-        self.data=dict(id=self.key,run=plan.books[0].rid,status="running",percent=0,
+        self.data=dict(id=self.key,run=plan.books[0].rid,plan_hash=plan.sign,status="running",percent=0,
                        activity="准备本地交付目录",created_at=now(),cancellable=True,choices=plan.choices)
         self.thread=threading.Thread(target=self.run,name="local-delivery",daemon=True)
 
-    def status(self):
+    def status(self,*,recheck=False):
         with self.guard:
-            return dict(self.data)
+            data=dict(self.data)
+        return _checked_status(data,self.stamps) if recheck else data
 
     def cancel(self):
         with self.guard:
@@ -289,6 +397,7 @@ class Job:
                 with TemporaryDirectory(prefix=".lunar-delivery-",dir=parent) as tmp:
                     base=Path(tmp)
                     result=assemble(q,base,self.poll,self.update)
+                    self.stamps=result.pop("stamps")
                     with archive.directory(parent) as current:
                         if not os.path.samestat(os.fstat(fd),os.fstat(current)):
                             raise ValidationError("交付目录已变化，请重新选择")
@@ -297,7 +406,16 @@ class Job:
                         self.data.update(cancellable=False,activity="核验通过，正在保存",percent=99)
                     archive.rename_new(fd,base.name+"/product",target)
                     os.fsync(fd)
-            self.finish("succeeded","已保存并核对，可离线查看",path=str(parent/target),percent=100,**result)
+                # Publish the receipt under the same delivery lock, after the
+                # folder is durable. A history write failure cannot undo it.
+                finished = dict(self.data,status="succeeded",activity="已保存并核对，可离线查看",
+                                finished_at=now(),path=str(parent/target),percent=100,**result)
+                try:
+                    _save_receipt(q.books[0].path,finished,self.stamps)
+                except (OSError,ValueError,TypeError):
+                    finished["history_unavailable"]=True
+                with self.guard:
+                    self.data=finished
         except Stopped:
             self.finish("cancelled","已取消，原运行未改变")
         except BlockingIOError:
@@ -329,7 +447,7 @@ class Delivery:
     def request(self,tid,rid,action,data):
         if action=="setup":
             check_keys(data,("version","layer"))
-            return plans.setup(self.views,self.views.books.get(tid,rid,data["version"]),data["layer"])
+            return plans.setup(self.views,plans.current_book(self.views,tid,rid,data["version"]),data["layer"])
         if action=="plan":
             return plans.Plan(self.views,tid,rid,data).description
         if action=="start":
@@ -341,22 +459,34 @@ class Delivery:
                 if any(v.status()["status"]=="running" for v in self.jobs.values()):
                     raise ValidationError("已有交付正在进行，请稍后再试")
                 job=Job(plan)
+                try:
+                    job.thread.start()
+                except (RuntimeError,OSError) as exc:
+                    raise ValidationError("无法启动成果交付，请稍后重试") from exc
                 self.jobs[tid,rid]=job
                 self.jobs.move_to_end((tid,rid))
                 while len(self.jobs)>12:
                     self.jobs.popitem(last=False)
-                job.thread.start()
-                return job.status()
+                return dict(job.status(),task_id=tid)
         if action in ("status","cancel"):
             check_keys(data,("id",) if action=="cancel" else ())
             self.views.production.store.get_task(tid)
             with self.lock:
                 job=self.jobs.get((tid,rid))
-                if job and action=="status":
-                    return job.status()
-                if job and data.get("id")==job.key:
-                    return job.cancel()
-                if action=="status":
-                    return {"status":"none"}
-                raise ValidationError("交付批次已变更，请刷新")
+                if action=="cancel":
+                    if not job or data.get("id")!=job.key:
+                        raise ValidationError("交付批次已变更，请刷新")
+                    job.cancel()
+            # A removable export disk can be slow. Never hold the task queue
+            # lock while reviewing a previous export.
+            receipt=job.status() if job else None
+            if not receipt or (action=="status" and receipt["status"]=="succeeded" and not receipt.get("history_unavailable")):
+                # Another local window may have published a newer batch.
+                receipt=_last_receipt(self.views.production,tid,rid)
+            elif receipt["status"]=="succeeded":
+                receipt=_checked_status(receipt,job.stamps)
+            with self.lock:
+                if job is not self.jobs.get((tid,rid)):
+                    raise ValidationError("交付批次已变更，请重新查询")
+            return receipt if receipt["status"]=="none" else dict(receipt,task_id=tid)
         raise ValidationError("未知交付操作")

@@ -7,6 +7,7 @@ import http.client
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 from . import lro_kernels as lro
@@ -34,9 +35,8 @@ def index(kind):
     params = {"list-type": "2", "prefix": prefix}
     results = {}
     for _ in range(20):
-        with lro._open(ORIGIN + "?" + urllib.parse.urlencode(params)) as response:
-            raw = response.read(lro.LIMIT + 1)
-        if len(raw) > lro.LIMIT or b"<!" in raw:
+        raw = lro._listing(ORIGIN + "?" + urllib.parse.urlencode(params), "USGS 核目录")
+        if b"<!" in raw:
             raise ValidationError("USGS 核目录响应异常")
         try:
             root = ET.fromstring(raw)
@@ -53,9 +53,10 @@ def index(kind):
             try:
                 size = int(row.findtext(NS + "Size", ""))
                 source = url(name)
+                first, last = (datetime.strptime(v, "%Y%m%d") for v in name.split("_")[-3:-1])
             except ValueError:
                 continue
-            if ORIGIN + key == source and 1024 <= size <= lro.MAX_FILE:
+            if ORIGIN + key == source and first <= last and 1024 <= size <= lro.MAX_FILE:
                 results[name] = {"name": name, "url": source, "size": size, "etag": etag}
         if root.findtext(NS + "IsTruncated") == "false":
             return list(results.values())
@@ -92,6 +93,14 @@ def _digest(stream, size, etag, poll, output=None):
     return computed == etag and not stream.read(1)
 
 
+def _verified(stream, name, size, etag, poll):
+    magic = b"DAF/CK" if name.endswith(".bc") else b"DAF/SPK"
+    stream.seek(0)
+    recognized = stream.read(8).startswith(magic)
+    stream.seek(0)
+    return recognized and _digest(stream, size, etag, poll)
+
+
 def matches(path, poll=lambda: None):
     meta = path.with_suffix(path.suffix + ".etag.json")
     if path.is_symlink() or meta.is_symlink() or not meta.is_file():
@@ -102,7 +111,7 @@ def matches(path, poll=lambda: None):
         if not 1024 <= size <= lro.MAX_FILE or size != record.get("size") or not ETAG.fullmatch(record["etag"]):
             return False
         with path.open("rb") as stream:
-            return _digest(stream, size, record["etag"], poll)
+            return _verified(stream, path.name, size, record["etag"], poll)
     except (ValueError, KeyError, TypeError, OSError):
         return False
 
@@ -135,14 +144,24 @@ def _resume(stream, item, poll, progress):
                 while stream.tell()<size:
                     poll()
                     progress(item["name"],stream.tell(),size)
-                    piece=response.read(min(256*1024,size-stream.tell()))
+                    remaining = size - stream.tell()
+                    piece = response.read(min(256 * 1024, remaining))
                     if not piece:
-                        raise http.client.IncompleteRead(b"",size-stream.tell())
-                    stream.write(piece)
-                if response.read(1):
-                    raise ValidationError("USGS 核文件超过归档长度，未通过校验")
+                        raise http.client.IncompleteRead(b"", remaining)
+                    # Never leave a complete-looking part after rejecting an oversized response.
+                    extra = len(piece) == remaining and response.read(1)
+                    try:
+                        if extra:
+                            stream.seek(start)
+                            stream.truncate()
+                            raise ValidationError("USGS 核文件超过归档长度，已撤销本次接收的内容")
+                        stream.write(piece)
+                    except OSError as exc:
+                        raise ValidationError("无法写入 KPLO 暂存文件，请检查磁盘空间和权限。"+str(exc)[:200]) from exc
                 return
         except urllib.error.HTTPError as exc:
+            if exc.code in (412, 416):
+                raise ValidationError(f"USGS 核文件版本或续传范围变化（HTTP {exc.code}），未拼接，请重新检查") from exc
             if exc.code not in (408,429) and exc.code<500 or attempt==2:
                 raise ValidationError(f"USGS 归档响应 HTTP {exc.code}，重新检查后可续传") from exc
         except (http.client.HTTPException,OSError) as exc:
@@ -163,7 +182,7 @@ def obtain(data_dir, item, poll, progress=lambda *_:None):
     if target.exists() or target.is_symlink():
         if not target.is_symlink() and target.is_file() and target.stat().st_size == size:
             with target.open("rb") as stream:
-                if _digest(stream, size, etag, poll):
+                if _verified(stream, item["name"], size, etag, poll):
                     atomic_json(target.with_suffix(target.suffix + ".etag.json"), {"size": size, "etag": etag})
                     return target
         raise ValidationError("已有 KPLO 核缓存不符合官方校验，请核对后移走 " + str(target))
@@ -173,16 +192,12 @@ def obtain(data_dir, item, poll, progress=lambda *_:None):
         raise ValidationError("KPLO 核文件暂存路径无效")
     with part.open("a+b") as stream:
         if stream.tell()>size:
-            raise ValidationError("KPLO 暂存文件超出预计长度，请在数据管理中核对后清理")
+            raise ValidationError("KPLO 暂存文件超出预计长度，请核对后移走 " + str(part))
         reserve_auxiliary(data_dir, size-stream.tell())
         _resume(stream,item,poll,progress)
         stream.flush()
         os.fsync(stream.fileno())
-        stream.seek(0)
-        magic = b"DAF/CK" if item["name"].endswith(".bc") else b"DAF/SPK"
-        recognized=stream.read(8).startswith(magic)
-        stream.seek(0)
-        if not recognized or not _digest(stream,size,etag,poll):
+        if not _verified(stream, item["name"], size, etag, poll):
             part.unlink()
             raise ValidationError("USGS 核文件校验不通过，已丢弃未通过的暂存副本，请重新检查")
         poll()

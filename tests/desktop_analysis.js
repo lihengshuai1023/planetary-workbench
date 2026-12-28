@@ -14,7 +14,10 @@
     await openTask(fixture.task);
     q("[data-section=online-search-panel]").click();
     await until(()=>onlinePage?.total_loaded===2&&!onlineBusy,"检索载入");
-    click("online-pairs");click("an-review-select");
+    click("online-pairs");click("an-review");
+    await until(()=>!$("an-results").hidden&&!$("an-close").disabled,"像对预览");
+    if(onlinePage.selected_count)throw Error("仅筛选不得改变勾选");
+    $("an-bulk").open=true;click("an-select-all");
     await until(()=>!$("an-results").hidden&&q("#an-list .an-pick")&&!$("an-close").disabled&&onlinePage.selected_count===2,"检索筛选并勾选");
     await capture("pairs");
     click("an-clear-all");
@@ -36,6 +39,8 @@
     await until(()=>!$("an-close").disabled&&q("#an-list tr.is-partial")&&catalogPage.selected===1,"本地像对单景取消");
     q("#an-list .an-use").click();
     await until(()=>!$("production-panel").hidden&&$("prod-mode").value==="dem"&&$("prod-chosen").children.length===2,"放入处理");
+    q('[aria-controls="prod-tools-menu"]').click();
+    await until(()=>$("prod-terrain").getClientRects().length,"展开辅助工具");
     click("prod-terrain");
     await until(()=>!$("an-map").hidden&&$("an-preview").naturalWidth>0,"历史");
     click("an-close");

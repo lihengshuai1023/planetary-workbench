@@ -7,6 +7,7 @@ from .auditstate import fingerprint
 from .domain import ValidationError
 
 MAX_PAIRS=128
+BACKUP_LIMITS={"max_gap_m2":1e14,"min_direct":100,"max_p95_m":10000,"max_lr_px":1000}
 
 
 def settings(raw,opts):
@@ -16,11 +17,35 @@ def settings(raw,opts):
         raise ValidationError("多像对生产需从控制网带入同一已核验相机版本并选择立体成果")
     if opts["mode"]!="dem":
         raise ValidationError("请先按多像对生成 DEM")
-    if opts.get("windows") or "trial" in opts or "batch_size" in raw:
-        raise ValidationError("多像对生产请用研究区自动裁窗。试匹配和手工裁窗需先选择单对")
+    if opts.get("windows") or "batch_size" in raw:
+        raise ValidationError("多像对生产请用研究区自动裁窗。手工裁窗需先选择单对")
     if not isinstance(rows,list) or not 1<=len(rows)<=MAX_PAIRS:
         raise ValidationError(f"请选择 1–{MAX_PAIRS} 个同源像对")
-    if not opts.get("auto_margin") and "map_spacing_m" not in opts:
+    if "trial" in opts:
+        if opts["trial"]["zone"]=="area":
+            raise ValidationError("多像对试匹配请选择区内小窗，如中心、低纹理或坡面")
+        picks=raw.get("trial_pairs",list(range(len(rows))))
+        if (not isinstance(picks,list) or not picks or
+                any(type(i) is not int or not 0<=i<len(rows) for i in picks) or len(set(picks))!=len(picks)):
+            raise ValidationError("请选择本组中的试验像对，不要重复选择")
+        opts["trial_pairs"]=sorted(picks)
+        trial=opts["trial"]
+        if "zones" in trial:
+            from .stereo_trial import METHODS
+            # The production state document is bounded. Stay within the
+            # previous maximum number of persisted trial step reports.
+            per_pair=len(trial["zones"])*(1+len(trial["methods"]))
+            maximum=MAX_PAIRS*(1+len(METHODS))//per_pair
+            if len(picks)>maximum:
+                raise ValidationError(f"本次试窗和方法组合最多保留 {maximum} 对诊断，请分批填写试验像对序号")
+    if "backup_limits" in raw:
+        limits=raw["backup_limits"]
+        if (not isinstance(limits,dict) or not limits or set(limits)-BACKUP_LIMITS.keys()
+                or any(type(v) not in (float,int) or not 0<=v<=BACKUP_LIMITS[k] for k,v in limits.items())):
+            raise ValidationError("请核对备用对的缺口、直接落点覆盖、交会误差或左右差门槛")
+        opts["backup_limits"]=dict(limits)
+    if not opts.get("auto_margin") and ("map_spacing_m" not in opts or any(
+            not (k or opts["matching"]).startswith("map_") for k in opts.get("pair_methods",[]))):
         raise ValidationError("多像对需启用研究区自动裁窗，或使用参考地形预投影")
     result=[]
     seen=set()
@@ -45,7 +70,57 @@ def settings(raw,opts):
         result.append(dict(p))
     if set(ids)!=set().union(*seen):
         raise ValidationError("有影像没有分配到像对。桥接与锚定景可保留在相机解中，无需列入立体输入")
+    if "backup_limits" in opts and not any("backup_for" in p for p in rows):
+        raise ValidationError("请先指定备用像对，再设置备用门槛")
     opts["pairs"]=result
+    if "selection_version" in raw:
+        version=raw["selection_version"]
+        if type(version) is not int or not 0<version<2**53:
+            raise ValidationError("请重新导入已保存的组片版本")
+        opts["selection_version"]=version
+
+
+def membership(images,options):
+    """Observation keys from validated camera labels, including the NAC head."""
+    from .stereo_pairs import identity
+    by_id={v["id"]:identity(v.get("product_id") or "") for v in images}
+    result=[]
+    for pair in options["pairs"]:
+        scenes=[by_id.get(pair.get(k)) for k in ("left","right")]
+        if not all(scenes):
+            return []
+        item=dict(scenes=scenes)
+        if "backup_for" in pair:
+            item.update(primary=result[pair["backup_for"]]["scenes"],below=pair["backup_below"])
+        result.append(item)
+    return result
+
+
+def verify_selection(root,task_id,images,opts,region):
+    """Accept only an explicitly imported version and its original main/backup links."""
+    import json,sqlite3
+    from contextlib import closing
+    from .domain import ConflictError
+    from .effective_coverage import active_key
+    try:
+        with closing(sqlite3.connect((root/"search.sqlite3").resolve().as_uri()+"?mode=ro",uri=True)) as db:
+            row=db.execute("SELECT document FROM smart_plans WHERE task_id=?",(task_id,)).fetchone()
+            current_key=active_key(None,task_id,region,db=db)
+    except sqlite3.Error as exc:
+        raise ConflictError("无法核对原选片方案，请检查任务记录后再导入") from exc
+    doc=json.loads(row[0]) if row else {}
+    if (doc.get("version")!=opts["selection_version"] or
+            doc.get("region_key")!=current_key or
+            doc.get("options",{}).get("partition_scope")!=opts.get("partition_scope")):
+        raise ConflictError("已导入的选片版本、范围或分区已变化，请重新导入像对，或改为手动组片")
+    primary={g.get("key") or "+".join(g["scenes"]):sorted(g["scenes"]) for g in doc["groups"]}
+    reserves=[(sorted(g["scenes"]),primary[g["primary"]],g["below"]) for g in doc.get("backups",[])]
+    links=membership(images,opts)
+    if not links or any(
+        (sorted(p["scenes"]),sorted(p["primary"]),p["below"]) not in reserves if "primary" in p else
+        sorted(p["scenes"]) not in primary.values() for p in links
+    ):
+        raise ConflictError("当前相机或主备对与已选方案不一致，请重新导入或改为手动组片")
 
 
 def observation(image):
@@ -67,6 +142,8 @@ def identify(opts,images):
         ident=fingerprint(sorted([x["id"],y["id"]]))[:16]
         member=dict(id=ident,number=i+1,indices=[a,b],sensor=x["sensor"],
                     observations=[x["observation"],y["observation"]])
+        if "pair_methods" in opts:
+            member["matching"]=opts["pair_methods"][i] or opts["matching"]
         if "backup_for" in row:
             parent=pairs[row["backup_for"]]
             member.update(backup_for=parent["id"],primary=parent["number"],backup_below=row["backup_below"])
@@ -80,9 +157,12 @@ def steps(opts,images):
     from .production_plan import build_steps
     from .stereo_trial import adapt
     pairs=identify(opts,images)
+    if "trial" in opts:
+        pairs=[pairs[i] for i in opts["trial_pairs"]]
     prepared=build_steps("camera",images)
     cameras={s["index"]:s["id"] for s in prepared if s["kind"]=="camera"}
     shared=Counter(i for p in pairs for i in p["indices"])
+    prepared=[i for i in prepared if i["index"] in shared]
     for item in prepared:
         item["uses"]=shared[item["index"]]
     result=list(prepared)
@@ -90,13 +170,16 @@ def steps(opts,images):
         name=("备用" if "backup_for" in p else "第")+str(p["number"])+" 对"
         a,b=p["indices"]
         members=[images[a],images[b]]
-        pair=adapt(build_steps("dem",members,opts["matching"]),opts)
+        method=p.get("matching",opts["matching"])
+        pair=adapt(build_steps("dem",members,method),opts)
         for step in pair:
-            if step["kind"] not in ("dem","stereo"):
+            if step["kind"] not in ("dem","stereo","trial","trial_site"):
                 continue
             kind=step["kind"]
-            deps=[cameras[a],cameras[b]] if kind=="stereo" else ["stereo-"+p["id"]]
-            result.append(dict(step,id=kind+"-"+p["id"],pair=p,dependencies=deps,
+            deps=["stereo-"+p["id"]] if kind=="dem" else [cameras[a],cameras[b]]
+            if kind=="trial":
+                deps.append(step["dependencies"][-1]+"-"+p["id"])
+            result.append(dict(step,id=step["id"]+"-"+p["id"],pair=p,dependencies=deps,
                                label=f"{name} · {step['label']} · {images[a]['product_id']} ＋ {images[b]['product_id']}"))
     return result
 
@@ -114,6 +197,11 @@ def estimate(images,opts,grids):
     else:
         projected=0
     workspace=max(estimate(items,single,grids) for items in pair_images)
+    if "trial" in opts:
+        # Each successful window retains the direct count and ray error rasters.
+        from .stereo_trial import LIMIT
+        zones=len(opts["trial"].get("zones",[None]))
+        return max(RESERVE,workspace)+base+len(opts["trial_pairs"])*zones*len(opts["trial"]["methods"])*LIMIT**2*8
     area=sum(g["width"]*g["height"] for g in grids.values())
     kept=sum(32*max(projected,sum(i["samples"]*i["lines"] for i in pair))+area*64 for pair in pair_images)
     return max(RESERVE,workspace)+base+kept
@@ -133,11 +221,30 @@ def view(ctx,step):
     if [v["image_id"] for v in updated]!=[i["id"] for i in images]:
         raise ValidationError("像对相机绑定次序不一致，请重新检查方案")
     ctx.opts=dict(options,image_ids=[i["id"] for i in images])
+    if "matching" in pair:
+        ctx.opts["matching"]=pair["matching"]
     ctx.plan=dict(base,images=images,camera_solution=dict(solution,updated=updated),options=ctx.opts)
     try:
         yield
     finally:
         ctx.plan,ctx.opts=base,options
+
+
+def backup_forecast(snapshot,pair):
+    """Only a registered camera review can estimate replacement of the primary's support."""
+    if not pair.get("primary"):
+        return None
+    report=snapshot.get("camera_review") or {}
+    rows=report.get("details",[])
+    if len(rows)<pair["number"]:
+        return None
+    a,b=rows[pair["primary"]-1],rows[pair["number"]-1]
+    entry=next((v for v in report.get("backups",[]) if v["primary"]==a["key"] and v["key"]==b["key"]),None)
+    source=next((v for v in report.get("alternatives",[]) if v["key"]==a["key"]),None)
+    if not entry or not source:
+        return None
+    return dict(critical=source["critical_percent"],replacement=entry["replace_percent"],
+                remaining=entry["remaining_loss"],shared=bool(entry["shared"]))
 
 
 def status(snapshot,state,invalid):
@@ -169,7 +276,13 @@ def status(snapshot,state,invalid):
         if phase in ("invalid","failed"):
             error="。".join(upstream(step,set())) or error
         cloud=reports.get(stereo,{}).get("cloud")
+        reason=state.get("backup_decisions",{}).get(p["id"])
+        spatial=state.get("backup_spatial",{}).get(p["id"])
+        forecast=backup_forecast(snapshot,p)
         rows.append(dict(p,status=phase,dem=key,stereo=stereo,message=error,coverage=stats.get("coverage_percent"),
+                         **({"trigger":reason} if reason else {}),
+                         **({"spatial":spatial} if spatial else {}),
+                         **({"backup_forecast":forecast} if forecast else {}),
                          inside=cloud.get("inside_points") if cloud else None,
                          shared=any(set(p["observations"])&set(s["pair"]["observations"])
                                     for s in snapshot["steps"] if s["kind"]=="dem" and s.get("pair")
@@ -177,18 +290,124 @@ def status(snapshot,state,invalid):
     return rows
 
 
-def standby(p,completed):
+def trigger(p,completed,limits):
+    """Actual conditions for dispatch. Missing evidence cannot silently pass a threshold."""
+    primary=p["backup_for"]
+    earlier=completed.get("dem-"+primary)
+    if not earlier:
+        return "主对未生成 DEM"
+    surface=earlier["result"]["raster"]
+    cloud=completed.get("stereo-"+primary,{}).get("result",{}).get("cloud",{})
+    direct=cloud.get("direct_percent")
+    if cloud.get("region_cells") and "occupied_cells" in cloud:
+        direct=100*cloud["occupied_cells"]/cloud["region_cells"]
+    valid=surface.get("coverage_percent")
+    if surface.get("area_pixels") and "valid_pixels" in surface:
+        valid=100*surface["valid_pixels"]/surface["area_pixels"]
+    criteria=[("coverage","主对覆盖率",valid,"%","<"),
+              ("max_gap_m2","最大无值缺口",surface.get("largest_gap_m2")," m²",">"),
+              ("min_direct","直接落点覆盖率",direct,"%","<"),
+              ("max_p95_m","射线交会 P95",(cloud.get("intersection_m") or {}).get("p95")," m",">"),
+              ("max_lr_px","左右差均值",((cloud.get("disparity") or {}).get("left_right_px") or {}).get("mean")," px",">")]
+    thresholds=dict(limits)
+    if p["backup_below"]:
+        thresholds["coverage"]=p["backup_below"]
+    reasons=[]
+    for name,label,value,unit,op in criteria:
+        if name not in thresholds:
+            continue
+        threshold=thresholds[name]
+        if value is None:
+            reasons.append(label+"未知")
+        elif (value<threshold if op=="<" else value>threshold):
+            reasons.append(f"{label} {value:.6g}{unit} {op} {threshold:g}{unit}")
+    return "、".join(reasons)
+
+
+def standby(p,completed,limits=None):
     if not p or "backup_for" not in p:
         return False
-    earlier=completed.get("dem-"+p["backup_for"])
-    return bool(earlier and earlier["result"]["raster"]["coverage_percent"]>=p["backup_below"])
+    return not trigger(p,completed,limits or {})
 
+
+def _single_trial(trial,steps,reports,invalid,failures):
+    """有可用读数不等于可推荐。只比较本对已按计划执行的方法。"""
+    from .stereo_trial import compare
+    expected={s["id"]:s["method"] for s in steps if s["kind"]=="trial"}
+    rows=[reports[k] for k,m in expected.items() if k in reports and
+          reports[k]["kind"]=="trial" and reports[k]["result"]["trial"].get("method")==m]
+    result=compare(rows,invalid)
+    outstanding=expected.keys()-failures.keys()-{r["id"] for r in rows}
+    pending=bool(outstanding) or set(expected.values())!=set(trial["methods"])
+    ranks=result["ranking"]
+    # 排序最后使用内部方法名，不能把字母顺序当成质量优势。
+    tied=len(ranks)>1 and all(ranks[0][k]==ranks[1][k] for k in ("rank","quality","seconds"))
+    if pending or tied or len(ranks)<2:
+        result["method"]=None
+    return dict(result,pending=pending,tied=tied)
+
+
+def trials(snapshot,state,invalid):
+    """Compare within each site, aggregate only within the same camera pair."""
+    from .stereo_trial import compare_windows
+    trial=snapshot["options"]["trial"]
+    reports={s["id"]:s for s in state["completed"]}
+    failures=state.get("branch_errors",{})
+    if "pairs" not in snapshot["options"]:
+        if "zones" in trial:
+            return compare_windows(trial,snapshot["steps"],reports,invalid,failures)
+        return _single_trial(trial,snapshot["steps"],reports,invalid,failures)
+    groups={}
+    for step in snapshot["steps"]:
+        p=step.get("pair")
+        if not p:
+            continue
+        row=groups.setdefault(p["id"],dict(pair=p,records=[],errors=[],steps=[]))
+        row["steps"].append(step)
+        key=step["id"]
+        if key in reports:
+            row["records"].append(key)
+        if reason:=invalid.get(key) or failures.get(key):
+            row["errors"].append(step["label"]+" · "+reason)
+    for group in groups.values():
+        steps=group.pop("steps")
+        if "zones" in trial:
+            group.update(compare_windows(trial,steps,reports,invalid,failures))
+        else:
+            group.update(_single_trial(trial,steps,reports,invalid,failures))
+    return dict(groups=list(groups.values()))
+
+
+
+def branched(options):
+    """Single-pair multi-window trials can also leave holes in step order."""
+    return "pairs" in options or "zones" in options.get("trial",{})
+
+
+def _trial_outcome(ctx,errors):
+    comparison=trials(ctx.plan,ctx.state,{})
+    rows=comparison.get("groups",[comparison])
+    if "zones" in ctx.opts["trial"]:
+        sites=[w for row in rows for w in row["windows"]]
+        successful=sum(row["usable"] for row in rows)
+        issued=sum(bool(row["method"]) for row in rows)
+        label=f"{successful} / {len(sites)} 个试窗取得不同范围的落点，{issued} / {len(rows)} 对有综合推荐，未生产 DEM"
+        failed=any(w["status"] not in ("ready","duplicate") or w.get("duplicate_partial") for w in sites)
+    else:
+        successful=sum(bool(row["eligible"]) for row in rows)
+        label=f"{successful} / {len(rows)} 对取得小窗结果，仅用于比较参数，未生产 DEM"
+        failed=successful!=len(rows)
+    if errors or failed:
+        return dict(status="partial" if successful else "failed",
+                    error=next(iter(errors.values()),"部分试窗或方法没有可核对的落点，请查看试匹配记录"),
+                    activity=label)
+    return dict(status="succeeded",error=None,activity=label)
 
 
 def match_steps(snapshot,completed):
     """Partial completion is a subsequence, always in frozen topological order."""
     steps=snapshot["steps"]
-    if "pairs" not in snapshot.get("options",{}):
+    if not branched(snapshot.get("options",{})):
         return steps[:len(completed)]
     done={r["id"] for r in completed}
     selected=[s for s in steps if s["id"] in done]
@@ -231,8 +450,14 @@ def recover(ctx):
             continue
         valid.append(rec)
         ctx.state.setdefault("branch_checkpoints",{}).pop(key,None)
+    decisions=ctx.state.get("backup_decisions",{})
+    spatial=ctx.state.get("backup_spatial",{})
     ctx.save(completed=valid,checkpoint=None,reused_steps=[r["id"] for r in valid],
-             active_step=None,standby=[],branch_errors={})
+             active_step=None,standby=[],branch_errors={},
+             backup_spatial={r["id"][7:]:spatial[r["id"][7:]] for r in valid
+                               if r["id"].startswith("stereo-") and r["id"][7:] in spatial},
+             backup_decisions={r["id"][7:]:decisions[r["id"][7:]] for r in valid
+                               if r["id"].startswith("stereo-") and r["id"][7:] in decisions})
 
 
 def run(ctx):
@@ -255,15 +480,22 @@ def run(ctx):
                 allowed.update(item["dependencies"])
         if not allowed:
             raise ValidationError("找不到需单独重试的像对")
-    for step in ctx.plan["steps"]:
+    from .pair_backup import scheduled
+    for step in scheduled(ctx,completed,retry):
         ctx.poll(True)
         key=step["id"]
         if key in completed:
             continue
         p=step.get("pair")
-        if standby(p,completed):
-            standby_ids.append(key)
-            continue
+        if p and "backup_for" in p and "trial" not in ctx.opts and "stereo-"+p["id"] not in completed:
+            reason=trigger(p,completed,ctx.opts.get("backup_limits",{}))
+            if p["id"]==retry:
+                reason="手动重试此备用对"+(" · "+reason if reason else "")
+            elif not reason or ctx.state["backup_spatial"].get(p["id"],{}).get("satisfied"):
+                standby_ids.append(key)
+                continue
+            if not retry or key in allowed:
+                ctx.state["backup_decisions"][p["id"]]=reason
         if retry and key not in allowed:
             errors[key]=prior.get(key,"本次仅重试指定像对，其他未完成步骤可在核验后继续")
             continue
@@ -285,6 +517,16 @@ def run(ctx):
                 check_source(source)
             if (ctx.run/"results"/key).exists():
                 raise
+            if "zones" in ctx.opts.get("trial",{}):
+                if not p and "zone" not in step:
+                    raise  # shared single-pair setup, no independent branch
+                # A damaged parent is not an ordinary bad crop or failed match.
+                from .production import inspect_report
+                for parent in step["dependencies"]:
+                    spec=ctx.plan["steps"][ctx.branch_order[parent]]
+                    if inspect_report(ctx.run,ctx.state,spec,ctx.state["completed"],
+                                      full=True,poll=ctx.poll)!=completed[parent]:
+                        raise
             errors[key]=str(exc)[:1600]
             ctx.log(f"{step['label']} 未完成 · {errors[key]}")
             ctx.state["checkpoint"]=None
@@ -295,6 +537,8 @@ def run(ctx):
             ctx.branch=None
     ctx.state.pop("pending_errors",None)
     ctx.save(checkpoint=None,retry_pair=None)
+    if "trial" in ctx.opts:
+        return _trial_outcome(ctx,errors)
     ok=sum(s["kind"]=="dem" for s in completed.values())
     pending=sum(key.startswith("dem-") for key in standby_ids)
     label=f"已生成 {ok} 对 DEM，{pending} 对备用未启用"

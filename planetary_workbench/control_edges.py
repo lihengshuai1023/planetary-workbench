@@ -22,8 +22,8 @@ def rules(value, size):
     if not isinstance(value, dict) or set(value)-{"mode","links","neighbors"}:
         raise ValidationError("像对规划参数无效")
     opts = {"mode":"auto","links":[],"neighbors":6,**value}
-    if opts["mode"] not in ("auto","overlap","manual","all"):
-        raise ValidationError("请选择重叠优先、仅共区、手动或全部组合")
+    if opts["mode"] not in ("auto","bypass","overlap","manual","all"):
+        raise ValidationError("请选择重叠优先、自动绕行、仅共区、手动或全部组合")
     if type(opts["neighbors"]) is not int or not 1 <= opts["neighbors"] <= 32:
         raise ValidationError("每景优先邻景数应为 1–32")
     links = opts["links"]
@@ -108,7 +108,7 @@ def evidence(service,task,refs,prefix):
             origins[i]="local"
         row=dict(ref,**{k:m.get(k) for k in ("product_id","observed_at","target","instrument")},
                  conflicts=bool(m.get("label_conflicts")))
-        if row["product_id"] and (scene:=stereo_pairs.local_scene(row)):
+        if row["product_id"] and not m.get("label_metadata",{}).get("alpha_window") and (scene:=stereo_pairs.local_scene(row)):
             scenes[i]=scene
             if i not in shapes:
                 pending[scene].append(row)
@@ -185,7 +185,37 @@ def _priorities(group,by_key,limit):
     return keep+[item for item in ranked if item not in keep]
 
 
-def schedule(size, options, shapes, origins=None, textures=None, *, support=None, sensors=None):
+def _bypass(size, chosen, scores, pairs, capacity, guided, eligible):
+    """Augment the evidence-backed subgraph without inferring any measured edge.
+
+    Treat an unlocated fallback or a manual request with no supporting data
+    as an attempt only. Otherwise it could hide a real cut.
+    """
+    from .control_reinforce import augment
+    vertices = set(range(size))
+    def supported(p):
+        if eligible is not None and (p["left"],p["right"]) not in eligible:
+            return False
+        if guided:
+            # common_samples includes the held-out mask. Never use it here.
+            return p["common_texture"] or p["nearby"]
+        return p["common_texture"] or p["overlap"]
+
+    links = {k for k in chosen if supported(pairs[k])}
+    before = topology(vertices, links)
+    available = [score[-2:] for score in scores
+                 if score[-2:] not in chosen and supported(pairs[score[-2:]])]
+    extra = augment(vertices, links, available, capacity)
+    links.update(extra)
+    chosen.update(extra)
+    for edge in extra:
+        pairs[edge]["bypass"] = True
+    return dict(before=before, after=topology(vertices, links),
+                added=len(extra), capacity=capacity)
+
+
+def schedule(size, options, shapes, origins=None, textures=None, *, support=None, sensors=None,
+             edge_limit=MAX_EDGES, eligible=None):
     """Prefer measured texture and overlap, keep a forest before thinning.
 
     Core-only texture is for ranking. In particular, a zero core intersection
@@ -237,7 +267,8 @@ def schedule(size, options, shapes, origins=None, textures=None, *, support=None
     chosen={k for k,p in by_key.items() if p["planned"]}
     if len(chosen)>MAX_EDGES:
         raise ValidationError(f"共同采样区与手动指定合计 {len(chosen)} 对，超过 {MAX_EDGES} 对，请改为重叠优先或手动指定")
-    if mode in ("auto","overlap"):
+    bypass = {}
+    if mode in ("auto","overlap","bypass"):
         # A spanning forest avoids losing the only measured overlap to a local quota.
         parent=list(range(size))
         def root(i):
@@ -261,6 +292,9 @@ def schedule(size, options, shapes, origins=None, textures=None, *, support=None
             for group in ranked:
                 if rank<len(group) and len(chosen)<MAX_EDGES:
                     chosen.add(group[rank][-2:])
+        if mode == "bypass":
+            capacity = max(0, min(size, min(edge_limit, MAX_EDGES)-len(chosen)))
+            bypass["bypass"] = _bypass(size, chosen, scored, by_key, capacity, support is not None, eligible)
         for edge in chosen:
             by_key[edge]["planned"]=True
     detail=topology(range(size),chosen)
@@ -270,7 +304,7 @@ def schedule(size, options, shapes, origins=None, textures=None, *, support=None
                 unlocated=[i for i in range(size) if i not in valid],
                 frames=[dict(origin=origins.get(i,"local") if i in valid else "unknown",
                              footprint_sha256=fingerprint(shapes[i]) if i in valid else None) for i in range(size)],
-                max_matches=min(MAX_SINGLE,MAX_ROWS//max(1,len(chosen))))
+                max_matches=min(MAX_SINGLE,MAX_ROWS//max(1,len(chosen))), **bypass)
 
 
 def planned(schedule):

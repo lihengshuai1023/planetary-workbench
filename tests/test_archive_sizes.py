@@ -204,6 +204,22 @@ class ArchiveSizes(TransferFixture):
         self.assertEqual(self.network.call_count, 1)
         self.assertTrue(self.network.call_args.args[0].endswith("SC.cub"))
 
+    def test_expired_size_not_reintroduced_after_explicit_reselection(self):
+        self.plan()
+        checked=self.client.check(self.tid,self.sid)
+        saved=self.client.create(self.tid,self.sid,dict(expected_revision=checked["revision"],target_directory=""))
+        self.assertEqual(saved["known_bytes"],1800)
+        with patch.object(planner.time,"time",return_value=time.time()+planner.SIZE_TTL+1):
+            fresh=self.client.catalog(self.tid,self.sid,self.item)
+            raw=next(f for f in fresh["files"] if f["filename"]==RAW_NAME)
+            self.assertIsNone(raw["bytes"])
+            self.assertEqual(self.cart(),{k:v for k,v in checked.items() if k!="checked_this_time"})
+            reread=self.client.select(self.tid,self.sid,dict(catalog_id=fresh["id"],file_ids=[raw["id"]],
+                expected_revision=checked["revision"],include_labels=False))
+        self.assertEqual((reread["known_bytes"],reread["unknown_size_count"]),(0,1))
+        self.assertIsNone(reread["files"][0]["bytes"])
+        self.assertEqual(self.client.get(self.tid,self.sid,saved["id"]),saved)
+
     def test_rate_limit_and_missing_length_can_retry_without_guessing(self):
         doc = self.client.catalog(self.tid, self.sid, self.item)
 

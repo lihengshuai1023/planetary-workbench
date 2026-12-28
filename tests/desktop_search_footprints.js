@@ -61,7 +61,15 @@
       "取消末景后刷新分布");
     map.renderSync();
     check(!at(16000,75000)[3]&&at(-16000,75000)[3],"取消末景后仍有旧足迹或其他勾选丢失");
-    bulk("online-clear-all");
+    const ask=window.confirm;
+    let question="";
+    try{
+      window.confirm=message=>{question=message;return false;};
+      bulk("online-clear-all");
+      check(question.includes("500 景")&&question.includes("筛选外")&&onlinePage.selected_count===500,
+        "隐藏的 500 景应先确认，取消后保留勾选");
+      window.confirm=()=>true;bulk("online-clear-all");
+    }finally{window.confirm=ask;}
     await until(()=>!onlineBusy&&!onlinePage.selected_count&&!visible($("fit-selected")),"取消全选");
     check(!editor.searchImage.getSource()&&!editor.searchDistribution&&!q("#sq-legend .sq-density"),
       "取消选择后应释放分布图层并清空图例");

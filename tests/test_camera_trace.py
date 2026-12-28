@@ -47,6 +47,25 @@ class CameraTraceTests(unittest.TestCase):
             _decode(CK,dict(meta,fields=cols[:3]),a[:,:3].tobytes())
         with self.assertRaisesRegex(ValueError,"递增"):
             _decode(CK,meta,a[::-1].tobytes())
+        with self.assertRaisesRegex(ValueError,"四元数"):
+            _angle_residual(np.array([0.,1.]),np.zeros((2,4)))
+
+    def test_unknown_is_not_unchanged_and_invalid_points_cannot_appear_exact(self):
+        first,second=sample(),sample()
+        outcome=compare(first,second)
+        self.assertIsNone(outcome["shape_changed"])
+        self.assertIsNone(outcome["model_changed"])
+        first["trace"]["shape"]=second["trace"]["shape"]="Ellipsoid"
+        first["camera_model_packages"]=["one"]
+        second["camera_model_packages"]=["two"]
+        outcome=compare(first,second)
+        self.assertFalse(outcome["shape_changed"])
+        self.assertTrue(outcome["model_changed"])
+        for value in (float("nan"),95,None,"unknown"):
+            second["isis"]["points"][0]["latitude"]=value
+            self.assertIsNone(compare(first,second))
+        second["isis"]["points"][0]=first["isis"]["points"][1]
+        self.assertIsNone(compare(first,second))
 
     def test_correctly_pairs_matching_points_near_pole_and_seam(self):
         original=sample()

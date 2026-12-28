@@ -4,8 +4,10 @@
 <script defer src="/vendor/proj4.js"></script>
 <script defer src="/vendor/ol.js"></script>
 <script defer src="/map.js"></script>
+<script defer src="/record-json.js"></script>
 <script defer src="/camera.js"></script>
 <script defer src="/app.js"></script>
+<script defer src="/input_guard.js"></script>
 <script defer src="/image-picker.js"></script>
 <link rel="stylesheet" href="/setup.css"><script defer src="/setup.js"></script>
 <script defer src="/search.js"></script>
@@ -25,7 +27,9 @@
 <script defer src="/result_refresh.js"></script>
    <script defer src="/result_pair_review.js"></script><script defer src="/result_rework.js"></script><script defer src="/result_issues.js"></script><script defer src="/result_terrain.js"></script><script defer src="/result_delivery.js"></script><script defer src="/result_planar.js"></script><script defer src="/result_spots.js"></script><script defer src="/result_sources.js"></script><script defer src="/result_view.js"></script><link rel="stylesheet" href="/result_view.css">
 <link rel="stylesheet" href="/compute.css"><script defer src="/compute_chain.js"></script><script defer src="/compute.js"></script>
+<link rel="stylesheet" href="/timeline.css"><script defer src="/timeline.js"></script>
 <script defer src="/production_progress.js"></script>
+<script defer src="/workflow_product.js"></script>
 <script defer src="/production.js"></script>
 <link rel="stylesheet" href="/reference.css"><script defer src="/reference.js"></script>
 <link rel="stylesheet" href="/commands.css"><script defer src="/custom.js"></script>
@@ -38,7 +42,7 @@
 <script defer src="/commands.js"></script>
 <link rel="stylesheet" href="/laser.css"><script defer src="/laser.js"></script>
 <link rel="stylesheet" href="/data-center.css"><script defer src="/data-center.js"></script>
-<link rel="stylesheet" href="/analysis.css"><script defer src="/analysis.js"></script>
+<link rel="stylesheet" href="/analysis.css"><script defer src="/pair_conditions.js"></script><script defer src="/analysis.js"></script>
 <link rel="stylesheet" href="/control.css"><script defer src="/control_edit.js"></script><script defer src="/control_support.js"></script><script defer src="/control_routes.js"></script><script defer src="/control_connectivity.js"></script><script defer src="/joint_observations.js"></script><script defer src="/joint_support.js"></script><script defer src="/control_bundle.js"></script><script defer src="/fine_review.js"></script><script defer src="/control_replay.js"></script><script defer src="/control_craters.js"></script><script defer src="/control.js"></script>
 <link rel="stylesheet" href="/task_delete.css"><script defer src="/task_delete.js"></script>
 <link rel="stylesheet" href="/effective.css"><script defer src="/effective.js"></script><script defer src="/selection.js"></script>
@@ -64,35 +68,36 @@
   <button id="switch-task" aria-haspopup="dialog" aria-controls="task-picker" aria-keyshortcuts="Control+k" title="切换任务 (Ctrl+K)">
    <span id="task-title"></span><span data-icon="switch"></span>
   </button>
+  <span id="dirty-indicator" hidden>未保存</span>
   <button id="task-home" title="返回任务列表，可在列表中删除任务">任务库</button>
-  <span id="task-meta"></span><span id="dirty-indicator" hidden>未保存</span>
  </div>
  <div class="spacer"></div>
- <button id="usage-help" aria-haspopup="dialog">帮助</button>
+ <button id="usage-help" aria-haspopup="dialog" aria-keyshortcuts="F1" title="查看本页操作和下一步 (F1)">帮助</button>
  <button disabled id="new-task" data-icon="plus" title="新建任务 (Ctrl+N)" aria-label="新建任务" aria-keyshortcuts="Control+n" hidden>新建</button>
  <button id="environment" data-icon="process" aria-haspopup="dialog" aria-controls="environment-dialog">基础配置<span id="environment-note" hidden></span></button>
- <div id="task-actions" hidden><button id="history" title="配置历史与分支" data-icon="history">历史</button><button id="save" class="primary" aria-keyshortcuts="Control+s" title="保存任务 (Ctrl+S)">保存任务</button></div>
+ <div id="task-actions" hidden><button id="timeline-back" aria-label="返回运行记录" title="返回运行记录" hidden>返回<span>运行</span>记录</button><button id="history" title="查看任务配置版本与分支。运行记录在「运行与成果」中" data-icon="history">配置历史<span id="task-meta"></span></button><button id="save" class="primary" aria-keyshortcuts="Control+s" title="保存任务 (Ctrl+S)">保存任务</button></div>
 </header>
 <div class="layout">
  <aside id="sidebar" hidden>
    <nav class="task-nav" aria-label="任务模块">
+    <button data-section="workflow-panel" data-icon="flow" title="处理规划、任务进度与下一步">任务总览</button>
     <h2>影像获取</h2>
     <button data-section="study-panel" data-icon="region">研究区</button>
     <button data-section="online-search-panel" data-icon="search">在线检索</button>
-    <button data-section="manifest-panel" data-icon="list">下载清单<span id="cart-count" hidden></span></button>
-    <button data-section="transfer-panel" data-icon="download">后台下载</button>
+    <button data-section="manifest-panel" data-icon="list"><span id="nav-download">下载管理</span><span class="download-counts"><span id="cart-count" title="当前检索的待选文件" hidden></span><span id="transfer-count" title="本任务中暂停、失败或中断的批次" hidden></span></span></button>
+    <button data-section="transfer-panel" data-icon="download">后台下载<span class="download-counts" id="nav-transfer-counts"></span></button>
     <h2>摄影测量</h2>
     <button data-section="input-panel" data-icon="folder">本地输入</button>
     <button data-section="production-panel" data-icon="process">影像处理</button>
     <button data-section="control-panel" data-icon="control">控制网</button>
     <button data-section="results-panel" data-icon="results">运行与成果</button>
     <button data-section="compute-panel" data-icon="compute">计算队列<span id="cq-count" class="badge" hidden></span></button>
-    <h2>工作台工具</h2>
+    <h2 id="nav-tool-heading">工作台工具</h2>
     <button data-section="commands-panel" data-icon="terminal">命令库</button>
     <button data-section="data-center" data-icon="database">数据管理</button>
-    <button data-section="workflow-panel" data-icon="flow">处理规划</button>
+    <button id="nav-more" aria-expanded="false" data-icon="plus">更多工具</button>
    </nav>
-
+  <label class="check" id="nav-preference"><input id="nav-professional" type="checkbox">专业导航</label>
   <button id="shortcut-help" data-icon="keyboard" aria-haspopup="dialog" aria-controls="shortcuts">键盘快捷键</button>
  </aside>
  <main>
@@ -104,9 +109,9 @@
       <span class="eyebrow">LROC NAC　/　ShadowCam</span>
       <h1>月球影像工作台</h1>
       <p>按区域检索影像，或导入本地数据。</p>
-      <div class="button-row">
-       <button disabled id="welcome-create" class="primary" data-icon="plus" title="新建任务 (Ctrl+N)">新建任务</button>
-       <button id="continue-task" hidden>打开最近任务</button>
+      <p id="welcome-ready" role="status">仅检索和下载，无需安装摄影测量组件。</p>
+      <div class="button-row" id="welcome-actions" hidden>
+       <button id="continue-task" hidden><span id="continue-label">最近更新</span><span id="continue-name"></span></button>
       </div>
      </div>
     </div>
@@ -118,10 +123,17 @@
       <nav id="tasks" aria-label="任务列表"></nav>
       <p id="tasks-empty" class="muted" role="status" hidden>没有匹配的任务</p>
      </div>
-    <div id="welcome-tips">
-     <div><span data-icon="region"></span><h3>圈定研究区</h3><p>绘制矩形或多边形，也可以输入经纬度、导入已有边界。</p></div>
-     <div><span data-icon="search"></span><h3>筛选影像</h3><p>在地图上核对影像足迹，按分辨率和区域覆盖率筛选。</p></div>
-     <div><span data-icon="process"></span><h3>处理与检查</h3><p>选择本地影像，检查处理方案，查看运行进度和成果。</p></div>
+    <div id="welcome-tips" role="group" aria-labelledby="welcome-title">
+     <button disabled id="welcome-create" data-create-start="study" aria-haspopup="dialog">
+      <span class="welcome-label" data-icon="plus">新建任务</span>
+      <span data-icon="region"></span><span><strong>划定研究区</strong><small>在地图上绘制、输入坐标或导入边界</small></span><span data-icon="next"></span>
+     </button>
+     <button disabled id="welcome-search" data-create-start="search" aria-haspopup="dialog">
+      <span data-icon="search"></span><span><strong>直接检索影像</strong><small>用影像编号、日期或分辨率查找</small></span><span data-icon="next"></span>
+     </button>
+     <button disabled id="welcome-local" data-create-start="local" aria-haspopup="dialog">
+      <span data-icon="folder"></span><span><strong>导入本地影像</strong><small>选择已有影像或目录，继续处理</small></span><span data-icon="next"></span>
+     </button>
     </div>
 
      <p class="muted" id="local-note" data-icon="drive">任务存于本机，导入时保留原文件位置。</p>
@@ -134,10 +146,13 @@
      <button data-sq-tab="query" aria-pressed="true" aria-controls="sq-query" data-icon="search">检索条件</button>
      <button data-sq-tab="filter" aria-pressed="false" aria-controls="sq-filter" data-icon="process">筛选结果<span id="sq-filter-count" hidden></span></button>
      <button data-sq-tab="analysis" aria-pressed="false" aria-controls="sq-analysis" data-icon="results">有效区分析<span id="sq-job" hidden></span></button>
+     <div class="pick-launch" role="group" aria-label="选片与像对">
+      <button id="smart-list" data-icon="layers" title="按目标推荐一组影像，预估覆盖与下载量" aria-haspopup="dialog" disabled>智能选片</button>
+      <button id="online-pairs" title="自己比较两景或组合多对，检查预计 DEM 覆盖" aria-haspopup="dialog">立体像对</button>
+     </div>
      <button data-sq-tab="download" aria-pressed="false" aria-controls="sq-download" data-icon="download">下载准备<span id="sq-count" hidden></span></button>
     </div>
-    <span class="spacer"></span>
-    <button id="online-pairs">立体像对</button><button id="smart-list" disabled>智能选片</button>
+
    </div>
    <div class="work-deck" id="deck">
     <section class="map-panel" id="map-panel" aria-label="月球地图">
@@ -164,7 +179,7 @@
     <label class="check"><input type="checkbox" data-layer="searchLayer" checked><i class="swatch online"></i>在线勾选足迹</label>
     <label class="check"><input type="checkbox" data-layer="catalogLayer" checked><i class="swatch local"></i>本地勾选足迹</label>
    </div>
-      <label>底图<select id="basemap-select" aria-label="底图来源"><option value="trek">LROC 高清瓦片（推荐）</option><option value="none">无底图 / 网格</option><option value="2k">NASA 2K 浏览图</option><option value="4k">NASA 4K 浏览图</option></select></label><label>透明度<input id="basemap-opacity" type="range" min="0" max="100" value="100"></label><label class="check"><input id="basemap-grid" type="checkbox" checked>网格</label><button id="basemap-prepare">准备所选底图</button><button id="basemap-info">来源与缓存</button><output id="basemap-progress" role="status"></output></div>
+      <label>底图<select id="basemap-select" aria-label="底图来源"><option value="trek">LROC 高清瓦片（推荐）</option><option value="none">无底图 / 网格</option><option value="2k">NASA 2K 浏览图</option><option value="4k">NASA 4K 浏览图</option></select></label><label id="basemap-strength">不透明度 <span id="basemap-level">100%</span><input id="basemap-opacity" type="range" min="0" max="100" value="100"></label><label class="check"><input id="basemap-grid" type="checkbox" checked>网格</label><button id="basemap-prepare">准备所选底图</button><button id="basemap-info">来源与缓存</button><output id="basemap-progress" role="status"></output></div>
      <div class="map-wrap"><div id="map" role="region" tabindex="0" aria-label="月球研究区域编辑地图" aria-describedby="mode-hint"></div>
       <div class="map-actions">
        <button id="offline-map" hidden>切换到离线 2K</button>
@@ -178,31 +193,49 @@
     <div id="side-splitter" role="separator" tabindex="0" aria-label="调整侧栏宽度" aria-orientation="vertical" title="拖动或用方向键调整宽度，双击复位"></div>
     <section id="study-panel" class="inspector">
      <div class="inspector-body">
-      <h2>任务设置</h2><label>任务名称<input id="name" maxlength="100" required></label><label>任务类型<select id="goal"></select></label>
-      <hr>
-      <div class="panel-heading"><h2>研究区</h2><button id="import-region" data-icon="import">导入区域</button></div>
-      <label class="check"><input type="checkbox" id="has-region">使用研究区</label>
+      <div class="panel-heading"><h2>研究区</h2><button id="import-region" data-icon="import">导入边界</button></div>
+      <p id="region-inactive" class="muted" hidden>用地图上方的「矩形」或「多边形」圈选范围，也可输入经纬度。</p>
+      <label class="check"><input type="checkbox" id="has-region"><span id="region-toggle-label">使用研究区</span></label>
+      <div id="region-units" role="group" aria-label="边界坐标" hidden>
+       <button id="region-metres" aria-pressed="true">投影坐标（米）</button>
+       <button id="region-degrees" aria-pressed="false">经纬度（°）</button>
+      </div>
+      <p id="region-example" role="status" hidden>示例坐标，请在保存或检索前核对位置。</p>
       <fieldset id="bounds"><legend>矩形经纬度 / °</legend><div class="coordinates"><label>西界<input id="west" type="number" min="-180" max="180" step="any"></label><label>东界<input id="east" type="number" min="-180" max="180" step="any"></label><label>南界<input id="south" type="number" min="-90" max="90" step="any"></label><label>北界<input id="north" type="number" min="-90" max="90" step="any"></label></div></fieldset><div id="vertex-editor" hidden><label>编辑部分<select id="region-part"></select></label><label>编辑边界<select id="region-ring"></select></label><p class="muted" id="vertex-units">顶点坐标 · 经度 / 纬度（°）</p><div id="vertices"></div></div>
       <fieldset id="polar-bounds" hidden>
        <legend id="polar-title">极地立体投影 · 米</legend>
        <div class="coordinates">
-        <label>左 X<input id="polar-x0" type="number" step="any"></label>
-        <label>右 X<input id="polar-x1" type="number" step="any"></label>
-        <label>下 Y<input id="polar-y0" type="number" step="any"></label>
-        <label>上 Y<input id="polar-y1" type="number" step="any"></label>
+        <label><span>左 X</span><input id="polar-x0" type="number" step="any"></label>
+        <label><span>右 X</span><input id="polar-x1" type="number" step="any"></label>
+        <label><span>下 Y</span><input id="polar-y0" type="number" step="any"></label>
+        <label><span>上 Y</span><input id="polar-y1" type="number" step="any"></label>
        </div>
        <output id="polar-size"></output>
       </fieldset>
       <p id="validation" class="error" role="alert"></p>
-      <div class="button-row"><button id="region-source">区域来源</button><button id="export-region">导出区域</button></div>
-      <p class="coordinate-note" id="coordinate-note">行星中心纬度 · 东经为正 · ±180°<br>半径 1,737,400 m。跨缝请选「跨 ±180°」视图或输入西界大于东界的矩形。包极请在南极或北极视图绘制矩形或多边形。</p>
+      <div id="task-conflict" class="button-row" hidden>
+        <button id="task-save-copy" type="button">另存我的修改</button>
+        <button id="task-reopen" type="button">载入最新版</button>
+      </div>
+      <button id="region-rectangle" hidden>改用经纬度矩形</button>
+      <div id="region-actions" class="button-row" hidden><button id="region-source">区域来源</button><button id="export-region">导出区域</button></div>
+      <details id="region-info"><summary>坐标说明 <small>东经为正 · ±180°</small></summary>
+       <p class="coordinate-note" id="coordinate-note">行星中心纬度，月球半径 1,737,400 m。跨缝请选「跨 ±180°」视图，或输入西界大于东界的矩形。包极请在南极或北极视图绘制矩形或多边形。</p>
+      </details>
       <details id="ref-box"><summary>参考 DEM <span id="ref-indicator"></span></summary><p id="reference-dem-selected" class="muted">尚未指定</p>
        <div class="button-row"><button id="study-local-dem">导入本地 DEM</button><button id="study-lola">检索 LOLA DEM</button></div>
        <label>高程约定<select id="reference-height" disabled><option value="unknown">未知 / 尚未声明</option><option value="sphere_1737400">米制高程，相对半径 1737400 m 的月球球体</option></select></label><button type="button" id="clear-reference-dem" disabled>清除参考地形</button>
       </details>
-      <details id="notes-box"><summary>任务备注</summary><label>任务备注<textarea id="notes" maxlength="4000" rows="3"></textarea></label></details>
+      <details id="task-fields"><summary>任务设置 <small id="task-goal-text"></small></summary>
+       <label>任务名称<input id="name" maxlength="100" required></label><label>任务类型<select id="goal"></select></label>
+       <label>任务备注<textarea id="notes" maxlength="4000" rows="3"></textarea></label>
+      </details>
      </div>
-     <div class="inspector-end"><button id="search-current-region" class="primary" data-icon="search"><span id="search-area-label">按当前区域检索</span></button></div>
+     <div class="inspector-end">
+      <button id="resume-production" class="primary" hidden>保存并返回影像处理</button>
+      <button id="back-to-production" hidden>返回影像处理</button>
+      <button id="search-current-region" class="primary" data-icon="search"><span id="search-area-label">按当前区域检索</span></button>
+     </div>
     </section>
     <section id="query-panel" class="inspector">
      <div class="inspector-body">
@@ -222,6 +255,7 @@
       <form id="online-form" class="online-form">
      <label>数据来源<select id="online-source"><option value="shadowcam">ShadowCam</option><option value="lroc_nac">LROC NAC</option><option value="combined">NAC ＋ ShadowCam</option></select></label>
      <label>影像 ID / 关键词<input id="online-text" maxlength="120" placeholder="例如 M013049982"></label>
+     <p id="online-validation" role="alert" hidden></p>
      <label>起始日期 UTC<span class="date-field"><input id="online-start" type="date"><span aria-hidden="true">不限</span></span></label>
      <label>结束日期 UTC<span class="date-field"><input id="online-end" type="date"><span aria-hidden="true">不限</span></span></label>
      <label class="resolution-limit">最大分辨率 m/px<input id="online-resolution" type="number" min="0.001" max="100000" step="any" placeholder="不限制"></label>
@@ -230,7 +264,7 @@
        <option value="custom">自定义经纬度</option>
        <option value="free">不限区域</option>
      </select></label>
-     <label id="online-rim-field">向外扩展（米）<input id="online-rim" type="number" min="0" max="100000" step="any" placeholder="0 至 100000"></label>
+     <label id="online-rim-field">向外扩展（米）<input id="online-rim" type="number" min="0" max="100000" step="any" placeholder="默认 0，最多 100000"></label>
      <div id="online-box" class="coordinates" hidden>
        <label>西界 °<input id="online-west" type="number" min="-180" max="180" step="any" required></label>
        <label>东界 °<input id="online-east" type="number" min="-180" max="180" step="any" required></label>
@@ -268,43 +302,73 @@
        <p>检索时自动排除有明确依据的非月面观测。核验已有结果沿用检索时的区域，逐景检查全部已加载记录，保留仍匹配的勾选。若目录本身漏景，请另用「按原范围补查」。估算足迹只用于初筛，不能据此确认有效成像。</p>
        <p>极区和经度跨度达到 180° 的区域按时间分批查询目录，再在本地筛选与检索框相交的足迹。无可靠足迹的记录保留待核验。外扩只影响检索范围，覆盖率仍按研究区快照计算。日期不限时目录可能很大，可缩短日期或随时停止。</p>
        <p>点击影像编号或结果行预览橙色足迹。点击 ↗ 打开官方产品页。大量勾选时地图按足迹叠加次数着色，放大查看轮廓。颜色只表示几何重叠，有效成像范围请看有效区分析。</p>
-       <p>NAC 按影像合并同一相机的不同产品，左右相机分别列出。下载时选择具体文件。点击表头可对已加载的结果整体排序。最低覆盖率将排除未检查项。</p>
+       <p>NAC 默认只检索原始影像的元数据，左右相机分别列出。下载时可按官方产品页选择 EDR 或 CDR。点击表头可对已加载的结果整体排序。最低覆盖率将排除未检查项。</p>
       </details>
       </section>
       <section id="sq-filter" hidden>
-       <div class="panel-heading"><h2>筛选结果</h2>     <button id="online-filter-reset" title="清除全部筛选条件，保留排序和勾选" disabled>清除筛选</button>
+       <div class="panel-heading"><h2>筛选结果</h2>
+        <button id="online-filter-reset" title="清除全部筛选条件，保留排序和勾选" disabled>清除筛选</button>
        </div>
+       <button id="online-conditions" title="按仪器、观测日期、分辨率、覆盖率或角度筛选，也可批量勾选" disabled>日期、分辨率与更多条件</button>
        <p class="sq-hint" id="sq-filter-info"></p>
+       <button id="sq-filter-query" class="primary" type="button" hidden>去检索影像</button>
+       <p id="sq-filter-pending" role="status" hidden></p>
+       <details id="sq-active-conditions" hidden>
+        <summary>高级条件</summary>
+        <div id="sq-condition-list"></div>
+       </details>
+       <button id="sq-threshold-unknown" type="button" hidden>查看未知</button>
+       <section id="sq-unknown-preview" hidden aria-label="未知影像核验">
+        <p id="sq-unknown-note" class="sq-hint"></p>
+        <label class="check"><input id="sq-unknown-local" type="checkbox">本批仅核验本地影像</label>
+        <div class="sq-row">
+         <button type="button" id="sq-unknown-check">核对本批</button>
+         <button type="button" id="sq-unknown-retry" hidden>重试失败项</button>
+        </div>
+       </section>
        <div class="sq-filter-grid">
      <label>轮廓关系<select id="online-relation" aria-label="轮廓关系"><option value="all">全部候选</option><option value="intersects">相交或边界触及</option><option value="touches">仅边界触及</option><option value="disjoint">不相交</option><option value="not_checked">未检查</option><option value="footprint_pending">足迹待核验</option><option value="footprint_estimated">估算足迹</option></select></label>
-     <label title="最低几何覆盖率">最低几何覆盖 %<input id="online-coverage" type="number" min="0" max="100" step="any" placeholder="不限" disabled></label>
-     <label title="研究区内有效面积 ÷ 研究区面积">研究区有效覆盖 ≥ %<input id="online-effective" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低研究区有效覆盖率 %" aria-describedby="sq-rate-help"></label>
-     <label title="整景有效面积 ÷ 该景完整足迹面积">整景有效成像率 ≥ %<input id="online-scene-rate" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低整景有效成像率 %" aria-describedby="sq-rate-help"></label>
+     <label title="最低几何覆盖率">最低几何覆盖 %<input id="online-coverage" type="number" min="0" max="100" step="any" placeholder="不限" aria-describedby="online-coverage-error" disabled><span id="online-coverage-error" hidden>请输入 0 至 100</span></label>
+     <label title="研究区内有效面积 ÷ 研究区面积">研究区有效覆盖 ≥ %<input id="online-effective" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低研究区有效覆盖率 %" aria-describedby="online-effective-error sq-rate-help"><span id="online-effective-error" hidden>请输入 0 至 100</span></label>
+     <label title="整景有效面积 ÷ 该景完整足迹面积">整景有效成像率 ≥ %<input id="online-scene-rate" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低整景有效成像率 %" aria-describedby="online-scene-rate-error sq-rate-help"><span id="online-scene-rate-error" hidden>请输入 0 至 100</span></label>
      <label class="sq-wide">分析状态<select id="online-effective-status" aria-label="有效区分析状态"><option value="all">全部状态</option>
       <optgroup label="整景有效成像率"><option value="scene_known">整景成像率已知</option><option value="scene_unknown">整景成像率未知</option></optgroup>
       <optgroup label="研究区有效覆盖率"><option value="known">研究区覆盖已知</option><option value="local">研究区本地复核</option><option value="zero">研究区覆盖为 0%</option><option value="partial">部分分区有结果</option><option value="unknown">研究区覆盖未知</option><option value="pending">未分析</option><option value="unlocated">待核验</option><option value="failed">分析失败</option></optgroup>
      </select></label>
-     <label class="sq-wide">排序<select id="online-order"><option value="source">来源顺序</option></select></label>
+     <label class="sq-wide">排序<select id="online-order" aria-describedby="sq-order-note">
+       <option value="source">来源顺序</option>
+       <option value="dom">DOM 初筛 · 有效覆盖优先</option>
+       <option value="dem">DEM 初筛 · 纹理覆盖优先</option>
+       <option value="local">本地优先 · 同景登记</option>
+     </select></label>
        </div>
+       <p class="sq-hint" id="sq-order-note" hidden></p>
        <p class="sq-hint" id="sq-rate-help">研究区有效覆盖按研究区面积计算。整景有效成像率按影像完整足迹面积计算。两项均由「有效区分析」获取，设置门槛后会跨页排除该项未知的影像，保留原勾选。</p>
        <div class="sq-row"><button id="online-review" disabled>复核覆盖</button><button data-sq-go="analysis">有效区分析</button></div>
-       <div class="sq-block">
-        <h3>批量勾选</h3>
-        <p class="sq-hint">按日期、分辨率、角度等条件跨页选择影像。</p>
-        <button id="online-conditions" class="primary">按条件选择</button>
-       </div>
       </section>
       <section id="sq-analysis" hidden>
       <section id="effective-tools">
        <div class="panel-heading"><h2>有效区分析</h2>
         <button id="ef-conditions" disabled>按条件选择</button></div>
        <p class="sq-hint" id="sq-about">检查研究区内的有效像元，同时估算整景有效成像率。仅有局部裁片或缺少可靠定位时，整景指标保留未知。</p>
-       <div class="ef-actions"><select id="ef-scope" aria-label="有效区域分析范围">
+       <div class="ef-actions">
+        <div id="ef-region" hidden><strong id="ef-region-label"></strong><button type="button" id="ef-current-region">去当前区检索</button></div>
+        <select id="ef-scope" aria-label="有效区域分析范围">
         <option value="selected">已勾选</option><option value="page" selected>当前页</option><option value="all">全部候选</option>
        </select><button class="primary" id="ef-run" disabled>分析有效区</button><button id="ef-stop" hidden>暂停分析</button></div>
-       <progress id="ef-progress" hidden></progress><div class="muted" id="ef-status" role="status">优先本地正射影像，缺少时分段读取官方预览。</div>
+       <div class="ef-source">
+        <label class="check"><input id="ef-local" type="checkbox">仅本地</label>
+        <span id="ef-source-note" class="muted">缺少本地影像时允许读取官方预览</span>
+       </div>
+       <p id="ef-current" class="sq-hint" hidden></p>
+       <progress id="ef-progress" hidden></progress><div class="muted" id="ef-status" role="status"></div>
+       <div id="sq-results">
+       <div id="sq-overview" aria-live="polite"></div>
+       <p class="sq-hint" id="ep-estimate" role="status"></p>
+       <details id="ep-settings-panel">
+        <summary>查看与调整分区</summary>
        <div id="ep-panel">
-        <p class="muted">分析分区只控制有效区采样。生产分块需在影像处理中另行设置或沿用。</p>
+        <p class="muted">不选块时分析全区。选块后，可用下方的「按选块生产」把范围带到影像处理，核对后再启动。</p>
         <div class="ep-row">
          <select id="ep-mode" aria-label="研究区分区方式"><option value="auto">自动分区</option><option value="grid">按行列</option><option value="size">按边长</option></select>
          <button id="ep-settings" aria-controls="ep-options" aria-expanded="false">参数</button>
@@ -326,7 +390,7 @@
           <label>每批景数<input id="ep-batch_size" type="number" min="1" max="1000" required value="50"></label>
           <button id="ep-reset">恢复自动</button>
          </div>
-         <p class="sq-hint">采样设 0 时自动估算，分区共用同一网格。外扩设 0 时只读取必要邻域，重叠区不重复计数。</p>
+         <p class="sq-hint">采样设 0 时按研究区跨度自动估算，分区共用同一网格。外扩设 0 时只读取必要邻域，重叠区不重复计数。</p>
         </div>
         <div id="ep-note" role="status" hidden></div>
         <button id="ep-recover" hidden>恢复自动参数并预览</button>
@@ -344,31 +408,60 @@
           <button id="ep-undo" title="撤销上次细分或合并">撤销</button><button id="ep-clear">清除</button>
          </div>
          <div id="ep-hint"></div>
+         <details id="ep-islands" hidden>
+          <summary>分组处理相距较远的选块</summary>
+          <div class="ep-row">
+           <select id="ep-limit" aria-label="每组核心块上限">
+            <option value="0">相邻块自动成组</option>
+            <option value="1">每块单独处理</option>
+            <option value="4">每组最多 4 块</option>
+            <option value="16">每组最多 16 块</option>
+            <option value="64">每组最多 64 块</option>
+           </select>
+           <button type="button" id="ep-divide">预览分组</button>
+          </div>
+          <div class="ep-row" id="ep-parts" hidden>
+           <select id="ep-part" aria-label="预览分组，点击仅选此组后生效"></select>
+           <button type="button" id="ep-choose">仅选此组</button>
+           <button type="button" id="ep-revert">恢复原选块</button>
+          </div>
+          <p id="ep-part-note" class="muted" role="status">按共享边划分选块。选好一组后，可单独分析、选片或生产。不会自动启动。</p>
+         </details>
          <button id="ep-contributors" hidden title="追加勾选在任一所选块内已有有效像元的影像，保留原勾选。仅检查当前分析范围，不创建清单或下载。">追加勾选贡献影像</button>
+         <button id="ep-smart" hidden type="button" title="仅按所选核心块的并集推荐影像或像对，保留任务原范围。">按选块智能选片</button>
+         <button id="ep-production" hidden type="button" title="只将所选分区的核心范围带入处理草稿。保留输入，不启动计算。">按选块生产</button>
          <div id="ep-selection" role="status" hidden></div>
         </div>
        </div>
-       <div id="sq-results" aria-live="polite"></div>
+       </details>
+       <div id="sq-coverage-layers"></div>
        <div id="sq-after" class="sq-row" hidden>
-        <button id="sq-known">研究区覆盖已知</button><button id="sq-scene-known">整景成像率已知</button><button id="smart-open" disabled>智能选片</button>
+        <button id="sq-known">研究区覆盖已知</button><button id="sq-scene-known">整景成像率已知</button>
        </div>
        <details><summary>数据来源与重试</summary>
-        <label class="check"><input id="ef-local" type="checkbox">仅复核本地影像</label>
         <label class="check"><input id="ef-force" type="checkbox">忽略缓存重新分析</label>
         <button id="ef-project-selected" title="在影像处理中载入已勾选的本地原片或相机。已绑定 DEM 时准备正射，否则准备球面粗投影。不会自动运行。">准备勾选影像的本地投影</button>
         <p>每景分段请求最多 8 MiB 影像数据，另需读取产品页。概览会平滑小缺口，误差受采样间距影响。没有定位的浏览图只供查看。</p>
-        <p>整景有效成像率以整景有效面积除以完整足迹面积，按等面积网格采样。仅供初筛，不能说明纹理或立体匹配质量。旧记录可直接点击「分析有效区」补算，已选分区时先清除选块。</p>
+        <p>有效覆盖按研究区面积计算，重复覆盖指至少两景有效。整景有效成像率按完整足迹面积计算。均为网格估算，不能说明纹理或立体匹配质量。补算全区前需清除选块。</p>
         <button id="ef-retry-selected" disabled>仅重试勾选范围内的异常项</button>
         <button id="ef-retry" disabled title="在本次检索全部候选中重试失败、待核验、部分完成及整景采样可重试的影像">重试全部候选中的异常项</button>
        </details>
+       <div id="sq-entries"></div>
+       </div>
       </section>
       </section>
       <section id="sq-download" hidden>
-       <div class="panel-heading"><h2>下载准备</h2><button id="cart-shortcut" data-go="manifest-panel" hidden>查看清单</button></div>
-       <p id="sq-pick-count"></p>
-       <button id="sq-save" class="primary" disabled>选择产品并保存至清单</button>
-       <p class="sq-hint">包含跨页及筛选隐藏的勾选。保存时可选产品类型和配套标签，保存后仍停留在这里。</p>
-       <div class="panel-heading"><h3>已勾选影像</h3><button id="sq-clear">取消全选</button></div>
+       <div class="panel-heading"><h2>下载准备</h2><button id="cart-shortcut" data-go="manifest-panel" hidden>核对待选文件</button></div>
+       <div id="download-receipt" hidden role="status">
+        <strong id="download-receipt-title"></strong><p id="download-receipt-state"></p>
+        <p id="sq-scope-note" hidden></p>
+        <button id="download-receipt-open" class="primary">核对此清单</button>
+       </div>
+       <p id="sq-pick-count" role="status"></p>
+       <button id="sq-save" class="primary" aria-describedby="sq-pick-count sq-save-hint" disabled>保存至下载清单</button>
+       <p class="sq-hint" id="sq-save-hint">保存全部勾选和待选文件。只下载选片方案时，请用方案清单。</p>
+       <button id="sq-prepare" class="primary" type="button" hidden>去检索影像</button>
+       <div class="panel-heading" id="sq-picked-heading"><h3>已勾选影像</h3><button id="sq-clear">清空全部勾选</button></div>
        <label id="sq-outside-control" class="check" hidden><input id="sq-outside" type="checkbox">只查看筛选外的勾选（不改变清单范围）</label>
        <div id="sq-picks"></div>
        <div id="sq-paging" class="sq-row" hidden><button id="sq-prev">上一页</button><span id="sq-slice"></span><button id="sq-next">下一页</button></div>
@@ -385,100 +478,123 @@
       <strong id="online-summary" role="status" aria-atomic="true">尚无检索结果</strong>
       <div class="filters">
       <input id="online-filter" type="search" placeholder="影像 ID 或产品 ID" maxlength="200" aria-label="按影像或产品 ID 筛选已加载结果" title="回车筛选，Esc 清空编号"><button id="online-filter-apply">筛选</button>
+      <button id="online-unknown-return" type="button" hidden>返回原筛选</button>
       </div>
       <button class="list-more" type="button" aria-expanded="false" aria-controls="online-more">批量操作</button>
       <div id="online-more" class="list-extra">
        <button id="online-select-page">全选本页</button><button id="online-clear-page">取消本页</button>
        <button id="online-select-all" title="勾选符合当前条件的全部影像，保留其他勾选">跨页全选</button>
-       <button id="online-clear-all" title="取消全部勾选，包括筛选隐藏的影像">取消全选</button>
+       <button id="online-clear-all" title="清空本次检索的全部勾选，含其他页和筛选外的影像">清空全部勾选</button>
        <button id="sq-conditions">按条件选择</button>
        <button id="online-export" title="导出所有已勾选的影像，含其他页" disabled>导出 CSV</button>
       </div>
       <button id="sq-columns" aria-expanded="false" aria-controls="sq-column-options">显示列</button>
-      <div id="sq-column-options" hidden></div>
+      <div id="sq-column-options" role="group" aria-label="显示列" hidden></div>
       <span class="spacer"></span>
       <button id="sq-selected" data-sq-go="download">已勾选 0 景</button>
-      <button id="batch-open" class="primary" title="确认跨页勾选的影像、产品类型和配套标签，然后保存清单" disabled>保存至下载清单</button>
+      <button id="batch-open" class="primary" aria-describedby="sq-selected" title="确认跨页勾选的影像、产品类型和配套标签，然后保存清单" disabled>保存至下载清单</button>
       <button id="online-prev" aria-label="上一页" title="上一页" data-icon="prev"></button><span id="sq-page"></span><button id="online-next" aria-label="下一页" title="下一页" data-icon="next"></button>
       <button id="online-focus" data-icon="expand" class="expand-table" aria-label="展开列表" title="展开列表" aria-pressed="false"></button>
      </div>
      <div class="table-wrap"><table id="online-table" aria-label="在线检索结果" aria-describedby="online-summary"><thead><tr>
       <th><input type="checkbox" id="sq-page-check" aria-label="勾选或取消本页全部影像"><button data-sort="selected">勾选</button></th>
       <th><button data-sort="product">影像 ID</button></th>
-      <th><button data-sort="observed">观测时间 UTC</button></th>
+      <th><button data-sort="observed" aria-label="按观测时间 UTC 排序">观测<span class="sq-time">时间</span> UTC</button></th>
       <th><button data-sort="resolution">分辨率</button></th>
       <th><button data-sort="incidence" aria-label="按入射角排序">入射</button><button data-sort="emission" aria-label="按出射角排序">出射</button></th>
       <th><button data-sort="relation">关系</button><button data-sort="coverage">几何覆盖</button></th>
       <th><button data-sort="size">文件大小</button></th>
-      <th><button data-sort="effective" aria-label="按研究区有效覆盖率排序"><span><span>研究区</span>有效覆盖</span></button></th>
-      <th><button data-sort="scene_rate" aria-label="按整景有效成像率排序"><span><span>整景</span>有效成像率</span></button></th>
+      <th><button data-sort="effective" aria-label="按研究区有效覆盖率排序"><span class="sq-scope">研究区</span>有效<span class="sq-wide-label">覆盖</span></button></th>
+      <th><button data-sort="scene_rate" aria-label="按整景有效成像率排序"><span class="sq-scope">整景<span class="sq-wide-label">有效</span></span>成像率</button></th>
       <th>操作</th></tr></thead><tbody id="online-results"></tbody></table>
      <div class="empty-list"><span id="online-empty-note">请先检索影像或打开历史检索</span> <button id="online-empty-action">填写检索条件</button></div></div>
     </section>
-    <section id="input-panel" class="catalog data-panel">
+    <!-- 本地输入的「更多」含解除任务引用操作，宽屏也保持收起。 -->
+    <section id="input-panel" class="catalog data-panel has-filters">
      <div class="list-toolbar">
       <button id="catalog-import" class="primary" data-icon="import">导入文件 / 目录</button>
-      <button id="catalog-select-all" title="跨页全选本任务全部本地输入，含筛选外的文件" disabled>全选</button>
-      <button id="catalog-unlink" disabled title="仅解除本任务与勾选文件的关联，磁盘文件保留">移除勾选</button>
-      <button id="catalog-clear-all" title="跨页取消本任务全部本地输入的勾选，含筛选外的文件" disabled>取消全选</button>
-      <button id="local-pairs">立体像对</button><button id="local-camera" title="用跨页勾选的本地原幅相机 CUB 检查成像、视向与预计高程误差">相机选片</button>
-      <button class="list-more" type="button" aria-expanded="false" aria-controls="catalog-more" title="检查本页、文件审计或导出">更多</button>
+      <span id="catalog-select-slot"><button id="catalog-select-all" title="跨页全选本任务全部本地输入" disabled>全选</button></span>
+      <button type="button" id="catalog-select-matches" title="跨页追加当前筛选结果，保留其他勾选" hidden>全选匹配</button>
+      <button id="catalog-clear-all" title="跨页取消全部勾选，含筛选外的文件。保留任务引用和磁盘文件" disabled>取消全部勾选</button>
+      <button class="list-more" type="button" aria-expanded="false" aria-controls="catalog-more" title="检查与导出、立体像对、相机选片或解除任务引用">更多</button>
       <div id="catalog-more" class="list-extra">
        <button id="check-page">检查本页</button><button id="audit-open">文件审计</button><button id="catalog-export">导出勾选 CSV</button>
+       <fieldset><legend>像对与相机</legend>
+        <button id="local-pairs" aria-describedby="catalog-pair-help">立体像对</button>
+        <button id="local-camera" aria-describedby="catalog-pair-help">相机选片</button>
+        <small id="catalog-pair-help">勾选至少两景 IMG / CUB 时优先比较勾选影像。相机选片需勾选带相机信息的原幅 CUB。</small>
+       </fieldset>
+       <fieldset><legend>解除引用 · 保留原文件</legend>
+        <button id="catalog-unlink" type="button" disabled title="仅解除本任务与勾选文件的关联，磁盘文件保留">从本任务移除 0 项</button>
+       </fieldset>
       </div>
-      <div class="spacer"></div><button id="catalog-process" data-icon="process" title="将本地勾选的影像载入本次处理">去处理</button>
-      <button id="catalog-focus" data-icon="expand" class="expand-table" aria-label="展开列表" title="展开列表" aria-pressed="false"></button>
+      <div class="spacer"></div><button id="catalog-process" data-icon="process" title="将本地勾选的影像载入本次处理"><span id="catalog-process-label">去处理</span></button>
+      <button id="catalog-focus" data-icon="expand" class="expand-table" aria-label="展开列表" title="展开列表" aria-pressed="false"><span>展开列表</span></button>
      </div>
      <div id="local-camera-hint" hidden role="alert"></div>
      <form id="catalog-search-form" class="filters">
-      <input type="search" id="catalog-search" placeholder="产品 ID、仪器或路径" aria-label="搜索本地产品" maxlength="200"><button type="submit">搜索</button>
-      <button type="button" id="catalog-select-matches" title="跨页追加当前筛选结果，保留其他勾选">全选匹配</button>
+      <input type="search" id="catalog-search" placeholder="产品 ID、仪器或路径" aria-label="搜索本地产品" maxlength="4096"><button type="submit" id="catalog-search-submit">搜索</button>
       <button type="button" id="catalog-conditions">按条件选择</button>
       <button type="button" id="catalog-reset" title="清除条件并保留勾选">重置筛选</button>
       <span id="catalog-summary" title="文件状态对应最后检查时间。黄色显示最多 200 幅勾选足迹。">尚未导入产品</span>
       <div class="spacer"></div><button type="button" id="catalog-prev">上一页</button><button type="button" id="catalog-next">下一页</button>
      </form>
-     <div class="table-wrap"><table><thead><tr><th>选择</th><th>产品 / 仪器</th><th>文件位置</th><th>大小</th><th>元数据 / 校验</th><th>文件状态 / 详情</th></tr></thead><tbody id="products"></tbody></table><div class="empty-list">暂无匹配的本地输入。导入文件或目录只建立索引，不复制影像。新增文件默认不勾选，重新导入保留已有勾选。</div></div>
+     <div class="table-wrap"><table><thead><tr><th>选择</th><th>产品 / 仪器</th><th>文件位置</th><th>大小</th><th>元数据 / 校验</th><th>文件状态 / 详情</th></tr></thead><tbody id="products"></tbody></table><div class="empty-list" id="catalog-empty" role="status">导入本地影像后，勾选要处理的文件。原文件保留在原位置。</div></div>
     </section>
    </div>
    <section id="manifest-panel" class="panel catalog download-preparation">
-    <div class="panel-heading"><h2>下载清单</h2><button data-go="online-search-panel">返回检索选文件</button></div>
+     <div class="panel-heading download-heading"><h2>下载管理</h2>
+      <div class="download-tabs" role="group" aria-label="下载管理">
+       <button aria-pressed="true" data-go="manifest-panel">待确认清单</button>
+       <button id="manifest-transfers" aria-pressed="false" data-go="transfer-panel">传输批次</button>
+      </div>
+      <button id="manifest-origin">返回检索选文件</button>
+     </div>
     <div id="manifest-integrity" hidden>
      <span id="manifest-warning"></span>
      <button id="manifest-review" type="button">返回检索核对</button>
     </div>
-    <div class="manifest-current">
+    <div class="manifest-current" id="manifest-current">
      <div class="panel-heading">
+      <strong id="cart-readonly-label" hidden>清单文件</strong>
       <p id="download-cart-status" role="status">尚未选择具体文件</p>
-      <div class="button-row">
+      <button id="cart-edit" aria-expanded="false" aria-controls="cart-edit-tools download-cart-files" hidden>编辑待选文件</button>
+      <div id="cart-edit-tools" class="button-row">
        <button id="download-conditions" disabled>按条件选择</button>
-       <button id="download-remove" title="仅从当前清单移除勾选的文件，保留本地文件和历史清单" disabled>移除所选</button>
-       <button id="download-clear" disabled>清空全部</button>
+       <button id="download-remove" title="仅从待选文件中移除勾选项，保留本地文件和已保存清单" disabled>移除所选</button>
+       <button id="download-clear" disabled>清空待选</button>
       </div>
      </div>
      <div id="download-type-row" class="button-row" hidden><strong>按类型移除</strong><div class="button-row" id="download-types"></div></div>
      <details id="download-group-list" hidden><summary>按产品移除文件选择</summary><div id="download-groups" class="button-row"></div></details>
      <div class="table-wrap"><table><thead><tr>
-      <th><label class="check"><input id="download-select-all" type="checkbox" aria-label="全选当前清单中的文件" disabled>全选</label></th>
+      <th><label class="check"><input id="download-select-all" type="checkbox" aria-label="全选待选文件" disabled>全选</label></th>
       <th>文件 / 类型</th><th>文件大小 / 远端状态</th><th>清单内相对路径</th>
      </tr></thead><tbody id="download-cart-files"></tbody></table></div>
      <label for="download-target">目标目录（可在下载时指定）</label>
      <div class="path-field"><input id="download-target" placeholder="选择或输入目录，不会创建或扫描目录"><button type="button" data-folder="download-target" hidden>选择目录</button></div>
      <div class="button-row"><button id="download-refresh" disabled>刷新文件选择</button><button id="download-check" disabled>检查远端大小</button><button class="primary" id="download-save" disabled>生成并保存清单</button></div>
     </div>
-    <div class="saved-manifest">
+    <div class="saved-manifest" id="saved-manifest">
      <div class="manifest-controls">
       <label>已保存清单<select id="download-history" disabled></select></label>
       <div class="button-row"><button id="transfer-open" class="primary" disabled>确认下载文件…</button><button id="download-json" disabled>导出 JSON</button><button id="download-csv" disabled>导出 CSV</button></div>
      </div>
      <p id="saved-manifest-summary" class="muted">尚无保存的下载清单</p>
+     <p id="manifest-scope-note" class="muted" hidden></p>
+     <div id="manifest-jobs" hidden>
+      <span id="manifest-job-state" role="status"></span>
+      <select id="manifest-job-list" aria-label="此清单的关联批次" hidden></select>
+      <button id="manifest-job-open" hidden>查看批次</button>
+     </div>
     </div>
      <details id="locations-panel">
       <summary>匹配已有文件 <span id="location-count" class="muted">可选</span></summary>
-      <p class="muted">可登记多个本机或挂载目录。点击匹配时只检查本任务登记的位置、输入索引和下载记录，不读取影像正文。结果按同名文件及已知大小筛选，须自行确认。</p>
+      <p class="muted">登记存放影像的目录，再点「匹配本清单」。也会检查本地输入和下载记录。匹配只看文件名和已知大小，请核对路径。</p>
       <form id="location-form">
        <label for="location-path">数据目录</label>
-       <div class="path-field"><input id="location-path" placeholder="例如 /data/ShadowCam" required><button type="button" data-folder="location-path" hidden>选择目录</button></div>
+       <div class="path-field"><input id="location-path" placeholder="例如 /data/ShadowCam" aria-describedby="location-error" required><button type="button" data-folder="location-path" hidden>选择目录</button></div>
+       <p id="location-error" class="error" role="alert" hidden></p>
        <div class="button-row">
         <label class="check"><input id="location-recursive" type="checkbox">包含子目录</label>
         <button type="submit" id="location-add">登记位置</button><button type="button" id="location-reset" hidden>取消修改</button>
@@ -487,17 +603,31 @@
       <div id="registered-locations"></div>
       <div class="button-row">
        <button id="location-match" disabled>匹配本清单</button>
-       <button id="location-auto" disabled>选中唯一且大小相符的候选</button>
-       <button id="location-bind" disabled>确认关联</button>
-       <button id="location-import" disabled>登记已关联影像到本地输入</button>
+       <button id="location-auto" title="仅预选同名、大小相符且唯一的文件，请核对路径后确认" disabled hidden>预选唯一匹配</button>
+       <button id="location-bind" class="primary" disabled hidden>确认关联</button>
+       <button id="location-reset-picks" hidden>撤回选择</button>
+       <button id="location-import" title="登记已确认关联的影像，保留磁盘文件和原有勾选" disabled hidden>登记到本地输入</button>
       </div>
       <p id="location-status" class="muted" role="status"></p>
+      <details id="location-issues" hidden>
+       <summary id="location-issues-label">查看匹配问题</summary>
+       <ul id="location-issues-list"></ul>
+      </details>
       <div class="table-wrap"><table><thead><tr><th>清单文件</th><th>已确认的位置</th><th>候选位置 / 操作</th></tr></thead><tbody id="location-results"></tbody></table></div>
      </details>
      <details><summary>清单内容与来源记录</summary><pre id="download-document"></pre></details>
    </section>
    <section class="panel catalog" id="transfer-panel">
-    <div class="panel-heading"><h2>后台下载</h2><div class="button-row"><select id="transfer-history" aria-label="下载批次" disabled></select><button id="transfer-refresh">刷新下载</button></div></div>
+    <div class="panel-heading download-heading"><h2>下载管理</h2>
+     <div class="download-tabs" role="group" aria-label="下载管理">
+      <button id="transfer-pending" aria-pressed="false" data-go="manifest-panel">待确认清单</button>
+      <button aria-pressed="true" data-go="transfer-panel">传输批次</button>
+     </div>
+     <button id="transfer-refresh">刷新下载</button>
+    </div>
+    <div class="button-row"><select id="transfer-history" aria-label="下载批次" hidden disabled></select>
+     <button id="transfer-origin" hidden>查看原清单</button>
+    </div>
     <p id="transfer-message" role="status" class="section-note">从已保存清单开始下载。关闭窗口后下载会继续。</p>
     <div id="transfer-body" hidden>
      <div class="transfer-content">
@@ -505,11 +635,19 @@
       <progress id="transfer-meter" max="1" value="0" aria-label="批次进度"></progress>
       <p id="transfer-path" class="muted"></p>
       <div class="button-row" id="transfer-actions">
+       <button data-action="retry-failed" class="primary" hidden>重试失败文件</button>
+       <label id="transfer-route-line" hidden>继续下载线路<select id="transfer-resume-network"><option value="system">跟随系统（可能走 VPN）</option><option value="direct">直连（不走 VPN）</option></select></label>
+       <label id="transfer-speed-line" hidden>加速方式<select id="transfer-resume-engine"><option value="aria2-auto">智能加速</option><option value="aria2-6">固定 2 景 × 6 连接</option></select></label>
        <button data-action="pause">暂停</button><button data-action="resume" class="primary">继续</button>
+       <button data-action="switch-network" hidden>切换线路并继续</button>
        <button data-action="retry">重试</button><button data-action="cancel">取消下载</button>
        <button data-action="verify">离线复核</button><button data-action="import" class="primary">登记影像到本地输入</button>
        <button id="transfer-stereo" class="primary" hidden>继续 DEM 生产</button>
-       <button id="transfer-report">导出下载记录</button>
+       <button id="transfer-inputs" data-go="input-panel" hidden>查看本地输入</button>
+       <button type="button" id="transfer-problems" aria-controls="transfer-files" aria-pressed="false" hidden>只看异常</button>
+       <details id="transfer-more"><summary>更多</summary>
+        <div class="button-row"><button data-go="input-panel">手动管理本地输入</button><button id="transfer-report">导出下载记录</button></div>
+       </details>
       </div>
      </div>
      <div class="table-wrap"><table><thead><tr><th>文件 / 用途</th><th>已完成 / 文件大小</th><th>状态</th><th>内容核对</th></tr></thead><tbody id="transfer-files"></tbody></table></div>
@@ -517,13 +655,23 @@
     </div>
    </section>
    <section class="panel production" id="production-panel">
-    <div class="panel-heading"><h2>月球影像处理</h2><span class="prod-badge">ISIS / ASP · 本地运行</span><div class="spacer"></div><button id="prod-smart">检索选片方案</button><button id="prod-pairs">立体像对</button><button data-go="control-panel" data-icon="control">控制网</button><button id="prod-terrain">地形遮挡</button><button id="prod-aux" data-icon="database">检查辅助数据</button></div>
-    <p class="section-note">选择要生成的成果，程序将按需定标、初始化相机并检查输出。每次运行使用独立目录，原片保留。精度需另行检核。</p>
+    <div class="panel-heading"><h2>月球影像处理</h2><div class="spacer"></div>
+     <button id="prod-smart" hidden>已保存的选片方案</button><button id="prod-pairs">立体像对</button>
+     <div class="prod-tools" id="prod-tools">
+      <button class="list-more" type="button" aria-expanded="false" aria-controls="prod-tools-menu">辅助工具 ▾</button>
+      <div id="prod-tools-menu">
+       <button data-go="control-panel" data-icon="control">控制网</button>
+       <button id="prod-terrain">地形遮挡</button>
+       <button id="prod-aux" data-icon="database">检查辅助数据</button>
+      </div>
+     </div>
+    </div>
+    <div id="prod-draft-slot"></div>
     <div class="prod-setup">
      <div>
-      <div class="tg-heading"><h3>处理范围</h3><button type="button" id="prod-targets" data-tg>验收指标</button></div>
+      <div class="tg-heading"><h3>输出与参数</h3><button type="button" id="prod-targets" data-tg>生产与验收指标</button></div>
       <p id="prod-target-note" class="prod-note" hidden></p>
-      <label>本次成果<select id="prod-mode">
+      <label>处理目标<select id="prod-mode">
        <optgroup label="影像准备">
         <option value="calibrate">辐射定标或 CDR 转换 · CUB</option>
         <option value="camera">相机初始化与检查 · CUB</option>
@@ -537,7 +685,41 @@
         <option value="mosaic">已有正射影像镶嵌 DOM</option>
        </optgroup>
       </select></label>
+      <div id="prod-pair-options">
+       <label class="check" id="prod-trial-line" hidden><input type="checkbox" id="prod-trial" aria-controls="prod-pilot" aria-describedby="prod-help">仅试匹配</label>
+       <label class="check" id="prod-adjust" hidden><input type="checkbox" id="prod-bundle" aria-describedby="prod-adjust-note">先做双景相对平差</label>
+      </div>
+      <p id="prod-adjust-note" class="prod-note" hidden></p>
       <p id="prod-help" class="prod-note"></p>
+      <div id="prod-pilot" hidden>
+       <p role="status"></p>
+       <div id="prod-variants" role="group" aria-label="试匹配方法"></div>
+       <div class="prod-fields">
+        <label>试验位置<select id="prod-zone">
+         <option value="center">区内中心附近</option>
+         <option value="dark">低信号区</option><option value="weak">低纹理区</option>
+         <option value="flat">相对平缓区 · 需 DEM</option><option value="steep">相对陡峭区 · 需 DEM</option>
+         <option value="many">多个区内窗口 · 综合比较</option><option value="area">整个研究区</option>
+        </select></label>
+        <label id="prod-size-field">试验宽度（米）<input id="prod-size-m" type="number" min="32" max="10000" step="any" value="256"></label>
+       </div>
+       <div id="prod-trial-zones" role="group" aria-label="代表性试窗，至少选择两种" hidden></div>
+       <p id="prod-scout-help" class="prod-note"></p>
+       <div id="prod-trial-scope" class="prod-warning" hidden>
+        <span id="prod-trial-reason"></span> <button id="prod-trial-auto" type="button">改用自动定位</button>
+       </div>
+      </div>
+      <details id="prod-multi-help" hidden>
+       <summary>何时使用控制网或联合平差</summary>
+       <p class="prod-note">普通双景可直接匹配。若交会误差较大，可勾选上方相对平差后再试。</p>
+       <p class="prod-note">要用已复核的同名点，请在控制网中带入双景平差。要复用改正相机或处理多对影像，请从联合平差结果中选择相机版本。</p>
+       <button type="button" data-go="control-panel">前往控制网</button>
+      </details>
+      <details id="prod-dependencies">
+       <summary id="prod-requirements">处理环境 · 待检查</summary>
+       <p id="prod-requirements-detail" class="prod-note"></p>
+       <button type="button" id="prod-environment">查看基础配置</button>
+      </details>
       <section id="prod-reference" hidden>
        <h3>参考 DEM</h3>
        <p id="prod-reference-file"></p>
@@ -545,8 +727,47 @@
       </section>
       <div class="prod-fields">
        <label id="prod-res-field"><span id="prod-res-title">分辨率</span><input type="number" id="prod-res" min="0.1" max="1000" step="0.0001" value="2"></label>
-       <label id="prod-dem-field">DEM 米/像元<input type="number" id="prod-dem-res" min="0.1" max="1000" step="0.0001" value="5"></label>
-       <label id="prod-blend-field">重叠区取值<select id="prod-blend"><option value="mean">有效值均值</option><option value="first">首个有效值</option></select></label>
+       <label id="prod-dem-field"><span id="prod-dem-title">DEM 米/像元</span><input type="number" id="prod-dem-res" min="0.1" max="1000" step="0.0001" value="5"></label>
+       <label id="prod-blend-field"><span id="prod-blend-title">重叠区取值</span><select id="prod-blend"><option value="mean">有效值均值</option><option value="first">首个有效值</option></select></label>
+      </div>
+      <div id="prod-crop">
+       <label id="prod-method-field">正式匹配方法<select id="prod-matching" aria-describedby="prod-method-note">
+        <optgroup label="直接匹配">
+         <option value="asp_bm">ASP BM · 块匹配</option>
+         <option value="asp_mgm">ASP MGM · 多方向匹配</option>
+         <option value="local_mgm">ASP MGM · 局部极线</option>
+        </optgroup>
+        <optgroup label="预投影 · 需参考 DEM">
+         <option value="map_bm">ASP BM · 参考地形预投影</option>
+         <option value="map_mgm">ASP MGM · 参考地形预投影</option>
+        </optgroup>
+        <option value="custom">自定义密集匹配</option>
+       </select></label>
+       <p id="prod-method-note" class="prod-note"></p>
+       <div id="prod-custom-box" hidden>
+        <div class="panel-heading"><strong>命令库 · 密集匹配</strong><button type="button" id="prod-custom-refresh">刷新程序</button></div>
+        <label>双向运行的程序<select id="prod-custom-id"></select></label>
+        <p id="prod-custom-hint" class="prod-note"></p>
+        <div class="prod-fields" id="prod-custom-fields"></div>
+        <label>最大往返差（像元）<input id="prod-custom-lr" type="number" value="1" min="0.01" max="20" step="any"></label>
+        <p class="prod-note">ASP 仿射极线配准后分正反方向运行。只接受两片掩膜内、往返差达标的视差。每片最多 2500 万像元。</p>
+       </div>
+       <label id="prod-map-field" hidden>预投影米/像元<input id="prod-map-m" type="number" min="0.1" max="1000" value="2" step="0.0001"></label>
+       <div class="prod-fields" id="prod-extent">
+        <label id="prod-range-field">匹配范围<select id="prod-crop-mode">
+         <option value="auto">自动定位左右片</option>
+         <option value="manual">手动指定左右窗口</option>
+         <option value="full">两景全幅</option>
+        </select></label>
+        <label id="prod-auto">每边外扩（像元）<input type="number" id="prod-margin" min="64" max="8192" step="1" value="1024"></label>
+       </div>
+       <p id="prod-margin-help" class="prod-note"></p>
+       <p id="prod-space-tip" class="prod-warning" hidden>自动定位会按全幅预留匹配空间。已知局部范围时，可手动指定左右窗口再检查。</p>
+       <div id="prod-windows" hidden>
+        <p class="prod-note">在定标后影像中，从零起算左上角列、行、宽、高。宽高至少 128 像元，保留重叠余量。</p>
+        <label>左片窗口<input type="text" id="prod-left" placeholder="例如 2259, 1196, 900, 973"></label>
+        <label>右片窗口<input type="text" id="prod-right" placeholder="例如 2432, 1423, 1173, 1218"></label>
+       </div>
       </div>
       <details id="prod-light-check" hidden>
        <summary>光照与通视检查 · <span id="prod-light-state">可选</span></summary>
@@ -558,9 +779,9 @@
        <p class="prod-note" id="prod-light-limit"></p>
        <div class="button-row"><button id="prod-light-off" type="button">关闭两项检查</button></div>
       </details>
-      <label class="check" id="prod-tiling-field" hidden><input type="checkbox" id="prod-tiling">大范围分块处理并合并为一幅 GeoTIFF</label>
+      <label class="check" id="prod-tiling-field" hidden><input type="checkbox" id="prod-tiling"><span id="prod-tiling-label">大范围分块处理并合并为一幅 GeoTIFF</span></label>
       <div id="prod-grid-help" role="alert" hidden></div>
-      <details id="prod-tune">
+      <details id="prod-tune" data-remember>
        <summary>ISIS 定标参数 · 可选</summary>
        <p class="prod-note">仅调整本次处理的原始 EDR。留空沿用环境默认值。CDR 与已定标影像跳过此步骤。</p>
        <label>NAC 暗场文件 · lronaccal<select id="prod-dark">
@@ -575,69 +796,19 @@
        </select></label>
        <div class="button-row"><button id="prod-defaults" type="button">恢复默认</button><button type="button" data-go="commands-panel">查看命令库</button></div>
       </details>
-      <div id="prod-crop">
-       <label class="check"><input type="checkbox" id="prod-bundle">双景相对平差</label>
-       <p class="prod-note">用同名点修正两景相机，输出平差前后的像元残差。缺少地面控制点，绝对精度仍需检核。</p>
-       <label class="check" id="prod-trial-line"><input type="checkbox" id="prod-trial">先做小窗试匹配</label>
-       <div id="prod-pilot" hidden>
-        <p class="prod-note">共用同一对影像和试验区，比较实际匹配表现。试验结束后可选用参数，再确认正式生产。</p>
-        <div id="prod-variants"></div>
-        <div class="prod-fields">
-         <label>试验位置<select id="prod-zone">
-          <option value="area">当前研究区</option><option value="center">区内中心附近</option>
-          <option value="dark">低信号区</option><option value="weak">低纹理区</option>
-          <option value="flat">相对平缓区 · 需 DEM</option><option value="steep">相对陡峭区 · 需 DEM</option>
-         </select></label>
-         <label id="prod-size-field">试验宽度（米）<input id="prod-size-m" type="number" min="32" max="10000" value="600"></label>
-        </div>
-        <p id="prod-scout-help" class="prod-note"></p>
-       </div>
-       <label id="prod-method-field">立体匹配算法<select id="prod-matching">
-        <option value="asp_bm">ASP BM · 块匹配</option>
-        <option value="asp_mgm">ASP MGM · 仿射极线</option>
-        <option value="local_mgm">ASP MGM · 局部极线</option>
-        <option value="map_bm">ASP BM · 参考地形预投影</option>
-        <option value="map_mgm">ASP MGM · 参考地形预投影</option>
-        <option value="custom">自定义密集匹配</option>
-       </select></label>
-       <div id="prod-custom-box" hidden>
-        <div class="panel-heading"><strong>命令库 · 密集匹配</strong><button type="button" id="prod-custom-refresh">刷新程序</button></div>
-        <label>双向运行的程序<select id="prod-custom-id"></select></label>
-        <p id="prod-custom-hint" class="prod-note"></p>
-        <div class="prod-fields" id="prod-custom-fields"></div>
-        <label>最大往返差（像元）<input id="prod-custom-lr" type="number" value="1" min="0.01" max="20" step="any"></label>
-        <p class="prod-note">ASP 仿射极线配准后分正反方向运行。只接受两片掩膜内、往返差达标的视差。每片最多 2500 万像元。</p>
-       </div>
-       <label id="prod-map-field" hidden>预投影米/像元<input id="prod-map-m" type="number" min="0.1" max="1000" value="2" step="0.0001"></label>
-       <label>立体匹配范围<select id="prod-crop-mode">
-        <option value="auto">按研究区自动定位左右片</option>
-        <option value="manual">手动指定左右窗口</option>
-        <option value="full">两景全幅</option>
-       </select></label>
-       <div id="prod-auto">
-        <label>每边外扩（像元）<input type="number" id="prod-margin" min="64" max="8192" step="1" value="1024"></label>
-        <p class="prod-note">相机检查通过后分别反算研究区。地形高差较大时可增加外扩量，为匹配保留更多重叠。</p>
-       </div>
-       <div id="prod-windows" hidden>
-        <p class="prod-note">在定标后影像中，从零起算左上角列、行、宽、高。宽高至少 128 像元，保留重叠余量。</p>
-        <label>左片窗口<input type="text" id="prod-left" placeholder="例如 2259, 1196, 900, 973"></label>
-        <label>右片窗口<input type="text" id="prod-right" placeholder="例如 2432, 1423, 1173, 1218"></label>
-       </div>
-      </div>
       <label class="check" id="prod-cal-field"><input type="checkbox" id="prod-cal">确认所选 ShadowCam 浮点 CUB 已完成辐射定标</label>
       <div id="prod-spice-field" hidden>
-       <label class="check"><input type="checkbox" id="prod-spice">为未初始化的 NAC 查询 NASA LRO 核文件</label>
-       <p class="prod-note">检查时联网读取公开索引和文件头。开始运行后按时段缓存并校验所需文件，单景可能需要数百 MiB。不会上传影像。</p>
+       <label class="check"><input type="checkbox" id="prod-spice" aria-describedby="prod-spice-note">允许查询 NASA LRO 核文件（姿态与轨道）</label>
+       <p class="prod-note" id="prod-spice-note">只用于缺少相机信息的 NAC。先检查方案，离线核对当前工作目录的缓存和已接入的 ISIS 数据。勾选后可联网读取公开索引和文件头，启动后下载缺项，单景可能需数百 MiB。不会上传影像。重开任务需重新确认。</p>
       </div>
-      <label class="check" id="prod-ortho-field"><input type="checkbox" id="prod-ortho">确认这些单波段月球正射影像的物理量与单位一致</label>
+      <label class="check" id="prod-ortho-field"><input type="checkbox" id="prod-ortho" aria-required="true">必选 · 确认这些是单波段月球正射影像，物理量与单位一致</label>
       <p class="prod-note" id="prod-region"></p>
      </div>
      <div>
+      <div class="prod-line"><h3>本次输入 <span id="prod-number"></span></h3><div class="button-row"><button id="prod-sync" disabled>载入目录勾选</button><button id="prod-clear">清空</button></div></div>
       <div id="prod-source-info" class="muted"></div>
-      <div class="prod-line"><h3>本次输入 <span id="prod-number"></span></h3><div class="button-row"><button id="prod-sync">载入目录勾选</button><button id="prod-clear">清空</button></div></div>
-      <p id="prod-order-note" class="prod-note">保存任务只保存任务配置与区域。本次输入与参数请在运行前核对，立体对按左、右片排序。</p>
       <div class="prod-line" id="prod-batches" hidden>
-       <label class="check">每批景数 <input id="prod-batch-size" type="number" min="1" max="12" step="1" value="12"></label>
+       <label class="check">每批景数 <input id="prod-batch-size" type="number" min="1" max="12" step="1" value="12" placeholder="12" aria-describedby="prod-batch-note"></label>
        <span class="prod-note" id="prod-batch-note"></span>
        <button id="prod-batch-load" type="button" hidden>分批载入</button>
       </div>
@@ -649,10 +820,16 @@
        <div class="button-row"><button id="prod-prev" aria-label="上一页可用影像">上一页</button><button id="prod-next" aria-label="下一页可用影像">下一页</button></div>
       </div>
       <div id="prod-available" aria-label="可用影像"></div>
+      <details id="prod-order-note" class="prod-note">
+       <summary>输入顺序与草稿说明</summary>
+       <p>立体对按左、右片排序。调整本次输入不会改变本地目录勾选。</p>
+       <p>草稿自动保存输入顺序和参数。「保存任务」另存任务配置和研究区。重开后请重新核对定标、联网、单位和相机绑定。</p>
+       <p>每次运行使用独立目录并保留原片。成果精度需另行检核。</p>
+      </details>
      </div>
     </div>
     <div class="prod-review">
-     <div class="prod-line"><div class="button-row"><button id="prod-plan">检查方案</button><button id="prod-queue" disabled>加入队列</button><button id="prod-start" class="primary" disabled>开始运行</button></div><output id="prod-hint" role="status"></output></div>
+     <div class="prod-line"><div class="button-row"><button id="prod-plan" disabled aria-describedby="prod-source-info">检查方案</button><button id="prod-queue" hidden disabled>加入队列</button><button id="prod-start" class="primary" hidden disabled>开始运行</button></div><output id="prod-hint" role="status"></output></div>
      <div id="prod-plan-body"></div>
     </div>
    </section>
@@ -671,30 +848,37 @@
     <div id="cn-pwf" class="cn-row" hidden><span></span><button>取消带入</button></div>
     <div id="cn-message" role="status" hidden></div>
     <div id="cn-activity" hidden>
-     <div class="cn-row"><strong id="cn-stage"></strong><span class="spacer"></span><button id="cn-cancel">停止构建</button></div>
+     <div class="cn-row"><strong id="cn-stage"></strong><span class="spacer"></span><button id="cn-watch" hidden>查看正在构建的记录</button><button id="cn-cancel">停止构建</button></div>
      <progress id="cn-progress" aria-label="控制网构建进度"></progress>
     </div>
     <div id="cn-build">
      <div class="cn-inputs">
-      <div class="cn-row"><h3>任务影像</h3><span class="spacer"></span><button data-go="input-panel">本地输入</button><button id="cn-selected">使用已勾选</button></div>
+      <div class="cn-row"><h3>任务影像</h3><span class="spacer"></span><button data-go="input-panel">本地输入</button><button id="cn-selected" hidden disabled>载入本地勾选</button></div>
       <input type="search" id="cn-find" aria-label="搜索任务影像" placeholder="按影像文件名或路径筛选">
       <div class="button-row"><button type="button" id="cn-all">全选可用</button><button type="button" id="cn-conditions">按条件选择</button></div>
+      <div id="cn-link-update" role="status" hidden></div>
       <div id="cn-choices"></div>
       <div class="cn-row"><span class="muted" id="cn-count"></span><span class="spacer"></span><button id="cn-prev-page">上一页</button><button id="cn-next-page">下一页</button></div>
      </div>
      <form id="cn-setup">
-      <div class="cn-row"><h3 id="cn-ready"></h3><span class="spacer"></span><button type="button" id="cn-preflight" title="按所选影像内嵌相机预估同源像对，加入优先匹配列表">相机选片</button><button type="button" id="cn-clear">清空</button></div>
-      <p class="muted">选择 2–64 景有重叠的影像。可在下方指定外围桥接像对。</p>
+      <div id="cn-settings-scroll">
+      <div class="cn-row"><h3 id="cn-ready"></h3><span class="spacer"></span><button type="button" id="cn-clear">清空本次选择</button></div>
+      <p id="cn-guide" class="muted"></p>
       <div id="cn-chosen"></div>
       <details id="cn-import-box"><summary>用已有原像量测构网</summary>
-       <p>先选对应影像，每个同名点至少两景。直接使用 CSV 中的量测，跳过自动匹配。坐标从 1 起算，按像素中心填写。</p>
-       <label>量测表 · UTF-8，最多 6 MiB<input id="cn-import-file" type="file" accept="text/csv"></label>
-       <p class="muted">表头为 point_id,product_id,sample_1based,line_1based,purpose。可用 file 或 image_id 替代产品号。用途填 fit（拟合）、tune（调参）或 check（终检）。同一地物首行为参考景。</p>
+       <p>选好影像后，导入实测坐标即可跳过自动匹配。每个同名点至少两景，原图左上角像素中心的列、行均为 1。</p>
+       <button type="button" id="cn-template" disabled>下载量测模板</button>
+       <label>量测表 · UTF-8，最多 6 MiB<span class="file-choice"><input id="cn-import-file" type="file" accept=".csv,text/csv"><span aria-hidden="true"></span></span></label>
+       <button type="button" id="cn-import-clear" hidden>移除量测表，改用自动匹配</button>
+       <details><summary>填表与多景连接</summary>
+         <p>每个点用一个 point_id。复制模板中的影像行，填写新的点号以及列 sample_1based、行 line_1based。删除该点未出现的影像行。每景至少有一次量测。</p>
+         <p>影像可按文件名 file、本地 ID image_id 或产品号 product_id 对应。用途 purpose 可填 fit（拟合）、tune（调参）或 check（终检）。同一点各行用途相同。</p>
+         <p>普通表按同一点的第一景连接其余各景。重导多景导出表时请保留 direct_image_ids 和 reference_image_id 两列，避免改变原有直接连接与参考景。</p>
+       </details>
        <details><summary>可选的外部地控列</summary>
          <p>各景重复填写 ground_id、ground_source、ground_frame（MOON_ME_DE421）和 ground_kind。平面 horizontal 填 ground_lon_deg、ground_lat_deg、ground_sigma_xy_m。高程 height 填 ground_height_m、ground_sigma_h_m。三维 xyz 同时填写这两组。无关列留空。</p>
          <p>东经 ±180°，行星中心纬度 ±90°，高程相对 1,737,400 米球面。标准差为米。单景只接受外部三维地控，不补造影像之间的连接。仅有拟合连接的组可求解。</p>
        </details>
-       <button type="button" id="cn-import">核验并导入量测</button>
       </details>
       <section id="cn-guided-box" hidden>
        <label class="check"><input type="checkbox" id="cn-guided"> 地形辅助构网</label>
@@ -739,33 +923,44 @@
          <button type="button" id="cn-layout-apply" hidden>使用换算值</button>
         </details>
         <details id="cn-craters"></details>
-        <details id="cn-ground-more"><summary>精配阈值与 MatchCrater 配对表</summary>
+        <details id="cn-ground-more" data-remember><summary>精配阈值与 MatchCrater 配对表</summary>
          <div id="cn-ground-params" class="cn-fields"></div>
-         <label>MatchCrater 匹配表（可选）<input id="cn-ground-file" type="file" accept=".csv,text/csv"></label>
+         <label>MatchCrater 匹配表（可选）<span class="file-choice"><input id="cn-ground-file" type="file" accept=".csv,text/csv"><span aria-hidden="true"></span></span></label>
          <button id="cn-ground-remove" type="button">移除匹配表</button>
-         <p class="muted">选择命令库用这批正射生成的 matches.csv。坑中心只作搜索起点，仍需纹理、双向与原像射线核验。</p>
+         <p class="muted">选择命令库用这批正射生成的 matches.csv。表中指名的像对会加入匹配计划。坑中心只作搜索起点，仍需纹理、双向与原像射线核验。</p>
         </details>
        </div>
       </section>
       <div id="cn-settings">
-       <h3>像对规划</h3>
+       <details id="cn-strategy"><summary>像对规划 <span id="cn-strategy-state"></span></summary>
        <div class="cn-fields">
-        <label>连接方式<select id="cn-mode"><option value="auto">优先重叠</option><option value="overlap">仅已知共区</option><option value="manual">仅手动指定</option><option value="all">全部组合</option></select></label>
+        <label>连接方式<select id="cn-mode" aria-describedby="cn-mode-note"><option value="auto">优先重叠</option><option value="bypass">优先重叠并补绕行</option><option value="overlap">仅已知共区</option><option value="manual">仅手动指定</option><option value="all">全部组合</option></select></label>
         <label>每景优先邻景数<input id="cn-neighbors" type="number" min="1" max="32" step="1" placeholder="自动"></label>
        </div>
-       <label>手动指定像对（按上方序号）<input id="cn-direct" placeholder="例如 1-3, 2-4" autocomplete="off"></label>
-       <p class="muted">手动连接优先保留。足迹不明时按邻近序号试配。已知无共区的像对可手动补试。</p>
-       <button type="button" id="cn-plan">预览匹配范围</button>
-       <div id="cn-normal"><h3>匹配设置</h3>
+       <p class="muted" id="cn-mode-note"></p>
+       <button type="button" id="cn-preflight" title="按所选影像内嵌相机预估同源像对，加入优先匹配列表">相机选片</button>
+       <details id="cn-links">
+        <summary>手动指定像对 <span id="cn-link-count"></span></summary>
+        <label>按已选影像序号填写<input id="cn-direct" placeholder="例如 1-3, 2-4" autocomplete="off" aria-describedby="cn-link-info"></label>
+        <p class="muted" id="cn-link-info"></p>
+       </details>
+       </details>
+       <details id="cn-normal"><summary>匹配设置 <span id="cn-matching-state"></span></summary>
        <label>几何模型<select id="cn-model"><option value="affine">仿射变换</option><option value="homography">单应变换</option></select></label>
        <div class="cn-fields">
         <label>每景特征上限<input id="cn-features" type="number" min="500" max="12000" value="4000" required></label>
         <label>拟合容差 / 原图像素<input id="cn-tolerance" type="number" min="0.25" max="100" step="any" value="4" required></label>
        </div>
-       <details><summary>初始筛选参数</summary><div class="cn-fields" id="cn-initial"></div></details></div>
+       <details id="cn-initial-options" data-remember><summary>初始筛选参数</summary><div class="cn-fields" id="cn-initial"></div></details></details>
       </div>
-      <p class="muted" id="cn-build-note"></p>
-      <button type="submit" class="primary" id="cn-start" disabled>构建控制网</button>
+      </div>
+      <div class="cn-build-footer">
+       <div id="cn-environment" hidden>请先配置匹配环境<button type="button" id="cn-configure">基础配置</button></div>
+       <p class="muted" id="cn-build-note" role="status"></p>
+       <button type="button" id="cn-import" class="primary" hidden>核验并导入量测</button>
+       <button type="button" id="cn-plan" title="查看将尝试哪些像对，不开始匹配">预览匹配范围</button>
+       <button type="submit" class="primary" id="cn-start" disabled>匹配并构建控制网</button>
+      </div>
      </form>
     </div>
     <div id="cn-review" hidden>
@@ -798,13 +993,16 @@
         <button id="cn-filter-tab" aria-pressed="false">筛选参数</button>
        </div>
        <div id="cn-points">
-        <input type="search" id="cn-edit-search" aria-label="查找导入或编辑的原像量测" placeholder="按点号或用途查找留出和拟合点" hidden>
-        <div class="cn-row"><button id="cn-new">新增同名点</button><select id="cn-edits" aria-label="查看已复核同名点"></select></div>
+        <details id="cn-records" hidden>
+         <summary id="cn-record-label">原图量测记录</summary>
+         <input type="search" id="cn-edit-search" aria-label="按点号或用途查找记录" placeholder="查点号或用途，如调参" hidden>
+         <select id="cn-edits" aria-label="选点查看原图量测"></select>
+        </details>
         <div class="cn-row">
-         <input id="cn-id" type="search" placeholder="查找点号" aria-label="查找点号">
+         <input id="cn-id" type="search" placeholder="查图上点号" aria-label="查找图上点号">
          <select id="cn-state" aria-label="按点状态显示"><option value="">全部点</option><option value="kept">保留</option><option value="rejected">剔除</option></select>
         </div>
-        <div class="cn-row cn-step"><button id="cn-prev" aria-label="上一点" data-icon="prev"></button><span id="cn-index"></span><button id="cn-next" aria-label="下一点" data-icon="next"></button></div>
+        <div class="cn-row cn-step"><button id="cn-prev" aria-label="上一点" data-icon="prev"></button><span id="cn-index"></span><button id="cn-next" aria-label="下一点" data-icon="next"></button><button id="cn-new">新增同名点</button></div>
         <div class="cn-row" id="cn-page" hidden><button id="cn-back">上一批</button><span id="cn-range"></span><button id="cn-forward">下一批</button></div>
         <div id="cn-point"></div>
         <div id="cn-point-list"></div>
@@ -812,17 +1010,18 @@
        <form id="cn-filter" hidden>
         <div id="cn-thresholds"></div>
         <p class="muted">在原有匹配结果上重新筛选，无需再次匹配影像。</p>
-        <div class="cn-row"><button id="cn-reset" type="button">还原</button><button id="cn-apply" class="primary">应用筛选</button></div>
+        <button id="cn-apply" class="primary">预览筛选结果</button>
        </form>
       </div>
      </div>
      <div class="cn-row cn-footer">
-      <span id="cn-note" class="muted"></span><span class="spacer"></span>
-      <button id="cn-replay" hidden>复核已有相机</button>
-      <button id="cn-bundle" class="primary">联合平差</button>
-      <button id="cn-adjust" hidden>用于双景平差</button>
+      <span id="cn-note" class="muted" role="status"></span>
       <button id="cn-json" title="全网记录，原图像素中心从 0 起算">导出 JSON</button><button id="cn-csv" title="保留点的量测表，原图列、行从 1 起算">导出 CSV</button>
-      <button class="primary" id="cn-save">另存筛选结果</button>
+      <button id="cn-replay" hidden>复核已有相机</button>
+      <button id="cn-bundle">联合平差</button>
+      <button id="cn-adjust" hidden>带入双景平差</button>
+      <button id="cn-reset" type="button" hidden>还原参数</button>
+      <button class="primary" id="cn-save" hidden>另存为新版本</button>
      </div>
     </div>
     <dialog id="cn-report">
@@ -837,7 +1036,7 @@
     <div id="cq-host" aria-label="本机资源与预留"></div>
     <p id="cq-pressure" role="status" hidden></p>
     <details id="cq-others" hidden><summary>其他任务正在运行</summary><div></div></details>
-    <div class="cq-toolbar">
+    <div class="cq-toolbar" id="cq-toolbar" hidden>
      <h3>当前任务</h3>
      <select id="cq-filter" aria-label="筛选调度状态">
       <option value="all">全部状态</option><option value="waiting">待启动与排队</option>
@@ -845,18 +1044,35 @@
       <option value="done">已结束</option>
      </select>
      <span id="cq-summary" class="spacer"></span>
-     <button id="cq-hold" disabled>暂缓排队项</button><button id="cq-run" class="primary" disabled>启动待运行项</button>
+     <div class="button-row"><button id="cq-hold" disabled>暂缓排队项</button><button id="cq-run" class="primary" disabled>启动待运行项</button></div>
     </div>
     <p id="cq-message" role="status"></p>
     <div id="cq-list"></div>
-    <p class="cq-help">在影像处理中检查方案，或在命令库中预览命令、检查流程后，点「加入队列」。确认启动后，按优先级与可用资源调度，同优先级按加入顺序。关闭窗口后继续运行。已有正射镶嵌、DEM 融合、DOM 融合可单独设置「计算位置」，默认在本机处理。</p>
+    <details class="cq-help"><summary>如何加入队列和调度作业？</summary>
+     <p>在影像处理中检查方案，或在命令库中预览命令、检查流程后，点「加入队列」。确认启动后，按优先级与可用资源调度，同优先级按加入顺序。关闭窗口后继续运行。</p>
+     <p>已有正射镶嵌、DEM 融合、DOM 融合可单独设置「计算位置」，默认在本机处理。</p>
+    </details>
    </section>
    <section id="results-panel" class="panel production">
     <div class="prod-history">
-     <div class="prod-line"><h3>影像处理运行与成果</h3><button id="results-commands">命令运行记录</button><button id="results-audit">文件审计记录</button><div class="button-row"><select id="prod-runs" aria-label="选择运行记录"></select><button id="prod-refresh">刷新记录</button></div></div>
+     <div class="prod-line"><h3>运行与成果</h3>
+      <div class="button-row"><button id="timeline-open" data-icon="history" aria-haspopup="dialog" aria-controls="timeline-dialog">全部运行记录</button><button id="prod-queue-link" data-go="compute-panel" data-icon="compute">计算队列</button>
+      </div>
+     </div>
+     <div id="prod-history-tools" class="button-row" hidden><select id="prod-runs" aria-label="当前影像处理记录"></select><button id="prod-refresh">刷新记录</button></div>
+     <div id="prod-product" class="button-row" hidden></div>
      <div class="button-row" id="prod-running" aria-label="仍在后台执行的其他运行" hidden></div>
      <p class="error" id="prod-history-issues" role="status" hidden></p>
-     <p class="prod-note" id="prod-empty">还没有运行记录。关闭工作台后，已启动的任务仍可继续。</p>
+     <section id="prod-empty" hidden>
+      <h3 id="prod-empty-title">还没有影像处理记录</h3>
+      <div id="timeline-overview" hidden>
+       <div id="timeline-shortcuts" class="button-row" aria-label="按来源查看运行记录"></div>
+       <p id="timeline-issues" role="status" hidden></p>
+      </div>
+      <p id="prod-empty-note" class="prod-note"></p>
+      <p id="prod-queue-note" class="prod-note" role="status" hidden></p>
+      <div class="button-row"><button class="primary" id="prod-queue-pending" data-go="compute-panel" hidden>查看计算队列</button><button class="primary" id="prod-prepare"></button><button data-go="workflow-panel">任务总览</button></div>
+     </section>
      <div id="prod-detail" hidden>
       <div class="prod-line"><strong id="prod-state" role="status"></strong><div class="button-row">
        <button id="prod-pause">本步完成后暂停</button><button id="prod-resume">继续运行</button><button id="prod-cancel">取消运行</button>
@@ -865,11 +1081,14 @@
       <progress id="prod-progress" aria-label="步骤进度" value="0" max="1"></progress>
       <div id="prod-stage-totals" hidden></div>
       <div id="prod-boundary" role="status" hidden></div>
-      <p id="prod-activity" class="prod-note"></p><div id="tg-report" hidden></div><p id="prod-error" class="error" role="alert"></p>
+      <p id="prod-activity" class="prod-note"></p>
+      <section id="prod-assessment" aria-label="成图质量诊断" hidden></section>
+      <script defer src="/result_assessment.js"></script>
+      <div id="tg-report" hidden></div><p id="prod-error" class="error" role="alert"></p>
+      <div id="prod-compare" hidden></div>
       <button id="prod-ground-network" hidden>用正射图与原相机构网</button>
       <button id="prod-register-network" hidden>登记相机影像并转到控制网</button>
       <div id="prod-camera-change" class="button-row" hidden></div>
-      <div id="prod-compare" hidden></div>
       <section id="prod-pair-state" hidden aria-label="像对进度与重试"></section>
       <div id="tf-actions" class="button-row" hidden></div>
       <details id="prod-step-index">
@@ -900,7 +1119,7 @@
      <div id="dt-checks" class="prod-note"></div>
      <div class="tf-footer">
       <output id="dt-message" role="status"></output>
-      <div class="button-row"><button id="dt-check" type="submit">检查方案</button><button id="dt-queue" type="button" disabled>加入队列</button><button id="dt-start" class="primary" type="button" disabled>开始运行</button></div>
+      <div class="button-row"><button id="dt-check" type="submit" class="primary">检查方案</button><button id="dt-queue" type="button" disabled hidden>加入队列</button><button id="dt-start" class="primary" type="button" disabled hidden>开始运行</button></div>
      </div>
     </form>
    </dialog>
@@ -909,7 +1128,24 @@
     <form id="hc-form">
      <fieldset id="hc-fields">
       <p id="hc-info" class="prod-note"></p>
-      <div class="prod-line"><strong>整轨留出的 LOLA 光斑</strong><button id="hc-laser" type="button">获取激光点与冻结分组</button></div>
+      <div class="prod-line"><label>参照来源 <select id="hc-kind"><option value="laser">整轨留出的 LOLA 光斑</option><option value="external">外部检核点 CSV</option></select></label><button id="hc-laser" type="button">获取激光点与冻结分组</button></div>
+      <details id="hc-survey" hidden>
+       <summary>导入新的外部点表</summary>
+       <p class="prod-note">每个地物一行，关联观测共用 group。只保留区内点。UTF-8，最多 500 点、40,000 字节。</p>
+       <div class="prod-line">
+        <input id="hc-file" aria-label="外部点表" type="file" accept=".csv,text/csv" hidden>
+        <button id="hc-choose" type="button">选择 CSV 文件</button>
+        <span id="hc-filename" role="status">尚未选择</span>
+        <button id="hc-template" type="button">下载 CSV 表头</button>
+       </div>
+       <div class="prod-fields">
+        <label>来源<input id="hc-source" maxlength="100" placeholder="测量机构或资料系列"></label>
+        <label>资料版本<input id="hc-version" maxlength="48" placeholder="批次、日期或版本号"></label>
+       </div>
+       <label class="check"><input id="hc-frame" type="checkbox">已核对 DEM 和点表均为 MOON_ME_DE421，东经、行星中心纬度用度，高程相对 1737400 m 参考球，平面单轴和高程标准差用米。</label>
+       <label class="check"><input id="hc-independent" type="checkbox">已核实来源独立、观测组隔离，未用于控制、调参、配准、融合或补缺。声明独立需填写来源和版本，否则仅作对照。</label>
+      </details>
+      <div id="hc-options">
       <div class="prod-fields">
        <label>当前研究区的冻结点集<select id="hc-data"></select></label>
        <label>检验用途<select id="hc-role"><option value="tune">调参验证</option><option value="check">最终检查</option></select></label>
@@ -921,13 +1157,20 @@
        <label>逐点绝对高差警戒值 m<input id="hc-alert" type="number" min="0.001" max="10000" step="any" placeholder="可选，不剔除超限点"></label>
        <label>陡坡分界 °<input id="hc-steep" type="number" min="0.1" max="89.9" value="20" step="any" required></label>
       </div>
-      <p class="prod-note">直径为 0 时在光斑中心双线性取值。输入直径后，以圆内 36 个采样点近似光斑平均高程。请按点源核实直径。</p>
-      <p class="prod-note">高差 = DEM − LOLA。输出逐点表、同点统计、逐格平均高差和最大绝对高差。警戒值只用于定位问题。</p>
+      <p id="hc-footprint" class="prod-note">直径为 0 时在光斑中心双线性取值。输入直径后，以圆内 36 个采样点近似光斑平均高程。请按点源核实直径。</p>
+      <p class="prod-note">高差 = DEM − 参照高程。警戒值只标记超限点，所有有效点都参与统计。</p>
+      </div>
      </fieldset>
      <div id="hc-checks" class="prod-note"></div>
      <div class="tf-footer">
       <output id="hc-message" role="status"></output>
-      <div class="button-row"><button id="hc-check" type="submit">检查方案</button><button type="button" id="hc-queue" disabled>加入队列</button><button type="button" id="hc-start" class="primary" disabled>开始检验</button></div>
+      <div class="button-row">
+       <button id="hc-clear" type="button" hidden>清除本次导入</button>
+       <button id="hc-freeze" type="button" class="primary" hidden>冻结点表</button>
+       <button id="hc-check" type="submit" class="primary">检查方案</button>
+       <button type="button" id="hc-queue" hidden disabled>加入队列</button>
+       <button type="button" id="hc-start" class="primary" hidden disabled>开始检验</button>
+      </div>
      </div>
     </form>
    </dialog>
@@ -950,21 +1193,28 @@
       <fieldset id="tf-fixed">
       <div class="prod-line"><strong id="tf-count">选择像对</strong><div class="button-row"><button type="button" id="tf-all">全选可用</button><button type="button" id="tf-conditions">按条件选择</button><button type="button" id="tf-none">取消全选</button></div></div>
       <div id="tf-list"></div>
+      <details id="tf-extra">
+       <summary>跨组融合 · 追加其他运行的像对</summary>
+       <p class="prod-note">仅列同一研究区的多像对生产记录，按各组核心分区的并集统计。勾选后点击「检查方案」核对相机、格距与上游文件。不同解的配准依据不足时会停止。</p>
+       <div id="tf-sources"></div>
+      </details>
       <div id="tf-estimate" class="pp-binding" hidden></div>
       <p class="prod-note">沿用上游相机、格距和研究区。保留原始 DEM，另存质检结果、分源 DEM、纯立体融合与最终 DEM。</p>
       <div id="tf-main" class="tf-grid"></div>
-      <p class="prod-note">冲突处保留缺口。落点数填 0 可保留仅由邻域支撑的高程。启用射线或互检差过滤时，按格内通过的直接落点重新取平均。</p>
+      <p class="prod-note">冲突处保留缺口。普通模式下，落点数填 0 可保留仅有邻域支撑的高程。启用逐点联合、射线或左右互检差过滤后，每格至少需要 1 个通过筛选的直接落点。</p>
       <details id="tf-model">
        <summary>误差估算与配准检查</summary>
        <div class="tf-grid" id="tf-geometry"></div>
        <label class="check"><input type="checkbox" id="tf-review" checked>标记孤立突变并降低该格权重</label>
        <p class="prod-note">以各轴独立误差为假设。位置标准差填 0 仅考虑像点误差，共享控制和系统误差未计入。交会角与模型估算均无法代替独立高程检核。</p>
-       <label>高程偏差处理<select id="tf-align"><option value="report">仅报告偏差</option><option value="vertical">有足够支撑且留出区改善时校正高程</option></select></label>
-       <p class="prod-note">默认与筛后有效格最多的一对比较。水平错位只提示复核，保留原始相机。</p>
+       <label class="check"><input type="checkbox" id="tf-point-fusion">逐点联合处理 · 本机</label>
+       <p class="prod-note">按真实落点筛除格内孤立点，输出带贡献权重的联合点表。会增加存储开销，无落点的格子保留缺测。</p>
+       <label>相对配准<select id="tf-align"><option value="report">仅报告偏差</option><option value="vertical">有足够支撑且留出区改善时校正高程</option><option value="xyz">逐点联合 · 尝试水平和高程平移</option></select></label>
+       <p class="prod-note">默认与筛后有效格最多的一对比较。逐点水平平移限半格，需坡向充分且重新落格后留出误差改善。相机保持原版。</p>
       </details>
       <details id="tf-reference">
        <summary>参考地形与内洞补缺 · 默认关闭</summary>
-       <label class="check"><input type="checkbox" id="tf-use">使用已绑定的 LOLA DEM 作为共同参考</label>
+       <label class="check"><input type="checkbox" id="tf-use"><span id="tf-reference-label">使用已绑定的 LOLA DEM 作为共同参考</span></label>
        <label class="check"><input type="checkbox" id="tf-fill" disabled>允许在立体缺口使用 LOLA 高程</label>
        <div id="tf-interpolation"></div>
        <p class="prod-note">先尝试有连续稳定边缘的小内洞，再按许可使用已核验的 LOLA。补缺不计入立体覆盖率，冲突区不填。参考地形不可再作独立检核。</p>
@@ -974,7 +1224,7 @@
      <div id="tf-checks" class="prod-note"></div>
      <div class="tf-footer">
       <output id="tf-message" role="status"></output>
-      <div class="button-row"><button type="submit" id="tf-check">检查方案</button><button type="button" id="tf-queue" disabled>加入队列</button><button type="button" id="tf-start" class="primary" disabled>开始质检与融合</button></div>
+      <div class="button-row"><button type="submit" id="tf-check" class="primary">检查方案</button><button type="button" id="tf-queue" disabled hidden>加入队列</button><button type="button" id="tf-start" class="primary" disabled hidden>开始质检与融合</button></div>
      </div>
     </form>
    </dialog>
@@ -1012,11 +1262,13 @@
        </div>
        <div class="cmd-line"><strong>我的流程</strong><button class="primary" id="pipeline-new" data-icon="plus">新建流程</button></div>
        <div id="pipeline-list" aria-label="我的流程"></div>
-       <strong>工作台内置流程 · 仅查阅</strong>
+       <details id="cmd-reference"><summary>内置功能说明 · 仅查阅</summary></details>
       </div>
+      <div id="cmd-filters">
       <input id="cmd-search" type="search" placeholder="搜索命令、功能或简介" aria-label="搜索命令、功能或简介">
       <select id="cmd-category" aria-label="筛选命令分类"><option value="">全部分类</option></select>
       <div class="cmd-line"><span id="cmd-count" class="muted"></span><label class="check"><input type="checkbox" id="cmd-runnable">仅可运行</label></div>
+      </div>
       <div id="cmd-list" aria-label="命令列表"></div>
      </div>
      <div id="cmd-right">
@@ -1026,17 +1278,20 @@
         <input id="pipeline-title" aria-label="流程名称" maxlength="64" placeholder="填写流程名称">
         <button id="pipeline-graph" data-icon="flow">流程图</button>
         <button id="pipeline-save">保存流程</button>
-        <button id="pwf-export">导出流程</button>
+        <button id="pipeline-manage" aria-controls="pipeline-actions" aria-expanded="false" title="导出流程、另存为或管理草稿和模板">模板操作</button>
+       </div>
+       <div id="pipeline-actions" class="cmd-line" role="group" aria-label="模板操作" hidden>
         <button id="pipeline-copy" hidden>另存为</button>
+        <button id="pwf-export">导出流程</button>
         <button id="pipeline-discard" hidden>丢弃草稿</button>
         <button id="pipeline-delete" hidden>删除模板</button>
        </div>
-       <p class="muted" id="pipeline-help">按顺序添加命令，每步可使用原始影像或上游成果。保存模板后可换一批影像复用。</p>
+       <p class="muted" id="pipeline-help">「保存流程」保留步骤和参数，换一批影像也能复用。顶部「保存任务」只保存任务设置。</p>
        <div id="pwf-origin" hidden></div>
        <section id="pipeline-inputs"></section>
        <div id="pipeline-builder">
         <div class="cmd-line pipeline-add-row">
-         <input type="search" id="pipeline-search" aria-label="搜索流程命令" placeholder="搜索命令或用途">
+         <input type="search" id="pipeline-search" aria-label="搜索流程命令" placeholder="搜索要添加的命令或用途">
          <select id="pipeline-command" aria-label="选择处理命令"></select>
          <button id="pipeline-add" class="primary" data-icon="plus">添加步骤</button>
          <button id="pipeline-insert" hidden>插入到当前步后</button>
@@ -1062,7 +1317,7 @@
        <section id="pipeline-current" hidden>
         <div class="cmd-line">
          <h3 id="pipeline-heading"></h3><span class="spacer"></span>
-         <button id="pipeline-up">上移</button><button id="pipeline-down">下移</button><button id="pipeline-remove">移除步骤</button>
+         <button id="pipeline-up">上移</button><button id="pipeline-down">下移</button>
         </div>
         <p id="pipeline-description" class="muted"></p>
         <div id="pwf-repair" hidden></div>
@@ -1197,10 +1452,10 @@
     </dialog>
     <dialog id="cmd-preset-dialog">
      <div class="panel-heading"><h2>参数预设</h2><button id="cmd-preset-close">关闭</button></div>
-     <p class="muted">预设只保存参数值，保留表单里的输入、输出与已选成果。预设保存在本机，可跨任务复用，也可导出为 JSON。</p>
+     <p class="muted">应用预设只更新其中列出的参数，其余设置和文件选择保持不变。预设保存在本机，可跨任务使用。</p>
      <div class="cmd-line"><input id="cmd-preset-name" maxlength="48" placeholder="预设名称" aria-label="预设名称"><button id="cmd-preset-save" class="primary">保存当前参数</button></div>
      <div id="cmd-preset-list"></div>
-     <div class="cmd-line"><input id="cmd-preset-file" type="file" accept="application/json" aria-label="导入参数预设"><button id="cmd-preset-import">导入 JSON</button></div>
+     <div class="cmd-line"><span class="file-choice"><input id="cmd-preset-file" type="file" accept=".json,application/json" aria-label="导入参数预设"><span aria-hidden="true"></span></span><button id="cmd-preset-import">导入 JSON</button></div>
      <p class="error" id="cmd-preset-error" role="status"></p>
     </dialog>
    </section>
@@ -1217,11 +1472,12 @@
      <button id="dc-laser">LOLA 激光点</button>
      <span id="dc-scanned" class="muted"></span><button id="dc-refresh" hidden>更新索引</button>
     </div>
+    <button id="dc-return-order" hidden>返回原作业并刷新资源</button>
     <output id="dc-progress" role="status" hidden></output>
     <div id="dc-directory" hidden>
      <div class="dc-block">
       <div class="panel-heading"><h3>共享影像目录</h3><button data-go="online-search-panel">返回在线检索</button></div>
-      <p>所有任务共用产品元数据和足迹，不下载影像原片。首次同步可能较久，尤其是 NAC。可暂停后从已完成的批次继续。</p>
+      <p>所有任务共用元数据和足迹，目录同步不下载影像。NAC 只同步 EDR 元数据。首次同步可能较久，可暂停后从已完成的批次继续。</p>
       <p class="muted">增量更新从最新观测前 30 天开始，补查近期发布的产品。同时轮查一段超过 7 天未核对的历史记录。如需立即核对所有修订，请用全量重建。同步完成后才替换相应时间段，历史检索和下载清单保持不变。</p>
      </div>
      <div id="dc-directory-list"></div>
@@ -1231,7 +1487,7 @@
      <div class="dc-block">
       <div class="panel-heading"><h3>按景检查</h3><button data-go="production-panel">返回影像处理</button></div>
       <div class="dc-line">
-       <label>影像来源<select id="aux-input"><option value="local">本地输入中已勾选</option><option value="production">影像处理中的本次输入</option><option value="pipeline">命令库中的流程输入</option><option value="online">当前检索中已勾选</option></select></label>
+       <label>影像来源<select id="aux-input"><option value="local">本地输入已勾选</option><option value="production">影像处理本次输入</option><option value="pipeline">命令库流程输入</option><option value="online">当前检索已勾选</option></select></label>
        <button id="aux-all">跨页全选</button><button id="aux-conditions">按条件选择</button>
        <label>准备范围<select id="aux-stage"><option value="camera">定标与相机初始化</option><option value="calibrate">仅定标与 CDR 转换</option><option value="spice">仅 SPICE 与相机核</option></select></label>
        <label class="check"><input id="aux-online" type="checkbox">联网查询缺项</label>
@@ -1270,13 +1526,17 @@
      <div class="dc-metrics" id="dc-metrics"></div><div id="dc-warnings"></div>
      <div id="dc-files" hidden>
       <form id="dc-filter" class="dc-line">
-       <input id="dc-q" class="dc-grow" type="search" aria-label="观测编号或文件" placeholder="观测编号、文件名或路径">
+       <input id="dc-q" class="dc-grow" type="search" aria-label="观测编号、文件名或路径" placeholder="编号、文件或路径">
        <select id="dc-task" aria-label="所属任务"></select><select id="dc-kind" aria-label="数据类别"></select>
-       <select id="dc-instrument" aria-label="仪器"></select><select id="dc-category" aria-label="产品类型"></select>
-       <select id="dc-stage" aria-label="处理阶段"></select>
-       <select id="dc-state" aria-label="文件状态"><option value="">全部状态</option><option value="present">在本机</option><option value="missing">缺失</option><option value="changed">已变化</option><option value="unavailable">不可访问</option></select>
        <select id="dc-cleanup" aria-label="清理状态"><option value="">全部清理状态</option><option value="cache">可预览清理</option><option value="kernel">可回收按景核</option><option value="companion">配套记录</option><option value="locked">手动锁定</option><option value="protected">受保护</option></select>
-       <button class="primary">筛选</button><button id="dc-clear" type="button">重置</button>
+       <button class="primary">筛选</button>
+       <button id="dc-more" type="button" aria-controls="dc-extra" aria-expanded="false">更多筛选</button>
+       <button id="dc-clear" type="button">重置</button>
+       <div class="dc-line" id="dc-extra" hidden>
+        <select id="dc-instrument" aria-label="仪器"></select><select id="dc-category" aria-label="产品类型"></select>
+        <select id="dc-stage" aria-label="处理阶段"></select>
+        <select id="dc-state" aria-label="文件状态"><option value="">全部状态</option><option value="present">在本机</option><option value="missing">缺失</option><option value="changed">已变化</option><option value="unavailable">不可访问</option></select>
+       </div>
       </form>
       <div class="dc-line dc-tools">
        <strong id="dc-count" aria-live="polite"></strong>
@@ -1334,13 +1594,14 @@
    </section>
    <section class="panel workflow" id="workflow-panel" hidden>
     <div class="wf-top">
-     <h2>处理规划</h2><span id="wf-version"></span><span class="spacer"></span>
-     <button id="wf-targets" data-tg>验收指标</button><button id="workflow-plan">刷新检查</button>
+     <h2>任务总览</h2><span id="wf-version"></span><span class="spacer"></span>
+     <button id="wf-targets" data-tg>生产与验收指标</button><button id="workflow-plan">刷新检查</button>
     </div>
     <div class="wf-choices">
-     <label>查看路线（不更改任务）<select id="wf-route"></select></label>
-     <label>查看依据<select id="wf-focus"></select></label>
+     <label>预览处理路线<select id="wf-route" aria-describedby="wf-basis"></select></label>
+     <label id="wf-focus-label">规划依据<select id="wf-focus"></select></label>
     </div>
+    <div id="wf-basis" hidden><span id="wf-basis-note"></span><button id="wf-restore" hidden>回到任务路线</button></div>
     <p id="wf-hint" role="status"></p>
     <div id="workflow-nodes"></div>
    </section>
@@ -1382,19 +1643,27 @@
 </dialog>
 <dialog id="usage-guide">
  <div class="panel-heading"><h2>使用指南</h2><button data-close="usage-guide">关闭</button></div>
- <h3>从任务开始</h3><p>点击任务名切换任务。点击「任务库」返回列表后可删除任务。窄屏下点击「模块」展开导航。任务类型决定默认路线，「处理规划」可查看其他路线和准备情况。</p>
+ <section id="usage-context" hidden>
+  <h3 id="usage-module"></h3>
+  <p id="usage-tip"></p>
+  <div id="usage-links" class="button-row"></div>
+ </section>
+ <details id="usage-overview" open><summary>工作台使用概览</summary>
+ <h3>从任务开始</h3><p>点击任务名切换任务。点击「任务库」返回列表后可删除任务。窄屏下点击「模块」展开导航。在「任务总览」查看下一步建议和依据。预览其他处理路线会保留当前任务类型。</p>
  <h3>准备输入</h3><p>在线检索 → 筛选 → 有效区分析 → 下载清单 → 后台下载。筛选仅改变可见结果，跨页勾选会保留。有效覆盖以研究区为分母，整景有效率以单景为分母，未知不能算作零。</p>
  <p>已有影像可直接在「本地输入」导入并勾选。移除仅解除本任务引用。文件审计核对属性，栅格检查读取头部，两者都不能证明科学精度。</p>
  <h3>处理与查看</h3><p>已有月球正射 TIFF 可直接选镶嵌。原片需按需准备定标、相机和参考地形。控制网支持 2–64 景，超过 12 景需先预览。派生成果和原片不能互作独立检核。</p>
- <p>在「影像处理」核对本次输入、格距和验收指标，检查方案后运行。「运行与成果」可查看处理进度，并进入命令和审计记录。计算队列只列出提交到队列的作业。</p>
+ <p>在「影像处理」核对本次输入、格距和验收指标，检查方案后运行。在「运行与成果 → 全部运行记录」按时间查看任务的影像处理、命令与流程、控制网、下载、审计记录。计算队列只列出提交到队列的作业。</p>
+ </details>
 </dialog>
 <dialog id="shortcuts" aria-labelledby="shortcut-title">
  <div class="panel-heading"><h2 id="shortcut-title">键盘快捷键</h2><button data-close="shortcuts" data-icon="close" aria-label="关闭"></button></div>
  <dl>
+  <dt>当前页面帮助与下一步</dt><dd>F1</dd>
   <dt>新建任务</dt><dd>Ctrl + N</dd><dt>查找或切换任务</dt><dd>Ctrl + K</dd>
   <dt>保存任务或当前编辑的流程</dt><dd>Ctrl + S</dd><dt>显示或隐藏导航栏</dt><dd>Ctrl + &#92;</dd>
   <dt>预览删除任务（在任务列表中聚焦该行）</dt><dd>Delete</dd>
-  <dt>在当前模块搜索</dt><dd>Ctrl + F</dd>
+ <dt>定位当前页面可见的搜索框</dt><dd>Ctrl + F</dd>
   <dt>在导航或任务列表中移动</dt><dd>↑ ↓</dd><dt>打开选中项</dt><dd>Enter</dd>
   <dt>展开或还原地图</dt><dd>F</dd>
   <dt>撤销或重做研究区编辑</dt><dd>Ctrl + Z / Ctrl + Shift + Z</dd>
@@ -1442,42 +1711,77 @@
   <div class="button-row"><button class="primary" disabled id="dem-bind">绑定并保存任务</button><span class="muted" id="dem-replace"></span></div>
  </section>
 </dialog>
-<dialog id="analysis-dialog" aria-labelledby="analysis-heading">
+<dialog id="an-combo-dialog" aria-labelledby="an-combo-title">
+ <div class="panel-heading"><h2 id="an-combo-title">保存手动组合</h2><button id="an-combo-close">关闭</button></div>
+ <p id="an-combo-info"></p>
+ <label>缺少的影像优先加入<select id="an-combo-kind"><option value="raw">EDR 原始影像</option><option value="calibrated">CDR 定标影像</option></select></label>
+ <div class="table-wrap"><table><thead><tr><th>影像</th><th>所属像对</th><th>处理方式</th></tr></thead><tbody id="an-combo-list"></tbody></table></div>
+ <p id="an-combo-status" role="status"></p>
+ <div class="button-row">
+  <button class="primary" id="an-combo-apply" disabled>确认保存</button><button id="an-combo-stop" hidden>停止保存</button>
+  <button id="an-combo-view" hidden>查看已保存清单</button><button id="an-combo-plan" hidden>查看组片方案</button>
+ </div>
+</dialog>
+<dialog id="pair-guide" aria-labelledby="pc-title">
+ <div class="panel-heading"><h2 id="pc-title">重复覆盖的地方能做立体成图吗？</h2>
+  <button type="button" data-close="pair-guide" autofocus>返回</button>
+ </div>
+ <p>重复覆盖只说明同一位置有至少两景有效影像。能不能算出高程，还要逐对检查。</p>
+ <figure>
+  <figcaption>示例 · 把研究区分成 100 个等面积格，两景各覆盖 75 格</figcaption>
+  <div class="pc-strips" aria-hidden="true">
+   <span>影像 A</span><i></i><span>75 格</span>
+   <span>影像 B</span><i></i><span>75 格</span>
+   <span>重复覆盖</span><i></i><span>50 格</span>
+  </div>
+  <p>合起来覆盖全区，只有中间 50 格两景都有有效像元。重复覆盖率为 50%，能成图的面积还要核实。</p>
+ </figure>
+ <ol>
+  <li><strong>两景拍的是同一块地面吗？</strong> 本工具在同一仪器的不同次观测中配对。同次观测的左右条带不能互相配对。</li>
+  <li><strong>看过去的角度合适吗？</strong> 两次看向同一点的视线夹角叫交会角。太小，高差难分辨。太大，同一地物可能被遮挡。</li>
+  <li><strong>都能认出同一个地物吗？</strong> 检查分辨率、光照和共同纹理。还要核对相机和遮挡，并用实际匹配结果确认。</li>
+ </ol>
+ <details><summary>重叠率、共同覆盖和评分怎么算？</summary>
+  <p>重叠率用两景完整足迹的交集除以较小足迹面积。共同几何覆盖用研究区内两景足迹的交集除以研究区面积。共同有效覆盖只算两景都有效的位置，分母仍是研究区面积。</p>
+  <p>多景重复覆盖可以来自不同组合。立体选片按合格像对计数，两景组成一对只算一次。</p>
+  <p>交会角按共同区域内一点和两次近似卫星位置估算，不能用两景出射角相减。分辨率比用较大的每像素米数除以较小值，越接近 1，细节尺度越相似。</p>
+  <p>初筛推荐重叠率至少 20%、交会角 10°–60°、分辨率比至多 3，可按任务调整。评分用来排序，不能当作成功概率。</p>
+ </details>
+</dialog>
+<dialog id="analysis-dialog" class="pick-page" aria-labelledby="analysis-heading">
  <div class="panel-heading">
-  <h2 id="analysis-heading">观测分析</h2>
-  <div class="an-tabs" role="group" aria-label="分析类型"><button id="an-pairs-tab" aria-pressed="true">立体像对</button><button id="an-terrain-tab" aria-pressed="false">地形遮挡</button></div>
+  <h2 id="analysis-heading">选片与像对</h2>
+  <div class="an-tabs" role="group" aria-label="工作方式">
+   <button id="an-smart" title="带入当前范围和像对条件，自动寻找合适的组合">智能选片</button>
+   <button id="an-pairs-tab" aria-pressed="true">手动配对</button>
+   <button id="an-terrain-tab" aria-pressed="false">地形遮挡</button>
+  </div>
   <span class="spacer"></span>
   <div class="button-row" id="an-online-actions" hidden>
    <button id="an-selection-toggle" aria-controls="an-selection" aria-expanded="false">已勾选 0 景</button>
-   <button id="an-to-manifest" class="primary" disabled>保存至下载清单</button>
+   <button id="an-to-manifest" disabled>保存已勾选 0 景</button>
   </div>
-  <button id="an-close" data-close="analysis-dialog">关闭</button>
+  <button id="an-close" data-close="analysis-dialog">返回</button>
  </div>
  <p id="an-message" role="status" hidden></p>
  <section id="an-pairs">
   <form id="an-filter">
    <div class="button-row">
-    <select id="an-source" aria-label="候选来源"><option value="online">当前检索</option><option value="local">本地输入</option></select>
+    <select id="an-source" aria-label="候选来源">
+     <option value="online">当前检索</option><option value="production" hidden>本次输入</option>
+     <option value="local-selected">本地勾选</option><option value="local">本地全部</option>
+    </select>
     <label class="check"><input type="checkbox" id="an-selected">仅勾选的影像</label>
-    <span class="spacer"></span><button type="button" id="an-smart">智能选片</button><button type="button" id="an-stop" hidden>停止筛选</button><button type="submit" class="primary" id="an-review">筛选像对</button>
-    <button type="submit" id="an-review-select" title="跨页追加所有合格像对的影像，共用影像只勾选一次">筛选并全选影像</button>
+    <span class="spacer"></span>
+    <label class="check">共同有效 <select id="an-effective-status"><option value="all">所有状态</option><option value="known">均已分析</option><option value="unknown">未知及未分析</option><option value="zero">交集为 0%</option></select></label>
+    <label class="check">排序 <select id="an-order"><option value="score">初筛评分</option><option value="effective_desc">共同有效 ↓</option><option value="effective_asc">共同有效 ↑</option><option value="coverage_desc">几何覆盖 ↓</option><option value="coverage_asc">几何覆盖 ↑</option></select></label>
+    <button type="button" id="an-stop" hidden>停止筛选</button><span id="an-repeat"></span>
    </div>
    <p class="muted" id="an-scope"></p>
-   <div class="ef-row">
-    <label>共同有效 <select id="an-effective-status"><option value="all">所有状态</option><option value="known">均已分析</option><option value="unknown">未知及未分析</option><option value="zero">交集为 0%</option></select></label>
-    <label>排序 <select id="an-order"><option value="score">综合评分</option><option value="effective_desc">共同有效 ↓</option><option value="effective_asc">共同有效 ↑</option><option value="coverage_desc">几何覆盖 ↓</option><option value="coverage_asc">几何覆盖 ↑</option></select></label>
-    <span class="muted">按共同有效区域的交集计算，不能保证匹配成功。</span>
-   </div>
-   <div class="an-fields">
-    <label>重叠率 ≥ %<input name="min_overlap" type="number" min="0" max="100" step="any" placeholder="不限"></label>
-    <label>共同覆盖 ≥ %<input name="min_coverage" type="number" min="0" max="100" step="any" placeholder="不限"></label>
-    <label>共同有效 ≥ %<input name="min_effective" type="number" min="0" max="100" step="any" placeholder="不限"></label>
-    <label>交会角 ≥ °<input name="min_angle" type="number" min="0" max="180" step="any" placeholder="不限"></label>
-    <label>交会角 ≤ °<input name="max_angle" type="number" min="0" max="180" step="any" placeholder="不限"></label>
-    <label>分辨率比 ≤<input name="max_ratio" type="number" min="1" max="1000" step="any" placeholder="不限"></label>
-    <label>入射角差 ≤ °<input name="max_incidence" type="number" min="0" max="180" step="any" placeholder="不限"></label>
-    <label>相隔 ≤ 天<input name="max_days" type="number" min="0" max="100000" step="any" placeholder="不限"></label>
-   </div>
+   <button type="button" class="pc-guide" id="an-help" aria-haspopup="dialog" data-pair-guide>立体成图条件</button>
+   <details id="an-limits"><summary>像对条件　<small id="an-limits-summary"></small></summary>
+    <div id="an-pair-fields" class="pc-fields"></div>
+   </details>
   </form>
   <section id="an-auto" hidden>
    <div class="button-row">
@@ -1485,28 +1789,38 @@
     <select id="an-quality" aria-label="预计重建成像要求"><option value="texture">共同纹理候选</option><option value="signal">共同对比度</option><option value="mask">共同有效像元</option></select>
     <label id="an-goal-label">目标覆盖率 % <input id="an-goal" type="number" required min="0.01" max="100" step="any" value="100"></label>
     <span class="spacer"></span>
-    <button id="an-verify">自动核验</button><button id="an-plan" class="primary">自动组片生成 DEM 方案</button>
+    <button id="an-verify">批量核验</button><button id="an-plan">智能组片 · DEM 方案</button>
     <button id="an-pause" hidden>停止核验</button>
    </div>
+   <progress id="an-progress" aria-label="已处理影像" hidden></progress>
    <div id="an-auto-note" class="muted" role="status"></div>
   </section>
-  <details><summary>如何理解重叠、交会角和评分</summary>
-   <p class="muted">重叠率以较小足迹面积为分母，共同覆盖率以当前已保存的研究区面积为分母。优先推荐同仪器不同观测、共同覆盖高、交会角适中、分辨率与光照接近的影像。交会角按共同区域内一点和两次近似卫星位置估算。缺失项不加分，设定对应门槛后会排除缺失项。评分仅用于初筛，仍需检查相机、有效像元和配准质量。</p>
-  </details>
+  <section id="an-intro" class="pick-intro">
+   <h3 id="an-objective">先找出能配对的影像</h3>
+   <p id="an-compare">按上方条件比较两景的共同覆盖、交会角和分辨率。</p>
+   <p class="muted" id="an-how"></p>
+   <div class="button-row" id="an-empty" hidden>
+    <button id="an-use-all" type="button" class="primary">切换到全部影像</button>
+    <button id="an-search" type="button">去检索影像</button>
+    <button id="an-import" type="button">导入本地影像</button>
+   </div>
+   <button type="submit" form="an-filter" class="primary" id="an-review">筛选像对</button>
+  </section>
   <div id="an-workspace">
    <div id="an-tables">
    <div id="an-results" hidden>
-   <div class="panel-heading"><strong id="an-count"></strong><div class="button-row">
+   <div class="panel-heading"><strong id="an-count"></strong><span class="spacer"></span><details class="an-more" id="an-bulk"><summary>批量与导出</summary><div class="button-row">
     <button id="an-select-all">全选合格像对的影像</button><button id="an-clear-all">取消匹配勾选</button>
     <button id="an-save">导出评价</button>
-   </div></div>
+   </div></details></div>
    <p id="an-skipped" class="muted"></p>
+   <div id="an-exclusions" hidden></div>
    <div id="an-dem-tools" class="button-row" hidden>
     <strong>手动组合</strong>
     <button id="an-combined">查看组合</button><button id="an-reset-pairs">清空组合</button>
     <button id="an-complete" class="primary">智能补缺</button>
    </div>
-   <div class="table-wrap"><table><thead><tr><th>评分</th><th>影像 / 观测日期</th><th>重叠 / 几何覆盖</th><th><button type="button" id="an-effective-sort">共同有效 ↕</button></th><th>交会角</th><th>分辨率比</th><th>入射角差</th><th>间隔</th><th>提示</th><th>操作</th></tr></thead><tbody id="an-list"></tbody></table></div>
+   <div class="table-wrap"><table><thead><tr><th title="足迹、观测几何与光照等条件的初筛评分，未进行密集匹配">初筛评分</th><th>影像 / 观测 UTC</th><th title="重叠按较小足迹面积计算，几何覆盖按研究区面积计算">重叠 / 几何覆盖</th><th><button type="button" id="an-effective-sort">共同有效 ↕</button></th><th>交会角</th><th>分辨率比</th><th>入射角差</th><th>间隔</th><th>提示</th><th>操作</th></tr></thead><tbody id="an-list"></tbody></table></div>
    </div>
    <div id="an-selection" hidden>
     <div class="panel-heading">
@@ -1518,6 +1832,10 @@
    </div>
    <aside id="an-dem-pane" hidden aria-label="预计 DEM 覆盖">
     <div class="panel-heading"><strong id="an-dem-title">预计 DEM 覆盖</strong><span class="spacer"></span><button id="an-dem-close">关闭</button></div>
+    <div id="an-combo-actions" hidden>
+     <p id="an-combo-difference"></p>
+     <button class="primary" id="an-combo-save" aria-haspopup="dialog">按此组合保存方案并加入清单</button>
+    </div>
     <div id="an-dem-status" role="status"></div>
     <div id="an-dem-visual" hidden>
      <div id="an-dem-map" class="ef-map" tabindex="0" aria-label="预计可重建区域与缺口"></div>
@@ -1547,7 +1865,11 @@
    <button type="submit" class="primary" id="an-run">分析遮挡</button>
   </form>
   <p id="an-direction" class="muted"></p>
-  <div class="button-row" id="an-archive" hidden><select id="an-history" aria-label="最近 50 次地形分析"></select><button id="an-download">导出 GeoTIFF</button></div>
+  <div class="button-row" id="an-archive" hidden>
+   <label id="an-archive-label" for="an-history">历史结果</label>
+   <select id="an-history" aria-label="最近 50 次地形分析"></select>
+   <button id="an-download" title="导出当前选中的已保存结果">导出所选 GeoTIFF</button>
+  </div>
   <div id="an-map" hidden>
    <img id="an-preview" alt="地形遮挡分类，青色为范围内通视，橙色为遮挡，灰色为未知">
    <div><h3 id="an-caption"></h3><div id="an-stats"></div><p id="an-detail" class="muted"></p><p id="an-location" class="muted"></p></div>
@@ -1623,10 +1945,13 @@
           <p id="rv-cap" class="muted"></p>
           <label id="rv-exam-label">同版本高程检验<select id="rv-exam"></select></label>
           <label id="rv-planar-label">本图层平面检验<select id="rv-planar"></select></label>
+          <label id="rv-comparison-label" hidden>已保存的版本对照组<select id="rv-comparison"></select></label>
+          <p id="rv-comparison-note" class="muted" hidden></p>
           <details id="rv-more">
             <summary>另附输入与大文件</summary>
             <label class="check"><input type="checkbox" id="rv-inputs">原始输入影像</label>
             <label class="check"><input type="checkbox" id="rv-clouds">单对 ASP 点云</label>
+            <label class="check"><input type="checkbox" id="rv-joint_points">逐点联合表 CSV · 含真实坐标、贡献和来源</label>
             <label class="check"><input type="checkbox" id="rv-spots">逐点检核表</label>
             <label class="check"><input type="checkbox" id="rv-xy_points">平面量测点位、点号与残差</label>
             <label class="check" id="rv-disclose" hidden><input type="checkbox" id="rv-extras_ack">确认复制附件。原文件可能包含路径、采集时间或位置，外发前请检查。</label>
@@ -1639,6 +1964,7 @@
   </div>
   <footer class="button-row">
     <button id="rv-export-open" hidden>打开导出目录</button>
+    <button id="rv-export-recheck" hidden>重新查询状态</button>
     <button id="rv-stop-export" hidden>取消导出</button>
     <button id="rv-preview-export">检查交付内容</button>
     <button class="primary" id="rv-export-go" disabled>开始导出</button>
@@ -1647,7 +1973,7 @@
 <dialog id="rv-dialog" aria-labelledby="rv-title">
   <header>
     <h2 id="rv-title">查看成果</h2><span id="rv-run" class="muted"></span>
-    <div class="button-row" id="rv-commands"><button id="rv-export" disabled>导出质检</button><button id="rv-close">关闭</button></div>
+    <div class="button-row" id="rv-commands"><button id="rv-export" disabled>导出成果与质检</button><button id="rv-close">关闭</button></div>
   </header>
   <div class="rv-workarea">
     <aside id="rv-left">
@@ -1671,10 +1997,14 @@
       <div id="rv-stage">
       <div class="rv-view">
         <div id="rv-map" tabindex="0" aria-label="月球成果图，拖动平移，滚轮缩放，点击查询像元"></div>
-        <div id="rv-map-label"></div>
         <div id="rv-split" hidden></div>
+        <div id="rv-map-label"></div>
         <div id="rv-legend"><span id="rv-min"></span><canvas width="128" height="9"></canvas><span id="rv-max"></span></div>
         <div id="rv-scale"></div>
+        <div id="rv-recover" hidden>
+          <strong id="rv-recover-title"></strong>
+          <button id="rv-recover-action" type="button"></button>
+        </div>
       </div>
       <div id="rv-surface" hidden>
         <div id="rv-scene"></div>
@@ -1716,7 +2046,8 @@
             <option value="check">外部终检</option>
           </select></label>
           <div id="rv-xy-ground">
-            <label>参照来源及版本<input id="rv-xy-source" maxlength="160" placeholder="填写测量资料名称和版本"></label>
+            <label>参照来源<input id="rv-xy-source" maxlength="160" placeholder="填写测量资料名称"></label>
+            <label>参照资料版本<input id="rv-xy-source-version" maxlength="64" placeholder="批次或日期，未填只作对照"></label>
             <label class="check"><input type="checkbox" id="rv-xy-frame">已核对 MOON_ME_DE421 框架</label>
           </div>
           <div id="rv-xy-peer" hidden>
@@ -1733,7 +2064,7 @@
           <details><summary>点表与量测说明</summary>
           <p>CSV 使用东经和行星中心纬度，单位为度。单轴标准差用米。明暗分区可填 light、shadow 或 unknown。</p>
           <p>列、行以左上角像元中心为 0，可填小数。留空后可点击图上地物量测。未量测的点保留在记录中。</p>
-          <p>草稿仅保留到关闭查看器。导入会替换当前草稿，保存前请核对点源与列、行顺序。</p></details>
+          <p>中途离开请先「导出草稿」。继续时打开原图层并选择相同用途，配准时还要选回原参照图 B。用「导入点表」读取草稿，再核对框架和独立性。</p></details>
           <div class="button-row rv-xy-row">
             <select id="rv-xy-index" aria-label="当前地物"></select>
             <button id="rv-xy-add">加点</button><button id="rv-xy-remove">移除</button>
@@ -1774,7 +2105,7 @@
           <option value="changes">有值范围变化</option><option value="difference">定量差分 · B − A</option>
           <option value="seams" disabled hidden>接缝变化 · 叠加在 B 上</option>
           <option value="switches" disabled hidden>主来源变化 · 叠加在 B 上</option>
-          <option value="spots" disabled hidden>高差变化光斑 · 叠加在 B 上</option>
+          <option value="spots" disabled hidden>高差变化点 · 叠加在 B 上</option>
         </select></label>
         <input id="rv-divider" type="range" min="0" max="100" step="1" value="50" aria-label="卷帘位置">
         <label class="check"><input type="checkbox" id="rv-match">共用 A 的显示范围</label>
@@ -1788,6 +2119,7 @@
           <button id="rv-mesh" aria-pressed="false">三维</button>
           <button id="rv-reload-shape">更新范围</button>
         </div>
+        <label class="check"><input type="checkbox" id="rv-follow-mesh">三维跟随二维中心（最多 1024 × 1024 格）</label>
         <p class="muted" id="rv-isolines"></p>
         <div id="rv-view-controls" hidden>
           <div class="rv-fields">
@@ -1796,7 +2128,7 @@
           </div>
           <p id="rv-mesh-details"></p><p id="rv-tints" class="muted"></p>
         </div>
-        <p class="muted">以加载时的二维范围为准。平移或缩放后，点击“更新范围”。</p>
+        <p class="muted">跟随时，二维图停稳后自动刷新中心地形，虚线框标出加载范围。等高线和未跟随的三维请点「更新范围」。</p>
       </section>
       <section id="rv-settings">
         <h3>显示</h3>
@@ -1806,8 +2138,8 @@
           <option value="aspect">坡向 · 真北顺时针</option><option value="shade">山体阴影</option>
         </select></label>
         <div id="rv-sunlight" class="rv-fields" hidden>
-          <label>光源方位 °<input id="rv-az" type="number" min="0" max="360" value="315"></label>
-          <label>光源高度 °<input id="rv-sun" type="number" min="0" max="90" value="45"></label>
+          <label>光源方位 °<input id="rv-az" type="number" min="0" max="360" step="any" value="315" required></label>
+          <label>光源高度 °<input id="rv-sun" type="number" min="0" max="90" step="any" value="45" required></label>
         </div>
         <details id="rv-stretch">
           <summary>显示范围</summary>
@@ -1837,10 +2169,16 @@
  <form id="create-form">
   <h2 id="create-title">新建任务</h2>
   <label>任务名称<input id="create-name" maxlength="100" required placeholder="例如 月球南极区域调查" aria-describedby="create-error"></label>
+  <fieldset id="create-start">
+   <legend>创建后从哪里开始</legend>
+   <label><input type="radio" name="start" value="study" checked><span data-icon="region">研究区</span></label>
+   <label><input type="radio" name="start" value="search"><span data-icon="search">在线检索</span></label>
+   <label><input type="radio" name="start" value="local"><span data-icon="folder">本地导入</span></label>
+  </fieldset>
   <label>任务类型<select id="create-goal" aria-describedby="goal-hint"></select></label>
-  <p class="muted" id="goal-hint">任务类型决定默认路线。每次运行可在「影像处理」单独选择成果。</p>
+  <p class="muted" id="goal-hint" aria-live="polite"></p>
   <p id="create-error" class="error" role="alert"></p>
-  <div class="button-row"><button type="button" id="cancel-create">取消</button><button type="submit" class="primary">创建任务</button></div>
+  <div class="button-row"><button type="button" id="cancel-create">取消</button><button type="submit" class="primary" id="create-submit">创建任务</button></div>
  </form>
 </dialog>
 <dialog id="environment-dialog" aria-labelledby="setup-title">
@@ -1945,7 +2283,7 @@
      <div class="path-field"><input id="lx-path" placeholder="输入本机绝对路径" aria-label="光斑文件"><button type="button" data-folder="lx-path" hidden>选择文件</button></div>
      <div id="lx-custom">
       <label>已确认的坐标框架<select id="lx-frame">
-       <option value="unverified">未核实 · 仅用于检查</option>
+       <option value="unverified">未核实 · 仅查看点位</option>
        <option value="MOON_ME_DE421">月球平均地球系 · DE421</option><option value="MOON_ME">月球平均地球系 · 版本待核</option>
       </select></label>
       <label class="check"><input type="checkbox" id="lx-unflagged">保留未提供质量标志的本地记录</label>
@@ -1966,7 +2304,7 @@
      <div class="path-field"><input aria-label="升交点轨号表" id="lx-nrb" placeholder="NAIF · lro_v*.nrb"><button data-folder="lx-nrb" type="button" hidden>选择表</button></div>
      <div class="path-field"><input aria-label="PDS 产品索引" id="lx-index" placeholder="PDS · rdrindex.tab"><button data-folder="lx-index" type="button" hidden>选择索引</button></div>
     </details>
-    <label id="lx-cap-field">下载预算 / MB<input id="lx-budget" type="number" min="0" max="137438" placeholder="不限"></label>
+    <label id="lx-cap-field">下载预算 / MB<input id="lx-budget" type="number" min="0" max="137438" placeholder="留空或 0 不限"></label>
     <button class="primary" id="lx-estimate">估算数量和下载量</button>
     <div id="lx-estimated" hidden>
      <p id="lx-count"></p>
@@ -1978,15 +2316,23 @@
    <div id="lx-groups" hidden>
     <div id="lx-badge"></div>
     <form id="lx-settings">
-     <div class="lx-cols">
-      <label>调参轨道 / %<input id="lx-tune" type="number" min="0" max="99" required value="10"></label>
-      <label>终检轨道 / %<input id="lx-check" type="number" min="0" max="99" required value="20"></label>
+     <button id="lx-compare" type="button" aria-describedby="lx-compare-note">仅作高程对照 · 预览</button>
+     <p class="muted" id="lx-compare-note">单轨也能对照 DEM 高差。只用区内有轨号的光斑，不参与拟合或终检。</p>
+     <div id="lx-regular">
+      <div class="lx-cols">
+       <label>调参轨道 / %<input id="lx-tune" type="number" min="0" max="99" required value="10"></label>
+       <label>终检轨道 / %<input id="lx-check" type="number" min="0" max="99" required value="20"></label>
+      </div>
+      <label>随机种子<input id="lx-seed" type="number" min="0" max="2147483647" required value="42"></label>
+      <p class="muted">其余轨道用于控制。按空间、高程和已有的入射角与坡度分层。轨号不明的点仅供查看。</p>
+      <button class="primary" id="lx-preview">预览整轨分组</button>
      </div>
-     <label>随机种子<input id="lx-seed" type="number" min="0" max="2147483647" required value="42"></label>
-     <p class="muted">剩余轨道作为控制。按空间、高程和已有的入射角与坡度分层。轨号不明的点不参与求解或检验。</p>
-     <button class="primary" id="lx-preview">预览整轨分组</button>
     </form>
     <div id="lx-summary"></div>
+    <div id="lx-lock" hidden>
+     <label class="check"><input id="lx-consent" type="checkbox"><span id="lx-lock-text">确认固定各轨用途，终检点不参与建面、调参或补缺</span></label>
+     <button id="lx-freeze" class="primary" disabled>冻结本次分组</button>
+    </div>
     <div id="lx-track-tools" hidden>
      <div class="lx-row"><input id="lx-find" type="search" placeholder="查轨号" aria-label="查轨号"><button id="lx-all">显示全部</button></div>
      <div id="lx-orbits"></div>
@@ -1995,10 +2341,6 @@
       <select id="lx-role" aria-label="指定本轨用途"><option value="">自动分组</option><option value="control">高程控制</option><option value="tune">调参验证</option><option value="check">最终检查</option><option value="omit">不使用</option></select>
       <button id="lx-assign">指定并重算</button>
      </div>
-    </div>
-    <div id="lx-lock" hidden>
-     <label class="check"><input id="lx-consent" type="checkbox">确认固定各轨用途，终检点不参与建面、调参或补缺</label>
-     <button id="lx-freeze" class="primary" disabled>冻结本次分组</button>
     </div>
     <details id="lx-warnings"><summary>来源与检验限制</summary><div id="lx-issues"></div></details>
    </div>
@@ -2020,8 +2362,38 @@
   <button id="lx-stop" hidden>停止</button><button id="lx-retry" hidden>重试</button>
  </footer>
 </dialog>
-<dialog id="catalog-dialog"><form id="catalog-form"><div class="panel-heading"><h2>导入本地数据</h2><button type="button" data-close="catalog-dialog">关闭</button></div><label for="catalog-path">本机绝对路径</label><div class="path-field"><input id="catalog-path" required placeholder="输入影像或 XML 路径"><button type="button" hidden data-folder="catalog-file">选择文件</button><button type="button" hidden data-folder="catalog-path">选择目录</button></div><label class="check"><input type="checkbox" id="catalog-recursive">包含子目录</label><p class="muted">支持 CUB、IMG、TIFF、JP2、FITS。自动关联同名 PDS4 标签（.xml 或 .XML），也可直接输入 XML 绝对路径。只建立索引，不复制影像。新增文件默认不勾选，重新导入保留已有勾选。可选伴随文件命名为“原文件名.meta.json”。</p><p class="muted">每次最多登记 3,000 个文件。目录扫描达到 20,000 个条目或 5 秒时会提前结束。</p><button type="submit" class="primary">建立 / 更新索引</button><p id="catalog-result" class="muted" role="status"></p></form></dialog>
-<dialog id="region-dialog"><form id="region-form"><div class="panel-heading"><h2>导入月球区域</h2><button type="button" data-close="region-dialog">关闭</button></div><label>区域文件<input type="file" id="region-file" accept=".json,.geojson,.zip,.shp,.shx,.dbf,.prj,.cpg" multiple required></label><div id="shapefile-options" hidden><p id="shapefile-summary" class="muted"></p><label>选择区域要素<select id="shapefile-feature" disabled required></select></label></div><label>来源经度范围<select id="region-longitudes"><option value="180">−180…180° 东经</option><option value="360">0…360° 东经</option></select></label><label class="check"><input type="checkbox" id="confirm-moon" required><span id="confirm-moon-text">我确认文件 X/Y 为月球经度/纬度，行星中心纬度、东经角度坐标，半径 1737400 m</span></label><p class="muted">桌面选择一份 SHP 会自动查找同目录配套文件。支持 Polygon、空洞和 MultiPolygon，整体最多 2048 顶点、32 环。GeoJSON 最多 768 KiB；SHP 请选择同名 SHP/SHX/DBF/PRJ（可带 CPG）或单套 ZIP，总计最多 4 MiB。标准 GeoJSON 默认地球坐标；必须核实来源。支持月球极地立体 A/B、球体等距圆柱米制投影，保留多部分与空洞。经纬度顶点按短边跨缝，环极多边形按对应半球的极地投影直边连接。工作台导出的极区和跨缝区域保留原始边界。</p><button type="submit" class="primary">验证并载入区域</button><p id="region-result" class="error"></p></form></dialog>
+<dialog id="catalog-dialog"><form id="catalog-form"><div class="panel-heading"><h2>导入本地数据</h2><button type="button" data-close="catalog-dialog">关闭</button></div><label for="catalog-path">本机绝对路径</label>
+<div class="path-field"><input id="catalog-path" required placeholder="输入影像、目录或 XML 路径" aria-describedby="catalog-path-help catalog-result"><button type="button" hidden data-folder="catalog-file">选择文件</button><button type="button" hidden data-folder="catalog-path">选择目录</button></div>
+<div id="catalog-path-help" hidden>
+ <p>请填写工作台后台所在电脑的绝对路径。浏览器只发送路径，不上传影像。中文和空格可直接粘贴，无需引号或转义。</p>
+ <div class="button-row"><code id="catalog-path-example">/data/月球南极/第一批 影像/map.tif</code><button type="button" id="catalog-copy">复制示例</button></div>
+</div>
+<label class="check" id="catalog-recursive-field"><input type="checkbox" id="catalog-recursive">包含子目录</label>
+<div id="catalog-filename" class="muted" hidden></div>
+<p class="muted">支持 CUB、IMG、TIFF、JP2、FITS。只登记路径和元数据，保留原文件。导入后请在列表中勾选影像。</p>
+<details><summary>标签、重复导入与扫描限制</summary>
+ <p class="muted">自动关联同名 PDS4 标签（.xml 或 .XML），也可直接输入 XML 绝对路径。可选伴随文件命名为“原文件名.meta.json”。</p>
+ <p class="muted">单独导入无伴随标签的 CUB 时，会尝试读取前 256 KiB 内的 ISIS 标签。导入目录时，可在每行「更多操作」中按需读取。</p>
+ <p class="muted">重新导入会更新索引，保留已有勾选。每次最多登记 3,000 个文件。目录扫描达到 20,000 个条目或 5 秒时会提前结束。</p>
+</details>
+<button type="submit" class="primary">导入到本地列表</button><div id="catalog-result" class="muted" role="status"></div></form></dialog>
+<dialog id="region-dialog" aria-labelledby="region-title">
+ <form id="region-form">
+  <div class="panel-heading"><h2 id="region-title">导入月球边界</h2><button type="button" data-close="region-dialog">取消</button></div>
+  <label>区域文件<span class="file-choice"><input type="file" id="region-file" accept=".json,.geojson,.zip,.shp,.shx,.dbf,.prj,.cpg" multiple required><span aria-hidden="true"></span></span></label>
+  <p id="region-result" class="error" role="alert"></p>
+  <p class="muted">支持 GeoJSON、SHP 或 ZIP。选 SHP 会自动查找配套文件。</p>
+  <div id="shapefile-options" hidden><p id="shapefile-summary" class="muted" role="status"></p><label>选择区域要素<select id="shapefile-feature" disabled required></select></label></div>
+  <label>来源经度范围<select id="region-longitudes"><option value="180">−180…180° 东经</option><option value="360">0…360° 东经</option></select></label>
+  <p id="region-geo-warning">标准 GeoJSON 默认使用地球坐标，请核对数据来源。</p>
+  <label class="check"><input type="checkbox" id="confirm-moon" required><span id="confirm-moon-text">我确认文件 X/Y 为月球经度/纬度，行星中心纬度、东经角度坐标，半径 1737400 m</span></label>
+  <details><summary>文件限制与坐标规则</summary>
+   <p>支持 Polygon、空洞和 MultiPolygon，整体最多 2048 顶点、32 环。GeoJSON 最多 768 KiB。SHP 请选择同名 SHP/SHX/DBF/PRJ（可带 CPG）或单套 ZIP，总计最多 4 MiB。</p>
+   <p>支持月球极地立体 A/B、球体等距圆柱米制投影，保留多部分与空洞。经纬度顶点按短边跨缝，环极多边形按对应半球的极地投影直边连接。工作台导出的极区和跨缝区域保留原始边界。</p>
+  </details>
+  <button type="submit" class="primary">验证并载入区域</button>
+ </form>
+</dialog>
 <dialog id="branch-dialog" aria-labelledby="branch-title">
  <form id="branch-form">
   <h2 id="branch-title">新建分支</h2>
@@ -2031,20 +2403,67 @@
    <button class="primary" type="submit" id="branch-submit">创建分支</button></div>
  </form>
 </dialog>
-<dialog id="history-dialog"><div class="panel-heading"><h2>配置历史 / 新建分支</h2><button data-close="history-dialog">关闭</button></div><p class="muted">历史记录只包含任务配置与区域。分支不复制原始影像，也不继承未冻结的输入选择或科学成果。</p><div id="history-list"></div></dialog>
+<dialog id="history-dialog"><div class="panel-heading"><h2>配置历史 / 新建分支</h2><button data-close="history-dialog">关闭</button></div><p class="muted">历史记录只包含任务配置与区域。分支不复制原始影像，也不继承未冻结的输入选择或科学成果。</p><button id="history-latest" class="primary" hidden>载入最新版</button><div id="history-list"></div></dialog>
 <dialog id="run-dialog"><div class="panel-heading"><h2>文件审计报告与日志</h2><button data-close="run-dialog">关闭</button></div><pre id="run-detail"></pre></dialog>
+<dialog id="timeline-dialog" aria-labelledby="timeline-title">
+ <div class="panel-heading">
+  <h2 id="timeline-title">全部运行记录</h2><span id="timeline-name" class="muted"></span>
+  <button id="timeline-refresh">刷新</button><button data-close="timeline-dialog">关闭</button>
+ </div>
+ <div class="timeline-filters">
+  <select id="timeline-source" aria-label="按运行来源筛选">
+   <option value="">全部来源</option><option value="production">影像处理</option><option value="commands">命令与流程</option>
+   <option value="control">控制网构建</option><option value="transfers">后台下载</option><option value="audit">文件审计</option>
+  </select>
+  <select id="timeline-status" aria-label="按运行状态筛选">
+   <option value="">全部状态</option><option value="active">进行中</option><option value="done">已完成</option>
+   <option value="partial">部分完成</option><option value="paused">已暂停</option><option value="problem">失败或中断</option><option value="cancelled">已取消</option>
+  </select>
+  <input type="search" id="timeline-query" aria-label="查找运行" placeholder="名称、运行编号或错误信息">
+  <button id="timeline-clear">清除筛选</button>
+ </div>
+ <div id="timeline-warning" role="alert" hidden></div>
+ <div id="timeline-rows" aria-label="按开始时间从新到旧" tabindex="0"></div>
+ <div class="button-row">
+  <span id="timeline-count" class="muted" role="status"></span>
+  <button id="timeline-prev">上一页</button><button id="timeline-next">下一页</button>
+ </div>
+</dialog>
 <dialog id="product-dialog"><div class="panel-heading"><h2>产品元数据与文件检查记录</h2><button data-close="product-dialog">关闭</button></div><p class="muted">下方是已保存的索引记录；不会在查看详情时读取影像内容。原始伴随元数据保留供追溯，未经科学验证。</p><div id="product-summary"></div><details><summary>完整索引、标签原文与来源</summary><pre id="product-detail"></pre></details></dialog>
-<dialog id="basemap-dialog"><div class="panel-heading"><h2>底图来源与离线缓存</h2><button data-close="basemap-dialog">关闭</button></div><p class="muted">底图仅供浏览定位。色彩经过处理，极区有低分辨率数据填补，不能作为科学影像、参考地形或精度依据。</p><pre id="basemap-detail"></pre></dialog>
+<dialog id="basemap-dialog" aria-labelledby="basemap-title"><div class="panel-heading"><h2 id="basemap-title">底图来源与离线缓存</h2><button data-close="basemap-dialog">关闭</button></div><p class="muted">底图仅供浏览定位。色彩经过处理，极区有低分辨率数据填补，不能作为科学影像、参考地形或精度依据。</p><dl id="basemap-summary"></dl><details id="basemap-record"><summary>查看完整来源记录</summary><pre id="basemap-detail"></pre></details></dialog>
 <dialog id="dependency-dialog" aria-labelledby="dependency-title">
  <div class="panel-heading"><h2 id="dependency-title">确认补齐计划</h2><button data-icon="close" aria-label="关闭计划" data-close="dependency-dialog"></button></div>
  <h3 id="dependency-name"></h3><ol id="dependency-steps"></ol><dl id="dependency-summary"></dl>
  <p class="muted" id="dependency-note"></p>
  <details id="dependency-raw"><summary>查看完整计划</summary><pre id="dependency-plan"></pre></details>
  <p class="error" id="dependency-error" role="alert"></p>
- <div class="button-row"><button id="dependency-cancel" data-close="dependency-dialog">取消</button><button id="dependency-execute" class="primary">确认补齐</button></div>
+ <div class="button-row"><button id="dependency-cancel" data-close="dependency-dialog">取消</button><button id="dependency-space" class="primary" hidden>重新检测空间</button><button id="dependency-execute" class="primary">确认补齐</button></div>
 </dialog>
-<dialog id="region-source-dialog"><div class="panel-heading"><h2>区域来源记录</h2><button data-close="region-source-dialog">关闭</button></div><p class="muted">来源记录用于追溯，不代表坐标或科学质量已由独立来源验证。修改状态在保存任务时重新计算。</p><pre id="region-source-detail"></pre></dialog>
-<dialog id="region-export-dialog"><div class="panel-heading"><h2>导出已保存研究区</h2><button data-close="region-export-dialog">关闭</button></div><p class="muted">极区图形保留立体投影米制边界，经纬度轮廓仅供展示。跨缝图形的 JSON 同时保存原始顶点与切缝几何，SHP 采用 0…360° 东经。其他研究区按月球经纬度导出。</p><label>导出格式<select id="region-export-format"><option value="json">月球 JSON（包含来源记录）</option><option value="shp">SHP 配套 ZIP（含月球坐标定义）</option></select></label><button id="region-download" class="primary">下载区域</button></dialog>
+<dialog id="rectangle-dialog" aria-labelledby="rectangle-title">
+ <form id="rectangle-form">
+  <h2 id="rectangle-title">经纬度矩形</h2>
+  <p id="rectangle-note"></p>
+  <fieldset id="rectangle-fields">
+   <legend>边界经纬度（°）</legend>
+   <div class="coordinates">
+    <label>西界<input id="rect-west" type="number" min="-180" max="180" step="any" required></label>
+    <label>东界<input id="rect-east" type="number" min="-180" max="180" step="any" required></label>
+    <label>南界<input id="rect-south" type="number" min="-90" max="90" step="any" required></label>
+    <label>北界<input id="rect-north" type="number" min="-90" max="90" step="any" required></label>
+   </div>
+  </fieldset>
+  <p class="muted">东经为正。跨 ±180° 时，西界大于东界。</p>
+  <p id="rectangle-error" class="error" role="alert"></p>
+  <div class="button-row"><button type="button" data-close="rectangle-dialog">取消</button><button type="submit" id="rectangle-apply" class="primary">应用矩形</button></div>
+ </form>
+</dialog>
+<dialog id="region-source-dialog" aria-labelledby="region-source-title">
+ <div class="panel-heading"><h2 id="region-source-title">区域来源</h2><button data-close="region-source-dialog">关闭</button></div>
+ <p id="region-origin"></p><p id="region-convention"></p>
+ <p class="muted">来源记录用于追溯，不代表坐标或科学质量已通过独立验证。修改状态在保存时重新计算。</p>
+ <details><summary>查看完整来源记录</summary><pre id="region-source-detail"></pre></details>
+</dialog>
+<dialog id="region-export-dialog"><div class="panel-heading"><h2>导出已保存研究区</h2><button data-close="region-export-dialog">关闭</button></div><p id="region-export-note" class="muted"></p><label>导出格式<select id="region-export-format"><option value="json">月球 JSON（包含来源记录）</option><option value="shp">SHP 配套 ZIP（含月球坐标定义）</option></select></label><div class="button-row"><button id="region-download" class="primary">下载区域</button><button id="region-reopen" class="primary" hidden>载入最新版</button></div></dialog>
 <dialog id="file-dialog"><div class="panel-heading"><h2>选择具体下载产品</h2><button id="file-close" data-close="file-dialog">关闭</button></div><p id="file-status" role="status"></p><p class="muted">文件来自官方产品页。浏览图、拉伸图和有损金字塔仅用于显示，不能替代科学输入；未检查本地是否已有文件。</p><div id="file-selection" class="button-row" hidden><button id="file-all">全选</button><button id="file-conditions">按条件选择</button><button id="file-none">取消全选</button></div>
  <label class="check"><input id="file-labels" type="checkbox" checked>同时加入源页确实列出的同名配套标签</label><div class="table-wrap"><table><thead><tr><th>选择</th><th>文件 / 用途</th><th>文件大小</th><th>来源页说明</th></tr></thead><tbody id="file-options"></tbody></table></div>
  <div class="button-row">
@@ -2053,7 +2472,7 @@
   <span class="muted">保存时会合并当前检索的待选文件，下载需另行确认。</span>
  </div>
 </dialog>
-<dialog id="batch-dialog"><form id="batch-form">
+<dialog id="batch-dialog"><form id="batch-size-form" hidden></form><form id="batch-form">
  <div class="panel-heading"><h2>保存至下载清单</h2><button type="button" id="batch-close" data-close="batch-dialog">关闭</button></div>
  <p id="batch-integrity" role="status" hidden></p>
  <p id="batch-count" class="muted"></p>
@@ -2068,6 +2487,18 @@
   <label>结束序号<input type="number" required min="1" step="1" id="batch-last"></label>
  </div>
  <label class="check"><input type="checkbox" id="batch-labels" checked>同时加入来源页已列出的同名配套标签</label>
+ <details id="batch-series" hidden>
+  <summary>全部勾选自动拆批 · 单独保存清单</summary>
+  <div id="batch-previous" class="button-row" hidden></div>
+  <label class="check"><input type="checkbox" id="batch-isolate">单景产品异常时跳过并列出，稍后单独补选。来源限流仍会暂停。</label>
+  <div class="button-row">
+   <label>每份景数 <input type="number" id="batch-pack" form="batch-size-form" min="1" max="500" value="500" step="1" style="width:6em"></label>
+   <button type="button" id="batch-split">自动拆批保存</button>
+   <span class="muted" id="batch-parts"></span>
+  </div>
+  <p class="muted">按以上产品类型处理全部勾选，忽略单份起止序号。独立于原待选文件，不自动下载。相同勾选和拆批设置可以继续。</p>
+  <div id="batch-receipts" class="button-row" style="max-height:7em;overflow:auto"></div>
+ </details>
  <p class="muted">读取官方产品页，合并已有文件并去重。保存清单不会自动下载。</p>
  <div class="button-row" id="batch-capacity-row" hidden>
   <span class="muted" id="batch-capacity"></span>
@@ -2077,22 +2508,37 @@
  <div class="button-row">
   <button type="submit" id="batch-save" class="primary" disabled>保存至下载清单</button>
   <button type="submit" id="batch-start" disabled>仅加入待选文件</button>
-  <button type="button" id="batch-view" hidden>查看下载清单</button>
+  <button type="button" id="batch-view" hidden>核对待选文件</button>
   <button type="button" id="batch-stop" hidden>本组处理完后停止</button>
  </div>
  <p id="batch-status" role="status"></p>
  <div class="table-wrap"><table><thead><tr><th>序号</th><th>已勾选观测</th><th>主文件 / 大小 / 结果</th></tr></thead><tbody id="batch-results"></tbody></table></div>
 </form></dialog>
-<dialog id="transfer-dialog"><form id="transfer-form">
- <div class="panel-heading"><h2>从清单下载</h2><button type="button" data-close="transfer-dialog">关闭</button></div>
+<dialog id="transfer-dialog" aria-labelledby="transfer-title"><form id="transfer-form">
+ <div class="panel-heading"><h2 id="transfer-title">从清单下载</h2><button type="button" data-close="transfer-dialog">关闭</button></div>
  <p id="transfer-plan" class="muted"></p>
- <label for="transfer-target">目标目录</label><div class="path-field"><input required id="transfer-target" placeholder="输入本机绝对路径"><button type="button" data-folder="transfer-target" hidden>选择目录</button></div>
- <p class="muted">按归档相对路径存放。开始后自动核对目标目录，已验证的文件直接复用，重复批次无需重下。无法核实的同名文件会提示冲突，保留原文件。建议同时选中配套 XML。</p>
+ <div class="transfer-settings">
+ <label>下载线路<select id="transfer-network"><option value="direct">直连（不走 VPN）</option><option value="system">跟随系统（可能走 VPN）</option></select></label>
+ <label>下载方式<select id="transfer-engine">
+  <option value="aria2-auto">智能加速 · 自动调整并发</option>
+  <option value="aria2-6">高速 aria2 · 2 景并行，每景最多 6 连接</option>
+  <option value="aria2-4">优先 aria2 · 4 连接</option>
+  <option value="aria2-2">优先 aria2 · 2 连接</option>
+  <option value="builtin">工作台内置 · 单连接</option>
+ </select></label>
+ </div>
+ <p class="muted" id="transfer-network-hint"></p>
+ <label for="transfer-target">目标目录（必填）</label><div class="path-field"><input required id="transfer-target" placeholder="输入本机绝对路径" aria-describedby="transfer-target-hint"><button type="button" data-folder="transfer-target" hidden>选择目录</button></div>
+ <details id="transfer-rules"><summary>存放路径、重复文件与校验规则</summary>
+  <p class="muted">按归档相对路径存放。已验证的同名文件会复用，无法核实的会提示冲突，保留原文件。</p>
+  <p class="muted">ShadowCam CUB 配套 XML 提供大小和 MD5 时可用 aria2，其他文件或未安装 aria2 时使用内置下载。智能模式根据实际传输调整并发，每批最多 6 景、合计 12 个连接。近 7 天的参数表现仅保存在本机。</p>
+ </details>
  <div class="button-row"><button type="button" id="transfer-all">全选</button><button type="button" id="transfer-conditions">按条件选择</button><button type="button" id="transfer-none">清空</button><button type="button" id="transfer-unlinked" disabled>排除已关联文件</button></div>
  <div class="table-wrap"><table><thead><tr><th>下载</th><th>文件 / 用途</th><th>文件大小</th><th>本地关联</th></tr></thead><tbody id="transfer-choices"></tbody></table></div>
- <p id="transfer-selection" role="status"></p>
- <p id="transfer-error" class="error" role="alert"></p>
- <button id="transfer-start" type="submit" class="primary">开始后台下载</button>
+ <div id="transfer-confirm">
+  <div><p id="transfer-selection" role="status"></p><p id="transfer-target-hint" class="muted" role="status"></p><p id="transfer-error" class="error" role="alert"></p></div>
+  <button id="transfer-start" type="submit" class="primary" disabled>开始后台下载</button>
+ </div>
 </form></dialog>
 <dialog id="effective-dialog" class="selection-dialog" aria-labelledby="ef-title">
  <header class="panel-heading"><h2 id="ef-title">有效成像区域</h2><span class="spacer"></span><button id="ef-close">关闭</button></header>
@@ -2112,7 +2558,7 @@
 </dialog>
 <dialog id="targets-dialog" aria-labelledby="targets-title">
  <form id="targets-form">
-  <header class="panel-heading"><h2 id="targets-title">生产目标与验收</h2><span id="tg-version" class="muted"></span>
+  <header class="panel-heading"><h2 id="targets-title">生产与验收指标</h2><span id="tg-version" class="muted"></span>
    <span class="spacer"></span><button type="button" id="tg-close">关闭</button></header>
   <div class="tg-content">
    <label>从预设开始<select id="tg-preset"></select></label>
@@ -2125,12 +2571,13 @@
    </div>
    <p class="muted">像元尺度和定位误差分开检查。误差目标留空时仅检查覆盖与格网。绝对精度须有独立检查数据。</p>
    <div class="tg-grid">
-    <label>目标覆盖率 · %<input type="number" id="tg-coverage" min=".01" max="100" step="any" required></label>
+    <label>目标覆盖率 · %<input type="number" id="tg-coverage" min=".001" max="100" step="any" required></label>
     <label>最低覆盖次数<input type="number" id="tg-repeat" min="1" max="8" step="1" required></label>
     <label>最大连续缺口 · m²<input type="number" id="tg-max_gap_m2" min="0" max="1e14" step="any" placeholder="不限，0 表示无缺口"></label>
     <label>新增影像预算 · MB<input id="tg-budget" type="number" min="0" max="1e10" step="any" placeholder="不限，0 表示仅用本地"></label>
    </div>
-   <p class="muted">选片按单景或同源合格像对计数。缺口按上下左右连通，含边缘。选片包含未知和覆盖次数不足区，成果按原始无值区检查。</p>
+   <label class="check"><input type="checkbox" id="tg-disjoint" aria-describedby="tg-count-help">DEM 最低次数只计互不共景的像对</label>
+   <p class="muted" id="tg-count-help">勾选后，每格按不共用观测的最多合格像对数检查。AB、AC 只计 1 对，AB、CD 可计 2 对。同次 NAC 左右片算一次观测。DOM 仍按观测计次。缺口按上下左右相邻的区域计算。选片时包括未知和次数不足的区域。验收时还要看成果的覆盖次数，证据不全时请核对无值区和待核验提示。</p>
    <div class="tg-flags">允许补缺
     <label class="check"><input type="checkbox" id="tg-lola">LOLA 地形</label>
     <label class="check"><input type="checkbox" id="tg-interpolate">局部插值</label>
@@ -2141,7 +2588,7 @@
     <p class="muted">按原幅输入估计，不含下载。改变匹配窗口、算法或硬件后请重新填写。</p>
    </details>
   </div>
-  <footer><button type="button" id="tg-disable">停用目标</button><span role="alert" class="error" id="tg-error"></span>
+  <footer><button type="button" id="tg-disable">停用指标</button><span role="alert" class="error" id="tg-error"></span>
    <span class="spacer"></span><button class="primary" id="tg-save">保存并应用到本任务</button></footer>
  </form>
 </dialog>
@@ -2154,22 +2601,16 @@
   <form id="pr-form">
    <div class="smart-config">
     <fieldset id="pr-params">
-     <legend id="pr-goal">生产目标</legend>
+     <legend id="pr-goal">生产与验收指标</legend>
      <label class="check" id="pr-confirm-box" hidden><input type="checkbox" id="pr-confirm">已确认所选 ShadowCam CUB 完成辐射定标</label>
      <div class="sm-grid">
       <label>DEM 格距 m<input id="pr-spacing" type="number" min=".1" max="1000" step=".0001" required value="10"></label>
       <label>目标覆盖率 %<input id="pr-coverage" type="number" min=".001" max="100" step="any" value="100" required></label>
-      <label>合格像对 ≥<input id="pr-repeat" type="number" min="1" max="8" step="1" required value="1"></label>
-      <label>高程 RMSE m<input id="pr-rmse" type="number" min=".01" max="10000" step="any" placeholder="不限"></label>
+      <label>最少像对数<input id="pr-repeat" type="number" min="1" max="8" step="1" required value="1" aria-describedby="pr-repeat-note"></label>
+      <label>高程 RMSE m<input id="pr-rmse" type="number" min=".01" max="10000" step="any" placeholder="不限" aria-describedby="pr-assumption"></label>
      </div>
      <p class="muted" id="pr-bound" hidden></p>
-     <div class="pr-assume">
-      <div class="sm-grid">
-       <label>像点误差 px<input id="pr-pixel_sigma" type="number" min=".005" max="50" step="any" placeholder="待核验"></label>
-       <label>相机位置误差 m<input id="pr-position_sigma" type="number" min="0" max="10000" step="any" placeholder="待核验"></label>
-      </div>
-      <p class="muted" id="pr-assumption">填入每景、每轴标准差估计高程误差。留空只检查几何条件。</p>
-     </div>
+     <p class="muted" id="pr-repeat-note">每处有 1 对通过成像和几何检查，就计入覆盖。仅有两景重叠还不够。</p>
      <label>推荐策略<select id="pr-strategy">
       <option value="quality">优先质量与预计精度</option><option value="stability">减少共用观测</option>
       <option value="fewest">少用影像</option><option value="compute">少算像元</option>
@@ -2179,22 +2620,31 @@
      <label>区内取样<select id="pr-step">
       <option value="16">快速 · 最长边 24 格</option><option value="8" selected>标准 · 最长边 48 格</option><option value="4">加密 · 最长边 96 格</option>
      </select></label>
-     <details id="pr-terrain" open>
-      <summary>地形和遮挡</summary>
+     <details id="pr-accuracy">
+      <summary>高程误差估算 <span>可选</span></summary>
+      <div class="sm-grid">
+       <label>像点误差 px<input id="pr-pixel_sigma" type="number" min=".005" max="50" step="any" placeholder="待核验"></label>
+       <label>相机位置误差 m<input id="pr-position_sigma" type="number" min="0" max="10000" step="any" placeholder="待核验"></label>
+      </div>
+      <p class="muted" id="pr-assumption">填写每景、每轴的标准差。留空只检查成像和几何条件。</p>
+     </details>
+     <details id="pr-terrain">
+      <summary>地形与遮挡 <span></span></summary>
       <label>取样地形<select id="pr-surface"><option value="camera">平差所用形状面</option>
        <option value="reference">本任务参考 DEM</option><option value="height">指定等高面</option></select></label>
       <label id="pr-elevation" hidden>高程 m · 相对月球参考半径<input id="pr-height_m" type="number" min="-25000" max="25000" step="any" value="0"></label>
       <label id="pr-distance">局部通视距离 m<input id="pr-visibility_m" type="number" min="0" max="100000" step="any" value="0" required></label>
-      <p class="muted">0 表示不查遮挡。距离应为地形格距的 1–192 倍，范围外仍待核验。</p>
+      <p id="pr-terrain-note" class="muted">0 表示不查遮挡。距离应为地形格距的 1–192 倍，范围外仍待核验。</p>
      </details>
-     <details id="pr-geometry" open>
-      <summary>像对门槛</summary>
+     <details id="pr-geometry">
+      <summary>像对门槛 <span></span></summary>
       <div class="sm-grid">
        <label>交会角 ≥ °<input id="pr-min_angle" type="number" min="0" max="89.99" step="any" value="10" required></label>
        <label>交会角 ≤ °<input id="pr-max_angle" type="number" min=".01" max="90" step="any" value="60" required></label>
        <label>分辨率比 ≤<input id="pr-ratio" type="number" min="1" max="1000" step="any" value="3" required></label>
-       <label>格距 / GSD ≥<input id="pr-sampling" type="number" min=".1" max="30" step="any" value="1" required></label>
+       <label>格距 / GSD ≥<input id="pr-sampling" type="number" min=".1" max="30" step="any" value="1" required aria-describedby="pr-gsd-note"></label>
       </div>
+      <p id="pr-gsd-note" class="muted">GSD 是原图每像元对应的地面距离。填 1 表示 DEM 格距不小于该距离。</p>
       <label>每对通过条件的面积 ≥ %<input id="pr-min_common" type="number" min="0" max="100" step="any" value="0" required></label>
      </details>
      <button id="pr-clear" type="button" hidden>清除锁定与排除</button>
@@ -2207,6 +2657,7 @@
    <div id="pr-history-box" hidden></div>
    <p id="pr-feedback" role="status"></p><progress id="pr-progress" hidden></progress>
    <div id="pr-stats" hidden></div>
+   <p id="pr-comparison" hidden aria-live="polite"></p>
    <div id="pr-images" hidden>
     <div class="pr-picture-bar">
      <label for="pr-scene">底图</label><select id="pr-scene" aria-label="底图与原图预览"></select>
@@ -2237,7 +2688,7 @@
      <button id="pr-prev" aria-label="上一页">上一页</button><button id="pr-next" aria-label="下一页">下一页</button>
     </div>
     <div class="pr-scroll"><table id="pr-pairs"><thead></thead><tbody></tbody></table></div>
-    <p class="muted">点击像对查看区内分布。点击列名排序。交会角与预计高程标准差取共同成像样本的面积加权中位数。</p>
+    <p class="muted">点击像对看位置，点击列名排序。交会角和高程误差估算值（如有）为共同成像样本的面积加权中位数。</p>
    </section>
    <div id="pr-details"></div>
   </section>
@@ -2245,13 +2696,32 @@
  <footer><span id="pr-message" role="alert"></span><span class="spacer"></span>
   <button id="pr-apply" class="primary" disabled>保存复核并带入像对</button></footer>
 </dialog>
-<dialog id="smart-dialog" class="selection-dialog" aria-labelledby="smart-title">
- <header class="panel-heading"><h2 id="smart-title">智能选片</h2><span id="smart-source" class="muted"></span>
- <span class="spacer"></span><select id="sm-history" aria-label="已保存的选片版本" hidden></select><button id="smart-saved">已应用方案</button><button id="smart-close">关闭</button></header>
+<dialog id="smart-dialog" class="selection-dialog pick-page" aria-labelledby="smart-title">
+ <header class="panel-heading"><h2 id="smart-title">选片与像对</h2>
+  <div class="an-tabs" role="group" aria-label="工作方式">
+   <button type="button" aria-pressed="true" id="sm-tab">智能选片</button>
+   <button type="button" id="sm-manual" title="手动比较立体像对，预览共同覆盖">手动配对</button>
+  </div>
+ <span class="spacer"></span><select id="sm-history" aria-label="已保存的选片版本" hidden></select><button id="smart-saved">已应用方案</button><button id="smart-close">返回</button></header>
+ <section id="sm-actions" class="panel-heading">
+  <strong id="sm-stage">下一步</strong>
+  <button id="sm-jump" type="button" aria-controls="sm-picks sm-map" hidden>查看入选影像</button>
+  <div id="sm-guidance" role="status" aria-live="polite"><strong id="sm-next"></strong><span id="sm-summary" class="muted"></span></div>
+  <button id="sm-stop" type="button" hidden>停止</button>
+  <button id="sm-region" hidden>核对研究区</button><button id="sm-fix" class="primary" hidden></button>
+  <button id="sm-advance" hidden>核验并重算</button>
+  <button id="sm-cart" hidden>查看下载清单</button><button id="sm-process" hidden>载入处理输入</button>
+  <button id="sm-save-stop" hidden>停止保存</button>
+  <button class="primary" id="sm-apply" aria-describedby="sm-next" disabled>应用方案并保存缺项清单</button>
+ </section>
  <div id="smart-layout">
   <form id="smart-form">
    <div class="smart-config">
-    <div class="tg-heading"><strong>选片条件</strong><button type="button" id="sm-targets" data-tg>验收指标</button></div>
+    <div class="tg-heading"><strong>选片条件</strong><button type="button" id="sm-targets" data-tg>生产与验收指标</button></div>
+    <section id="sm-partition" class="rv-evidence" hidden>
+      <label class="check"><input type="checkbox" id="sm-use-partition"><span id="sm-partition-name"></span></label>
+      <small>按核心块并集算覆盖率和缺口，外扩不计入。取消勾选可恢复全研究区。</small>
+    </section>
     <section id="sm-focus" class="rv-evidence" hidden>
       <strong>局部补选</strong><p id="sm-origin"></p>
       <label>统计范围<select id="sm-repair-scope"><option value="voids">只看缺测和补缺处</option><option value="area">整个框选范围</option></select></label>
@@ -2259,19 +2729,20 @@
       <p class="muted">按补测网格计算组合覆盖。单景和像对的原覆盖门槛仍按全区筛选。保存的研究区保持不变。</p>
       <button type="button" id="sm-remove">改为全区选片</button>
     </section>
-    <label>选片方式<select id="sm-mode"><option value="single">单景组合 · DOM</option><option value="stereo">立体像对 · DEM</option><option value="precision">按目标高程精度 · 多源 DEM</option></select></label>
+     <label id="sm-only-field" class="check"><input id="sm-only" type="checkbox">仅已勾选影像 <span id="sm-checked"></span></label>
+    <label id="sm-goal">需要什么成果<select id="sm-mode"><option value="single">正射影像 DOM · 单景组合</option><option value="stereo">高程模型 DEM · 立体像对</option><option value="precision">多源 DEM · 按高程精度选片</option></select></label>
     <div class="sm-grid">
-     <label>目标覆盖率 %<input id="sm-target" required type="number" min="0.01" max="100" value="100" step="any"></label>
-     <label>最低覆盖次数<input id="sm-repeat" required type="number" min="1" max="8" value="1"></label>
+     <label>目标覆盖率 %<input id="sm-target" required type="number" min="0.001" max="100" value="100" step="any"></label>
+     <label><span id="sm-repeat-label">最低覆盖次数</span><input id="sm-repeat" required type="number" min="1" max="8" value="1"></label>
     </div>
-    <label>与本地优先方案对比<select id="sm-compare">
-     <option value="fewest">少用影像</option><option value="volume">少下载数据量</option>
-     <option value="compute">减少处理像元</option><option value="quality">优先质量与预计精度</option>
-     <option value="stability">优先稳定性与连通</option></select></label>
     <label>成像要求<select id="sm-mask"><option value="mask">有有效像元</option><option value="signal">有局部对比度</option><option value="texture">有可匹配纹理候选</option></select></label>
+    <details id="sm-schedule"><summary>核验与下载 <small id="sm-schedule-summary"></small></summary>
+    <label>分批核验方式<select id="sm-policy" aria-describedby="sm-policy-note">
+      <option value="quick">快速达标 · 达标即停</option>
+      <option value="refine">质量择优 · 达标后继续比较</option>
+    </select></label>
     <div class="sm-grid"><label>缺项产品<select id="sm-variant"><option value="raw">EDR</option><option value="calibrated">CDR</option></select></label>
-     <label>新增预算 MB<input id="sm-budget" type="number" min="0" step="any" placeholder="不限"></label></div>
-    <p class="muted">预算按主影像估算，设限时跳过大小未知的下载项。配套标签以最终清单为准。</p>
+     <label>新增预算 MB<input id="sm-budget" type="number" min="0" step="any" placeholder="不限" title="留空不限，填 0 仅使用已在本地备齐的影像"></label></div>
     <fieldset id="sm-precision" hidden><legend>精度假设</legend>
      <div class="sm-grid"><label>格距 m<input type="number" id="sm-spacing" value="5" min=".1" max="1000" step="any"></label>
       <label>高程 RMSE m<input type="number" id="sm-rmse" min=".01" max="10000" value="5" step="any"></label>
@@ -2281,9 +2752,22 @@
      <label class="check"><input id="sm-lola" type="checkbox">成图时允许 LOLA 补缺</label>
      <p class="muted">仅同源像对。补缺不计入预计达标率。误差参数须有依据，留空时标为待核验。</p>
     </fieldset>
-    <fieldset id="sm-stereo" hidden><legend>合格像对</legend><div class="sm-grid" id="sm-pair-fields"></div></fieldset>
-    <details><summary>单景质量与范围</summary>
-     <label class="check"><input id="sm-only" type="checkbox">仅已勾选影像 <span id="sm-checked"></span></label>
+
+    <div class="muted" id="sm-limit-summary"></div>
+    <div class="sm-grid" id="sm-limits">
+     <label>每批最多<select id="sm-batch"><option value="4">4 景</option><option value="8" selected>8 景</option><option value="12">12 景</option></select></label>
+     <label>本轮上限<select id="sm-rounds"><option value="1">1 批</option><option value="3" selected>3 批</option><option value="6">6 批</option></select></label>
+    </div>
+    <label id="sm-compare-field">与本地优先方案对比<select id="sm-compare">
+     <option value="fewest">少用影像</option><option value="volume">少下载数据量</option>
+     <option value="compute">减少处理像元</option><option value="quality">优先质量与预计精度</option>
+     <option value="stability">优先稳定性与连通</option></select></label>
+    <p class="muted">按主影像和已核实的配套 XML 或 LBL 估算。设限时跳过主影像大小未知的候选。仅补 XML 时按已查大小或预留 4 MiB 计算。未核实标签以清单为准。</p>
+    </details>
+    <fieldset id="sm-stereo" hidden><details id="sm-pair-options"><summary>像对条件 <small id="sm-pair-summary"></small></summary>
+     <div class="pc-fields" id="sm-pair-fields"></div>
+    </details></fieldset>
+    <details><summary>单景质量与范围 <small id="sm-scene-summary"></small></summary>
      <div class="button-row"><button type="button" id="sm-all">跨页全选</button><button type="button" id="sm-conditions">按条件选择</button></div>
      <small class="muted">勾选与在线检索同步，选片时还会检查下方质量条件。</small>
      <label>匹配影像或产品 ID<input id="sm-text" placeholder="全部候选"></label>
@@ -2299,24 +2783,41 @@
      <small class="muted">按完整足迹面积计算，立体模式逐景检查。设限后成像率未知的影像不能用于成图，仍可参与外围连接。</small>
      <label>地形遮挡<select id="sm-visibility"><option value="available">排除已知遮挡</option><option value="required">仅已核验通视区</option><option value="ignore">忽略</option></select></label>
     </details>
-    <details open><summary>控制网与坑缘桥接</summary>
+    <details><summary>锁定与排除 <small id="sm-lock-summary"></small></summary>
+    <p class="muted" id="sm-lock-hint" hidden>单景选片暂不使用像对锁定和排除条件。切回 DEM 可继续使用。</p>
+    <label>锁定景号或像对<input id="sm-lock" placeholder="景号或产品号，两景用 + 连接"></label>
+    <label>排除景号或像对<input id="sm-exclude" placeholder="使用逗号分隔"></label>
+    </details>
+    <details><summary>控制网与坑缘桥接 <small id="sm-control-summary"></small></summary>
      <label>外围连接区 m<input id="sm-rim" type="number" min="0" max="100000" step="any" value="0"></label>
-     <label class="check"><input id="sm-auto" type="checkbox">加入一景推荐桥接候选</label>
+     <label class="check"><input id="sm-auto" type="checkbox">兼顾覆盖与连通，可加入多条桥接路线</label>
      <button type="button" id="sm-expand">按外扩范围重新检索</button>
      <p class="muted">外围只用于寻找同名点，不计入核心覆盖率。候选须通过实测匹配才能确认连通。</p>
-    </details>
-    <label>锁定景号或像对<input id="sm-lock" placeholder="景号或景号+景号，逗号分隔"></label>
-    <label>排除景号或像对<input id="sm-exclude" placeholder="使用逗号分隔"></label>
     <label>控制网依据<select id="sm-network"><option value="">自动选择一个匹配版本</option><option value="none">不使用已有控制网</option></select></label>
     <label>锚定景号<input id="sm-anchors" placeholder="允许零核心贡献"></label>
+    </details>
    </div>
-   <div class="sm-submit"><button class="primary" id="sm-run" type="submit">计算推荐方案</button><button id="sm-stop" type="button" hidden>停止</button></div>
+   <div class="sm-submit"><button class="primary" id="sm-run" form="smart-form" type="submit">用已有信息初筛</button></div>
   </form>
   <section id="sm-results">
+   <div id="smart-source" class="muted" role="status"></div>
    <div id="sm-feedback" role="status"></div>
+   <section id="sm-running" hidden>
+    <progress id="sm-progress" aria-label="当前批次进度"></progress>
+    <strong id="sm-baseline"></strong>
+    <p class="muted">本批结束后更新预计覆盖。紫色表示缺少依据，未计入覆盖。暂停后保留已核验的影像。</p>
+    <div class="sm-visual"><div id="sm-live-map" class="ef-map"></div><div id="sm-live-layers"></div></div>
+   </section>
    <div id="sm-initial">
-    <h3>整区选片</h3><p>先分析候选的有效成像区域，再比较本地优先和影像总数较少的方案。已登记的原片、定标产品和可用正射影像会在计算前核对。</p>
-    <div class="button-row"><button id="sm-analyze">分析全部候选</button><button id="sm-local">仅复核本地</button></div>
+    <h3 id="sm-objective">按目标推荐影像</h3>
+    <p id="sm-explain"></p>
+    <p class="muted" id="sm-intro-note">初筛只用已有信息。缺少依据的区域单独标出，确认方案后再决定是否下载。</p>
+    <div id="sm-first-run"><button type="button" id="sm-alternative" hidden>改选正射影像</button><button type="button" id="sm-guide" class="pc-guide" aria-haspopup="dialog" data-pair-guide hidden>立体成图条件</button></div>
+    <details id="sm-other"><summary>直接核验或只检查本地影像</summary>
+     <p id="sm-policy-note"></p>
+     <p class="muted">优先使用本地正射影像。缺少时分段读取官方预览，每景最多 8 MiB，不下载原片。</p>
+     <div class="button-row"><button type="button" id="sm-analyze">按目标分批核验</button><button type="button" id="sm-local">仅复核本地</button></div>
+    </details>
    </div>
    <div id="sm-review" hidden>
     <div id="sm-options"></div>
@@ -2326,19 +2827,15 @@
      <span id="sm-dem-label" class="muted" role="status"></span>
     </div>
     <div class="sm-visual"><div id="sm-map" class="ef-map"></div><div id="sm-layers"></div></div>
-    <div id="sm-stats"></div><div id="sm-reasons"></div>
+    <details id="sm-stats"><summary id="sm-stats-title">覆盖明细</summary>
+     <div id="sm-metrics"></div><p id="sm-reach-note" class="muted"></p>
+    </details>
+    <div id="sm-reasons"></div>
     <div id="sm-picks"></div><div id="sm-bridges"></div><div id="sm-rejects"></div>
    </div>
    <div id="sm-current" hidden></div>
   </section>
  </div>
- <footer class="panel-heading">
-  <div id="sm-guidance" role="status" aria-live="polite"><strong id="sm-next"></strong><span id="sm-summary" class="muted"></span></div>
-  <button id="sm-region" hidden>核对研究区</button><button id="sm-fix" class="primary" hidden></button>
-  <button id="sm-cart" hidden>查看下载清单</button><button id="sm-process" hidden>载入处理输入</button>
-  <button id="sm-save-stop" hidden>停止保存</button>
-  <button class="primary" id="sm-apply" aria-describedby="sm-next" disabled>应用方案并保存缺项清单</button>
- </footer>
 </dialog>
 <dialog id="cc-dialog" aria-labelledby="cc-title">
  <div class="panel-heading"><h2 id="cc-title">设置接续生产</h2><button id="cc-close">关闭</button></div>
@@ -2394,7 +2891,7 @@
  <form id="cq-form">
   <div id="cq-fields"></div>
   <p id="cq-detail"></p><p id="cq-alert" role="alert"></p>
-  <div class="button-row"><button id="cq-back" type="button">取消</button><button id="cq-ok" type="submit" class="primary">确认</button></div>
+  <div class="button-row"><span id="cq-pending" class="cq-small" role="status" hidden></span><button id="cq-back" type="button">取消</button><button id="cq-ok" type="submit" class="primary">确认</button></div>
  </form>
 </dialog>
 </body></html>

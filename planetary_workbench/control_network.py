@@ -143,10 +143,20 @@ def _stale(images):
     return False
 
 
+def _source_review(data):
+    """逐景标明需要核对的原片，不更改已保存的控制网或核验条件。"""
+    changed = [i for i, image in enumerate(data["images"]) if _stale([image])]
+    data["stale"] = bool(changed)
+    if changed:
+        data["stale_images"] = changed
+    return data
+
+
 def frozen_pair(root, task_id, binding, image_ids):
     """供双景平差使用。只返回直接匹配且保留下来的边，按指定左右片方向排序。"""
     run = _run(root, task_id, binding["run_id"])
     data, sha = _version(run, _state(run), binding["version"])
+    measurements.verify_pixel_roles(data.get("overrides", {}), data["points"])
     if data.get("summary",{}).get("ground",{}).get("fit"):
         raise ValidationError("该版本含外部地控。请到联合平差选择外部地控求解，再将相机版本带入处理")
     ids = [image["id"] for image in data["images"]]
@@ -184,6 +194,10 @@ def network_data(state, raw, limits, base=None, excluded=(), poll=lambda: None):
     result = measurements.build(raw, limits, base, excluded, poll)
     if raw.get("schedule"):
         result["schedule"] = raw["schedule"]
+    if raw.get("supplement_conflicts"):
+        result["supplement_conflicts"] = raw["supplement_conflicts"]
+        result["summary"]["warnings"].append(
+            f"补试有 {len(raw['supplement_conflicts'])} 条冲突提名已隔离。请在控制网质量中复核原量测")
     result.update(schema=1, run_id=state["id"], task_id=state["task_id"], revision=state["revision"],
                   options=state["options"], created_at=now(), version=None, grid_size=graph.GRID)
     return result
@@ -227,8 +241,67 @@ def _windows(run, prefix, images, requests, side):
 PAGE_SIZE = 6000
 
 
-def page(data, query=None):
+def _excluded_labels(data, run, parent=None):
+    """Only the review response may name a rejected candidate by its former track."""
+    version = data.get("base_version")
+    excluded = data.get("excluded")
+    if not version or not excluded or not isinstance(excluded, list):
+        return data
+    try:
+        if parent is None:
+            parent, digest = _version(run, _state(run, refresh=False), version, header=True)
+            if not digest:
+                return data
+        if (parent["version"] != version or parent["run_id"] != data["run_id"]
+                or parent["task_id"] != data["task_id"]
+                or [measurements.frame(i) for i in parent["images"]] !=
+                   [measurements.frame(i) for i in data["images"]]):
+            return data
+        removed = {code for code in excluded if isinstance(code, str) and code}
+        removed.difference_update(p["id"] for p in data["points"])
+        pairs = {(p["left"], p["right"]): p for p in parent["pairs"]}
+        if not removed or len(pairs) != len(parent["pairs"]):
+            return data
+        labels = {}
+        offset = 0
+        for pair in data["pairs"]:
+            # Exclusions can also mask nearby candidates on later regrades.
+            # Require a unique, exact match of both observations and both scores.
+            targets = {}
+            for j, row in enumerate(pair["matches"], 1):
+                if not row[6] and row[7] == "手动排除":
+                    key = tuple(row[:6])
+                    targets[key] = offset+j if key not in targets else None
+            offset += len(pair["matches"])
+            a, b = pair["left"], pair["right"]
+            if not targets or (a, b) not in pairs:
+                continue
+            old = pairs[a, b]
+            if parent.get("storage") == "edges_v2":
+                # Never materialize a second large network to label a few points.
+                folder = directory(run/"versions"/version, "edges")
+                rows = load_data(folder/f"{a:d}-{b:d}.json", old["matches_sha256"])
+            else:
+                rows = old["matches"]
+            prior = {}
+            for row in rows:
+                if row[6] and not row[7]:
+                    key = tuple(row[:6])
+                    if key in targets:
+                        prior[key] = row[6] if key not in prior else None
+            for key, code in prior.items():
+                if targets[key] and code in removed:
+                    labels[str(targets[key])] = code
+        return dict(data, excluded_labels=labels) if labels else data
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        # A missing or damaged parent must not block a verified child version.
+        return data
+
+
+def page(data, query=None, *, run=None):
     """Paginate the review, never the filter, quality report or exported network."""
+    if "supplement_conflicts" in data:
+        data = {k:v for k,v in data.items() if k!="supplement_conflicts"}
     if query is None:
         query = {}
     if not isinstance(query,dict) or set(query)-{"pair","state","text","offset"}:
@@ -241,13 +314,18 @@ def page(data, query=None):
             not isinstance(term,str) or len(term)>80 or
             pair is not None and (type(pair) is not int or not 0<=pair<len(data["pairs"]))):
         raise ValidationError("请核对像对、筛选状态和页码")
-    if data["summary"]["candidates"] <= 24000 and len(data.get("overrides",{}))<=3000:
+    local = data["summary"]["candidates"] <= 24000 and len(data.get("overrides",{}))<=3000
+    if run is not None and (local or state != "kept"):
+        data = _excluded_labels(data, run)
+    if local:
         return data
     pairs=[]
     chosen=set()
     count=0
     source_index=0
     text=term.strip().lower()
+    labels=data.get("excluded_labels",{})
+    visible={}
     for i,p in enumerate(data["pairs"]):
         subset=[]
         if pair is None or i==pair:
@@ -255,30 +333,50 @@ def page(data, query=None):
                 code=row[6]
                 if state and (state=="kept")!=bool(code):
                     continue
-                if text and text not in (code or "候选 "+str(source_index+j+1)).lower():
+                number=source_index+j+1
+                old=labels.get(str(number)) if labels and not code else None
+                if text and text not in (code or "候选 "+str(number)).lower() and text not in (old or "").lower():
                     continue
                 if offset<=count<offset+PAGE_SIZE:
-                    subset.append(row if code else [*row[:8],source_index+j+1])
+                    subset.append(row if code else [*row[:8],number])
                     if code:
                         chosen.add(code)
+                    elif old:
+                        visible[str(number)]=old
                 count+=1
         source_index+=len(p["matches"])
         pairs.append(dict(p,matches=subset))
     points=[p for p in data["points"] if p["id"] in chosen]
+    if labels:
+        data=dict(data,excluded_labels=visible)
     records={code:dict(track_id=code,status=t["status"],kind=t["kind"]) for code,t in data.get("overrides",{}).items()}
     return dict(data,pairs=pairs,points=points,overrides=records,window=dict(pair=pair,text=term,state=state,
                 total=count,offset=offset,limit=PAGE_SIZE))
 
 
 def _csv(data):
+    from collections import defaultdict
     def safe(value):
         return "'"+value if value.lstrip().startswith(("=", "@", "+", "-")) else value
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     from . import control_reference as ref
     records=data.get("overrides",{})
-    extended=any(t.get("ground") for t in records.values())
-    extra=["purpose","sigma_x","sigma_y","rho","window","source","image_sha256",*ref.COLUMNS] if extended else []
+    ground_fields=ref.FIELDS if any(t.get("ground") for t in records.values()) else ()
+    extra=["purpose","sigma_x","sigma_y","rho","window","source","image_sha256"] if records else []
+    if ground_fields:
+        extra.extend(ref.COLUMNS)
+    # A multiview track is not necessarily a star centred on the first row.
+    # Image IDs keep the actual links intact after a spreadsheet sort.
+    multiview=any(len(p["measures"])>2 for p in data["points"]) or any(
+        t["status"] in ("tune","check") and len(t["measures"])>2 for t in records.values())
+    links=defaultdict(list)
+    if multiview:
+        extra.extend(["direct_image_ids","reference_image_id"])
+        for pair in data["pairs"]:
+            for row in pair["matches"]:
+                if row[6] and not row[7] and row[6] not in records:
+                    links[row[6]].append((pair["left"],pair["right"]))
     writer.writerow(["point_id", "image_id", "product_id", "file", "sample_1based", "line_1based",
                      "view_count", "task_id", "run_id", "version",*extra])
     def write(key,values):
@@ -286,19 +384,28 @@ def _csv(data):
         ground=track.get("ground",{})
         cov={m["index"]:[m[k] for k in ("sigma_x","sigma_y","rho")] for m in track.get("measures",())}
         primary=track.get("reference")
+        if multiview:
+            neighbors={i:[] for i,x,y in values}
+            for a,b in track.get("links",links.get(key,())):
+                if a in neighbors and b in neighbors:
+                    neighbors[a].append(data["images"][b]["id"])
+                    neighbors[b].append(data["images"][a]["id"])
+            if primary not in neighbors:
+                primary=values[0][0]
         for index,x,y in sorted(values,key=lambda row:row[0]!=primary):
             image=data["images"][index]
             info=[track.get("purpose","fit"),*cov.get(index,[1.,1.,0.]),safe(track.get("window","")),
                   safe(track.get("method") or "csv"),image.get("sha256",""),
-                  *(ground.get(k,"") for k in ref.FIELDS)] if extended else []
+                  *(ground.get(k,"") for k in ground_fields)] if records else []
+            if multiview:
+                info.extend([";".join(sorted(neighbors[index])),data["images"][primary]["id"]])
             writer.writerow([key,image["id"],safe(image["product"]),safe(image["name"]),
                              x+1,y+1,len(values),data["task_id"],data["run_id"],data["version"],*info])
     for point in data["points"]:
         write(point["id"],point["measures"])
-    if extended:
-        for key,track in records.items():
-            if track["status"] in ("tune","check"):
-                write(key,[(m["index"],m["sample"],m["line"]) for m in track["measures"] if m["active"]])
+    for key,track in records.items():
+        if track["status"] in ("tune","check"):
+            write(key,[(m["index"],m["sample"],m["line"]) for m in track["measures"] if m["active"]])
     return stream.getvalue().encode("utf-8-sig")
 
 
@@ -340,21 +447,34 @@ class ControlNetworks:
         from .production import identify_products
         inputs=self.service.catalog.list(task_id)
         identify_products(self.service.store.data_dir,task_id,inputs)
-        return {"inputs": [_input(task, ref) for ref in inputs],
-                "prefix": self.service.environment().get("selected_prefix"), "runs": self.history(task_id)}
+        return {"inputs": [_input(task, ref) for ref in inputs], "max_edges": edges.MAX_EDGES,
+                "prefix": self.service.environment().get("selected_prefix"), "runs": self.history(task_id, issues=[])}
 
-    def history(self, task_id, *, refresh=True):
+    def history(self, task_id, *, refresh=True, issues=None):
         self.store.get_task(task_id)
         if not (self.root / "control" / task_id).exists():
             return []
         folder = directory(directory(self.root, "control"), task_id)
         runs = []
+        skipped = 0
         for run in folder.iterdir():
             if HEX.fullmatch(run.name) and not run.is_symlink() and (run / "state.json").is_file():
-                state = _state(run, refresh=refresh)
-                if state["status"] in ACTIVE and (run / "cancel.json").is_file():
-                    state["message"] = "正在停止…"
-                runs.append(state)
+                try:
+                    state = _state(run, refresh=refresh)
+                    if issues is not None and (
+                            not all(isinstance(state[k], str) and state[k] for k in ("created_at", "status"))
+                            or not isinstance(state["inputs"], list) or not isinstance(state["versions"], list)
+                            or any(not isinstance(v["summary"], dict) for v in state["versions"])):
+                        raise ValidationError("控制网记录不完整")
+                    if state["status"] in ACTIVE and (run / "cancel.json").is_file():
+                        state["message"] = "正在停止…"
+                    runs.append(state)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    if issues is None:  # 构网与生产校验不能依据不完整的记录。
+                        raise
+                    skipped += 1
+        if skipped:
+            issues.append(f"有 {skipped} 条控制网记录无法读取，已跳过")
         return sorted(runs, key=lambda s: s["created_at"], reverse=True)
 
     def _plan(self, task_id, body, *, csv_text=None):
@@ -422,18 +542,23 @@ class ControlNetworks:
 
     def supplement(self,task_id,ident,body):
         """Inspect alternatives, preview a branch, then run only a confirmed plan."""
-        from . import control_reinforce
+        from . import control_reinforce, control_inheritance
         from .production import MAX_DOCUMENT
         if (not isinstance(body,dict) or set(body) not in (
-                {"version"},{"version","links"},{"version","links","reviewed"},
+                {"version"},{"version","conflict_page"},{"version","links"},{"version","links","reviewed"},
                 {"version","links","densify"},{"version","links","densify","reviewed"})
                 or "densify" in body and not isinstance(body["densify"],list)):
-            raise ValidationError("请选择原始自动构网版本和要补试的像对")
+            raise ValidationError("请选择已保存的地形辅助构网版本和要补试的像对")
         run=self._folder(task_id,ident)
         state=_state(run)
+        if "conflict_page" in body:
+            net,_ = _version(run,state,body["version"])
+            return control_inheritance.review(net,body["conflict_page"])
         data,sha=_version(run,state,body["version"],header=True)
-        if data.get("base_version") or state["versions"][-1]["id"]!=body["version"]:
-            raise ValidationError("补试从初始自动构网版本派生，请先切换到该版本。已编辑的版本将单独保留")
+        inherit = bool(data.get("base_version") or
+                       data.get("schedule",{}).get("supplement",{}).get("inherit"))
+        if not inherit and state["versions"][-1]["id"]!=body["version"]:
+            raise ValidationError("父版本不明确，请先切换到初始自动构网版本")
         plan=document(run/"plan.json")
         if (plan.get("id")!=ident or plan.get("task_id")!=task_id or
                 fingerprint(plan)!=state["plan_sha256"] or "guided" not in plan or
@@ -442,12 +567,19 @@ class ControlNetworks:
         if _stale(plan["images"]):
             raise ValidationError("相机影像已变化，请重新构建")
         control_reinforce.validate_source(self.service,plan)
+        if inherit:
+            data,sha = _version(run,state,body["version"])
         if "links" not in body:
-            return control_reinforce.assess(plan,data)
+            result = control_reinforce.assess(plan,data)
+            if inherit:
+                result["inherit"] = control_inheritance.describe(data)
+            return result
         info=control_reinforce.extend(plan,data,sha,body["links"],densify=body.get("densify"))
+        if inherit:
+            control_inheritance.prepare(plan,data,info)
         from . import control_cache
         recalculating={f"pair-{a}-{b}.json" for a,b in info.get("densify",())}
-        info["cached"]=len(set(control_cache.available(run,state))-recalculating) if info["reuse_possible"] else 0
+        info["cached"]=len(set(control_cache.available(run,state))-recalculating) if info["reuse_possible"] and not inherit else 0
         if len(json.dumps(plan,ensure_ascii=False,allow_nan=False,indent=2).encode())>MAX_DOCUMENT-2048:
             raise ValidationError("补试方案超过存储上限，请减少连接或分批构网")
         review=fingerprint(plan)
@@ -457,11 +589,19 @@ class ControlNetworks:
             raise ValidationError("补试范围或来源变化，请重新预览")
         return self._launch(task_id,plan)
 
-    def retry(self, task_id, ident):
+    def retry(self, task_id, ident, body=...):
+        from .production import RETRYABLE, MAX_DOCUMENT
+        from . import control_inheritance, control_reinforce
+        if body is ...:
+            body = {}
+        if not isinstance(body,dict) or set(body) not in (set(),{"version","sha256"}):
+            raise ValidationError("请刷新控制网记录并选择要重试的已保存版本")
         run=self._folder(task_id,ident)
         state=_state(run)
-        from .production import RETRYABLE
-        if state["status"] not in RETRYABLE and not state.get("failed_pairs"):
+        if state["status"]=="succeeded":
+            if not body:
+                raise ValidationError("重试失败像对需要指定已保存的量测版本及摘要，请刷新控制网记录")
+        elif state["status"] not in RETRYABLE or body or state.get("versions"):
             raise ConflictError("当前没有待恢复的构网作业")
         plan=document(run/"plan.json")
         if (plan.get("id")!=ident or plan.get("task_id")!=task_id or "schedule" not in plan or
@@ -469,12 +609,26 @@ class ControlNetworks:
             raise ValidationError("原构网计划不支持续算或已有变化，请重新构建")
         if _stale(plan["images"]):
             raise ValidationError("原始输入已更改，请重新选择影像并构建")
+        if body:
+            net,sha=_version(run,state,body["version"],header="guided" not in plan)
+            if sha!=body["sha256"]:
+                raise ValidationError("量测版本摘要已变化，请重新打开控制网核查")
+            if "guided" in plan:
+                control_reinforce.validate_source(self.service,plan)
+                control_inheritance.retry(plan,net,sha)
+            else:
+                from .control_sift_retry import prepare
+                prepare(run,state,plan,net,sha)
         prefix=self.service.environment().get("selected_prefix")
         if not prefix or not (Path(prefix)/"bin/python").is_file():
             raise ValidationError("请先配置科研环境")
         if "guided" in plan and plan["prefix"]!=prefix:
             raise ValidationError("处理环境已变化，请重新预览地形辅助构网")
+        if "sift_retry" in plan["schedule"] and plan["prefix"]!=prefix:
+            raise ValidationError("SIFT 特征环境已变，请恢复原环境或另行构建")
         plan.update(resume_from=ident,prefix=prefix)
+        if len(json.dumps(plan,ensure_ascii=False,allow_nan=False,indent=2).encode())>MAX_DOCUMENT-2048:
+            raise ValidationError("重试方案超过存储上限，请保留当前版本并分批构网")
         return self._launch(task_id,plan)
 
     def start(self, task_id, body):
@@ -510,7 +664,12 @@ class ControlNetworks:
                              message="正在准备控制网", versions=[], plan_sha256=sha,
                              inputs=[{k: img[k] for k in PUBLIC_INPUT} for img in plan["images"]])
                 if "guided" in plan:
-                    state.update(guided=plan["guided"]["run"],total=3*n+schedule["count"]+1)
+                    from .control_inheritance import attempts
+                    sub = schedule.get("supplement",{})
+                    count = len(attempts(sub)) if sub.get("inherit") else schedule["count"]
+                    state.update(guided=plan["guided"]["run"],total=3*n+count+1)
+                elif retry:=schedule.get("sift_retry"):
+                    state["total"]=2*n+len(retry["pairs"])+1
                 if "csv" in plan:
                     state.update(imported=schedule["tracks"],total=2*n+1,message="正在核验量测与影像")
                 with locked(run / "worker.lock") as worker, (run / "worker.log").open("xb") as log:
@@ -542,17 +701,17 @@ class ControlNetworks:
     def detail(self, task_id, ident, version):
         run = self._folder(task_id, ident)
         data, _ = _version(run, _state(run), version)
-        data["stale"] = _stale(data["images"])
-        return data
+        return _source_review(data)
 
     def review(self,task_id,ident,body):
         if not isinstance(body,dict) or set(body)-{"version","window","filters"}:
             raise ValidationError("请指定控制网版本")
         if "filters" in body:
             data=self.filter(task_id,ident,dict(base_version=body.get("version"),filters=body["filters"],save=False))
-        else:
-            data=self.detail(task_id,ident,body.get("version"))
-        return page(data,body.get("window"))
+            return page(data,body.get("window"))
+        run = self._folder(task_id, ident)
+        data, _ = _version(run, _state(run), body.get("version"))
+        return page(_source_review(data), body.get("window"), run=run)
 
     def inspect_point(self, task_id, ident, body):
         if not isinstance(body,dict) or set(body)!={"base_version","track_id"}:
@@ -678,12 +837,14 @@ class ControlNetworks:
             base, _ = _version(run, state, body["base_version"])
         limits = body.get("filters", base["filters"] if base else state["filters"])
         raw = read_network(directory(run, "source") / "matches.json", state["raw_sha256"])
+        if base is None and raw.get("schedule",{}).get("sift_retry"):
+            # A reset must never bypass the inherited manual overlay or exclusions.
+            base,_ = _version(run,state,state["versions"][-1]["id"])
         data = network_data(state, raw, limits, base, excluded)
         if body["save"]:
             with locked(run / "control.lock", wait=True):
                 save_version(run, _state(run), data)
-        data["stale"] = _stale(data["images"])
-        return data
+        return _excluded_labels(_source_review(data), run, base)
 
     def image(self, task_id, ident, index):
         run = self._folder(task_id, ident)

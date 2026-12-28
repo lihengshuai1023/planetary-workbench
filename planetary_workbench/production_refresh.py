@@ -80,6 +80,55 @@ def _options(old,parent_id):
     return dict(opts,parent_id=parent_id)
 
 
+def _group_options(old,replacements):
+    """Translate qualified source names without renumbering scenes or manual edits."""
+    prior=[old["upstream"],*old.get("additional_parents",[])]
+    if (len(prior)!=len(replacements) or len({r["id"] for r in replacements})!=len(prior)
+            or len({r["id"] for r in prior})!=len(prior)):
+        raise ValidationError("更新后的正射组与原版未一一对应，请分别更新各组")
+    opts=_options(old,replacements[0]["id"])
+    rename={before["id"]:after["id"] for before,after in zip(prior[1:],replacements[1:])}
+    def mapped(key):
+        rid,sep,step=key.partition(":")
+        if sep and rid not in rename:
+            raise ValidationError("手工接缝或原正射没有对应的新版本")
+        return rename[rid]+":"+step if sep else key
+    opts["ortho_runs"]=[dict(id=v["id"],hash=v["hash"]) for v in replacements[1:]]
+    opts["ortho_ids"]=[mapped(k) for k in opts["ortho_ids"]]
+    opts["rules"]=[dict(rule,step=mapped(rule["step"])) for rule in opts["rules"]]
+    return opts
+
+
+def _matches(link,ref):
+    return (link["id"]==ref["id"] and link["hash"]==ref["hash"] and
+            all(ref["reports"].get(k)==v for k,v in link["reports"].items()))
+
+
+def _group_choices(snap,rid,candidates,outputs):
+    """Choose the clicked refresh, then the newest compatible sibling for each other group."""
+    items=[]
+    waiting=[]
+    ordered=sorted(candidates,key=lambda c:(c["id"]==rid,c["time"],c["id"]),reverse=True)
+    for item,old in outputs:
+        replacements=[]
+        missing=[]
+        for link in [old["upstream"],*old["additional_parents"]]:
+            found=next((c for c in ordered if any(_matches(link,r) for r in c["refs"])),None)
+            if found:
+                replacements.append(found)
+            else:
+                missing.append(link["id"])
+        if not any(r["id"]==rid for r in replacements):
+            continue
+        if missing:
+            waiting.append(dict(id=item["id"],missing=missing,terrain=snap["upstream"]["id"]))
+            continue
+        opts=_group_options(old,replacements)
+        items.append(dict(item,options=opts,products=[s["product"] for s in old["scenes"]],
+                          updates=[[a["id"],b["id"]] for a,b in zip([old["upstream"],*old["additional_parents"]],replacements)]))
+    return items,waiting
+
+
 def choices(production,tid,rid,version):
     path,state,snap=_run(production.store.data_dir,tid,dict(id=rid,hash=version))
     mode=NEXT.get(snap["options"]["mode"])
@@ -88,7 +137,9 @@ def choices(production,tid,rid,version):
     ancestors=list(_parents(production.store.data_dir,tid,snap))
     parents={f["id"]:f["hash"] for f,_ in ancestors}
     rematched={f["id"] for f,_ in ancestors if f.get("stereo_changed")}
-    items=[]
+    items,waiting,outputs,candidates=[],[],[],[]
+    from .dom_groups import common
+    terrain=common(snap) if mode==derived.DISPLAY and ancestors and snap.get("camera_solution",{}).get("binding") else None
     if parents:
         for p in path.parent.iterdir():
             if p.is_symlink() or not re.fullmatch("[0-9a-f]{32}",p.name):
@@ -99,7 +150,21 @@ def choices(production,tid,rid,version):
                     continue
                 old=snapshot_for(p,s)
                 link=old.get("upstream")
-                if not link or old["options"]["mode"]!=mode or parents.get(link["id"])!=link["hash"]:
+                if not link:
+                    continue
+                if (terrain and old["options"]["mode"]==derived.ORTHO and old.get("refresh")
+                        and link["id"]==terrain["parent"] and common(old)==terrain):
+                    refs=[r for r,_ in _parents(production.store.data_dir,tid,old)]
+                    candidates.append(dict(id=p.name,hash=s["hash"],time=s["updated_at"],refs=refs))
+                    continue
+                if old["options"]["mode"]!=mode:
+                    continue
+                if mode==derived.DISPLAY and old.get("additional_parents"):
+                    if terrain and any(parents.get(v["id"])==v["hash"] for v in [link,*old["additional_parents"]]):
+                        outputs.append((dict(id=p.name,hash=s["hash"],title=old["title"],time=s["updated_at"],
+                                             parent=link["id"]),old))
+                    continue
+                if parents.get(link["id"])!=link["hash"]:
                     continue
                 if mode==derived.ORTHO and old["options"]["surface"]!="product" and link["id"] not in rematched:
                     continue
@@ -108,7 +173,11 @@ def choices(production,tid,rid,version):
                                   parent=link["id"],options=opts))
             except (OSError,ValidationError,KeyError,TypeError,ValueError):
                 continue
-    return dict(items=sorted(items,key=lambda q:q["time"],reverse=True),mode=mode,parents=list(parents))
+    if outputs:
+        grouped,waiting=_group_choices(snap,rid,candidates,outputs)
+        items.extend(grouped)
+    return dict(items=sorted(items,key=lambda q:q["time"],reverse=True),mode=mode,parents=list(parents),
+                waiting=waiting)
 
 
 def _outputs(root,tid,link,mode,full=False,poll=lambda:None):
@@ -155,10 +224,21 @@ def _projection(plan,op,old,records,reasons):
     g=plan["grids"]["output"]
     dem=plan["grids"]["dem"]
     opts=plan["options"]
-    if ((opts["surface"]!="product" and not op.get("stereo_changed")) or old["images"]!=plan["images"] or
-            old["camera_solution"]!=plan["camera_solution"] or
-            old.get("geometry")!=plan.get("geometry") or len(records)!=len(plan["images"])):
-        raise ValidationError("需要同一版联合相机、相同底片和最终融合地形，纯立体地形不受补缺影响")
+    if opts["surface"]!="product" and not op.get("stereo_changed"):
+        raise ValidationError("纯立体地形不受补缺影响，请选择使用最终融合地形的正射版本")
+    if old["images"]!=plan["images"] or len(records)!=len(plan["images"]):
+        raise ValidationError("原正射的底片、顺序或成果数量与本次不一致，请重新选择")
+    if old["camera_solution"]!=plan["camera_solution"]:
+        raise ValidationError("联合相机解已变化，请另建完整正射方案")
+    prior, current = old.get("geometry"), plan.get("geometry")
+    if prior!=current:
+        # 通视和光照使用的计算程序也记录在 geometry 中。相机、输入及运行库均相同，
+        # 仅程序摘要改变时需要整幅重算，不能拼接旧版数值或复用旧通视结果。
+        if not (isinstance(prior,dict) and isinstance(current,dict)
+                and prior.get("height_code") and current.get("height_code")
+                and dict(prior,height_code=current["height_code"])==current):
+            raise ValidationError("相机计算环境与原正射不一致，请另建完整正射方案")
+        reasons.append("通视或光照计算程序已更新，整幅重算正射并复核地形支撑")
     checks=[item["result"]["terrain_support"] for item in records]
     kernels=[c.get("kernel") for c in checks]
     if not all(c.get("verified") and c.get("kernel") in (1,2,4,6,8) for c in checks):
@@ -190,11 +270,47 @@ def _projection(plan,op,old,records,reasons):
     plan["warnings"].append(f"改动区按原 DEM 外扩 {pad} 格检查正射。地形支撑、局部通视和光照另行全图核对，预计影响半径最多 {max(pad,sight)} 个地形格。")
 
 
+def _updated_groups(root,source,plan,old):
+    """Require a verified path from each final ortho to its own old source."""
+    from .dom_groups import common
+    tid=plan["task_id"]
+    prior=[old["upstream"],*old["additional_parents"]]
+    replacements=[plan["upstream"],*plan.get("additional_parents",[])]
+    expected=_group_options(old,replacements)
+    if expected!={k:v for k,v in plan["options"].items() if k!="refresh"}:
+        raise ValidationError("原正射顺序、分组、接缝或处理参数已变，请重新选择更新来源")
+    evidence=[]
+    terrain=common(source)
+    for i,(before,after) in enumerate(zip(prior,replacements,strict=True)):
+        snap=_run(root,tid,after)[2] if i else source
+        if common(snap)!=terrain:
+            raise ValidationError("存在未更新到同一版地形的正射组，请先完成各组更新")
+        found=next((win for ref,win in _parents(root,tid,snap) if _matches(before,ref)),None)
+        if found is None:
+            raise ValidationError(f"正射 {after['id'][:8]} 无法追溯到原组 {before['id'][:8]}，请重选")
+        evidence.append(dict(previous=before["id"],current=after["id"],window=found))
+    windows=[item["window"] for item in evidence]
+    x,y=min(a[0] for a in windows),min(a[1] for a in windows)
+    extent=[x,y,max(a[0]+a[2] for a in windows)-x,max(a[1]+a[3] for a in windows)-y]
+    return extent,evidence
+
+
 def _display(plan,op,old,records,reasons):
     g=plan["grids"]["output"]
     opts=plan["options"]
-    scenes=lambda p:[{k:v for k,v in im.items() if k!="terrain_sha256"} for im in p["scenes"]]
-    if (old.get("binding")!=plan.get("binding") or scenes(old)!=scenes(plan) or
+    def scenes(p):
+        if not p.get("additional_parents"):
+            return [{k:v for k,v in im.items() if k!="terrain_sha256"} for im in p["scenes"]]
+        from .dom_groups import origin
+        slots={r["id"]:i for i,r in enumerate([p["upstream"],*p["additional_parents"]])}
+        normalized=[]
+        for im in p["scenes"]:
+            group,step=origin(p,im)
+            row={k:v for k,v in im.items() if k not in ("terrain_sha256","step","source_run","files")}
+            normalized.append((slots[group["id"]],step,sorted(im["files"]),row))
+        return normalized
+    if (old.get("binding")!=plan.get("binding") or old.get("ortho_bindings")!=plan.get("ortho_bindings")
+            or scenes(old)!=scenes(plan) or
             plan["series"]!=old["series"] or len(records)!=1):
         raise ValidationError("上游相机、单位、场景或正射顺序改变，不能沿用原融合")
     d=records[0]["result"]["display"]
@@ -206,20 +322,70 @@ def _display(plan,op,old,records,reasons):
     # A changed registration status affects the whole registration window.
     changed,_=edit._tiles(g,op["window"],block)
     pad=stride*13+2*opts["feather_px"]+12+(36 if opts["blend"]=="adaptive" else 0)
-    if opts.get("transition"):
-        from .dom_fusion import TRANSITION_HALO,PROFILE_HALO,SEAM_TONE_HALO
-        pad+=TRANSITION_HALO+(PROFILE_HALO if opts.get("halo_guard") else SEAM_TONE_HALO if opts.get("seam_tone") else 0)
-    if opts.get("seam_pairs"):
-        from .dom_fusion import PAIR_HALO
-        pad+=PAIR_HALO
+    from .dom_fusion import display_halo
+    pad+=display_halo(opts)
     affected=edit.grow(g,changed,pad)
     op.update(edge=edge,halo=pad,affected=affected,project=affected,
               statistics={k:d[k] for k in ("registration","sources","cell_px")})
+    if op.get("groups"):
+        rows=d["sources"]
+        if ([r["step"] for r in rows]!=[v["step"] for v in old["scenes"]] or
+                [r["product"] for r in rows]!=[v["product"] for v in plan["scenes"]]):
+            raise ValidationError("原版匀光记录与正射来源不对应，请改用完整融合")
+        op["statistics"]["sources"]=[dict(r,step=v["step"]) for r,v in zip(rows,plan["scenes"],strict=True)]
+        plan["warnings"].append(f"按 {len(op['groups'])} 组正射改动的共同外接范围复核。保留原版影像顺序和接缝规则。")
     op["retain"]=opts["refresh"]["policy"]=="retain"
     if op["retain"]:
         plan["warnings"].append("沿用原版匀光量、显示拉伸和噪声尺度，所有配准窗口按更新后的正射重新核对。若区外配准有变则整幅重融。")
     else:
         plan["warnings"].append("保留原规则和手工接缝。复核全区亮度、噪声与配准。匀光、有效竞争范围或配准在区外改变时会自动改为整幅重融。")
+
+def _changed_inputs(result,parent,g,surface):
+    """Accept only an exhaustive comparison against the exact previous DEM.
+
+    The original stereo window cannot bound a registration or fill change.
+    Combine every layer read by final_ortho, even for cells outside the AOI.
+    """
+    extent=result.get("rematch_extent")
+    if (not isinstance(extent,dict) or extent.get("version")!=1 or
+            extent.get("source")!=parent or not isinstance(extent.get("roles"),dict)):
+        return None
+    roles=["product","fill","risks"] if surface=="product" else ["stereo","risks"]
+    windows=[]
+    for role in roles:
+        row=extent["roles"].get(role)
+        if not isinstance(row,dict) or row.get("inspected")!=g["height"]*g["width"]:
+            return None
+        win,count=row.get("window"),row.get("changed")
+        if type(count) is not int or count<0:
+            return None
+        if count==0 and win is None:
+            continue
+        if not isinstance(win,list) or len(win)!=4 or not all(type(i) is int for i in win):
+            return None
+        x,y,w,h=win
+        if x<0 or y<0 or w<=0 or h<=0 or x+w>g["width"] or y+h>g["height"] or not 0<count<=w*h:
+            return None
+        windows.append(win)
+    if not windows:
+        return dict(roles=roles,window=None)
+    x=min(w[0] for w in windows)
+    y=min(w[1] for w in windows)
+    return dict(roles=roles,window=[x,y,max(w[0]+w[2] for w in windows)-x,
+                                   max(w[1]+w[3] for w in windows)-y])
+
+
+def _rematch_bounds(root,source,plan,parent):
+    redo=source.get("rematch")
+    if not redo or redo["source"]["id"]!=parent["id"] or redo["source"]["hash"]!=parent["hash"]:
+        return None
+    link=plan["upstream"]
+    _,state,_=_run(root,plan["task_id"],link)
+    merged=next((r for r in state["completed"] if r["id"]=="merged"),None)
+    if not merged or fingerprint(merged)!=link["reports"].get("merged"):
+        raise ValidationError("重匹配实测变化记录已变更，请重新检查方案")
+    return _changed_inputs(merged["result"],parent["id"],plan["grids"]["dem"],plan["options"]["surface"])
+
 
 def prepare(root,source,plan):
     opts=plan["options"]
@@ -228,22 +394,32 @@ def prepare(root,source,plan):
     link=opts["refresh"]
     old,records,registered=_outputs(root,tid,link,mode)
     parent=old["upstream"]
-    ancestor=next(((a,win) for a,win in _parents(root,tid,source)
-                    if a["id"]==parent["id"] and a["hash"]==parent["hash"]),None)
-    if not ancestor or _options(old,opts["parent_id"])!={k:v for k,v in opts.items() if k!="refresh"}:
-        raise ValidationError("原下游与本次改动无对应关系或处理参数不一致，请重新选择")
+    groups=[]
+    if mode==derived.DISPLAY and old.get("additional_parents"):
+        win,groups=_updated_groups(root,source,plan,old)
+        ref=parent
+    else:
+        ancestor=next(((a,win) for a,win in _parents(root,tid,source) if _matches(parent,a)),None)
+        if not ancestor or _options(old,opts["parent_id"])!={k:v for k,v in opts.items() if k!="refresh"}:
+            raise ValidationError("原下游与本次改动无对应关系或处理参数不一致，请重新选择")
+        ref,win=ancestor
     if (old["region"]!=plan["region"] or old["grids"]!=plan["grids"] or
             old.get("targets")!=plan.get("targets")):
         raise ValidationError("研究区、格网或目标已改变，请另开完整方案")
-    ref,win=ancestor
-    if not set(parent["reports"]).issubset(ref["reports"]) or any(
-            ref["reports"][k]!=v for k,v in parent["reports"].items()):
-        raise ValidationError("原下游使用的步骤与返工来源不符")
     op=plan["refresh"]=dict(source=registered,old_parent=ref["id"],window=win)
+    if groups:
+        op["groups"]=groups
     reasons=[]
     if ref.get("stereo_changed"):
         op["stereo_changed"]=True
-        reasons.append("像对重新匹配后复核了整幅配准、纯立体与补缺，需要整幅更新")
+        measured=_rematch_bounds(root,source,plan,parent)
+        if measured:
+            op["measured"]=measured
+            op["window"]=measured["window"] or source["rematch"]["core"]
+            plan["warnings"].append("整幅重融后已逐格比较正射所用地形及标记，按所有变化的外接范围外扩。" if measured["window"]
+                                    else "整幅重融后正射所用地形及标记未变化，仅复查原重匹配区域及必要邻域。")
+        else:
+            reasons.append("重匹配与旧正射之间缺少同一直接父版的逐格对照，需整幅更新")
     if link["policy"]=="whole":
         reasons.append("已选择整幅重新计算")
     if old["environment"]!=plan["environment"]:

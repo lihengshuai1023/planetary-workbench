@@ -187,6 +187,30 @@ class Observations(unittest.TestCase):
         self.assertTrue(self.catalog.import_path(self.task,str(other))["errors"])
         self.assertEqual(record, self.catalog.detail(self.task,record["id"]))
 
+    def test_file_name_padding_must_not_redirect_to_another_local_image(self):
+        image = self.data / """月影 10% '甲' "乙".img"""
+        image.write_bytes(b"plain")
+        label = image.with_suffix(".xml")
+        for padded in ("  " + image.name, image.name + " "):
+            with self.subTest(name=padded):
+                other = self.data / padded
+                other.write_bytes(b"other")
+                label.write_text(observation(other))
+                for source in (label, image):
+                    result = self.catalog.import_path(self.task, str(source))
+                    self.assertTrue(result["errors"])
+                    self.assertEqual(result["linked"], 0)
+                self.assertEqual(self.catalog.list(self.task), [])
+        # 普通排版空白没有对应实际文件，保留既有标签读取能力。
+        label.write_text(observation(image).replace(image.name, "\n    " + image.name + "\n"))
+        self.assertEqual(self.load(label)["pds4"], 1)
+        self.assertEqual(self.load(image)["unchanged"], 1)
+        self.assertEqual(self.catalog.list(self.task)[0]["path"], str(image))
+        # 直接选择独立文件仍按其完整名称登记，不附会上述相邻影像的标签。
+        plain = self.data / ("  " + image.name)
+        self.assertEqual(self.load(plain)["pds4"], 0)
+        self.assertEqual(self.catalog.page(self.task, str(plain))["items"][0]["path"], str(plain))
+
     def test_download_import_sidecar_conflict_and_priority(self):
         Path(str(self.image)+".meta.json").write_text(json.dumps({
             "instrument":"USER","resolution_m":0.5, "coordinate_system":MOON_CRS,

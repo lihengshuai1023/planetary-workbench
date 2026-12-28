@@ -25,8 +25,10 @@
     return matches.length===1?matches[0]:undefined;
   }
   function networkLinks(plan,images){
-    if(!plan?.groups||plan.stale||plan.pending?.length||plan.options.mode==="single")return [];
-    const indices=new Map(plan.items.map(i=>[i.scene,images.findIndex(v=>v?.id===i.local.id)+1]));
+    if(!plan?.groups||plan.stale||plan.historical||plan.options.mode==="single")return [];
+    const pending=new Set(plan.pending||[]);
+    const indices=new Map(plan.items.map(i=>[i.scene,i.local.available&&!pending.has(i.scene)&&i.local.id!=null?
+      images.findIndex(v=>v?.id===i.local.id)+1:0]));
     const links=new Set();
     function link(a,b){
       const i=indices.get(a),j=indices.get(b);
@@ -34,13 +36,127 @@
     }
     for(const g of [...plan.groups,...(plan.backups||[])])link(...g.scenes);
     for(const b of plan.snapshot?.bridges?.possibilities||[])
-      if(plan.items.some(i=>i.scene===b.scene&&i.roles.some(r=>["桥接","锚定"].includes(r))))
+      if(plan.items.some(i=>i.scene===b.scene&&i.roles?.some(r=>["桥接","锚定"].includes(r))))
         for(const k of b.links)link(b.scene,k);
+    for(const b of plan.snapshot?.bridges?.chains||[])
+      if(b.scenes.every(s=>plan.items.some(i=>i.scene===s&&i.roles?.some(r=>["桥接","锚定"].includes(r)))))
+        b.path.slice(1).forEach((k,i)=>link(b.path[i],k));
     return [...links];
+  }
+  // A primary and its backups are indivisible. Reuse connecting scenes
+  // across batches, but never synthesize a dense pair from a control edge.
+  function batches(plan,limit=64,pairLimit=128){
+    const all=new Set(plan.items.map(i=>i.scene));
+    const pins=plan.items.filter(i=>i.roles?.some(r=>r==="锚定"||r==="桥接")).map(i=>i.scene);
+    const fallback=new Map(),edges=new Set();
+    for(const b of plan.backups||[]){
+      if(!fallback.has(b.primary))fallback.set(b.primary,[]);
+      fallback.get(b.primary).push(b);
+    }
+    const result=[];
+    for(const g of plan.groups){
+      if(g.scenes?.length!==2||edges.has(g.key))throw Error("主对不完整或重复，请先复核组片。");
+      edges.add(g.key);
+      const backups=fallback.get(g.key)||[],count=1+backups.length;
+      const refs=new Set([...pins,...g.scenes,...backups.flatMap(b=>b.scenes)]);
+      if([...refs].some(k=>!all.has(k)))throw Error("方案缺少影像引用，请重新计算。");
+      if(refs.size>limit||count>pairLimit)throw Error("单组主备像对及桥接景已超过容量，请减少备用对或桥接景。");
+      let best,least=Infinity;
+      for(const part of result){
+        if(part.groups.length+part.backups.length+count>pairLimit)continue;
+        let extra=0;
+        for(const k of refs)if(!part.keys.has(k))extra++;
+        if(part.keys.size+extra<=limit&&extra<least){least=extra;best=part;}
+      }
+      if(!best){
+        best={keys:new Set(),groups:[],backups:[]};result.push(best);
+      }
+      for(const k of refs)best.keys.add(k);
+      best.groups.push(g);best.backups.push(...backups);
+    }
+    if([...fallback.keys()].some(k=>!edges.has(k)))throw Error("有备用对找不到原主对，请核对保存的方案。");
+    const seen=new Set();
+    return result.map((p,i)=>{
+      const keys=[...all].filter(k=>p.keys.has(k)),shared=keys.filter(k=>seen.has(k));
+      for(const k of keys)seen.add(k);
+      return {number:i+1,keys,shared,groups:p.groups,backups:p.backups};
+    });
+  }
+  const oversized=plan=>plan.items.length>64||plan.groups.length+(plan.backups?.length||0)>128;
+  // Associate the actual retained branch IDs, never infer group completion from run counts.
+  function progress(selection,runs){
+    if(!selection?.layout?.groups?.length||!selection.version||selection.stale)return [];
+    const plan=selection.layout,parts=batches(plan);
+    const pending=new Set(selection.stereo?.pending||[]);
+    const current=runs.filter(r=>r.current);
+    const merges=current.filter(r=>r.status==="succeeded"&&r.adopted?.length).map(r=>({
+      run:r,ids:new Set(r.adopted.map(([id,key])=>id+"/"+key))
+    }));
+    const order=names=>[...names].sort().join(",");
+    const key=p=>pairKey(...p.scenes);
+    const spare=(p,primary)=>JSON.stringify([key(p),pairKey(...primary),p.below]);
+    const equalBlocks=order(selection.blocks||[]);
+    const records=current.filter(r=>r.group?.selected_version===selection.version&&r.group.members?.length&&
+        order(r.group.blocks||[])===equalBlocks).map(r=>{
+      const members=r.group.members,mains=members.filter(p=>!p.primary);
+      return {run:r,mains,links:order(mains.map(key)),backups:order(members.filter(p=>p.primary).map(p=>spare(p,p.primary)))};
+    });
+    const pins=new Set(plan.items.filter(i=>i.roles?.some(r=>["桥接","锚定"].includes(r))).map(i=>i.scene));
+    return parts.map(part=>{
+      const primary=new Map(part.groups.map(g=>[g.key,g.scenes]));
+      const required=new Set([...pins,...part.groups.flatMap(g=>g.scenes)]);
+      const links=order(part.groups.map(key)),backups=order(part.backups.map(b=>spare(b,primary.get(b.primary))));
+      const info={number:part.number,main:part.groups.length,backup:part.backups.length,
+        missing:part.keys.filter(k=>required.has(k)&&pending.has(k)).length,
+        missingSpare:part.keys.filter(k=>!required.has(k)&&pending.has(k)).length};
+      const matched=records.filter(x=>x.links===links);
+      if(!matched.length){
+        const changed=records.find(x=>x.mains.some(m=>part.groups.some(p=>key(m)===key(p))));
+        return {...info,status:changed?"changed":info.missing?"missing":"waiting",run:changed?.run};
+      }
+      const {run,backups:used}=matched[0];
+      const retained=run.group.members.filter(p=>p.status==="succeeded").map(p=>run.id+"/"+p.id);
+      const merged=merges.find(m=>retained.some(id=>m.ids.has(id)));
+      const taken=merged?retained.filter(id=>merged.ids.has(id)).length:0;
+      const status=run.active?"active":run.status!=="succeeded"||run.group.counts.failed?"check":
+        taken===0?"done":taken===retained.length?"merged":"partial";
+      return {...info,status,run,merge:merged?.run,taken,count:retained.length,attempts:matched.length,
+        differentBackups:used!==backups};
+    });
+  }
+  function forBatch(plan,part){
+    const keys=new Set(part.keys);
+    return {...plan,items:plan.items.filter(i=>keys.has(i.scene)),groups:part.groups,backups:part.backups,
+      pending:(plan.pending||[]).filter(scene=>keys.has(scene))};
+  }
+  // Keep the original partition and the control anchors. Omitting backups
+  // is offered only for a deliberate manual import, never in automatic().
+  function readyGroup(plan,cameras=null){
+    const pending=new Set(plan.pending||[]);
+    const missing=plan.items.filter(i=>pending.has(i.scene)||!i.local.available||
+      (cameras&&!resolveCamera(i,cameras)));
+    if(!missing.length)return {group:plan,skipped:0,missing:[]};
+    const required=new Set(plan.groups.flatMap(g=>g.scenes));
+    const reserves=new Set((plan.backups||[]).flatMap(g=>g.scenes));
+    for(const i of plan.items)if(!reserves.has(i.scene)||i.roles?.some(r=>["桥接","锚定"].includes(r)))required.add(i.scene);
+    const absent=missing.filter(i=>required.has(i.scene)).map(i=>i.scene);
+    if(absent.length)return {missing:absent};
+    const group=forBatch(plan,{keys:[...required],groups:plan.groups,backups:[]});
+    return {group,skipped:plan.backups.length,missing:[]};
   }
   function automatic(plan,cameras){
     if(!plan?.groups?.some(g=>g.scenes.length===2))return {added:[]};
     if(plan.stale||plan.historical)return {added:[],reason:"方案已过期，请重新组片。"};
+    if(oversized(plan)){
+      let parts;
+      try{parts=batches(plan);}catch(e){return {added:[],reason:e.message};}
+      const fit=parts.filter(p=>{
+        const scoped=forBatch(plan,p);
+        return p.keys.length===cameras.length&&scoped.items.every(i=>resolveCamera(i,cameras));
+      });
+      if(fit.length!==1)return {added:[],reason:"已自动拆为 "+parts.length+" 组。请点「导入已选像对」，选择符合本版相机的一组。"};
+      plan=forBatch(plan,fit[0]);
+    }
     if(plan.pending?.length)return {added:[],reason:"方案还有 "+plan.pending.length+" 景未关联，请在已应用方案中复核。"};
     const result=importGroups(plan,cameras,[]);
     if(result.reasons.length)return {added:[],reason:"未自动载入完整方案。"+result.reasons[0]};
@@ -89,8 +205,14 @@
     const needed=used(rows);
     opts.image_ids=opts.image_ids.filter(id=>needed.has(id));
     if(opts.image_ids.length!==needed.size)throw Error("影像已变化，请从同一平差版本重新带入。");
-    opts.pairs=rows.map(r=>({...r}));
+    opts.pairs=rows.map(({method,...r})=>r);
+    if(rows.some(r=>r.method))opts.pair_methods=rows.map(r=>r.method||null);
+    if(rows.some(r=>r.backup_for!=null)&&solution.backupLimits&&Object.keys(solution.backupLimits).length){
+      opts.backup_limits={...solution.backupLimits};
+      if(Object.values(opts.backup_limits).some(v=>!Number.isFinite(v)))throw Error("请检查备用对的附加门槛。");
+    }
     if(solution.review)opts.camera_review=solution.review.hash;
+    if(solution.selectionVersion)opts.selection_version=solution.selectionVersion;
   }
   let rendered=null;
   const calibration=$("prod-cal-field");
@@ -116,6 +238,28 @@
     const actions=node("div",undefined,"button-row"), notice=node("p","","prod-note"), list=node("div");
     notice.setAttribute("role","status");list.className="pp-list";
     const totals=node("p","","prod-note");totals.id="prod-pair-totals";
+    const extra=node("details"),limits=node("div",undefined,"prod-fields");
+    extra.append(node("summary","备用对附加门槛 · 可选"),limits,
+      node("p","未达标或缺少证据时检查备用。先看能否补上超限的最大连续缺口，直接落点不足时才计入缺少落点的格子。每完成一对就复核实测并集，达标后停止追加。射线交会误差不能用作高程精度。","prod-note"));
+    for(const [key,title,max] of [["max_gap_m2","最大无值缺口 m²",1e14],["min_direct","直接落点覆盖至少 %",100],
+      ["max_p95_m","射线交会 P95 上限 m",1e4],["max_lr_px","左右差均值上限 px",1e3]]){
+      const label=node("label",title),input=node("input");
+      Object.assign(input,{id:"prod-pair-"+key,type:"number",min:"0",max,step:"any",placeholder:"不限",value:solution.backupLimits?.[key]??""});
+      input.oninput=()=>{
+        const values=solution.backupLimits??={};
+        if(input.value===""&&!input.validity.badInput)delete values[key];
+        else values[key]=input.validity.valid?input.valueAsNumber:NaN;
+        invalidate("备用门槛已更新");
+      };
+      label.append(input);limits.append(label);
+    }
+    const copyGap=button("带入生产目标的最大缺口",()=>{
+      const goal=window.targetsUI.saved()?.settings?.max_gap_m2;
+      if(goal==null)return message("请先在生产与验收指标中指定最大连续缺口。",true);
+      const field=el("max_gap_m2");field.value=goal;field.oninput();
+      message("已将目标值用于逐对触发。融合验收时还会计算覆盖次数不足的区域。");
+    });
+    extra.append(copyGap);
     const name=id=>byID.get(id).product_id;
     const add=button("添加像对",()=>{
       const primary=role.value!==""?Number(role.value):null;
@@ -129,20 +273,55 @@
       rows.push(row);update();message("已添加第 "+rows.length+" 对。可继续添加或检查方案。");
     });
     add.id="prod-pair-add";
+    const split=node("select");
+    split.hidden=true;split.setAttribute("aria-label","从选片方案选择要导入的生产组");
     const bring=button("导入已选像对",async()=>{
       const task=current.id;
       bring.disabled=true;message("正在复核选片记录和本地文件…");
       try{
-        const plan=await api("tasks/"+task+"/analysis/smart-plan","POST",{});
+        let plan=await api("tasks/"+task+"/analysis/smart-plan","POST",{});
         if(current?.id!==task||solution!==rendered)return;
         if(!plan.groups?.some(g=>g.scenes.length===2))throw Error("还没有已应用的立体选片方案。请手动添加，或先到在线检索应用方案。");
+        if(plan.stale||plan.historical)throw Error("方案已过期，请重新组片。");
+        let skipped=0;
+        if(oversized(plan)){
+          const parts=batches(plan);
+          const choices=parts.map(p=>readyGroup(forBatch(plan,p),cameras));
+          const fingerprint=JSON.stringify([plan.version,choices.map(c=>[c.skipped,c.missing]),rows]);
+          if(split.dataset.version!==fingerprint){
+            split.replaceChildren();
+            for(const part of parts){
+              const {group,skipped}=choices[part.number-1];
+              const ok=group&&!importGroups(group,cameras,rows).reasons.length;
+              const option=new Option(`第 ${part.number} 组 · ${part.groups.length} 主对`+
+                (skipped?" · 暂不带入 "+skipped+" 个备用":` · ${part.backups.length} 备用`)+
+                (ok?"":" · 需核对相机或分组"),String(part.number-1));
+              option.disabled=!ok;split.add(option);
+            }
+            split.hidden=false;split.dataset.version=fingerprint;
+            split.selectedIndex=Array.from(split.options).findIndex(o=>!o.disabled);
+            return message(split.selectedIndex<0?"本版相机无法完整使用任何主对组，请回到已应用方案按组准备。":"请核对组号和备用状态，再点「导入已选像对」。");
+          }
+          if(!split.selectedOptions[0]||split.selectedOptions[0].disabled)throw Error("请先核对本版相机。");
+          ({group:plan,skipped}=choices[split.selectedIndex]);
+          if(!plan||plan.pending.length||!plan.items.every(i=>resolveCamera(i,cameras))||
+             importGroups(plan,cameras,rows).reasons.length)throw Error("本组的输入或像对发生变化，请重新核对。");
+        }else{
+          split.hidden=true;
+          const choice=readyGroup(plan,cameras);
+          if(choice.skipped)({group:plan,skipped}=choice);
+        }
+        if(skipped&&!confirm("备用景尚未全部关联到本版相机。仅导入 "+plan.groups.length+" 个主对？本次不带入 "+skipped+" 个备用对，原方案仍保留。"))return;
         const {added,backup,duplicate,reasons}=importGroups(plan,cameras,rows);
         if(added.length){
           if(solution.review&&!confirm("导入会更改当前分组并解除旧的相机复核绑定，已保存的复核版本保留。继续吗？"))return;
+          window.productionUI.inheritPartition(plan.options?.partition_scope||null);
           rows.push(...added);update();
+          if(!reasons.length&&added.length===rows.length)solution.selectionVersion=plan.version;
         }
         message("新增主对 "+(added.length-backup)+" 对、备用 "+backup+" 对，已在列表 "+duplicate+" 对。"+
           (reasons.length?"另有 "+reasons.length+" 对未导入。"+reasons.slice(0,3).join("。"):"")+
+          (skipped?" 本次未带入 "+skipped+" 个备用对。":"")+
           (solution.requireReview&&!solution.review?" 更换相机后，需先按新版相机复核。":""),!!reasons.length);
       }catch(e){if(solution===rendered)message(e.message,true);}
       finally{bring.disabled=false;}
@@ -158,6 +337,8 @@
         if(rendered!==solution||current?.revision!==receipt.revision)throw Error("任务或相机版本已切换，请重新带入。");
         if(receipt.pairs.some(r=>!compatible(byID.get(r.left),byID.get(r.right))))throw Error("已选相机不完整，无法应用这套像对。");
         rows.splice(0,rows.length,...receipt.pairs);
+        delete solution.trialPicks;
+        delete solution.selectionVersion;
         solution.review=receipt;
         const res=$("prod-res");
         res.value=receipt.spacing;
@@ -174,10 +355,10 @@
       update(false);invalidate("已解除复核绑定，保留当前像对");
       message("现按手动分组处理，已保存的复核记录保留。");
     });
-    actions.append(review,bring);
+    actions.append(review,split,bring);
     const manual=node("div",undefined,"button-row");manual.append(add);
     root.append(node("strong","多像对 DEM"),node("p","仅列出同一解算组中可组对的不同观测。共用影像只准备一次。未组对的锚景和桥接景保留在平差解中。","prod-note"),
-      actions,linked,calibration,choices,manual,notice,totals,list);
+      actions,linked,calibration,choices,manual,notice,extra,totals,list);
     const exists=(a,b)=>rows.some(r=>pairKey(a,b)===pairKey(r.left,r.right));
     const canAdd=(a,b)=>rows.length<128&&compatible(byID.get(a),byID.get(b))&&!exists(a,b);
     function refreshRight(){
@@ -194,7 +375,7 @@
     }
     function setRole(){
       threshold.parentElement.hidden=role.value==="";
-      message(role.value===""?"主像对依次运行，单对失败会继续其他像对。":"主对失败或 DEM 覆盖不足时运行。填 0 仅在主对失败时启用。");
+      message(role.value===""?"主像对依次运行，单对失败会继续其他像对。":"主对失败或 DEM 覆盖不足时运行。填 0 不检查有值率，仍会检查已设附加门槛。");
     }
     let declaredFor="";
     function update(changed=true){
@@ -204,7 +385,13 @@
       declaredFor=ids;
       calibration.hidden=!shadow.length;
       const unbound=changed&&solution.review;
-      if(changed){delete solution.review;invalidate("像对分组已更改");}
+      if(changed){
+        delete solution.review;
+        delete solution.selectionVersion;
+        delete solution.trialPicks;
+        invalidate("像对分组已更改");
+      }
+      $("prod-matching").dispatchEvent(new Event("change"));
       linked.hidden=!solution.review&&!solution.requireReview;
       if(solution.requireReview&&!solution.review)linked.replaceChildren(node("span","旧版复核已解除。请按新版相机重新检查覆盖和交会，再应用推荐。","warning"));
       if(solution.review){
@@ -224,6 +411,8 @@
       refreshRight();setRole();
       if(!available.length)message("已添加所有可用组合或达到 128 对上限。");
       const n=rows.filter(r=>r.backup_for==null).length;
+      extra.hidden=rows.length===n;
+      extra.open=!!Object.keys(solution.backupLimits||{}).length;
       if(unbound)message("像对有改动，已解除原估算的绑定。可以按当前分组处理或重新智能选片。");
       totals.textContent=`主像对 ${n} · 备用 ${rows.length-n} · 使用 ${used(rows).size} / ${cameras.length} 景`;
       list.replaceChildren();
@@ -236,10 +425,20 @@
           rows.splice(i,1);for(const v of rows)if(v.backup_for>i)v.backup_for--;
           update();
         });
-        const flip=button("交换",()=>{[r.left,r.right]=[r.right,r.left];update();});
+        const flip=button("交换",()=>{[r.left,r.right]=[r.right,r.left];delete r.method;update();});
         const line=node("div");
         line.append(node("strong",`${i+1} · ${name(r.left)} ＋ ${name(r.right)}`),
           node("div",instrument(byID.get(r.left))+" · "+(main?"主对":`备用 · 第 ${r.backup_for+1} 对失败`+(r.backup_below?`或覆盖低于 ${r.backup_below}%`:"")),"prod-note"));
+        const method=node("select");
+        option(method,"正式匹配 · 沿用统一设置","");
+        for(const choice of $("prod-matching").options)option(method,choice.textContent,choice.value);
+        method.value=r.method||"";
+        method.setAttribute("aria-label",`第 ${i+1} 对正式匹配算法`);
+        method.onchange=()=>{
+          if(method.value)r.method=method.value;else delete r.method;
+          $("prod-matching").dispatchEvent(new Event("change"));
+        };
+        line.append(method);
         row.append(line);
         if(!main)row.append(button("转为主对",()=>{delete r.backup_for;delete r.backup_below;update();}));
         for(const b of [flip,remove])b.setAttribute("aria-label",b.textContent+"第 "+(i+1)+" 对");
@@ -266,7 +465,8 @@
     for(const p of rows){
       const row=node("div",undefined,"pp-row"),info=node("div");
       const path=p.indices.map(i=>run.snapshot.images[i].product_id).join(" ＋ ");
-      const reason=p.primary?`第 ${p.primary} 对失败`+(p.backup_below?`或覆盖低于 ${p.backup_below}%`:""):"";
+      const reason=p.primary?`第 ${p.primary} 对失败`+(p.backup_below?`或覆盖低于 ${p.backup_below}%`:"")+
+        (run.snapshot.options.backup_limits?"或附加门槛未通过":""):"";
       const cloud=done.get(p.stereo)?.cloud;
       const forecast=estimates.get(p.id);
       const predicted=forecast?` · 预计通过 ${forecast.expected.toFixed(2)}%`:"";
@@ -275,6 +475,26 @@
       info.append(node("strong",`${p.number} · ${path}`),node("div",instrument(p)+(reason?" · 备用条件为"+reason:" · 主对")+
         (p.shared?" · 共享观测":"")+predicted+stats,"prod-note"));
       if(p.message)info.append(node("div",p.message,"error"));
+      if(p.trigger)info.append(node("div","启用依据 · "+p.trigger,"prod-note"));
+      if(p.spatial){
+        const e=p.spatial;
+        const support=e.area?"可用主备 DEM 并集 "+(100*e.available/e.area).toFixed(2)+"%，最大无值缺口 "+e.largest_gap_m2.toFixed(1)+" m²。":"";
+        const basis=e.basis?.map(k=>k==="direct"?"直接落点不足":"DEM 无值").join("或")||"";
+        const focus=e.largest_samples==null?"":!e.largest_samples?"最大缺口超限，但样本未落入其中。":
+          "优先核对超限的最大缺口，预计重叠约占研究区 "+e.largest_gain.toFixed(2)+"%。";
+        const gain=e.decision==="standby"?"":e.estimated_gain==null?"空间证据不足，按原顺序核对。":e.baseline_empty?
+          "暂无通过质量门槛的实测支撑，相机样本预计覆盖 "+e.estimated_gain.toFixed(2)+"%。":
+          "按 "+e.samples+" 个区内样本估计，可补的"+basis+"缺口约占研究区 "+e.estimated_gain.toFixed(2)+"%。";
+        info.append(node("div",(e.satisfied?"已有主备实测支撑达到门槛，保留备用。":"")+support+focus+
+          (e.direct_unknown?"直接落点证据不全，无法估算该项缺口。":"")+gain+"最终覆盖以融合后为准。","prod-note"));
+      }
+      if(p.backup_forecast){
+        const f=p.backup_forecast;
+        info.append(node("div","相机复核估算 · 若主对整对失效，备用可替代"+(f.critical?"主对独有支撑区":"主对预计覆盖区")+
+          `的 ${f.replacement.toFixed(2)}%，研究区仍可能损失 ${f.remaining.toFixed(2)}%。`+
+          (f.shared?"共用观测损坏时可能同时失效。":"")+"实际缺口重叠须在融合后复核。","prod-note"));
+      }else if(p.trigger)info.append(node("div","缺少相机复核，备用对能否补上实际缺口待核对。","prod-note"));
+      if(p.matching)info.append(node("div","实际配置 · "+window.trialsUI.name(p.matching),"prod-note"));
       row.append(info,node("span",names[p.status],p.status==="succeeded"?"pp-ok":"muted"));
       if(!busy&&["failed","invalid"].includes(p.status)){
         const b=button("重试此对",()=>retry("retry-"+p.id,b));b.disabled=run.revision!==run.current_revision;row.append(b);
@@ -287,5 +507,5 @@
     }
     list.scrollTop=top;
   }
-  window.pairBatchUI={edit,read,results,importGroups,automatic,networkLinks};
+  window.pairBatchUI={edit,read,results,importGroups,automatic,networkLinks,batches,forBatch,oversized,readyGroup,progress};
 })();

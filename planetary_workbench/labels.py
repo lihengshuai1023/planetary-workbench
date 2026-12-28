@@ -1,13 +1,17 @@
-"""PDS4 观测标签和有界的 PDS3 / ISIS PVL 摘要。影像生产单独读取实际内嵌标签。"""
+"""有界读取 PDS4 / PDS3 / ISIS 标签。单文件 CUB 索引只采纳内嵌 ISIS 声明。
+
+索引不读取姿轨表或推算足迹。生产仍需独立检查原文件与相机。
+"""
 
 import hashlib
 import json
 import re
 import stat
-from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 from .domain import ValidationError
+from .observation_time import observation_utc
 from .pds4 import Observation, find_xml, xml_candidates
 
 LIMIT = 256 * 1024
@@ -25,14 +29,28 @@ def candidates(path):
 
 
 def linked_xml(path, signature):
-    """非同名标签仅从已登记签名还原，不能借用其他目录的文件。"""
+    """异目录引用只来自后台已核实的补标签记录，不能由 XML 内的路径指定。"""
     if isinstance(signature,str) and signature.startswith(TRACKED):
         states = json.loads(signature[len(TRACKED):])
         if states and isinstance(states[-1],dict):
+            remote=states[-1].get('verified_companion')
+            if isinstance(remote,str) and Path(remote).is_absolute() and Path(remote).suffix.lower()=='.xml':
+                return Path(remote)
             name = states[-1].get('xml')
             if isinstance(name,str) and name == Path(name).name and name.lower().endswith('.xml'):
                 return Path(path).with_name(name)
     return None
+
+
+def indexed_xml(path, signature):
+    path=Path(path)
+    xml=linked_xml(path,signature)
+    if not xml or xml.parent==path.parent:
+        return find_xml(path,xml)
+    if (find_xml(path) or not xml.is_file() or xml.resolve(strict=True)!=xml
+            or metadata_signature(path,True,xml)!=signature):
+        raise ValidationError("已补标签、原影像或相邻文件发生变化，请重新核验关联")
+    return xml
 
 
 def _stamp(path, follow=True):
@@ -53,6 +71,17 @@ def metadata_signature(path, track_labels=False, xml=None):
         return companion
     states = [companion] + [_stamp(p, False) for p in _pvl_candidates(path)]
     options = xml_candidates(path)
+    if xml and xml.parent!=path.parent:
+        from .archive_files import attrs
+        # A detached label may be moved separately. Keep the image's own
+        # availability distinct from a changed or missing metadata reference.
+        try:
+            identity=attrs(xml.lstat()) if xml.resolve(strict=True)==xml else None
+        except (FileNotFoundError,RuntimeError):
+            identity=None
+        states.append(dict(verified_companion=str(xml),identity=identity,image=attrs(path.lstat()),
+                           adjacent=[_stamp(p,False) for p in options]))
+        return TRACKED+json.dumps(states)
     if xml and xml not in options:
         options.append(xml)
     stamps = {p.name:s for p in options if (s:=_stamp(p,False))!='none'}
@@ -144,9 +173,30 @@ def read_label(path):
     return Observation(xml).label(path) if xml else read_pvl_label(path)
 
 
-def read_pvl_label(path):
+def _alpha_window(entries, fields):
+    """AlphaCube 记录从原幅到当前网格的关系。只有完整的恒等变换能排除裁切。"""
+    records = [e for e in entries if e['path'] == ['ISISCUBE', 'ALPHACUBE']]
+    if not records:
+        return False
+    for axis in ('SAMPLE', 'LINE'):
+        size = fields.get(axis.lower() + 's')
+        if not size:
+            return True
+        for key, expected in (('ALPHA'+axis+'S', size), ('BETA'+axis+'S', size),
+                              ('ALPHASTARTING'+axis, .5), ('ALPHAENDING'+axis, size+.5)):
+            values = [scalar(r['value']) for r in records if r['key'] == key]
+            if len(values) != 1 or not values[0] or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', values[0]):
+                return True
+            if Decimal(values[0]) != expected:
+                return True
+    return False
+
+
+def read_pvl_label(path, *, single_cube=False):
     path = Path(path)
     detached = [p for p in _pvl_candidates(path) if p.exists() or p.is_symlink()]
+    if single_cube and (detached or path.suffix.lower() != '.cub'):
+        return None
     if len(detached) > 1:raise ValidationError('发现多个相邻标签，来源含糊；请保留明确的一份后重试')
     source = detached[0] if detached else path
     if source.is_symlink() or not source.is_file():raise ValidationError('标签必须为普通文件，暂不跟随符号链接')
@@ -160,6 +210,8 @@ def read_pvl_label(path):
         raise ValidationError('读取过程中标签已变化，请重试')
     isis = any(e['path'][:1] == ['ISISCUBE'] for e in entries)
     pds = any(e['path'] == [] and e['key'] == 'PDS_VERSION_ID' and scalar(e['value']) == 'PDS3' for e in entries)
+    if single_cube and (not isis or any(e['key'] == '^CORE' for e in entries)):
+        return None
     if isis == pds:raise ValidationError('当前仅识别明确的 PDS3 或 IsisCube 标签；不按文件名猜测')
     if detached:
         pointers=[e['value'] for e in entries if
@@ -215,13 +267,17 @@ def read_pvl_label(path):
     if 'instrument' not in fields:warnings.append('未识别到仪器标识')
     if not all(key in fields for key in ('samples','lines')):warnings.append('未获得完整影像尺寸')
     for name in ('observed_at','stop_time'):
-        if name in fields:
-            try:datetime.fromisoformat(fields[name].replace('Z','+00:00'))
-            except ValueError:warnings.append(f'{name} 时间格式未验证，保留原值')
-    return {'format':kind, 'source_path':str(source), 'attached':not detached,
-            'label_bytes':count, 'sha256':hashlib.sha256(text.encode('ascii')).hexdigest(),
-            'fields':fields, 'field_sources':sources, 'warnings':warnings, 'raw_label':text,
-            'status':'parsed_unverified', 'notice':'只提取标签声明；未验证像元、解码/定标、相机、SPICE 或科学质量；未跟随任何数据指针。'}
+        if name in fields and observation_utc(fields[name]) is None:
+            warnings.append(f'{name} 时间格式未验证，保留原值')
+    result = {'format':kind, 'source_path':str(source), 'attached':not detached,
+              'label_bytes':count, 'sha256':hashlib.sha256(text.encode('ascii')).hexdigest(),
+              'fields':fields, 'field_sources':sources, 'warnings':warnings, 'raw_label':text,
+              'status':'parsed_unverified', 'notice':'只提取标签声明；未验证像元、解码/定标、相机、SPICE 或科学质量；未跟随任何数据指针。'}
+    if isis:
+        result['alpha_window'] = _alpha_window(entries, fields)
+    if result.get('alpha_window'):
+        result['notice'] += 'AlphaCube 表明画幅可能经过裁切或变换，不能直接套用原始整景足迹。'
+    return result
 
 
 def _shadowcam_cdr_identifier(archive, label):

@@ -1,8 +1,9 @@
 """按研究区反算双景匹配窗口的坐标、裁边和错误路径。"""
 
+import importlib.util
 import unittest
 
-from planetary_workbench.domain import ValidationError, rectangle
+from planetary_workbench.domain import ValidationError, rectangle, validate_region
 from planetary_workbench.production_plan import options
 from planetary_workbench.stereo_windows import ground_points, parse_window
 
@@ -26,6 +27,19 @@ class MatchingWindows(unittest.TestCase):
         self.assertEqual(pts[0], (-89, 355))
         self.assertIn((-88.5, 0), pts)
         self.assertIn((-88, 5), pts)
+
+    @unittest.skipUnless(importlib.util.find_spec("shapely"),"需要区域依赖")
+    def test_sample_points_do_not_include_missing_corners_or_seam_holes(self):
+        triangle=validate_region(dict(kind="polygon",vertices=[[0,0],[1,0],[0,1]]))
+        samples=ground_points(triangle)
+        self.assertGreaterEqual(len(samples),3)
+        self.assertTrue(all(lon+lat<=1 for lat,lon in samples))
+        seam=validate_region(dict(kind="polygon",vertices=[[179,-1],[-178,-1],[-178,1],[179,1]],
+                                  holes=[[[179.5,-.5],[-179.5,-.5],[-179.5,.5],[179.5,.5]]]))
+        samples=ground_points(seam)
+        self.assertIn((0,181.25),samples)
+        self.assertTrue(all(179<=lon<=182 for lat,lon in samples))
+        self.assertFalse(any(179.5<lon<180.5 and abs(lat)<.5 for lat,lon in samples))
 
     def test_multipolygon_samples_each_exterior(self):
         region = rectangle({"west": -5, "east": 5, "south": -89, "north": -88})
@@ -56,6 +70,18 @@ class MatchingWindows(unittest.TestCase):
         loc = self.parse(self.data.replace("103.5", "-22"))
         self.assertEqual(loc["window"][0], 0)
         self.assertEqual(loc["inside"], 2)
+
+    def test_margin_cannot_create_overlap_but_samples_can_straddle_a_narrow_image(self):
+        requested=[(1,0),(2,1),(3,2)]
+        def locate(columns):
+            text="".join(report(a,b,x,y) for (a,b),x,y in zip(requested,columns,[200,350,440]))
+            return parse_window(text+"End\n",requested,225,800,256)
+        for outside in ([-40,-45,-50],[225.5,246,256]):
+            with self.assertRaisesRegex(ValidationError,"影像外"):
+                locate(outside)
+        crossing=locate([-10,240,-50])
+        self.assertEqual((crossing["window"][2],crossing["inside"]),(225,0))
+        self.assertEqual(locate([.5,225.49,225.5])["inside"],2)
 
     def test_unprojectable_edge_padding_expands_crop_without_fake_hits(self):
         data=self.data.replace("Error =","LocalRadius = 1737400 <meters>\n  Error =")

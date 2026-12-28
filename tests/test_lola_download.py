@@ -1,5 +1,6 @@
 """只使用临时目录、微型模拟 IMG 数据及替代的 GDAL 转换器。"""
 
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -91,6 +92,30 @@ class LolaDownloadsTest(unittest.TestCase):
         self.http.assert_called_once()
         self.assertEqual(self.saved, self.service.store.get_task(self.tid))
 
+    def test_reused_dem_or_manifest_changes_before_catalog_registration(self):
+        self.assertTrue(self.execute()["candidate"])
+        for path in (self.record, self.tif):
+            original = path.read_bytes()
+            with self.subTest(name=path.name), patch.object(self.service.inventory, "record_use",
+                    side_effect=lambda *_: path.write_bytes(b"!" * len(original))):
+                result = self.execute()
+                self.assertIn("变化",result.get("error",""))
+                self.assertNotIn("candidate",result)
+            path.write_bytes(original)
+        self.assertEqual(self.ingest.call_count,1)
+        self.assertTrue(self.execute()["reused"])
+        self.http.assert_called_once()
+
+    def test_conflicting_height_declaration_prevents_reuse(self):
+        self.assertTrue(self.execute()["candidate"])
+        record = json.loads(self.record.read_text())
+        record["height_units"] = "km"
+        self.record.write_text(json.dumps(record))
+        self.assertIn("无法核实",self.execute().get("error",""))
+        self.assertEqual(self.ingest.call_count,1)
+        self.assertEqual(self.tif.read_bytes(),TIFF)
+        self.http.assert_called_once()
+
     def test_invalid_scope_and_destination(self):
         for update in ({"url":URL}, {"directory":"../bad"}, {"revision":True},
                        {"product_id":"../LDEM_4"}, {"directory":"/tmp/../var"}):
@@ -165,12 +190,72 @@ class LolaDownloadsTest(unittest.TestCase):
         self.assertFalse(list(self.folder.iterdir()))
         self.ingest.assert_not_called()
         self.convert.assert_not_called()
+        self.http.return_value = Body(URL, DATA)
+        retry = self.execute()
+        self.assertNotEqual(job["id"], retry["id"])
+        self.assertTrue(retry["candidate"])
+        with self.assertRaises(ConflictError):
+            self.manager.stop(self.tid, {"id":job["id"]})
 
     def test_conversion_failure_keeps_no_partial_output(self):
         self.convert.side_effect = ValidationError("转换失败")
         self.assertIn("转换失败", self.execute()["error"])
         self.assertFalse(list(self.folder.iterdir()))
         self.ingest.assert_not_called()
+
+    def test_failure_publishing_either_file_leaves_same_directory_retryable(self):
+        publish = lola_download.archive_files.publish
+        for target in (self.tif, self.record):
+            def no_space(parent, temporary, name):
+                if name == target.name:
+                    raise OSError(errno.ENOSPC, "no space left")
+                publish(parent, temporary, name)
+
+            self.http.return_value = Body(URL, DATA)
+            with self.subTest(name=target.name), patch.object(lola_download.archive_files, "publish", no_space):
+                result = self.execute()
+                self.assertIn("磁盘空间", result.get("error", ""))
+                self.assertFalse(list(self.folder.iterdir()))
+        self.ingest.assert_not_called()
+        self.http.return_value = Body(URL, DATA)
+        self.assertTrue(self.execute()["candidate"])
+
+    def test_failed_publication_cannot_remove_replaced_sidecar(self):
+        publish = lola_download.archive_files.publish
+        def intervening_write(parent, temporary, name):
+            if name == self.tif.name:
+                self.record.write_text("changed")
+                raise OSError(errno.ENOSPC, "no space left")
+            publish(parent, temporary, name)
+
+        with patch.object(lola_download.archive_files, "publish", intervening_write):
+            self.assertIn("磁盘空间", self.execute()["error"])
+        self.assertEqual(self.record.read_text(), "changed")
+        self.assertFalse(self.tif.exists())
+        self.ingest.assert_not_called()
+
+    def test_source_record_sync_failure_does_not_block_a_retry(self):
+        publish = lola_download.archive_files.publish
+        def fail_sync(parent, temporary, name):
+            if name == self.record.name:
+                with patch.object(lola_download.os, "fsync", side_effect=OSError(errno.ENOSPC, "full")):
+                    publish(parent, temporary, name)
+            else:
+                publish(parent, temporary, name)
+
+        with patch.object(lola_download.archive_files, "publish", fail_sync):
+            self.assertIn("磁盘空间", self.execute()["error"])
+        self.assertFalse(list(self.folder.iterdir()))
+        self.http.return_value = Body(URL, DATA)
+        self.assertTrue(self.execute()["candidate"])
+
+    def test_unstarted_thread_does_not_leave_a_running_job_or_lose_previous_status(self):
+        previous = self.execute()
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("busy")):
+            with self.assertRaisesRegex(ValidationError, "启动"):
+                self.manager.start(self.tid, self.payload)
+        self.assertEqual(self.manager.status(self.tid), previous)
+        self.assertTrue(self.execute()["reused"])
 
     def test_connection_failure_suggests_retry_without_leaving_partial_files(self):
         self.http.side_effect = TimeoutError("timed out")
@@ -205,3 +290,16 @@ class LolaDownloadsTest(unittest.TestCase):
         self.assertIn("任务已更改", self.execute()["error"])
         self.assertTrue(self.tif.is_file())
         self.ingest.assert_not_called()
+
+    def test_task_changed_during_last_header_review_keeps_files_without_stale_candidate(self):
+        def change(*args):
+            self.service.store.update_task(self.tid, {
+                "revision":self.saved["revision"], "task":{"name":"新研究区"}, "bounds":None,
+            })
+            return {"candidate":True}
+
+        self.ingest.side_effect=change
+        result=self.execute()
+        self.assertIn("任务已更改",result.get("error",""))
+        self.assertNotIn("candidate",result)
+        self.assertTrue(self.tif.is_file() and self.record.is_file())

@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import re
+import ssl
 import threading
 import time
 import urllib.error
@@ -17,9 +18,10 @@ from html.parser import HTMLParser
 from pathlib import PurePosixPath
 
 from .domain import ValidationError,ConflictError
-from .online_search import image_size_estimates, safe_source_url, scene_key, scene_rows, needs_repair
+from .auditstate import fingerprint
+from .online_search import DATASETS, canonical_selection, image_size_estimates, safe_source_url, scene_key, scene_rows, needs_repair
 from .store import now
-from . import search_index
+from . import search_index, download_network
 
 PAGE_LIMIT=4*1024**2
 BATCH_SIZE = 5
@@ -66,7 +68,7 @@ def lroc_archive_redirect(original,newurl):
 
 
 def request(url,method='GET',timeout=15,canonical_url=None,asset_url=None,headers=None):
-    opener=urllib.request.build_opener(NoRedirect(canonical_url,asset_url))
+    opener=urllib.request.build_opener(NoRedirect(canonical_url,asset_url), *download_network.handlers())
     return opener.open(urllib.request.Request(url,method=method,headers={'User-Agent':'LunarWorkbench file-planning',**(headers or {})}),timeout=timeout)
 
 
@@ -124,9 +126,15 @@ def parse_files(html,page_url,product):
     return files
 
 
+def connection_cause(exc):
+    # SSLError.reason 是错误名字符串，仅解开 urllib 的异常包装。
+    return exc.reason if isinstance(exc,urllib.error.URLError) and not isinstance(
+        exc,urllib.error.HTTPError) else exc
+
+
 def transient_error(exc):
-    return not isinstance(exc,urllib.error.HTTPError) and isinstance(
-        getattr(exc,'reason',exc),(TimeoutError,ConnectionResetError,http.client.IncompleteRead))
+    return isinstance(connection_cause(exc),(
+        TimeoutError,ConnectionResetError,http.client.IncompleteRead,ssl.SSLEOFError))
 
 
 def read_product_page(url,canonical):
@@ -228,6 +236,20 @@ class DownloadPlanning:
             db.execute('CREATE TABLE IF NOT EXISTS file_catalogs (id TEXT PRIMARY KEY,task_id TEXT NOT NULL,search_id TEXT NOT NULL,document TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS download_carts (task_id TEXT NOT NULL,search_id TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,PRIMARY KEY(task_id,search_id))')
             db.execute('CREATE TABLE IF NOT EXISTS download_manifests (id TEXT PRIMARY KEY,task_id TEXT NOT NULL,search_id TEXT NOT NULL,created_at TEXT NOT NULL,document TEXT NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS download_series (
+                task_id TEXT, search_id TEXT, spec TEXT, position INTEGER, cart TEXT, receipts TEXT,
+                PRIMARY KEY(task_id,search_id,spec))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS download_series_parts (
+                task_id TEXT, search_id TEXT, spec TEXT, number INTEGER, parts INTEGER,
+                manifest_id TEXT UNIQUE, receipt TEXT NOT NULL,
+                PRIMARY KEY(task_id,search_id,spec,number))''')
+            # Older development snapshots kept an ever-growing JSON list in the
+            # checkpoint. Split it once, keeping the original manifest immutable.
+            db.execute("""INSERT OR IGNORE INTO download_series_parts
+                SELECT s.task_id,s.search_id,s.spec,json_extract(p.value,'$.number'),
+                       json_extract(p.value,'$.count'),json_extract(p.value,'$.id'),p.value
+                FROM download_series s, json_each(s.receipts) p WHERE s.receipts!='[]'""")
+            db.execute("UPDATE download_series SET receipts='[]' WHERE receipts!='[]'")
             db.execute("""CREATE TABLE IF NOT EXISTS archive_sizes (
                 task_id TEXT NOT NULL, search_id TEXT NOT NULL, scene TEXT NOT NULL, file_id TEXT NOT NULL,
                 filename TEXT NOT NULL, role TEXT NOT NULL, observed REAL NOT NULL, result TEXT NOT NULL,
@@ -272,19 +294,26 @@ class DownloadPlanning:
 
     @staticmethod
     def _save_sizes(db, task_id, search_id, rows):
+        def record(file, check):
+            # 仅在大小缓存里保留来源页选定的配套文件摘要。显式 None 表示当时未列标签。
+            if _main_image(file) and "label_id" in file:
+                check = dict(check, _companion_id=file["label_id"])
+            return json.dumps(check)
+
         stamp = time.time()
         db.execute('DELETE FROM archive_sizes WHERE observed<?', (stamp - SIZE_TTL,))
         db.executemany("""INSERT OR REPLACE INTO archive_sizes
             (task_id,search_id,scene,file_id,filename,role,observed,result) VALUES (?,?,?,?,?,?,?,?)""",
             ((task_id, search_id, _size_key(item), file["id"], file["filename"], file["role"],
-              stamp, json.dumps(check)) for item, file, check in rows))
+              stamp, record(file, check)) for item, file, check in rows))
 
-    def _checks(self, db, task_id, search_id, ids, cart=None):
+    @classmethod
+    def _checks(cls, db, task_id, search_id, ids, cart=None):
         """按完整归档 URL 的摘要查找，禁止仅按文件名沿用其他位置的大小。"""
         if not ids:
             return {}
         if cart is None:
-            _, cart = self._cart(db, task_id, search_id)
+            _, cart = cls._cart(db, task_id, search_id)
         # 兼容升级前由用户主动核对过的清单，保留 ETag、时间及最终地址等依据。
         checks = {fid: check for fid, check in cart["checks"].items()
                   if fid in ids and _known(check) and _fresh(check.get("checked_at"))}
@@ -292,7 +321,10 @@ class DownloadPlanning:
         for fid, raw in db.execute(f"""SELECT file_id, result FROM archive_sizes
             WHERE task_id=? AND search_id=? AND file_id IN ({placeholders}) AND observed>=?""",
             (task_id, search_id, *ids, time.time()-SIZE_TTL)):
-            checks[fid] = json.loads(raw)
+            check = json.loads(raw)
+            # 核验结果可合入其他版本的清单。不得覆盖其原有来源和标签关系。
+            check.pop("_companion_id", None)
+            checks[fid] = check
         return checks
 
     def _show_sizes(self, db, task_id, search_id, files):
@@ -302,7 +334,7 @@ class DownloadPlanning:
             if _known(check):
                 file.update(check)
 
-    def cached_sizes(self, task_id, search_id, ids):
+    def cached_sizes(self, task_id, search_id, ids, *, include_labels=False):
         """检索分页的本地只读查询。不访问产品页或归档服务器。"""
         self.searches.require(task_id, search_id)
         ids = list(ids)
@@ -310,6 +342,17 @@ class DownloadPlanning:
             return {}
         scenes = {_size_key(key) for key in ids}
         result = {}
+
+        def add(scene, fid, name, role, check):
+            entry = dict(id=fid, filename=name, role=role, bytes=check["bytes"] if _known(check) else None)
+            if include_labels:
+                if role != "label" and "_companion_id" in check:
+                    entry["label_id"] = check["_companion_id"]
+                # 升级前的缓存没有配套摘要，保留最终地址供同路径复核。
+                if check.get("resolved_url"):
+                    entry["resolved_url"] = check["resolved_url"]
+            result.setdefault(scene, []).append(entry)
+
         with self.searches.connection() as db:
             # 每页通常 50 景。分段避免旧版 SQLite 的变量上限。
             keys = sorted(scenes)
@@ -319,28 +362,43 @@ class DownloadPlanning:
                 placeholders = ",".join("?" for _ in part)
                 rows = db.execute(f"""SELECT scene,file_id,filename,role,result FROM archive_sizes
                     WHERE task_id=? AND search_id=? AND scene IN ({placeholders})
-                    AND role IN ('raw','calibrated') AND observed>=?""",
-                    (task_id, search_id, *part, time.time()-SIZE_TTL))
+                    AND (role IN ('raw','calibrated') OR (role='label' AND ?)) AND observed>=?""",
+                    (task_id, search_id, *part, include_labels, time.time()-SIZE_TTL))
                 for scene, fid, name, role, raw in rows:
                     seen.add(fid)
                     check = json.loads(raw)
-                    if _known(check) and re.fullmatch(VARIANTS[role], name, re.I):
-                        result.setdefault(scene, []).append(dict(id=fid,filename=name,role=role,bytes=check["bytes"]))
+                    # 主影像 HEAD 失败时，选片仍能把已查标签和 SER 的主影像估算对应起来。
+                    binding = include_labels and role != "label" and "_companion_id" in check
+                    if (_known(check) or binding) and (role=="label" or re.fullmatch(VARIANTS[role], name, re.I)):
+                        add(scene, fid, name, role, check)
             _, cart = self._cart(db, task_id, search_id)
+            active = {_size_key(item): item for item in cart["groups"]} if include_labels else {}
             for item, group in cart["groups"].items():
                 scene = _size_key(item)
-                if scene not in scenes:
+                if scene not in scenes or (include_labels and active[scene] != item):
                     continue
                 legacy = {fid for fid in group["file_ids"] if fid not in seen and fid in cart["checks"]
                           and _known(cart["checks"][fid]) and _fresh(cart["checks"][fid].get("checked_at"))}
-                if not legacy:
+                if not legacy and not (include_labels and scene in result):
                     continue
                 doc = self._catalog(db, task_id, search_id, group["catalog_id"])
                 for f in doc["files"]:
-                    if f["id"] in legacy and _main_image(f):
+                    if f["id"] in legacy and (_main_image(f) or include_labels and f["role"]=="label"):
                         seen.add(f["id"])
-                        result.setdefault(scene, []).append(dict(id=f["id"],filename=f["filename"],role=f["role"],
-                                                                  bytes=cart["checks"][f["id"]]["bytes"]))
+                        add(scene, f["id"], f["filename"], f["role"], cart["checks"][f["id"]])
+                if not include_labels:
+                    continue
+                # 选片保存时会复用普通待选绑定的来源页。旧地址的同名文件不适用于该快照。
+                cached = {v["id"]: v for v in result.get(scene, ())}
+                result[scene] = selected = []
+                for f in doc["files"]:
+                    fid = f["id"]
+                    if not (_main_image(f) or f["role"]=="label" and fid in cached):
+                        continue
+                    entry = cached.get(fid) or dict(id=fid, filename=f["filename"], role=f["role"], bytes=None)
+                    if f["role"]!="label" and "label_id" in f:
+                        entry["label_id"] = f["label_id"]
+                    selected.append(entry)
         for files in result.values():
             files.sort(key=lambda f: (f["role"] != "raw", f["filename"]))
         return {key: result[_size_key(key)] for key in ids if _size_key(key) in result}
@@ -412,7 +470,8 @@ class DownloadPlanning:
         if row is None:raise KeyError(catalog_id)
         return json.loads(row[0])
 
-    def _cart(self,db,task_id,search_id):
+    @staticmethod
+    def _cart(db,task_id,search_id):
         row=db.execute('SELECT revision,document FROM download_carts WHERE task_id=? AND search_id=?',(task_id,search_id)).fetchone()
         return (row['revision'],json.loads(row['document'])) if row else (0,{'groups':{},'checks':{}})
 
@@ -430,8 +489,40 @@ class DownloadPlanning:
     def batch_preview(self, task_id, search_id):
         self.searches.store.get_task(task_id)
         with self.searches.connection() as db:
+            db.execute('BEGIN')
             selection = self._selection(db, task_id, search_id)
+            # 旧 NAC 勾选可能只存了同景的另一产品。预览对照检索页的景号，
+            # 保留原始 ids 的顺序及 selection_sha256，避免改变写入校验或拆批断点。
+            ids = selection["ids"]
+            canonical = set(ids)
+            if any(scene_key(key) != key for key in ids):
+                row = db.execute("SELECT document FROM searches WHERE task_id=? AND id=?",
+                                 (task_id, search_id)).fetchone()
+                document = json.loads(row[0])
+                if document.get("storage") == "scenes":
+                    canonical = search_index.canonical_ids(db, search_id, ids)
+                else:
+                    canonical = canonical_selection(document, ids)
+                if canonical != set(ids):
+                    by_scene = {scene_key(key): key for key in canonical}
+                    selection["selection_aliases"] = {
+                        key: by_scene[scene_key(key)] for key in ids
+                        if key not in canonical and scene_key(key) in by_scene}
+            selection["selection_key"] = fingerprint(sorted(canonical))
+            previous = db.execute("""SELECT spec,position FROM download_series
+                WHERE task_id=? AND search_id=? AND json_extract(spec,'$[0]')=?
+                ORDER BY rowid DESC""", (task_id,search_id,selection["selection_sha256"]))
+            series=[]
+            for record in previous:
+                _,variant,labels,size,*isolate=json.loads(record["spec"])
+                saved=dict(variant=variant,include_labels=labels,size=size,position=record["position"])
+                if isolate:
+                    saved["isolate"]=True
+                series.append(saved)
+            if series:
+                selection["series"]=series
         selection['scene_ids'] = [scene_key(key).split(':', 1)[-1] for key in selection['ids']]
+        selection['shadowcam_only'] = bool(ids) and all(key.startswith(DATASETS['shadowcam'][0]+':') for key in ids)
         return selection
 
     def batch(self, task_id, search_id, payload):
@@ -452,9 +543,57 @@ class DownloadPlanning:
         finally:
             self.batch_lock.release()
 
-    def _batch(self, task_id, search_id, payload):
+    def series(self,task_id,search_id,request):
+        """独立清单按勾选快照接续。一次只读一小组产品页，不触碰普通待选。"""
+        if (not isinstance(request,dict) or set(request)-{"isolate"}!={"selection_sha256","variant","include_labels","size","position"}
+            or type(request.get("isolate",False)) is not bool
+            or not isinstance(request["variant"],str) or request["variant"] not in VARIANTS
+            or type(request["include_labels"]) is not bool or type(request["size"]) is not int
+            or not 1<=request["size"]<=1000//(1+request["include_labels"])
+            or type(request["position"]) is not int or request["position"] < -1):
+            raise ValidationError("请核对拆批设置，每份清单最多 1,000 个文件。")
+        settings=[request["selection_sha256"],request["variant"],request["include_labels"],request["size"]]
+        if request.get("isolate"):
+            settings.append(True)
+        spec=json.dumps(settings)
+        self.searches.require(task_id,search_id)
+        if not self.batch_lock.acquire(blocking=False):
+            raise ConflictError("正在准备其他文件清单，请稍后重试")
+        try:
+            with self.searches.connection() as db:
+                db.execute("BEGIN")
+                chosen=self._selection(db,task_id,search_id)
+                if request["selection_sha256"]!=chosen["selection_sha256"]:
+                    raise ConflictError("勾选已变化，请重新打开窗口核对后再拆批。")
+                row=self._series_row(db,task_id,search_id,spec)
+                total=len(chosen["ids"])
+                pos=row["position"]
+                if request["position"]==-1:
+                    parts=db.execute("""SELECT receipt FROM download_series_parts
+                                        WHERE task_id=? AND search_id=? AND spec=? ORDER BY number""",
+                                     (task_id,search_id,spec))
+                    return dict(position=pos,total=total,receipts=[json.loads(p[0]) for p in parts])
+                if request["position"]!=pos or pos>=total:
+                    raise ConflictError("分批进度已改变，请重新查看已保存的清单。")
+                end=min(total,(pos//request["size"]+1)*request["size"])
+            return self._batch(task_id,search_id,dict(request,offset=pos,count=min(BATCH_SIZE,end-pos)),
+                               series=(spec,end,total))
+        finally:
+            self.batch_lock.release()
+
+    @staticmethod
+    def _series_row(db,task_id,search_id,spec):
+        return db.execute("SELECT * FROM download_series WHERE task_id=? AND search_id=? AND spec=?",
+                          (task_id,search_id,spec)).fetchone() or dict(position=0,cart='{"groups":{},"checks":{}}',receipts="[]")
+
+    def _batch(self, task_id, search_id, payload,series=None):
         def snapshot(db):
             selection=self._selection(db, task_id, search_id)
+            if series:
+                state=self._series_row(db,task_id,search_id,series[0])
+                if (state["position"]!=payload["offset"] or selection["selection_sha256"]!=payload["selection_sha256"]):
+                    raise ConflictError("当前勾选或拆批进度已变化，请重新打开核对。")
+                return selection["ids"],state["position"],json.loads(state["cart"])
             revision,cart=self._cart(db,task_id,search_id)
             if (revision != payload['expected_revision']
                     or selection['selection_sha256'] != payload['selection_sha256']):
@@ -471,7 +610,8 @@ class DownloadPlanning:
             selected=ids[first:first+payload['count']]
             # 同一景在旧版清单里可能用另一产品编号登记，沿用原有来源快照。
             groups = {}
-            for key, group in cart['groups'].items():
+            catalogs=self._cart(db,task_id,search_id)[1] if series else cart
+            for key, group in catalogs['groups'].items():
                 groups.setdefault(scene_key(key), []).append(group)
             existing = {}
             for key in selected:
@@ -499,7 +639,6 @@ class DownloadPlanning:
         new_catalogs=[]
         stopped=None
         changed=False
-        total=sum(len(group['file_ids']) for group in cart['groups'].values())
         original = {fid for group in cart["groups"].values() for fid in group["file_ids"]}
         added_ids = set()
         for key in selected:
@@ -518,14 +657,15 @@ class DownloadPlanning:
                 chosen=existing_ids | {file['id']}
                 if payload['include_labels'] and file['label_id']:
                     chosen.add(file['label_id'])
-                delta=len(chosen)-len(existing_ids)
-                if total+delta>1000:
+                # 同一归档文件可能在多个来源页出现。保留各页出处，容量与新增均按文件去重。
+                new_ids=chosen-original-added_ids
+                delta=len(new_ids)
+                if len(original)+len(added_ids)+delta>1000:
                     stopped='已达清单容量，请先保存清单，再清空当前选择，分批准备余下产品'
                     break
-                if delta:
+                if chosen!=existing_ids:
                     changed=True
-                    total+=delta
-                    added_ids.update(chosen - original)
+                    added_ids.update(new_ids)
                     if key not in existing:
                         new_catalogs.append(catalog)
                     cart['groups'][cart_key]={'catalog_id':catalog['id'],'file_ids':sorted(chosen)}
@@ -535,6 +675,9 @@ class DownloadPlanning:
                 stopped=str(exc)
                 break
             except ValidationError as exc:
+                if series and not payload.get("isolate"):
+                    stopped=f"第 {first+len(outcomes)+1} 景 {key} · {str(exc)[:300]}。已保留进度，可重试或改用手动范围。"
+                    break
                 outcomes.append({'id':key,'error':str(exc)[:300],'bytes':None})
         with self.searches.connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -551,6 +694,44 @@ class DownloadPlanning:
                 for doc in new_catalogs:
                     db.execute('INSERT INTO file_catalogs VALUES (?,?,?,?)',
                                (doc['id'],task_id,search_id,json.dumps(doc)))
+            if series:
+                spec,end,total=series
+                pos=first+len(outcomes)
+                receipt=None
+                issues=cart.setdefault("issues",[])
+                issues.extend(dict(index=first+i+1,id=row["id"],error=row["error"])
+                              for i,row in enumerate(outcomes) if "error" in row)
+                if pos==end:
+                    start=first//payload["size"]*payload["size"]
+                    search=json.loads(db.execute("SELECT document FROM searches WHERE task_id=? AND id=?",
+                                                 (task_id,search_id)).fetchone()[0])
+                    files=self._files(db,task_id,search_id,cart)
+                    if (len(cart["groups"])+len(issues)!=end-start or
+                            bool(files)!=bool(cart["groups"]) or len(files)>1000):
+                        raise ValidationError("本组影像和文件来源不一致，请核对产品类型。")
+                    part=dict(first=start+1,last=end,total=total,number=start//payload["size"]+1,
+                              count=(total+payload["size"]-1)//payload["size"],variant=variant,
+                              include_labels=payload["include_labels"],selection_sha256=payload["selection_sha256"])
+                    if issues:
+                        part["skipped"]=len(issues)
+                    mid=None
+                    if files:
+                        document=self._document(task_id,search_id,search,self._summary(0,cart,files),"")
+                        document["series"]=part
+                        mid=document["id"]
+                        db.execute('INSERT INTO download_manifests VALUES (?,?,?,?,?)',
+                                   (mid,task_id,search_id,document["created_at"],json.dumps(document)))
+                    receipt=dict(id=mid,files=len(files),**part)
+                    if issues:
+                        receipt["issues"]=issues
+                    db.execute("INSERT INTO download_series_parts VALUES (?,?,?,?,?,?,?)",
+                               (task_id,search_id,spec,part["number"],part["count"],mid,json.dumps(receipt)))
+                    cart=dict(groups={},checks={})
+                if outcomes:
+                    db.execute("INSERT OR REPLACE INTO download_series VALUES (?,?,?,?,?,?)",
+                               (task_id,search_id,spec,pos,json.dumps(cart),"[]"))
+                return dict(position=pos,receipt=receipt,stopped=stopped)
+            if changed:
                 revision+=1
                 db.execute('INSERT OR REPLACE INTO download_carts VALUES (?,?,?,?)',
                            (task_id,search_id,revision,json.dumps(cart)))
@@ -614,6 +795,10 @@ class DownloadPlanning:
         self.searches.require(task_id,search_id)
         with self.searches.connection() as db:
             revision,cart=self._cart(db,task_id,search_id);files=self._files(db,task_id,search_id,cart)
+        return self._summary(revision,cart,files)
+
+    @staticmethod
+    def _summary(revision,cart,files):
         return {'revision':revision,'groups':cart['groups'],'files':files,'file_count':len(files),
                 'known_bytes':sum(f['bytes'] or 0 for f in files),'unknown_size_count':sum(f['bytes'] is None for f in files),
                 'local_status':'not_checked','notice':'未检查本地数据；没有本地清单或数据目录也可生成。远端可访问不等于内容已验证。'}
@@ -638,11 +823,15 @@ class DownloadPlanning:
                 cart['groups'].pop(key, None)
             if selected:cart['groups'][catalog['product_id']]={'catalog_id':catalog['id'],'file_ids':sorted(selected)}
             else:cart['groups'].pop(catalog['product_id'],None)
-            if sum(len(g['file_ids']) for g in cart['groups'].values())>1000:raise ValidationError('单次清单最多 1000 个文件，请分批准备')
+            active={fid for group in cart['groups'].values() for fid in group['file_ids']}
+            if len(active)>1000:raise ValidationError('单次清单最多 1000 个文件，请分批准备')
             checks = self._checks(db, task_id, search_id, selected, cart)
+            # 明确重选时沿用仍有效的核对结果。已过期、已移除的旧记录不能重新填回待选。
+            cart["checks"]={fid:value for fid,value in cart["checks"].items() if fid in active and fid not in selected}
             cart["checks"].update({fid: value for fid, value in checks.items() if _known(value)})
             db.execute('INSERT OR REPLACE INTO download_carts VALUES (?,?,?,?)',(task_id,search_id,revision+1,json.dumps(cart)))
-        return self.cart(task_id,search_id)
+            # 与本次写入同一版本。另一个窗口可能在提交后立即换掉待选。
+            return self._summary(revision+1,cart,self._files(db,task_id,search_id,cart))
 
     def check(self,task_id,search_id):
         before=self.cart(task_id,search_id);checks={};started=time.monotonic()
@@ -662,13 +851,37 @@ class DownloadPlanning:
         return result
 
     def create(self,task_id,search_id,payload):
-        if not isinstance(payload,dict) or set(payload)!={'target_directory','expected_revision'} or type(payload['expected_revision']) is not int:raise ValidationError('清单需要已展示的文件选择版本和可选目标目录')
+        from .archive_files import target_path
+        if (not isinstance(payload,dict) or set(payload)-{'selection_sha256'}!={'target_directory','expected_revision'}
+                or type(payload['expected_revision']) is not int):
+            raise ValidationError('清单需要已展示的文件选择版本和可选目标目录')
+        if 'selection_sha256' in payload and (not isinstance(payload['selection_sha256'],str)
+                or not re.fullmatch('[0-9a-f]{64}',payload['selection_sha256'])):
+            raise ValidationError('请核对保存清单所用的勾选快照')
         target=payload['target_directory']
-        if not isinstance(target,str) or len(target)>4096 or any(ord(c)<32 for c in target) or (target and (not target.startswith('/') or '..' in target.split('/'))):raise ValidationError('目标目录应为空或本机绝对路径，不能上跳')
+        if target!='':
+            target_path(target)  # 允许不指定目录，一旦指定就与实际下载使用同一规则。
         _,search,_=self.searches._record(task_id,search_id);cart=self.cart(task_id,search_id)
         if cart['revision']!=payload['expected_revision']:raise ConflictError('文件选择已变化，请刷新并核对后生成清单')
         if not cart['files']:raise ValidationError('请先选择至少一个具体产品文件')
+        document=self._document(task_id,search_id,search,cart,target)
+        # 耗时的清单组装在写锁外。批量另存还需确认最后一组之后没有换景。
+        frozen=json.dumps(document)
+        with self.searches.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT revision FROM download_carts WHERE task_id=? AND search_id=?',
+                           (task_id,search_id)).fetchone()
+            if row is None or row[0]!=cart['revision']:
+                raise ConflictError('待选文件已变化，未保存清单，请刷新后核对')
+            if 'selection_sha256' in payload and self._selection(db,task_id,search_id)['selection_sha256']!=payload['selection_sha256']:
+                raise ConflictError('勾选已变化，未保存清单。已加入的待选文件保留，请重新核对。')
+            db.execute('INSERT INTO download_manifests VALUES (?,?,?,?,?)',(document['id'],task_id,search_id,document['created_at'],frozen))
+        return document
+
+    @staticmethod
+    def _document(task_id,search_id,search,cart,target):
         document={**cart,'id':str(uuid.uuid4()),'created_at':now(),'task_id':task_id,'search_id':search_id,
+                  'scene_count':len({_size_key(key) for key in cart['groups']}),
                   'schema_version':1,'purpose':'lunar_download_manifest','target':'Moon',
                   'task_revision':search['revision'],'query_url':search['query_url'],'target_directory':target or None,
                   'search_response_sha256':search['response_sha256'],'criteria':search['criteria'],'region_snapshot':search.get('region_snapshot'),
@@ -680,20 +893,44 @@ class DownloadPlanning:
         for key in ('spatial_strategy','catalog_received','catalog_total','window_unknown','completed_from','added_count'):
             if key in search:
                 document[key]=search[key]
-        with self.searches.connection() as db:db.execute('INSERT INTO download_manifests VALUES (?,?,?,?,?)',(document['id'],task_id,search_id,document['created_at'],json.dumps(document)))
         return document
 
     def history(self,task_id,search_id):
         self.searches.require(task_id,search_id)
         with self.searches.connection() as db:
             rows=db.execute('SELECT id,created_at FROM download_manifests WHERE task_id=? AND search_id=? ORDER BY created_at DESC, rowid DESC',(task_id,search_id)).fetchall()
-        return [dict(row) for row in rows]
+            parts={v["manifest_id"]:dict(part=v["number"],parts=v["parts"]) for v in db.execute(
+                "SELECT manifest_id,number,parts FROM download_series_parts WHERE task_id=? AND search_id=?",
+                (task_id,search_id))}
+            # 回执跟随不可变的历史版本。只投影关联字段，不修改旧清单或导出文档。
+            plans={}
+            if rows and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='selection_history'").fetchone():
+                for row in db.execute("""SELECT version, json_extract(document,'$.manifest_id') manifest_id,
+                        json_array_length(document,'$.items') scenes, json_array_length(document,'$.groups') pairs,
+                        json_extract(document,'$.options.mode') mode,
+                        json_extract(document,'$.manifest_ids') manifest_ids
+                        FROM selection_history WHERE task_id=? AND search_id=? AND json_valid(document) ORDER BY version""",
+                        (task_id,search_id)):
+                    info=dict(row)
+                    raw=info.pop("manifest_ids")
+                    ids=json.loads(raw) if raw else [info["manifest_id"]]
+                    for number,mid in enumerate(ids,1):
+                        if mid:
+                            plans[mid]=dict(info,manifest_id=mid)
+                            if len(ids)>1:
+                                parts[mid]=dict(part=number,parts=len(ids))
+        return [dict(id=r["id"],created_at=r["created_at"],**({"plan":plans[r["id"]]} if r["id"] in plans else {}),
+                     **parts.get(r["id"],{})) for r in rows]
 
     def get(self,task_id,search_id,manifest_id):
         self.searches.require(task_id,search_id)
         with self.searches.connection() as db:row=db.execute('SELECT document FROM download_manifests WHERE task_id=? AND search_id=? AND id=?',(task_id,search_id,manifest_id)).fetchone()
         if row is None:raise KeyError(manifest_id)
         return json.loads(row[0])
+
+    def budget(self,task_id,search_id,manifest_id,*,check=False):
+        from .selection_budget import review
+        return review(self,task_id,search_id,manifest_id,check=check)
 
     def export_csv(self,task_id,search_id,manifest_id):
         document=self.get(task_id,search_id,manifest_id);stream=io.StringIO();writer=csv.writer(stream)

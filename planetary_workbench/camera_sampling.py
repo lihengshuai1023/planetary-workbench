@@ -9,7 +9,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .camera_diagnostic import isolated_environment, parse_point, prepare_cube
+from .camera_diagnostic import check_tool, isis_scratch, isolated_environment, parse_point, prepare_cube, probe_workspace
 from .domain import ValidationError
 from .store import now
 
@@ -21,6 +21,8 @@ VECTOR = re.compile(rf"Vector2\(\s*({NUMBER}),\s*({NUMBER})\s*\)")
 
 def grid_axis(length):
     """ISIS 像元中心从 1 开始。保留首末样本，小尺寸不重复采样。"""
+    if type(length) is not int or length<1:
+        raise ValidationError("相机采样行列数必须是正整数")
     if length <= 5:
         return list(range(1, length + 1))
     return [1 + (length - 1) * i / 4 for i in range(5)]
@@ -30,7 +32,7 @@ def grid_points(samples, lines):
     return [(x, y) for y in grid_axis(lines) for x in grid_axis(samples)]
 
 
-def parse_grid(text, samples, lines):
+def parse_grid(text, samples, lines, *, source=None, moon=False):
     requested = grid_points(samples, lines)
     # 先核对完整组数及边界，缺组时不能把后一个结果错配给前一个请求。
     chunks = re.split(r"(?im)^[ \t]*End_Group[ \t]*\r?$", text)
@@ -42,7 +44,7 @@ def parse_grid(text, samples, lines):
         if not re.match(r"(?i)^Group\s*=\s*GroundPoint\s*[\r\n]", raw):
             raise ValidationError("campt 返回未知坐标组，未采用")
         try:
-            point = parse_point(raw, samples, lines, expected)
+            point = parse_point(raw, samples, lines, expected, source=source, moon=moon)
         except ValidationError as exc:
             point = {"sample": expected[0], "line": expected[1], "error": str(exc)}
         points.append(point)
@@ -59,6 +61,8 @@ def parse_grid(text, samples, lines):
 
 def sample_step(samples, lines):
     """ASP 为正方形步长，最长一维至多 8 个点。"""
+    if not all(type(v) is int and v>0 for v in (samples, lines)):
+        raise ValidationError("相机采样行列数必须是正整数")
     return (max(samples, lines) + 7) // 8
 
 
@@ -69,7 +73,10 @@ def parse_roundtrip(text, samples, lines):
     datum = re.findall(r"(?m)^Using datum:.*$", text)
     if (
         len(datum) != 1
+        or len(re.findall(r"\bName:",datum[0])) != 1
         or not re.search(r"\bName:\s*D_MOON\b", datum[0])
+        or datum[0].count("Semi-major axis:") != 1
+        or datum[0].count("Semi-minor axis:") != 1
         or not re.search(r"\bSemi-major axis:\s*1737400(?:\.0+)?\s", datum[0])
         or not re.search(r"\bSemi-minor axis:\s*1737400(?:\.0+)?(?:\s|$)", datum[0])
     ):
@@ -82,7 +89,7 @@ def parse_roundtrip(text, samples, lines):
         raise ValidationError("ASP 样本数不完整或报告重复")
     points = []
     for block in blocks[1:]:
-        pixel = VECTOR.fullmatch(block.splitlines()[0].strip())
+        pixel = VECTOR.fullmatch(block.partition("\n")[0].strip())
         if not pixel:
             raise ValidationError("ASP 缺少采样像元位置")
         xy = tuple(map(float, pixel.groups()))
@@ -102,18 +109,21 @@ def parse_roundtrip(text, samples, lines):
             offsets.append(delta)
         points.append({"x": int(xy[0]), "y": int(xy[1]), "max_error_px": max(offsets)})
     residuals = [p["max_error_px"] for p in points]
+    peak = max(residuals)
+    # 先归一化再合并，防止有限残差的平方和溢出，导出不可读的 Infinity。
+    rms = peak * math.sqrt(math.fsum((v/peak)**2 for v in residuals) / len(points)) if peak else 0.
     return {
         "status": "measured",
         "sample_step": step,
         "points": points,
         "measured": len(points),
-        "max_error_px": max(residuals),
+        "max_error_px": peak,
         "min_error_px": min(residuals),
-        "rms_px": math.hypot(*residuals) / math.sqrt(len(points)),
+        "rms_px": rms,
     }
 
 
-def measure(mode, cube, tool, scratch, env, samples, lines, lock_fd):
+def measure(mode, cube, tool, scratch, env, samples, lines, pass_fds):
     result = {"tool_path": str(tool), "status": "failed", "measured": 0, "points": []}
     if not tool.is_file() or not os.access(tool, os.X_OK):
         return result | {"status": "unavailable", "error": "当前处理环境缺少 " + tool.name}
@@ -149,7 +159,7 @@ def measure(mode, cube, tool, scratch, env, samples, lines, lock_fd):
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 timeout=20,
-                pass_fds=() if lock_fd is None else (lock_fd,),
+                pass_fds=pass_fds,
             )
             length = log.seek(0, 2)
             log.seek(max(0, length - MAX_LOG))
@@ -161,21 +171,15 @@ def measure(mode, cube, tool, scratch, env, samples, lines, lock_fd):
             if mode == "grid":
                 if not output.is_file() or not 0 < output.stat().st_size <= MAX_PVL:
                     raise ValidationError("campt 采样报告缺失或超过 256 KiB")
-                result["raw_pvl"] = output.read_text(encoding="ascii")
-                result.update(parse_grid(result["raw_pvl"], samples, lines))
+                result["raw_pvl"] = output.read_text(encoding="utf-8")
+                parsed = parse_grid(result["raw_pvl"], samples, lines, source=cube, moon=True)
             else:
                 result["log_tail"] = text
                 if length > MAX_LOG:
                     raise ValidationError("ASP 报告超出 128 KiB 限制")
-                result.update(parse_roundtrip(text, samples, lines))
-        after = tool.stat()
-        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-        ):
-            raise ValidationError("相机工具在检查期间发生变化，请重新检查")
+                parsed = parse_roundtrip(text, samples, lines)
+        check_tool(tool,info)
+        result.update(parsed)
     except (OSError, ValueError, ValidationError, subprocess.TimeoutExpired) as exc:
         result.update(status="failed", measured=0, points=[], error=str(exc)[:2000])
     return result
@@ -184,8 +188,8 @@ def measure(mode, cube, tool, scratch, env, samples, lines, lock_fd):
 def diagnose(cube, prefix, data, lock_fd=None):
     cube, label, campt = prepare_cube(cube, prefix)
     fields = label["fields"]
-    instrument = fields.get("instrument", "").upper()
-    if fields.get("target", "").upper() != "MOON" or instrument not in ("SHADOWCAM", "NACL", "NACR"):
+    instrument = str(fields.get("instrument") or "").upper()
+    if str(fields.get("target") or "").upper() != "MOON" or instrument not in ("SHADOWCAM", "NACL", "NACR"):
         raise ValidationError(
             f"此文件的标签为 {fields.get('target') or '天体未知'} / {fields.get('instrument') or '仪器未知'}。"
             "多点检查支持月球 ShadowCam、NACL 或 NACR 的 ISIS CUB。请先在影像处理准备相机。"
@@ -196,6 +200,7 @@ def diagnose(cube, prefix, data, lock_fd=None):
         "id": str(uuid.uuid4()),
         "scope": "shadowcam_camera_samples" if instrument == "SHADOWCAM" else "nac_camera_samples",
         "checked_at": now(),
+        "input_path": str(cube),
         "label_fields": fields,
         "label_sha256": label["sha256"],
         "source_label": label,
@@ -205,12 +210,12 @@ def diagnose(cube, prefix, data, lock_fd=None):
         "notice": "ISIS 只计算所列像元的月面几何。ASP 在月球球体上使用同一个相机做往返检查。"
         "仅反映模型内部一致性，未验证整景、绝对定位、定标或地形精度。",
     }
-    with tempfile.TemporaryDirectory(prefix="planetary-lunar-sampling-") as scratch:
-        env = isolated_environment(prefix, data, scratch, report)
-        report["isis"] = measure("grid", cube, campt, scratch, env, samples, lines, lock_fd)
+    with (probe_workspace(cube,report,lock_fd) as (scratch,source,fds),
+          isis_scratch(isolated_environment(prefix,data,scratch,report),scratch) as env):
+        report["isis"] = measure("grid", source, campt, scratch, env, samples, lines, fds)
         if report["isis"]["measured"]:
             report["asp"] = measure(
-                "roundtrip", cube, Path(prefix) / "bin/cam_test", scratch, env, samples, lines, lock_fd
+                "roundtrip", source, Path(prefix) / "bin/cam_test", scratch, env, samples, lines, fds
             )
         else:
             report["asp"] = {

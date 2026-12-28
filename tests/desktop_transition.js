@@ -141,6 +141,11 @@
       d("check").click();
       await until(()=>!d("start").disabled||d("message").classList.contains("error"),"检查接缝引导设置");
       check(!d("start").disabled&&d("checks").textContent.includes("±3.2"),"接缝引导参数预检");
+      select("tone-method","protect_peaks");
+      check(d("start").disabled&&$("df-halo-note").textContent.includes("原有峰谷"),"峰谷保护未重置确认");
+      d("check").click();
+      await until(()=>!d("start").disabled||d("message").classList.contains("error"),"检查峰谷保护设置");
+      check(!d("start").disabled&&d("checks").textContent.includes("原有峰谷"),"接缝引导的峰谷保护未生效");
       select("tone-method","classic");
       check(d("start").disabled,"改选方法后没有清理旧确认");
       d("close").click();

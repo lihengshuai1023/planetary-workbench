@@ -33,6 +33,8 @@
     check(qa(".wf-card[data-run]").map(r=>r.dataset.run).join()===[f.id,f.terrain_fusion,f.final_ortho,f.dom_fusion].join(),"四级来源不匹配");
     const body=$("workflow-nodes").textContent;
     check(body.includes("546")&&body.includes("纯立体")&&body.includes("终检"),"缺少边界证据");
+    const frozen=qa(".wf-path li").find(el=>el.textContent.includes("上游正射"));
+    check(frozen?.textContent.includes("3 景")&&!body.includes("0 景 · 已冻结"),"应按 DOM 实际引用的正射成果统计");
     await capture("history");
     await choose("focus","current");
     check(!q(".wf-card[data-run]"),"历史状态残留");
@@ -41,10 +43,16 @@
     await wait(()=>$("targets-dialog").open,"打开目标");
     $("targets-dialog").close();await delay(140);await wait(ready,"返回规划");
     check($("wf-focus").value==="current","选择丢失");
-    for(const [id,dialog,next] of [[f.id,"tf","DEM 融合"],[f.terrain_fusion,"dt","最终正射"],[f.final_ortho,"dt","DOM 融合"]]){
+    for(const [id,dialog,next,child] of [[f.id,"tf","DEM 融合"],[f.terrain_fusion,"dt","最终正射",f.final_ortho],[f.final_ortho,"dt","DOM 融合",f.dom_fusion]]){
       await choose("focus",id);
-      check(q("[data-wf=next]").textContent.includes(next),"接续操作不匹配 "+q("[data-wf=next]").textContent);
-      q("[data-wf=next]").click();
+      const action=q("[data-wf=next]");
+      check(action.textContent.includes(next),"接续操作不匹配 "+action.textContent);
+      action.click();
+      if(child&&action.textContent.startsWith("查看")){
+        await wait(()=>ready()&&$("wf-focus").value===child,"定位已经完成的"+next);
+        check(!$(dialog+"-dialog").open&&q('.wf-card[data-run="'+child+'"]'),"完成接续后应定位确切下游版本");
+        continue;
+      }
       await wait(()=>$(dialog+"-dialog").open,"打开"+next);
       check($("prod-runs").value===id,"没有载入指定版本");
       $(dialog+"-close").click();await show();

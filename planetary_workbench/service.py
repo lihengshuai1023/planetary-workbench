@@ -1,7 +1,11 @@
 """应用服务边界。月球后台作业与参考依赖图独立。"""
 
+import importlib.util
+import json
+
 from . import __version__
-from .domain import GOALS
+from .auditstate import atomic_json
+from .domain import GOALS, ValidationError
 from .store import TaskStore
 from .catalog import Catalog
 from .basemap import BasemapManager
@@ -29,7 +33,9 @@ from .control_network import ControlNetworks
 from .joint_adjustment import JointAdjustment
 from .task_delete import TaskDelete
 from .data_kernel_trash import KernelTrash
-import importlib.util
+
+
+ADVANCED_PANELS = frozenset({"prod-tune", "cn-ground-more", "cn-initial-options"})
 
 
 class WorkbenchService:
@@ -62,6 +68,42 @@ class WorkbenchService:
         self.task_delete = TaskDelete(self)
         self.kernel_trash = KernelTrash(self)
 
+    _nav_options = frozenset(("professional", "control-panel", "compute-panel", "commands-panel", "data-center"))
+
+    def navigation_preferences(self):
+        try:
+            saved = json.loads((self.store.data_dir / "navigation.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return []
+        return sorted(key for key in self._nav_options if key in saved) if isinstance(saved, list) else []
+
+    def save_navigation_preferences(self, options):
+        if not isinstance(options, list) or any(
+            not isinstance(key, str) or key not in self._nav_options for key in options
+        ):
+            raise ValidationError("请仅提交导航模式和固定模块")
+        keys = sorted(set(options))
+        atomic_json(self.store.data_dir / "navigation.json", keys)
+        return keys
+
+    def panel_preferences(self):
+        try:
+            saved = json.loads((self.store.data_dir / "advanced-panels.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return []
+        if not isinstance(saved, list):
+            return []
+        return sorted(key for key in ADVANCED_PANELS if key in saved)
+
+    def save_panel_preferences(self, expanded):
+        if not isinstance(expanded, list) or any(
+            not isinstance(key, str) or key not in ADVANCED_PANELS for key in expanded
+        ):
+            raise ValidationError("请仅提交高级设置面板的展开状态")
+        keys = sorted(set(expanded))
+        atomic_json(self.store.data_dir / "advanced-panels.json", keys)
+        return keys
+
     def capabilities(self):
         return {"version": __version__, "goals": GOALS,
                 "features": {"persistent_tasks": True, "environment_probe": True,
@@ -85,14 +127,15 @@ class WorkbenchService:
         return self.dependencies.report()
 
     def configuration(self):
-        from .basic_setup import describe
+        from .basic_setup import current_setup
         report = self.environment()
         if "fingerprint" in report:
-            report["setup"] = describe(report)
+            report["setup"] = current_setup(report)
             if getattr(self, "setup_started", False):
                 report["setup"]["auto_started"] = True
                 self.setup_started = False
             if getattr(self, "setup_error", None):
+                report["setup"]["startup_issue"] = self.setup_error
                 report["setup"]["summary"] = self.setup_error
                 self.setup_error = None
         return report

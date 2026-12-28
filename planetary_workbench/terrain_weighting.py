@@ -30,15 +30,15 @@ def registration_issues(rows, spacing, limit):
         status=row["status"]
         if status=="anchor":
             continue
-        if status not in ("reported","adjusted","no_improvement") or row.get("horizontal")!="estimated":
+        if status not in ("reported","adjusted","adjusted_xyz","no_improvement") or row.get("horizontal")!="estimated":
             issues.append(dict(id=row["id"],reason="registration",status=status))
             continue
         # Keep the registration fit and its independent spatial comparison together.
-        stats=row["after_vertical" if status=="adjusted" else "before"]
+        stats=row["after_xyz" if status=="adjusted_xyz" else "after_vertical" if status=="adjusted" else "before"]
         tolerance=min(.2*spacing, .25*limit)
         if (not math.hypot(row["dx_m"],row["dy_m"])<=.5*spacing or
                 not abs(stats["median"])<=tolerance or
-                not abs(row["offset_m"]+row["correction_m"])<=tolerance):
+                not abs(row["plane_bias_m" if status=="adjusted_xyz" else "offset_m"]+row["correction_m"])<=tolerance):
             issues.append(dict(id=row["id"],reason="displacement",status=status))
     return issues
 

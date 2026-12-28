@@ -46,8 +46,48 @@ def _save(db, report):
                          ("skipped_count", "skipped"), ("restored_count", "restored")):
         report[field] = sum(i["status"] == state for i in rows)
     report["released_bytes"] = sum(i["released_bytes"] for i in rows)
-    report["status"] = "completed"
+    report["status"] = "running" if any(i["status"] == "pending" for i in rows) else "completed"
     cleanup._record(db, report)
+
+
+def _reconcile(item, path, batch):
+    # A rename may already have succeeded when writing the receipt was interrupted.
+    # Recover the signature from the batch first: a new file at the old name is not ours.
+    with archive_files.directory(path.parent) as parent:
+        try:
+            with task_delete._trash(parent, batch) as folder:
+                stored = archive_files.regular_stat(folder, path.name)
+                if "trash" in item:
+                    isolated = task_delete._interrupted_cleanup(folder, item)
+                    if isolated:
+                        item.update(status="pending", isolated=isolated, reason="上次清除中断，已找到隔离中的原件，请先还原。")
+                        return
+                    if "isolated" in item and stored is not None:
+                        raise ConflictError("回收站存在同名文件，请先核对隔离记录")
+        except FileNotFoundError:
+            if item["status"] != "pending" or "trash" in item:
+                raise  # A missing batch directory may be temporarily unavailable.
+            stored = None
+        if stored is not None:
+            if item["status"] == "pending":
+                # A failed restore may already have an authenticated trash signature.
+                # Only the very first move lacks a post-rename ctime.
+                item["trash"] = (task_delete._verify(stored, item["trash"]) if "trash" in item else
+                                 task_delete._verify(stored, item["attrs"], renamed=True))
+                item["status"] = "trashed"
+            return
+        original = archive_files.regular_stat(parent, path.name)
+        if original is None and item["status"] == "trashed":
+            # Both directories were opened successfully. Deletion may have preceded
+            # a crash, but we cannot attribute the missing file or count freed space.
+            item.update(status="skipped", reason="原目录和回收站均未找到文件，无法核实清除结果，不计释放空间。")
+            return
+        actual = (task_delete._verify(original, item["restored_signature"]) if "restored_signature" in item else
+                  task_delete._verify(original, item["attrs"], renamed=True))
+        if item["status"] == "pending" and actual == item["attrs"]:
+            item.update(status="skipped", reason="原文件未移走")
+        else:
+            item.update(status="restored", reason="已在原目录核对还原文件")
 
 
 class KernelTrash:
@@ -126,11 +166,15 @@ class KernelTrash:
                             raise ValidationError("预览后本地核文件发生变化")
                         item["trash"] = task_delete._move(item, batch)
                         item.update(status="trashed", reason="已移入同盘回收站，可还原或永久清除")
+                    except task_delete.RollbackFailed as exc:
+                        # Keep the original receipt actionable even if both renames
+                        # were interrupted. Only restore may reconcile this batch.
+                        item.update(status="pending", reason=_reason(exc))
                     except (OSError, ValueError) as exc:
+                        item.pop("_rollback", None)
                         item.update(status="skipped", reason=_reason(exc))
                 _save(db, report)
-            self.inventory.refresh()
-            return report
+            return self.inventory.refresh_after_commit(report)
 
     def restore(self, payload):
         return self._finish(payload, restore=True)
@@ -144,30 +188,29 @@ class KernelTrash:
             report = self.service.cleanup.history(batch)
             if report.get("operation") != "kernel" or not (report["trashed_count"] or report["status"] == "running"):
                 raise ConflictError("这次记录中没有待处理的按景核")
+            report["last_action"] = "restore" if restore else "purge"
             scan = task_files._scan(self.service, "", {})
             pending = []
             for item in report["items"]:
                 if item["status"] not in ("trashed", "pending"):
                     continue
-                path, trash = task_delete._paths(item, batch)
-                key = data_inventory._key(trash)
+                path, _ = task_delete._paths(item, batch)
                 if (data_inventory._key(path) != item["id"] or len(path.parents) < 4
                         or path.parents[1].name != "kernels" or not data_inventory._scene_kernel(path, path.parents[2].name)):
                     raise ValidationError("按景核回收记录与原路径不符")
-                if item["status"] == "pending":
-                    # An interrupted move may have committed the rename before the final report.
-                    if not restore:
-                        raise ValidationError("上次回收中断，请先还原并核对原文件")
-                    with archive_files.directory(path.parent) as parent:
-                        info = archive_files.regular_stat(parent, path.name)
-                        if info is not None:
-                            task_delete._verify(info, item["attrs"])
-                            item.update(status="skipped", reason="原文件未移走")
-                            continue
-                        with task_delete._trash(parent, batch) as folder:
-                            item["trash"] = task_delete._verify(archive_files.regular_stat(folder, path.name),
-                                                               item["attrs"], renamed=True)
-                    item["status"] = "trashed"
+                if item["status"] == "pending" and not restore:
+                    raise ValidationError("上次回收中断，请先还原并核对原文件")
+                try:
+                    _reconcile(item, path, batch)
+                except (ValueError, OSError) as exc:
+                    item["reason"] = _reason(exc)
+                    continue
+                if item["status"] != "trashed" and not (restore and "isolated" in item):
+                    continue
+                # The file can be one level deeper after an interrupted unlink.
+                # Check the exact source path, including locks and task references.
+                _, trash = task_delete._paths(item, batch)
+                key = data_inventory._key(trash)
                 if key in scan.files or db.execute("SELECT 1 FROM activity_tasks WHERE id=?", (key,)).fetchone():
                     item["reason"] = "回收站文件已被重新引用，请先检查任务"
                     continue
@@ -182,6 +225,8 @@ class KernelTrash:
                 scan._add(trash, None, "other", "回收站")
                 scan.files[key]["scene_kernel"] = True  # include in saved command input checks
                 pending.append((item, path, key))
+            if not restore and any(i["status"] == "pending" for i in report["items"]):
+                pending.clear()  # New evidence of an interrupted cleanup. Do not continue purging this batch.
             locked = task_files._finish(self.service, scan)
             for item, path, key in pending:
                 record = scan.files[key]
@@ -200,10 +245,30 @@ class KernelTrash:
                         task_delete._move(item, batch, restore=True)
                         item.update(status="restored", reason="已还原到原目录")
                     else:
-                        task_delete._purge_file(item, batch)
+                        try:
+                            task_delete._purge_file(item, batch)
+                        except (OSError, ValueError):
+                            if "_purged" not in item and "_rollback" not in item:
+                                _reconcile(item, path, batch)
+                                if item["status"] != "trashed":
+                                    continue
+                            raise
                         item.update(status="removed", reason="已永久清除", released_bytes=item["estimated_bytes"])
+                except task_delete.RollbackFailed as exc:
+                    item.update(status="pending", reason=_reason(exc))
+                    if exc.restored is not None:
+                        item["restored_signature"] = exc.restored
                 except (ValueError, OSError) as exc:
-                    item["reason"] = _reason(exc)
+                    if "_rollback" in item:
+                        # The descriptor was checked while the file was still locked.
+                        # Never adopt an arbitrary replacement from a later rescan.
+                        if "isolated" in item:
+                            item["isolated"]["attrs"] = item.pop("_rollback")
+                        else:
+                            item["trash"] = item.pop("_rollback")
+                    if item.pop("_purged", False):
+                        item.update(status="removed", reason="已清除，但目录同步失败。请复查磁盘，不计释放空间。")
+                    else:
+                        item["reason"] = _reason(exc)
             _save(db, report)
-        self.inventory.refresh()
-        return report
+        return self.inventory.refresh_after_commit(report)

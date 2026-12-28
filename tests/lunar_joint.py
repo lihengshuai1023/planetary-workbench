@@ -91,6 +91,21 @@ def prepare(data,root,large):
     return binding
 
 
+def verified_solution(api,task,run,version,mode,started=None):
+    """Match one successful solution to the requested network, including its version."""
+    states=[started] if started is not None else api.history(task,run,refresh=False)
+    item=next((s for s in states if s["status"]=="succeeded" and s["task_id"]==task
+               and s["run_id"]==run and s["version"]==version and s["options"]["mode"]==mode),None)
+    if not item:
+        raise ValueError(f"控制网 {run} 的版本 {version} 没有匹配的 {mode} 成功解")
+    result=api.detail(task,run,item["id"])
+    binding={k:item[k] for k in ("run_id","version","id","solution_sha256")}
+    if (result["stale"] or result["binding"]!=binding or result["options"]["mode"]!=mode
+            or result["network_sha256"]!=item["network_sha256"]):
+        raise ValueError("相机解已失效，或与指定控制网版本、求解方式不一致")
+    return item,result
+
+
 def validate(data,root,solve=False):
     """Recheck an existing isolated run or run fresh solutions. Do not touch archived files."""
     from math import radians, tan, sin, cos
@@ -102,23 +117,16 @@ def validate(data,root,solve=False):
     task=ref["task"]
     run,version=ref["run"],ref["version"]
     large=len(ref["ids"])==35
-    if not solve and not api.history(task,run):
-        job=next(j for r in app.control.history(task) for j in api.history(task,r["id"])
-                 if j["status"]=="succeeded" and j["options"]["mode"]=="joint")
-        run,version=job["run_id"],job["version"]
     cases={}
     for mode in ["joint","sensor"] if large else ["joint"]:
+        started=None
         if solve:
             body=dict(version=version,options=dict(surface_index=ref["anchor"],anchors=[ref["anchor"]],mode=mode))
             plan=api.preview(task,run,body)
             state=api.start(task,run,dict(body,reviewed=plan["reviewed"]))
-            item=wait(lambda:next(j for j in api.history(task,run) if j["id"]==state["id"]))
-        else:
-            item=next(j for j in api.history(task,run) if j["status"]=="succeeded" and
-                      j["version"]==version and j["options"]["mode"]==mode)
+            started=wait(lambda:next(j for j in api.history(task,run) if j["id"]==state["id"]))
+        item,detail=verified_solution(api,task,run,version,mode,started)
         cases[mode]=item["id"]
-        detail=api.detail(task,run,item["id"])
-        assert not detail["stale"]
         expected=(35 if mode=="joint" else 30) if large else 3
         assert len(detail["cameras"])==expected
         if mode=="joint":

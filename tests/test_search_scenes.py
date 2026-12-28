@@ -79,18 +79,38 @@ class SceneTests(TransferFixture):
         self.assertLessEqual(len(page["footprints"]), 1)
         chosen = self.searches.selection(self.tid, self.sid)
         self.assertEqual(chosen["selected_ids"], [page["items"][0]["id"]])
+        self.assertEqual(chosen["selection_key"], page["selection_key"])
         self.assertEqual([v["scene"] for v in chosen["items"]], ["M117027072R"])
         rows = list(csv.DictReader(io.StringIO(self.searches.export(self.tid, self.sid).lstrip("\ufeff"))))
         self.assertEqual([v["scene_id"] for v in rows], ["M117027072R"])
         self.assertEqual(set(rows[0]["source_product_ids"].split("|")), {"M117027072RE","M117027072RC"})
         preview = self.planner.batch_preview(self.tid, self.sid)
         self.assertEqual(preview["scene_ids"], ["M117027072R"])
+        self.assertEqual(preview["selection_key"], page["selection_key"])
         self.assertEqual(self.searches._record(self.tid, self.sid)[2], set(ids))
         self.assertEqual(self.searches.review_region(self.tid, self.sid)["selected_count"], 1)
         self.searches.select(self.tid, self.sid, {"ids":ids[:1], "selected":False})
         self.assertEqual(self.searches.selection(self.tid, self.sid),
-                         dict(selected_ids=[],items=[],offset=0,has_more=False))
+                         dict(selected_ids=[],items=[],offset=0,has_more=False,selection_key=online_search.fingerprint([])))
         self.assertEqual(self.planner.batch_preview(self.tid, self.sid)["ids"], [])
+
+    def test_cdr_only_legacy_selection_review_uses_page_scene_and_full_key(self):
+        self.load()
+        with self.searches.connection() as db:
+            db.execute("UPDATE searches SET selection=? WHERE id=?",
+                       (json.dumps([PREFIX+"M117027072RC"]), self.sid))
+        page = self.searches.page(self.tid, self.sid, q="not-matched")
+        self.assertEqual(len(page["outside_selection"]), 1)
+        selection = self.searches.selection(self.tid, self.sid, subset=page["outside_selection"])
+        self.assertEqual(selection["selected_ids"], page["outside_selection"])
+        self.assertEqual(selection["selection_key"], page["selection_key"])
+        preview = self.planner.batch_preview(self.tid, self.sid)
+        self.assertEqual(preview["selection_key"], page["selection_key"])
+        self.assertEqual(preview["ids"], [PREFIX+"M117027072RC"])
+        self.assertEqual(preview["selection_aliases"], {preview["ids"][0]: page["outside_selection"][0]})
+        with self.searches.connection() as db:
+            raw = self.planner._selection(db, self.tid, self.sid)
+        self.assertEqual(preview["selection_sha256"], raw["selection_sha256"])
 
     def test_cart_existing_under_other_suffix_is_reused(self):
         self.load()

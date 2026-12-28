@@ -11,10 +11,23 @@ DEFAULTS = dict(blend="multiscale", balance=True, fallback=False, max_shift_px=1
 TRANSITION_HALO=96
 PROFILE_HALO=304
 SEAM_TONE_HALO=624
+PROTECTED_HALO=800
 PAIR_HALO=72
 SCRIPTS = ("dom_fusion.py","dom_transition.py","dom_profiles.py","dom_seam_tone.py","dom_pairs.py","dom_review.py","dom_model.py","dom_render.py","terrain_raster.py",
            "production_raster.py","coverage_metrics.py","rework_raster.py")
 GROUPS = ("nac-iof","nac-radiance","shadowcam-radiance")
+
+
+def display_halo(opts):
+    """Additional native-pixel support for both seam edits and terrain refreshes."""
+    margin=PAIR_HALO if opts.get("seam_pairs") else 0
+    if opts.get("transition"):
+        margin+=TRANSITION_HALO
+        if opts.get("halo_guard"):
+            margin+=PROFILE_HALO
+        if opts.get("seam_tone"):
+            margin+=PROTECTED_HALO if opts.get("protect_peaks") else SEAM_TONE_HALO
+    return margin
 
 
 def _rule(rule, ids):
@@ -33,7 +46,7 @@ def _rule(rule, ids):
 
 
 def settings(raw):
-    if set(raw)-DEFAULTS.keys()-{"mode","parent_id","ortho_ids","rules","transition","halo_guard","seam_tone","seam_pairs","sun_guided","guard_edges","source_review"}:
+    if set(raw)-DEFAULTS.keys()-{"mode","parent_id","ortho_ids","ortho_runs","rules","transition","halo_guard","seam_tone","protect_peaks","seam_pairs","sun_guided","guard_edges","source_review"}:
         raise ValidationError("DOM 融合参数不完整或不受支持，请重新设置")
     opts={**DEFAULTS,"rules":[],**raw}
     if type(opts.get("transition",False)) is not bool or (opts.get("transition") and opts["blend"]!="adaptive"):
@@ -50,6 +63,10 @@ def settings(raw):
         raise ValidationError("请选择接缝引导或初版明暗带保护中的一种，两者不能叠加")
     if not opts.get("seam_tone"):
         opts.pop("seam_tone",None)
+    if type(opts.get("protect_peaks",False)) is not bool or opts.get("protect_peaks") and not opts.get("seam_tone"):
+        raise ValidationError("原有峰谷保护仅适用于接缝引导，请检查过渡方法")
+    if not opts.get("protect_peaks"):
+        opts.pop("protect_peaks",None)
     if type(opts.get("seam_pairs",False)) is not bool or (opts.get("seam_pairs") and opts["blend"]!="adaptive"):
         raise ValidationError("接缝两景复核需要局部匀光与接缝精修，请重新选择显示方式")
     if not opts.get("seam_pairs"):
@@ -67,10 +84,8 @@ def settings(raw):
     if not opts.get("guard_edges"):
         opts.pop("guard_edges",None)
     ids=opts.get("ortho_ids")
-    if (not isinstance(ids,list) or not 1<=len(ids)<=64
-            or not all(isinstance(k,str) and re.fullmatch("ortho-[0-9]{1,3}",k) for k in ids)
-            or len(ids)!=len(set(ids))):
-        raise ValidationError("请选择同一运行中 1–64 份不同的正射成果")
+    from . import dom_groups
+    dom_groups.validate(opts)
     if opts["blend"] not in ("multiscale","best","adaptive") or any(type(opts[k]) is not bool for k in ("balance","fallback")):
         raise ValidationError("请核对显示方式、匀光与回退选项")
     for k,title,lo,hi in (("max_shift_px","重影警戒位移",.05,4),("favour_texture","纹理权重",0,3),
@@ -88,11 +103,17 @@ def settings(raw):
 
 
 def prepare(catalog,task,report,opts,path,state,source,invalid):
+    if opts.get("ortho_runs"):
+        from . import dom_groups
+        return dom_groups.prepare(catalog,task,report,opts,path,state,source,invalid)
+    return compose(opts,source,collect(opts,path,state,source,invalid))
+
+
+def collect(opts,path,state,source,invalid):
     by_id={s["id"]:s for s in state["completed"] if s["kind"]=="ortho" and s["id"] not in invalid}
     indices={s["id"]:s["index"] for s in source["steps"] if s["kind"]=="ortho"}
-    grid=source["grids"]["output"]
     records,files,scenes=[],[],[]
-    solution=source.get("camera_solution",{}).get("binding")
+    solution=(source.get("camera_solution") or {}).get("binding")
     for key in opts["ortho_ids"]:
         if key not in by_id or key not in indices:
             raise ValidationError("所选正射有未完成或失效项，请先核实上游运行")
@@ -121,6 +142,12 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
             item["files"][role]=registered["id"]
             files.append(registered)
         scenes.append(item)
+    return dict(upstream=derived.freeze_parent(path,state,records,files),scenes=scenes,binding=solution)
+
+
+def compose(opts,source,inputs):
+    grid=source["grids"]["output"]
+    scenes,solution=inputs["scenes"],inputs["binding"]
     if len({(v["surface"],v["terrain_sha256"]) for v in scenes})!=1:
         raise ValidationError("正射使用的参考地形不同，请用同一高程版本重新正射")
     warnings=["按传感器和单位分别保存取自单景的原值与来源。多尺度图为显示产品，不可用于定量测量。",
@@ -131,6 +158,9 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
         if opts.get("seam_tone"):
             warnings.append("接缝引导直接从过渡前判读图计算，每格最多 ±3.2 级。按原始保护区和主景限制范围，"
                             "复核亮暗带和取整后的变化。不能消除错位或修复相机杂散光。")
+            if opts.get("protect_peaks"):
+                warnings.append("若原有峰谷增强超过 2 级，局部收紧显示调整至每格不足 1 级。"
+                                "部分接缝可能更明显，请查看明暗带复核图中仍需复核的位置。")
             if not opts.get("sun_guided"):
                 warnings.append("未使用逐景光照，仅按影像和保护区限定接缝引导。请重点核查阴影边缘。")
         else:
@@ -151,7 +181,9 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
         warnings.append("单独输出主景质量复核、邻域信号比、异源备选三层。低信号不代表缺测，备选需复核配准和细节。")
     if opts.get("guard_edges"):
         warnings.append("接缝精修会避让亮度突变。仅变更选景位置，不会修改任一原始观测。请与原版在相同位置检查接缝和真实边缘。")
-    if not solution:
+    if not solution and opts.get("ortho_runs"):
+        warnings.append("多组使用不同相机解。局部配准证据不足或位移超限的区域只选单景，检查接缝后再交付。")
+    elif not solution:
         warnings.append("来源未绑定已核验的联合相机解，接缝处请核对几何偏差。")
     if not all("support" in v["files"] for v in scenes):
         warnings.append("已有正射缺逐像元遮挡或地形来源标记，缺失的证据列为未知。")
@@ -164,7 +196,7 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     pixels=grid["width"]*grid["height"]
     estimate=pixels*(60+len(groups)*12+n*14+(10 if opts["blend"]=="adaptive" else 0)+(15 if opts.get("transition") else 0)+(11 if opts.get("halo_guard") else 6 if opts.get("seam_tone") else 0)+(25 if opts.get("seam_pairs") else 0)+(6 if opts.get("sun_guided") else 0)+(16 if opts.get("source_review") else 0))+256*1024**2
     out=dict(title=f"DOM 择优与融合 · {n} 景",grids=dict(output=grid),images=[],reference=None,
-             estimate=estimate,warnings=warnings,upstream=derived.freeze_parent(path,state,records,files),
+             estimate=estimate,warnings=warnings,upstream=inputs["upstream"],
              scenes=scenes,series=groups,binding=solution,
              algorithm={k:digest(Path(__file__).with_name(k)) for k in SCRIPTS})
     if source.get("targets"):
@@ -178,7 +210,8 @@ def steps(plan):
 
 
 def request(ctx,paths):
-    for name in SCRIPTS:
+    names=SCRIPTS+(("dom_groups.py",) if ctx.plan.get("additional_parents") else ())
+    for name in names:
         if digest(Path(__file__).with_name(name))!=ctx.plan["algorithm"].get(name):
             raise ValidationError("DOM 择优算法发生变化，请重新检查方案")
     scenes=[dict(s,files={k:paths[v] for k,v in s["files"].items()}) for s in ctx.plan["scenes"]]

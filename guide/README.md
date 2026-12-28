@@ -1,8 +1,18 @@
 # 行星摄影测量工作台 · 图文操作手册
 
+先在工作台右下角核对版本。当前开发版的按钮和操作顺序见下方文字说明。第 1–8 章和 49 页 PDF 对应 v0.24.0。
+
+## 当前开发版
+
+- 新建任务时先[按输入选择任务类型](../docs/WORKBENCH_UI.md#新建任务与选择任务类型)。只做[影像检索与下载](../README.md#月球在线观测检索)可跳过科研环境配置。
+- 已有影像可直接[导入并选择本次输入](../docs/WORKBENCH_UI.md#从本地输入进入处理)。首次处理请核对[基础配置](../docs/BASIC_SETUP.md)和[目标成果所需输入](../docs/LUNAR_PRODUCTION.md#按目标选方案)。
+- [智能选片与补缺](../docs/WORKBENCH_UI.md#智能选片后怎样继续) · [立体像对与地形遮挡](../docs/OBSERVATION_ANALYSIS.md) · [接缝与独立检核](../docs/LUNAR_PRODUCTION.md#局部复核和检查依据)
+
 ### [09　开发版增补 · 多源生产与局部返工](09-production.md)
 
-[增补 PDF（8 页）](workbench-production-zh.pdf)　·　智能选片与补缺、LOLA 分轨、控制网复核、多像对 DEM、DOM 接缝、暂停续跑与交付。前八章及原版 PDF 适用于 v0.24.0。
+[当前开发版操作更新](09-production.md#当前开发版操作更新)　·　[增补 PDF（8 页）](workbench-production-zh.pdf) 和章节截图取自 2026 年 12 月 23 日的开发版。
+
+## v0.24.0 图文手册
 
 适用于 v0.24.0 轻量版和完整版 · Ubuntu 26.04 x86_64
 

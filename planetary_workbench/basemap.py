@@ -19,8 +19,10 @@ from .domain import ValidationError
 from .store import now
 
 ASSETS=Path(__file__).parent/"web"/"assets"
-SOURCE_PAGE="https://svs.gsfc.nasa.gov/4720/"
-BASE="https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/"
+SOURCE_PAGE="https://science.nasa.gov/svs/cgi-moon-kit/"
+# Use the official originals directly. The old SVS links redirect to different
+# hosts and the JPEG preview endpoint can transform the pinned 2K asset.
+BASE="https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004700/a004720/"
 REGISTRY={
     "2k":{"filename":"lroc_color_2k.jpg","dimensions":[2048,1024],"max_bytes":2_000_000,
           "estimated_bytes":457942,"expected_sha256":"f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170"},
@@ -41,7 +43,7 @@ def basemap_status():
         valid=image.is_file() and image.stat().st_size<=2_000_000 and digest_file(image)==metadata["sha256"]
         return metadata|{"available":valid,"url":"/assets/moon-2025-2k.jpg",
                          "error":None if valid else "离线底图缺失或校验失败"}
-    except (OSError,ValueError,KeyError):
+    except (OSError,ValueError,KeyError,TypeError,RecursionError):
         return {"available":False,"error":"底图与来源记录不可用"}
 
 
@@ -78,11 +80,12 @@ class BasemapManager:
             state=directory/"state.json"
             if state.is_file() and state.stat().st_size<=65536:
                 progress=json.loads(state.read_text())
+                if not isinstance(progress,dict):raise ValueError("底图进度应为对象")
                 base.update({key:value for key,value in progress.items() if key in ("state","error","downloaded_bytes","total_bytes","resumed_bytes","updated_at")})
                 if progress.get("state")=="ready":base.update(state="invalid",error="底图缓存缺失或校验失败")
                 if progress.get("state") in ("queued","downloading","processing") and not self.busy(key):
                     base.update(state="interrupted",error="下载进程已退出，可重试；不会把部分文件当作底图")
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError,RecursionError):
             base.update(state="invalid",error="缓存记录不可读或格式错误")
         if key=="2k":
             bundled=basemap_status()
@@ -98,11 +101,13 @@ class BasemapManager:
         try:
             path=self.root/"preferences.json"
             if path.stat().st_size>4096:return default
-            value=json.loads(path.read_text());schema=value.pop("schema",1)
+            value=json.loads(path.read_text())
+            if not isinstance(value,dict):return default
+            schema=value.pop("schema",1)
             validated=self.validate_preferences(value)
             if schema<2 and validated['source'] in ('2k','4k'):validated['source']='trek'
             return validated
-        except (OSError,ValueError,TypeError):return default
+        except (OSError,ValueError,TypeError,RecursionError,OverflowError):return default
 
     @staticmethod
     def validate_preferences(payload):
@@ -178,7 +183,9 @@ class BasemapManager:
         resumable=isinstance(etag,str) and re.fullmatch(r'"[^"\r\n]{1,1024}"',etag)
         offset=part.stat().st_size if part.exists() and resumable and previous.get("source_url")==url else 0
         if offset>spec["max_bytes"]:offset=0
-        if previous.get("total_bytes") and offset>=previous["total_bytes"]:offset=0
+        prior_size=previous.get("total_bytes")
+        if prior_size is not None and (type(prior_size) is not int or not offset<prior_size<=spec["max_bytes"]):
+            offset=0
         headers={"User-Agent":"PlanetaryWorkbench/0.5 (local lunar browse cache)"}
         if offset:headers.update({"Range":f"bytes={offset}-","If-Range":previous["etag"]})
         try:response=urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=30)
@@ -189,14 +196,23 @@ class BasemapManager:
         with response:
             if response.geturl()!=url:raise ValidationError("下载重定向到非预期位置，已停止")
             resumed=offset>0 and response.status==206
+            length=response.headers.get("Content-Length")
+            if length is not None and (not re.fullmatch(r"[0-9]{1,19}",length) or int(length)==0):
+                raise ValidationError("来源未提供有效的文件大小，请稍后重试")
             if resumed:
                 content_range=response.headers.get("Content-Range","")
                 match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",content_range)
                 if not match or int(match[1])!=offset:raise ValidationError("服务器断点范围不匹配，请重新下载")
                 if response.headers.get("ETag")!=previous["etag"]:raise ValidationError("来源版本已变化，不能拼接旧文件")
                 total=int(match[3])
+                if (int(match[2])!=total-1 or total<=offset or
+                        (length is not None and int(length)!=total-offset) or
+                        (prior_size is not None and total!=prior_size)):
+                    raise ValidationError("续传字节范围与文件大小不一致，未拼接部分文件")
             else:
-                offset=0;length=response.headers.get("Content-Length");total=int(length) if length else None
+                if response.status!=200 or response.headers.get("Content-Range") is not None:
+                    raise ValidationError("未收到完整的底图响应，原有断点已保留")
+                offset=0;total=int(length) if length else None
             if total is not None and total>spec["max_bytes"]:raise ValidationError("下载体积超过本资源上限")
             state={"state":"downloading","source_url":url,"etag":response.headers.get("ETag"),
                    "downloaded_bytes":offset,"total_bytes":total,"resumed_bytes":offset,"error":None,"updated_at":now()}
@@ -223,7 +239,7 @@ class BasemapManager:
         part.replace(directory/"source.original");display_part.replace(directory/"display.jpg")
         metadata=json.loads((ASSETS/"moon.json").read_text())
         metadata.update(id=f"nasa-svs-4720-color-2025-{key}",title=f"NASA SVS · 2025 月球 {key.upper()} 浏览底图",
-            source_url=url,downloaded_at=now(),bytes=(directory/"display.jpg").stat().st_size,
+            source_url=url,source_page=SOURCE_PAGE,downloaded_at=now(),bytes=(directory/"display.jpg").stat().st_size,
             width=spec["dimensions"][0],height=spec["dimensions"][1],sha256=digest_file(directory/"display.jpg"),
             source_sha256=source_sha,source_bytes=count,source_mode=source_mode,source_sample_bits=sample_bits,
             publisher_checksum="not_provided" if not spec["expected_sha256"] else "pinned_local_reference",

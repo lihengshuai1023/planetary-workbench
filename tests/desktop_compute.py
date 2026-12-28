@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from desktop_archive import run_window
 from test_production_rasters import prepare
+from planetary_workbench.production_grid import make_grid
 
 
 def main():
@@ -29,7 +30,12 @@ def main():
         svc,tid,_=prepare(Path(temp),os.environ["PLANETARY_TEST_GDAL_PREFIX"])
         other=svc.store.create_task({"name":"没有调度的任务"})["id"]
         svc.basemaps.save_preferences({"source":"2k","opacity":1.0,"show_grid":True})
-        print(run_window(svc,dict(task=tid,other=other),capture,script_name="desktop_compute.js",timeout=92))
+        extent=make_grid(svc.store.get_task(tid)["region"],30)["extent"]
+        destination=Path(temp)/"仅预演"
+        destination.mkdir()
+        print(run_window(svc,dict(task=tid,other=other,extent=extent,delivery=str(destination)),
+                         capture,script_name="desktop_compute.js",timeout=92))
+        assert not list(destination.iterdir())
         runs=svc.production.list(tid)["items"]
         assert len(runs)==2
         verified=[svc.production.detail(tid,r["id"])["completed"][0].get("node") for r in runs]

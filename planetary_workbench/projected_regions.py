@@ -12,12 +12,43 @@ MAX_SEGMENT_M=10000.0
 ROUNDTRIP_TOLERANCE_M=0.001
 
 
-def convert_ring(points,crs):
-    from pyproj import Transformer,__version__,proj_version_str
+def _check_geographic(lon,lat):
+    if not -180<=lon<=180 or not -90<=lat<=90:
+        raise ValidationError("反算坐标超出月球经纬范围")
+    if abs(lat)>89.999999999:
+        raise ValidationError("普通投影 SHP 边界触及极点，请分区或使用工作台原生极区格式")
+
+
+def _check_edge(a,b):
+    if abs(a[0]-b[0])>180:
+        raise ValidationError("普通投影 SHP 反算后跨经度接缝或环绕极点，请分区或使用工作台原生极区格式")
+
+
+def transformers(crs):
+    """同一批文件共享同一套投影定义，不随要素和分环重复创建。"""
+    from pyproj import Transformer
     try:
         inverse=Transformer.from_crs(crs,crs.geodetic_crs,always_xy=True,allow_ballpark=False)
         forward=Transformer.from_crs(crs.geodetic_crs,crs,always_xy=True,allow_ballpark=False)
     except Exception as exc:raise ValidationError('无法建立月球原生投影反算：'+str(exc)) from exc
+    return inverse,forward
+
+
+def preview_vertices(rings,inverse):
+    """预览只核对原始顶点，选定要素后再做完整边界加密和往返检查。"""
+    try:
+        geographic=[list(inverse.itransform(r,errcheck=True)) for r in rings]
+    except Exception as exc:
+        raise ValidationError("顶点超出投影有效范围") from exc
+    for ring in geographic:
+        for a,b in zip(ring,ring[1:]):
+            _check_geographic(*a)
+            _check_edge(a,b)
+
+
+def convert_ring(points,crs,*,transforms=None):
+    from pyproj import __version__,proj_version_str
+    inverse,forward=transforms or transformers(crs)
     if not all(len(p)==2 and all(math.isfinite(v) for v in p) for p in points):raise ValidationError('投影坐标含非有限值')
     max_roundtrip=0.0;max_edge=0.0;calls=0;cache={};output=[]
 
@@ -31,9 +62,9 @@ def convert_ring(points,crs):
             lon,lat=inverse.transform(*point,errcheck=True)
             x,y=forward.transform(lon,lat,errcheck=True)
         except Exception as exc:raise ValidationError('顶点超出投影有效范围：'+str(exc)) from exc
-        if not all(math.isfinite(v) for v in (lon,lat,x,y)) or not -180<=lon<=180 or not -90<=lat<=90:
-            raise ValidationError('反算坐标超出月球经纬范围')
-        if abs(lat)>89.999999999:raise ValidationError('边界触及极点，经度含糊；当前区域模型尚不支持')
+        _check_geographic(lon,lat)
+        if not all(math.isfinite(v) for v in (x,y)):
+            raise ValidationError('回投影坐标不是有限数值')
         error=math.hypot(x-point[0],y-point[1]);max_roundtrip=max(max_roundtrip,error)
         if error>ROUNDTRIP_TOLERANCE_M:raise ValidationError('投影坐标往返误差超过 1 mm，未载入区域')
         cache[key]=[lon,lat];return cache[key]
@@ -44,7 +75,7 @@ def convert_ring(points,crs):
 
     def segment(a,b,ga,gb,depth=0):
         nonlocal max_edge
-        if abs(ga[0]-gb[0])>180:raise ValidationError('反算边界跨经度接缝或环绕极点，当前区域模型尚不支持')
+        _check_edge(ga,gb)
         worst=0.0;middle=None;gm=None
         for t in (.25,.5,.75):
             point=[a[i]+(b[i]-a[i])*t for i in (0,1)];actual=geographic(point)

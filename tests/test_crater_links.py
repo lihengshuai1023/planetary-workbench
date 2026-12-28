@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +92,27 @@ class Binding(unittest.TestCase):
         with patch.object(tables,"_previous",return_value=(stored["rows"]["0"],{},{})):
             with self.assertRaisesRegex(ValidationError,"一景"):
                 prepare(dict(m1=dict(a,original="old"),m3=dict(b,original="old")))
+
+    def test_jobs_with_bad_history_do_not_hide_other_results(self):
+        refs=[dict(id=k,path=k+".cub") for k in ("a","b")]+[dict(id=k,path=k+".tif") for k in ("oa","ob")]
+        source=dict(run_sha256="v",ortho=[dict(path=k+".tif",step=k,sha256="a"*64) for k in ("oa","ob")])
+        record=dict(id="oa",image_sha256="a"*64,count=9,csv="a.csv")
+        good=dict(id="a"*32,name="yolo_crater",status="succeeded",created_at="now",detections=[record])
+        other=dict(good,id="e"*32,detections=[dict(record,image_sha256="b"*64)])
+        def history(task,*,include_logs,issues):
+            self.assertFalse(include_logs)
+            issues.append("一条无效记录")
+            return [dict(good,id="b"*32,detections=[dict(id="ob",image_sha256="a"*64)]),
+                    dict(good,id="c"*32,detections=None),
+                    dict(good,id="d"*32,detections=[record,record]),other,good]
+        service=SimpleNamespace(store=SimpleNamespace(get_task=lambda t:{}),
+                                catalog=SimpleNamespace(references=lambda t:refs),
+                                commands=SimpleNamespace(history=history))
+        with patch.object(tables,"reference",side_effect=lambda r:r), patch.object(ground,"_source",return_value=source):
+            result=tables.available(service,"t",dict(run="r",ids=["a","b"]))
+        self.assertEqual([[job["id"] for job in item["jobs"]] for item in result["items"]],[["a"*32],[]])
+        self.assertEqual(result["issues"][0],"一条无效记录")
+        self.assertIn("3 批",result["issues"][1])
 
     def test_threshold_limits(self):
         for params in (dict(extra=1),dict(methods=[]),dict(methods=["vote"]*2),dict(gate=10),

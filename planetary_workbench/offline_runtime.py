@@ -105,13 +105,13 @@ def _check_structure(prefix):
             raise ValidationError(f"离线科研环境缺少可执行程序 {binary}")
 
 
-def install_bundle(directory, destination, expected_fingerprint):
-    """在工作台专用的新目录原子落地，后续程序启动验证与配置切换交给调用方。"""
+def inspect_destination(destination, expected_fingerprint):
+    """重试预估与实际安装共用同一套版本、位置和工具检查，不创建目录。"""
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
         raise ValidationError("离线科研环境需要 Linux x86_64")
     if expected_fingerprint != BUNDLE_SHA256:
         raise ValidationError("科研环境版本已变化，请重新生成配置计划")
-    root, target = Path(directory), Path(destination).absolute()
+    target = Path(destination).absolute()
     if target.is_symlink():
         raise ValidationError("科研环境安装位置不能是符号链接")
     target = target.resolve()
@@ -121,9 +121,21 @@ def install_bundle(directory, destination, expected_fingerprint):
         marker = target / MARKER
         if (not marker.is_file() or marker.is_symlink() or marker.stat().st_size != 64
                 or marker.read_bytes() != BUNDLE_SHA256.encode()):
-            raise ValidationError("科研环境目标目录已存在，不覆盖原有文件")
-        _check_structure(target)
+            raise ValidationError("科研环境目标目录已存在，未覆盖原有文件。请重新生成补齐计划。")
+        try:
+            _check_structure(target)
+        except ValidationError as exc:
+            raise ValidationError(f"{exc}。原安装目录已保留，请重新生成补齐计划。") from exc
+        return target, True
+    return target, False
+
+
+def install_bundle(directory, destination, expected_fingerprint):
+    """在工作台专用的新目录原子落地，后续程序启动验证与配置切换交给调用方。"""
+    target, installed = inspect_destination(destination, expected_fingerprint)
+    if installed:
         return target
+    root = Path(directory)
     manifest = load_manifest(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(target.parent).free < MINIMUM_FREE_BYTES:

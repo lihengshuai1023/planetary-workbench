@@ -3,6 +3,7 @@ import csv
 import io
 import importlib.util
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,24 @@ def box(w,s,e,n):
 
 @unittest.skipUnless(importlib.util.find_spec('shapely'),'轮廓关系检查需要可选 Shapely')
 class SpatialTests(unittest.TestCase):
+    def test_ordinary_area_holes_latitude_zero_and_unknown(self):
+        # 按纬度带独立核对面积。30–60°不应刚好等于0–60°的一半。
+        target=box(0,0,4,60)
+        target["coordinates"].extend(box(1,10,3,20)["coordinates"])
+        source=[box(0,0,4,30),box(0,30,4,60),box(-1,-1,5,62),
+                box(1,11,2,12),box(4,30,5,31),None]
+        checked,summary=search_spatial.review([dict(footprint=g) for g in source],dict(geometry=target))
+        def band(degrees,low,high):
+            return 1737400**2*math.radians(degrees)*(math.sin(math.radians(high))-math.sin(math.radians(low)))
+        total=band(4,0,60)-band(2,10,20)
+        self.assertAlmostEqual(summary["study_area_m2"]/total,1,places=12)
+        north=band(4,30,60)/total
+        for row,ratio in zip(checked,[1-north,north,1,0,0]):
+            rel=row["region_relation"]
+            self.assertAlmostEqual(rel["overlap_m2"]/total,ratio,places=12)
+            self.assertAlmostEqual(rel["coverage_percent"],ratio*100,places=9)
+        self.assertNotIn("coverage_percent",checked[-1]["region_relation"])
+
     def test_holes_multipart_boundary_and_missing_geometry_remain_distinct(self):
         geometry={'type':'MultiPolygon','coordinates':[
             box(0,0,10,10)['coordinates']+box(3,3,7,7)['coordinates'],
@@ -80,6 +99,8 @@ class SavedSpatialTests(unittest.TestCase):
 
     def test_spatial_filter_paging_selection_and_export_do_not_change_each_other(self):
         page=self.create();sid=page['id']
+        self.assertEqual(self.client.page(self.task['id'],sid,min_coverage=0)['matched'],2)
+        self.assertEqual(self.client.page(self.task['id'],sid,min_coverage=.1)['matched'],1)
         self.client.select(self.task['id'],sid,{'ids':['source:0','source:1'],'selected':True})
         for kind,count in (('all',3),('intersects',1),('disjoint',1),('not_checked',1)):
             filtered=self.client.page(self.task['id'],sid,relation=kind)
@@ -87,6 +108,8 @@ class SavedSpatialTests(unittest.TestCase):
         rows=list(csv.DictReader(io.StringIO(self.client.export(self.task['id'],sid).lstrip('\ufeff'))))
         self.assertEqual([v['region_relation'] for v in rows],['intersects','disjoint'])
         self.assertTrue(rows[0]['region_geometry_sha256'])
+        self.assertGreater(float(rows[0]["estimated_study_coverage_percent"]),0)
+        self.assertEqual(float(rows[1]["estimated_study_coverage_percent"]),0)
         with self.assertRaises(online_search.ValidationError):self.client.page(self.task['id'],sid,relation='anything')
 
     def test_review_uses_saved_region_preserves_selection_and_survives_reopen(self):
@@ -109,8 +132,10 @@ class SavedSpatialTests(unittest.TestCase):
             for item in document['items']:item.pop('region_relation')
             db.execute('UPDATE searches SET document=? WHERE id=?',(json.dumps(document),sid))
         self.assertEqual(self.client.page(self.task['id'],sid,relation='not_checked')['matched'],3)
+        self.assertEqual(self.client.page(self.task['id'],sid,min_coverage=0)['matched'],0)
         self.client.review_region(self.task['id'],sid)
         self.assertEqual(self.client.page(self.task['id'],sid,relation='intersects')['matched'],1)
+        self.assertEqual(self.client.page(self.task['id'],sid,min_coverage=0)['matched'],2)
 
     def test_concurrent_selection_is_preserved_and_concurrent_document_changes_are_rejected(self):
         page=self.create();sid=page['id'];original=search_spatial.review

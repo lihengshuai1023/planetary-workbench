@@ -71,7 +71,13 @@ class ProjectedTests(unittest.TestCase):
                [[-100,-100000],[100,-100000],[0,-101000],[-100,-100000]],
                [[float('nan'),100],[200,100],[200,200],[float('nan'),100]]]
         for ring in cases:
-            with self.subTest(ring=ring),self.assertRaises(ValidationError):import_shape(fixture([[ring]],crs.to_wkt()),0,MOON_PROJECTED_INPUT)
+            with self.subTest(ring=ring):
+                valid=[[10000,100000],[11000,100000],[10500,101000],[10000,100000]]
+                files=fixture([[ring],[valid]],crs.to_wkt())
+                self.assertEqual([r["eligible"] for r in inspect(files)["features"]],[False,True])
+                with self.assertRaises(ValidationError):import_shape(files,0,MOON_PROJECTED_INPUT)
+                region=import_shape(files,1,MOON_PROJECTED_INPUT)
+                self.assertEqual(validate_region(region)["import_provenance"]["feature_index"],1)
 
     def test_explicit_projected_confirmation_required_and_unknown_projection_refused(self):
         from pyproj import CRS

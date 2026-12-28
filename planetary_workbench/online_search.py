@@ -12,11 +12,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date
 from contextlib import closing, contextmanager
 
 from .domain import ValidationError,ConflictError,validate_region
+from .auditstate import fingerprint
 from .store import now
+from .observation_time import observation_utc
 from . import search_spatial, search_batches, search_index, image_filters, __version__, effective_coverage as ec
 from . import footprint_audit, search_footprints, search_window, image_directory
 
@@ -26,6 +28,22 @@ DATASETS={'shadowcam':('luna_shadowcam_pds','KPLO','ShadowCam'),
 MAX_BYTES=16*1024**2
 MAX_RESULTS=5000
 _NAC_PRODUCT = re.compile(re.escape(DATASETS['lroc_nac'][0]) + r':(M[0-9]{9,10}[LR])[EC]')
+_NAC_ID = re.compile(r'(M[0-9]{9,10}[LR])([EC]?)(?:\.IMG)?', re.I)
+
+
+def nac_edr_text(text):
+    """用完整 CDR 编号也能找到同一相机的 EDR，不改普通关键词。"""
+    match = _NAC_ID.fullmatch(text.strip())
+    return match[1].upper() + 'E' if match else text
+
+
+def result_text(document, text):
+    """新快照允许用定标编号匹配景号，不伪造未检索的 CDR 产品记录。"""
+    if document.get('nac_metadata')=='EDR':
+        match = _NAC_ID.fullmatch(text.strip())
+        if match:
+            return match[1]+'E' if match[2].upper()=='E' else match[1]
+    return text
 
 
 def safe_source_url(value):
@@ -105,7 +123,12 @@ def needs_repair(document):
 
 def query_url(c, interval=None):
     dataset=DATASETS[c['source']][0];query={}
-    if c['text']:query['common-tsvector-text_search']=c['text']
+    # 产品级别是归档检索优化，不改变用户保存的条件或下载选项。
+    level=c['product_type']
+    if c['source']=='lroc_nac' and not level and not c.get('_legacy_mixed'):
+        level='EDR'
+    if c['text']:
+        query['common-tsvector-text_search']=nac_edr_text(c['text']) if level=='EDR' else c['text']
     if c['bounds']:query['common-geography-pgg_search']=','.join(str(c['bounds'][k]) for k in ('west','east','south','north'))
     start,end=c['start_date'],c['end_date'];key=dataset+'-timestamptz-start_time'
     if interval:query[key]=f'rng,{interval[0]},{interval[1]}'
@@ -113,7 +136,7 @@ def query_url(c, interval=None):
     elif start:query[key]=f'rng,{start}T00:00:00Z,9999-12-31T23:59:59.999999Z'
     elif end:query[key]=f'rng,0001-01-01T00:00:00Z,{end}T23:59:59.999999Z'
     if c['max_resolution'] is not None:query[dataset+'-float8-resolution']=f'rng,0,{c["max_resolution"]}'
-    if c['product_type']:query[dataset+'-selectval-edr_cdr_indicator']=c['product_type']
+    if level:query[dataset+'-selectval-edr_cdr_indicator']=level
     params={'datasets':[dataset],'query':query,'map':{}}
     return ENDPOINT+'?'+urllib.parse.urlencode({'MDS_SEARCH':json.dumps(params,separators=(',',':'))})
 
@@ -143,7 +166,16 @@ def fetch(url):
         with metadata_request(url) as response:
             if response.geturl()!=url:raise ValidationError('检索来源发生重定向，未采用结果')
             raw=response.read(MAX_BYTES+1)
-    except (OSError,urllib.error.URLError,http.client.HTTPException) as exc:raise ValidationError('SER 检索网络失败，请保留条件稍后重试：'+str(exc)) from exc
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code==429:
+            raise ValidationError('SER 影像目录请求过于频繁，请稍后重试。') from exc
+        raise ValidationError(f'SER 影像目录未能完成查询（HTTP {exc.code}）。') from exc
+    except (OSError,http.client.HTTPException) as exc:
+        reason=getattr(exc,'reason',exc)
+        if isinstance(reason,TimeoutError) or str(reason).strip().lower()=='timed out':
+            raise search_batches.MetadataTimeout('SER 影像目录响应超时，请稍后重试。') from exc
+        raise ValidationError('SER 影像目录连接失败，请检查网络后重试。') from exc
     if len(raw)>MAX_BYTES:raise search_batches.ResponseTooLarge('检索响应超过 16 MiB，请缩小范围')
     def invalid_constant(value):raise ValueError('Nonfinite JSON value: '+value)
     try:return json.loads(raw,parse_constant=invalid_constant),hashlib.sha256(raw).hexdigest()
@@ -214,10 +246,14 @@ def _normalize_rows(rows,c):
 
 
 def normalize(response,c,*,defer_truncated=False):
-    rows,total=_unpack(response,c)
-    if defer_truncated and total>len(rows):
+    raw,total=_unpack(response,c)
+    rows=search_batches.within_dates(raw,c)
+    if len(rows)!=len(raw):
+        total=None
+    truncated=total is None or total>len(rows)
+    if defer_truncated and truncated:
         return [],total,len(rows),True
-    return _normalize_rows(rows,c),total,len(rows),total>len(rows)
+    return _normalize_rows(rows,c),total,len(rows),truncated
 
 
 def _result_type(item):
@@ -254,6 +290,9 @@ def image_size_estimates(group):
             if lines and bits in (8, 16):
                 role = "raw" if item["id"].endswith("E") else "calibrated"
                 sizes[role] = width*lines*bits//8
+                # 月面 NAC 的定标 I/F 为 16 位。只给预算估算，下载仍查官方文件页。
+                if role == "raw" and bits == 8:
+                    sizes.setdefault("calibrated", width*lines*2)
     return sizes
 
 
@@ -266,8 +305,8 @@ def scene_rows(items):
     def priority(item):
         # 旧检索可能只复核了其中一个产品，优先保留可用来源页和已检查的足迹。
         return (bool(item.get('source_url')),
-                item.get('region_relation', {}).get('status', 'not_checked') != 'not_checked',
-                bool(item.get('footprint')), bool(item.get('raw_metadata', {}).get('pgg_search')),
+                (item.get('region_relation') or {}).get('status', 'not_checked') != 'not_checked',
+                bool(item.get('footprint')), bool((item.get('raw_metadata') or {}).get('pgg_search')),
                 item['product_id'].endswith('E'))
 
     for key, group in groups.items():
@@ -280,9 +319,41 @@ def scene_rows(items):
                    'size_estimates': estimates}
 
 
+def canonical_selection(document, selected):
+    """旧检索可能同时勾选 EDR 和 CDR。与结果页一样按景核对成员。"""
+    if document.get("storage") == "scenes" or not selected:
+        return selected
+    scenes = {scene_key(key) for key in selected}
+    return {row["id"] for row in scene_rows(document["items"]) if scene_key(row["id"]) in scenes}
+
+
+def require_selection(document, selected, expected_key):
+    ids = canonical_selection(document, selected)
+    if fingerprint(sorted(ids)) != expected_key:
+        raise ConflictError("检索勾选已变化，请核对候选范围并重新初筛")
+    return ids
+
+
+def stored_selection(db, document, raw):
+    selected = set(json.loads(raw))
+    if document.get("storage") == "scenes":
+        return search_index.canonical_ids(db, document["id"], selected)
+    return selected
+
+
+def check_selection(db, task_id, document, expected_key):
+    row = db.execute("SELECT selection FROM searches WHERE task_id=? AND id=?",
+                     (task_id, document["id"])).fetchone()
+    if not row:
+        raise ConflictError("原检索已移除，请重新检索")
+    return require_selection(document, stored_selection(db, document, row[0]), expected_key)
+
+
 def preview_row(item, selected):
     row = {k: v for k, v in item.items() if k != "raw_metadata"}
-    if not row.get("footprint") and (outline := search_spatial.preview_outline(item)):
+    if (row.get("footprint_audit") or {}).get("status")=="pending":
+        row.update(footprint=None,footprint_status="pending")
+    elif not row.get("footprint") and (outline := search_spatial.preview_outline(item)):
         row.update(footprint=outline, footprint_status="polar_preview_unverified")
     row["selected"] = item["id"] in selected
     return row
@@ -293,17 +364,16 @@ def selected_outlines(items, centers=None):
     for item in items:
         if outline := search_spatial.preview_outline(item):
             result.append(search_footprints.feature(item, outline))
-        elif centers is not None:
-            # 缺少可信边界时只传目录中心，不能用中心点推算影像覆盖范围。
-            lon, lat = item.get("center_longitude"), item.get("center_latitude")
-            if (type(lon) in (int, float) and type(lat) in (int, float)
-                    and -180 <= lon <= 360 and -90 <= lat <= 90):
-                centers.append(dict(scene=item.get("product_id"), xy=[(lon+180)%360-180, lat]))
+        elif centers is not None and (point:=search_footprints.center(item)):
+            centers.append(point)
     return result
 
 
 def _review_scenes(items, region):
     # 一景只计入一次复核预算。数据库仍保存每份原始产品，供来源追溯和旧清单使用。
+    # 新一轮选主产品前先去掉旧相交关系，避免复核后变为未检查时换主、丢失复核字段。
+    items = [{k: v for k, v in item.items() if k != 'region_relation'}
+             if 'region_relation' in item else item for item in items]
     scenes = list(scene_rows(items))
     reviewed, spatial = search_spatial.review(scenes, region)
     by_id = {v['id']: v for v in reviewed}
@@ -316,8 +386,7 @@ def _review_scenes(items, region):
             product.pop('product_ids', None)
             product.pop('size_estimates', None)
         else:
-            # 旧数据的另一份产品可能留有上一次复核的相交关系。
-            product = {k: v for k, v in item.items() if k != 'region_relation'}
+            product = item
         products.append(product)
     return products, spatial
 
@@ -337,11 +406,7 @@ def _audit_inline(searches, document, products, report, original=None):
 
 
 def _observed_time(item):
-    try:
-        instant = datetime.fromisoformat(item.get('observed_at'))
-    except (TypeError, ValueError):
-        return None
-    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+    return observation_utc(item.get('observed_at'))
 
 
 def _coverage(item):
@@ -364,7 +429,7 @@ def _ordered_results(items, order, selected):
         'type': _result_type,
         'incidence': lambda row: numeric(row, 'incidence_deg'),
         'emission': lambda row: numeric(row, 'emission_deg'),
-        'relation': lambda row: _RELATION_RANK.get(row.get('region_relation', {}).get('status')),
+        'relation': lambda row: _RELATION_RANK.get((row.get('region_relation') or {}).get('status')),
         'coverage': _coverage,
         'effective': lambda row: row.get("effective",{}).get("coverage"),
         'scene_rate': lambda row: row.get("effective",{}).get("scene_rate"),
@@ -391,6 +456,7 @@ class OnlineSearch:
     def __init__(self,store):
         self.store=store;self.path=store.data_dir/'search.sqlite3';self.lock=threading.Lock()
         self.active = None
+        self._legacy_dates = search_index.LegacyDates()
         with self.connection() as db:
             db.execute('CREATE TABLE IF NOT EXISTS searches (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, document TEXT NOT NULL, selection TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS searches_task_time ON searches(task_id,created_at DESC)')
@@ -507,6 +573,8 @@ class OnlineSearch:
                       'criteria':c,'region_snapshot':region,
                       'region_source':'request_snapshot' if 'region' in payload else 'saved_task' if region else 'none',
                       'source':'SER Data Portal'}
+            if c["source"] in ("lroc_nac","combined"):
+                document["nac_metadata"]=c["product_type"] or "EDR"
             plans=image_directory.plan(self.store,c)
             if plans:
                 with closing(sqlite3.connect('')) as staging:
@@ -600,9 +668,12 @@ class OnlineSearch:
 
     def _record(self,task_id,search_id):
         self.store.get_task(task_id)
-        with self.connection() as db:record=db.execute('SELECT * FROM searches WHERE task_id=? AND id=?',(task_id,search_id)).fetchone()
-        if record is None:raise KeyError(search_id)
-        return record,json.loads(record['document']),set(json.loads(record['selection']))
+        with self.connection() as db:
+            db.execute("BEGIN")
+            record=db.execute('SELECT * FROM searches WHERE task_id=? AND id=?',(task_id,search_id)).fetchone()
+            if record is None:raise KeyError(search_id)
+            document=json.loads(record['document'])
+            return record,document,stored_selection(db, document, record['selection'])
 
     @staticmethod
     def _scene_ids(db, document):
@@ -637,7 +708,7 @@ class OnlineSearch:
                         missing_selected=len(chosen-after.keys()))
         return [after[key] for key in chosen if key in after]
 
-    def select_additions(self, task_id, search_id):
+    def select_additions(self, task_id, search_id, *, expected_selection_key=None):
         """只切换新快照中的勾选，旧快照及其清单不变。"""
         self.store.get_task(task_id)
         with self.connection() as db:
@@ -648,6 +719,11 @@ class OnlineSearch:
                     raise ValidationError('找不到补查前后的检索记录')
                 return json.loads(row[0])
             current=read(search_id)
+            if expected_selection_key is not None:
+                try:
+                    check_selection(db,task_id,current,expected_selection_key)
+                except ConflictError as exc:
+                    raise ConflictError('勾选已发生变化，未替换为新增景。请核对后重试。') from exc
             prior=read(current.get('completed_from'))
             old=self._scene_ids(db,prior)
             selected=sorted(v for k,v in self._scene_ids(db,current).items() if k not in old)
@@ -655,7 +731,10 @@ class OnlineSearch:
                 raise ConflictError('新增景数已变化，请重新核对')
             db.execute('UPDATE searches SET selection=? WHERE task_id=? AND id=?',
                        (json.dumps(selected),task_id,search_id))
-        return dict(selected_count=len(selected))
+        result=dict(selected_count=len(selected))
+        if expected_selection_key is not None:
+            result['selection_key']=fingerprint(selected)
+        return result
 
     def require(self,task_id,search_id):
         """清单和本地匹配只需要确认归属，避免反复解析整批足迹。"""
@@ -667,6 +746,7 @@ class OnlineSearch:
     def history(self,task_id):
         self.store.get_task(task_id)
         with self.connection() as db:
+            applied = db.execute("SELECT search_id FROM smart_plans WHERE task_id=?", (task_id,)).fetchone()
             rows=db.execute("""SELECT id,created_at,revision,
                 json_extract(document,'$.criteria.source','$.criteria.bounds','$.spatial_strategy',
                     '$.truncated','$.added_count','$.footprint_audit','$.window_unknown') AS summary
@@ -674,6 +754,8 @@ class OnlineSearch:
             history=[]
             for row in rows:
                 item=dict(row)
+                if applied and item["id"] == applied["search_id"]:
+                    item["has_smart_plan"] = True
                 source,bounds,strategy,truncated,added,audit,unknown=json.loads(item.pop('summary'))
                 if audit is not None:
                     item["footprint_audit"] = audit
@@ -685,13 +767,40 @@ class OnlineSearch:
         return history
 
     def select_matching(self, task_id, search_id, payload):
+        expected = {}
+        include_keys = False
+        if isinstance(payload, dict):
+            payload = payload.copy()
+            include_keys = payload.pop("include_keys", False)
+            for name in ("expected_selection_key", "expected_matched_key", "expected_matched"):
+                if name in payload:
+                    expected[name] = payload.pop(name)
+            count = expected.get("expected_matched", 0)
+            if (type(include_keys) is not bool or (include_keys and payload.get("operation") != "count") or
+                    type(count) is not int or count < 0 or
+                    not isinstance(expected.get("expected_selection_key", ""), str) or
+                    not isinstance(expected.get("expected_matched_key", ""), str)):
+                raise ValidationError("请核对批量操作的勾选范围")
         operation, filters = image_filters.request(payload, {
-            "q", "relation", "min_coverage", "min_effective", "min_scene_rate", "effective_status", "conditions"})
+            "q", "relation", "min_coverage", "min_effective", "min_scene_rate", "effective_status", "conditions",
+            "threshold_view"})
         # 只在写入时冻结同一检索的勾选与有效区记录。全选不逐页传输足迹或原始元数据。
         with self.connection() as db:
             if operation != "count":
                 db.execute("BEGIN IMMEDIATE")
             previous, matches = self.page(task_id, search_id, **filters, _ids_only=True)
+            # 预览不逐景传输 ID。即使后台核验后匹配数量相同，也要核对成员。
+            keys = {}
+            if include_keys or "expected_selection_key" in expected:
+                keys["selection_key"] = fingerprint(sorted(previous))
+            if "expected_selection_key" in expected and expected["expected_selection_key"] != keys["selection_key"]:
+                raise ConflictError("勾选已发生变化，未执行批量操作。请核对后重试。")
+            if "expected_matched" in expected and expected["expected_matched"] != len(matches):
+                raise ConflictError("匹配数量已发生变化，未执行批量操作。请核对后重试。")
+            if include_keys or "expected_matched_key" in expected:
+                keys["matched_key"] = fingerprint(sorted(matches))
+            if "expected_matched_key" in expected and expected["expected_matched_key"] != keys["matched_key"]:
+                raise ConflictError("匹配影像已发生变化，未执行批量操作。请核对后重试。")
             selected = previous
             if operation != "count" and matches:
                 selected = (previous | matches if operation == "add" else
@@ -699,11 +808,11 @@ class OnlineSearch:
                 db.execute("UPDATE searches SET selection=? WHERE task_id=? AND id=?",
                            (json.dumps(sorted(selected)), task_id, search_id))
         return dict(matched=len(matches), selected_count=len(selected),
-                    matched_selected=len(previous & matches))
+                    matched_selected=len(previous & matches), **(keys if include_keys else {}))
 
     def page(self,task_id,search_id,offset=0,q='',relation='all',min_coverage=None,order='source',
              product_type='',min_effective=None,effective_status="all",conditions=None,min_scene_rate=None,
-             *,_ids_only=False):
+             *,_ids_only=False,threshold_view="matched"):
         if type(offset) is not int or offset<0 or not isinstance(q,str) or len(q)>200:raise ValidationError('结果分页或筛选参数无效')
         if not isinstance(relation,str) or relation not in search_spatial.FILTERS:raise ValidationError('不支持的足迹关系筛选')
         if min_coverage is not None and (type(min_coverage) not in (int,float) or not 0<=min_coverage<=100):
@@ -712,19 +821,35 @@ class OnlineSearch:
             raise ValidationError('产品类型须为 EDR、CDR 或全部')
         if not isinstance(effective_status,str):raise ValidationError('有效区分析状态无效')
         ec.validate_filter(min_effective,effective_status,min_scene_rate)
+        if threshold_view not in ("matched", "unknown"):
+            raise ValidationError("不支持的门槛筛选视图")
+        if threshold_view == "unknown" and min_coverage is min_effective is min_scene_rate is None:
+            raise ValidationError("请先设置至少一项覆盖率或成像率门槛")
         conditions = image_filters.validate(conditions)
         _, document, selected = self._record(task_id, search_id)
+        q=result_text(document,q)
+        document["threshold_view"] = threshold_view
         document['needs_repair']=needs_repair(document)
         task = self.store.get_task(task_id)
         region_key=ec.active_key(self,task_id,ec.study(document,task))
         estimates=ec.read(self,task_id,region_key)
-        document.update(effective_key=region_key, effective_current=ec.cg.key(ec.study(document,task))==ec.cg.key(task.get("region")))
+        document.update(effective_key=region_key, effective_current=ec.cg.key(ec.study(document,task))==ec.cg.key(task.get("region")),
+                        area_key=ec.area_key(document, task))
+        from .search_ranking import PURPOSES, Ranking
+        ranking=None
+        if not _ids_only and isinstance(order,str) and order in PURPOSES:
+            ranking=Ranking(order,self.store,task_id,estimates)
+            document["rank_note"]=PURPOSES[order]
         if document.get('storage') == 'scenes':
             document['current_revision'] = self.store.get_task(task_id)['revision']
+            if not _ids_only:
+                document['selection_key'] = fingerprint(sorted(selected))
             with self.connection() as db:
+                db.execute("BEGIN")
                 return search_index.page(db, document, selected, offset, q, relation, min_coverage, order, product_type,
                                          estimates,min_effective,effective_status,conditions,min_scene_rate,
-                                         ids_only=_ids_only)
+                                         ids_only=_ids_only,ranking=ranking,threshold_view=threshold_view,
+                                         legacy_dates=self._legacy_dates)
         products = document.pop('items')
         items = list(scene_rows(products))
         selected_scenes = {scene_key(key) for key in selected}
@@ -733,7 +858,7 @@ class OnlineSearch:
         if len(items) != len(products) and document.get('spatial_review', {}).get('counts'):
             counts = dict.fromkeys(document['spatial_review']['counts'], 0)
             for item in items:
-                status = item.get('region_relation', {}).get('status', 'not_checked')
+                status = (item.get('region_relation') or {}).get('status', 'not_checked')
                 counts[status] = counts.get(status, 0) + 1
             document['spatial_review']['counts'] = counts
         matches = []
@@ -759,16 +884,25 @@ class OnlineSearch:
             reason = ec.threshold_reason(_coverage(item), meta, min_coverage, min_effective, min_scene_rate)
             if reason:
                 excluded[reason] += 1
+            if reason != ("unknown" if threshold_view == "unknown" else None):
                 continue
             if meta:
                 item["effective"]=meta
             matches.append(item)
         if _ids_only:
             return selected, {item["id"] for item in matches}
-        document.update(excluded_by_threshold=excluded,
+        if relation!="all" or effective_status!="all" or any(v is not None for v in (min_coverage,min_effective,min_scene_rate)):
+            document["matched_key"] = fingerprint(sorted(item["id"] for item in matches))
+        document.update(excluded_by_threshold=excluded, selection_key=fingerprint(sorted(selected)),
                         outside_selection=sorted(selected.difference(item["id"] for item in matches)))
-        matches = _ordered_results(matches, order, selected)
+        if ranking:
+            matches.sort(key=ranking.row_key,reverse=True)
+        else:
+            matches = _ordered_results(matches, order, selected)
         page=matches[offset:offset+50]
+        if ranking:
+            for row in page:
+                ranking.explain(row)
         if len(selected)>search_footprints.INLINE_LIMIT:
             document['footprint_summary']=search_footprints.summary(document,selected,rows=items)
         document["footprint_centers"] = []
@@ -804,11 +938,14 @@ class OnlineSearch:
             raise ValidationError('勾选列表分页参数无效')
         _, document, selected = self._record(task_id, search_id)
         limit = 50
+        # 即使只查看筛选外的一页，也用全部勾选的景核对原列表。
+        full_selection = None
         if subset is not None:
             if (not isinstance(subset,list) or len(subset)>limit or offset
                     or not all(isinstance(k,str) and len(k)<=240 for k in subset)):
                 raise ValidationError("每页最多查看 50 景已勾选影像")
-            if not set(subset).issubset(selected):
+            full_selection = canonical_selection(document, selected)
+            if any(k not in selected and k not in full_selection for k in subset):
                 raise ConflictError("勾选已变化，请刷新检索结果")
             selected=set(subset)
         if document.get('storage') == 'scenes':
@@ -819,7 +956,8 @@ class OnlineSearch:
             ids = [row['id'] for row in chosen]
             rows = chosen[offset:offset+limit]
         return dict(selected_ids=ids, items=[selection_item(row) for row in rows],
-                    offset=offset, has_more=offset+limit<len(ids))
+                    offset=offset, has_more=offset+limit<len(ids),
+                    selection_key=fingerprint(sorted(ids if full_selection is None else full_selection)))
 
     def select(self,task_id,search_id,payload):
         if not isinstance(payload,dict) or set(payload)!={'ids','selected'} or type(payload['selected']) is not bool or not isinstance(payload['ids'],list) or len(payload['ids'])>MAX_RESULTS or any(not isinstance(v,str) for v in payload['ids']):raise ValidationError('检索结果选择参数无效')
@@ -835,7 +973,7 @@ class OnlineSearch:
             ids=set(scene_ids)
             if document.get('storage') == 'scenes':
                 targets = search_index.select(db, search_id, ids)
-                selected = set(json.loads(row['selection']))
+                selected = stored_selection(db, document, row['selection'])
                 selected = selected | targets if checked else selected - targets
             else:
                 products = document['items']
@@ -872,8 +1010,10 @@ class OnlineSearch:
                 if scene_key(row['id']) in scenes:
                     yield row
 
-    def export(self,task_id,search_id):
+    def export(self,task_id,search_id,*,expected_key=None):
         _,document,selected=self._record(task_id,search_id)
+        if expected_key is not None and expected_key!=fingerprint(sorted(canonical_selection(document,selected))):
+            raise ConflictError("检索勾选已变化，请刷新结果并核对后重新导出")
         output=io.StringIO();writer=csv.writer(output)
         products = ('product_id','mission','instrument','product_type','observed_at','stop_time','resolution_m',
                     'incidence_deg','emission_deg','source_url','quality_status','footprint_status')
@@ -891,7 +1031,7 @@ class OnlineSearch:
         for v in self._selected(document,selected):
             meta=estimates.get(ec.scene_id(v['id']),{})
             info=meta.get('scene_rate_info') or {}
-            relation=v.get('region_relation',{})
+            relation=v.get('region_relation') or {}
             writer.writerow([*(cell(v.get(k)) for k in products),
                 document['id'],document['created_at'],document['revision'],document['query_url'],
                 relation.get('status','not_checked'),relation.get('method',''),relation.get('region_geometry_sha256',''),

@@ -13,9 +13,16 @@
 .cmd-layout{display:grid;grid-template-columns:clamp(248px,25%,320px) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;flex:1;min-height:0}
 .cmd-rail{grid-row:1/-1;border-right:1px solid var(--line);padding:14px 12px 0;min-height:0;display:flex;flex-direction:column;gap:10px;background:var(--canvas);overflow:auto}
 .cmd-rail>*{flex:none}
+#cmd-filters{display:contents}
+#cmd-reference{border-top:1px solid var(--line);padding-top:10px;color:var(--dim);font-size:13px}
+#cmd-reference #cmd-list{margin:6px 0 0;padding-inline:0;min-height:0}
 .cmd-rail .cmd-line{justify-content:space-between;padding:0 3px}
+.cmd-rail{container:command-list / inline-size}
 #cmd-engine{gap:1px;flex-wrap:wrap}
 #cmd-engine button{flex:1 0 auto;padding:5px 3px;font-size:12px}
+@container command-list (max-width: 254px){
+  #cmd-engine{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 #commands-panel .check{margin:0;white-space:nowrap}
 #cmd-list{min-height:90px;overflow:auto;flex:1;padding:4px 4px 8px;margin-inline:-4px;scroll-padding:5px}
 #cmd-list button{display:block;text-align:left;width:100%;white-space:normal;border:0;background:transparent;border-radius:var(--radius);padding:9px 10px;margin-bottom:3px;box-shadow:none}
@@ -40,6 +47,7 @@
 #commands-panel details>p{white-space:pre-line}
 .cmd-tag{padding:2px 8px;font-size:12px;color:var(--dim);background:var(--tone);border-radius:6px}
 .cmd-tag.available,.cmd-tag.succeeded{background:var(--success-bg);color:var(--success)}
+.cmd-tag.needs-review{background:var(--caution-bg);color:var(--caution)}
 .cmd-tag.running,.cmd-tag.queued{background:var(--selected);color:var(--accent)}
 .cmd-tag.failed,.cmd-tag.interrupted{background:var(--danger-bg);color:var(--danger)}
 .cmd-help>summary{display:list-item;width:fit-content;min-height:26px;padding:3px 0}
@@ -93,7 +101,7 @@
 .cmd-output,#cmd-preset-list>.cmd-line{border-top:1px solid var(--line);padding:9px 0;margin-top:8px}
 .cmd-output>span:first-child,#cmd-preset-list strong{flex:1;overflow-wrap:anywhere}
 #cmd-picker{width:min(840px,92vw)}
-#cmd-picker-search,#cmd-preset-name,#cmd-preset-file{flex:1}
+#cmd-picker-search,#cmd-preset-name,.cmd-line .file-choice{flex:1}
 #cmd-picker-list,#cmd-preset-list{overflow:auto;max-height:46vh;margin:13px 0}
 #cmd-picker-list label{display:flex;gap:10px;align-items:center;padding:9px;margin:0;border-bottom:1px solid var(--line);cursor:pointer}
 #cmd-picker-list label:hover{background:var(--hover)}

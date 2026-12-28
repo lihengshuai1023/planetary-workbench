@@ -15,20 +15,39 @@ def high_latitude(bounds):
     return bounds["south"] >= 60 or bounds["north"] <= -60
 
 
+def geographic_rectangle(region):
+    if not isinstance(region, dict):
+        return False
+    if "kind" in region:
+        return region["kind"] == "rectangle"
+    # 旧版 bounds 接口存储的矩形没有 kind。只能识别完整的原始矩形，
+    # 不能将任意带外接范围的多边形改作矩形，也不能改写冻结的任务快照。
+    try:
+        return region == rectangle(region.get("bounds"))
+    except (ValidationError, OverflowError):
+        return False
+
+
+def wide_polar_rectangle(region):
+    if not geographic_rectangle(region):
+        return False
+    b = region["bounds"]
+    span = b["east"] - b["west"]
+    return high_latitude(b) and (span + 360 if span < 0 else span) > 180
+
+
 def polar_lonlat_bounds(region):
     """高纬矩形超过半周时保留真实弧长。只有整周才省略两条经线边。
 
     返回仅供极区投影的边界采样路径。整周纬线的两端在投影后重合，
     不能在经纬平面上闭合或求交。原矩形仍用于存储、摘要及检索。
     """
-    if not region or region.get("kind") != "rectangle":
+    if not wide_polar_rectangle(region):
         return None
     bounds = region["bounds"]
     west, east = bounds["west"], bounds["east"]
     if east < west:
         east += 360
-    if east-west <= 180 or not high_latitude(bounds):
-        return None
     south, north = bounds["south"], bounds["north"]
     if south >= 60:
         pole, outer, inner = "north", south, north

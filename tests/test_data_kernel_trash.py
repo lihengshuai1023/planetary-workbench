@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from planetary_workbench import data_inventory, task_delete
+from planetary_workbench import data_inventory, task_delete, task_files
 from planetary_workbench.domain import ValidationError, ConflictError
 from planetary_workbench.service import WorkbenchService
 from test_data_inventory import write
@@ -144,6 +144,179 @@ class KernelTrashTests(unittest.TestCase):
         self.assertEqual(new.kernel_trash.restore(batch)["restored_count"],1)
         self.assertTrue(self.ck.is_file())
 
+    def test_interrupted_move_with_failed_undo_keeps_a_restore_receipt(self):
+        plan = self.manager.preview({"ids": [self.ckid, data_inventory._key(self.spk)]})
+        rename = task_delete._rename
+
+        def no_undo(source, dest, name):
+            if name == self.ck.name and not self.ck.exists():
+                raise OSError("还原位置暂不可用")
+            return rename(source, dest, name)
+
+        with patch.object(task_delete, "_rename", side_effect=no_undo), \
+                patch.object(os, "fsync", side_effect=OSError("目录同步中断")):
+            receipt = self.manager.move({"token": plan["token"], "confirm": True})
+        self.assertFalse(self.ck.exists())
+        self.assertTrue(self.spk.exists())
+        self.assertEqual((receipt["status"], receipt["skipped_count"]), ("running", 1))
+        pending, = [item for item in receipt["items"] if item["status"] == "pending"]
+        self.assertIn("还原", pending["reason"])
+        self.assertTrue(all("_rollback" not in item for item in receipt["items"]))
+        args = {"id": receipt["id"], "confirm": True}
+        restarted = WorkbenchService(self.work).kernel_trash
+        with self.assertRaises(ValidationError):
+            restarted.purge(args)
+        self.ck.write_bytes(b"new file")
+        self.assertEqual(restarted.restore(args)["restored_count"], 0)
+        self.assertEqual(self.ck.read_bytes(), b"new file")
+        self.ck.rename(self.root / "new-file")
+        restored = restarted.restore(args)
+        self.assertEqual((restored["status"], restored["restored_count"]), ("completed", 1))
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+
+    def test_restore_sync_failure_allows_retry_only_for_verified_rollback(self):
+        args = self.move()
+        with patch.object(os, "fsync", side_effect=OSError("目录同步中断")):
+            failed = self.manager.restore(args)
+        self.assertEqual((failed["restored_count"], failed["trashed_count"]), (0, 1))
+        self.assertNotIn("_rollback", failed["items"][0])
+        self.assertFalse(self.ck.exists())
+        restarted = WorkbenchService(self.work).kernel_trash
+        self.assertEqual(restarted.restore(args)["restored_count"], 1)
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+        args = self.move()
+        with patch.object(os, "fsync", side_effect=OSError("目录同步中断")):
+            failed = self.manager.restore(args)
+        _, stored = task_delete._paths(failed["items"][0], args["id"])
+        replacement = self.root / "unrelated"
+        replacement.write_bytes(stored.read_bytes())
+        replacement.replace(stored)
+        self.assertEqual(restarted.restore(args)["restored_count"], 0)
+        self.assertEqual(restarted.purge(args)["removed_count"], 0)
+        self.assertFalse(self.ck.exists())
+        self.assertTrue(stored.exists())
+
+    def test_aborted_restore_must_be_reconciled_before_any_permanent_cleanup(self):
+        args = self.move()
+        rename = task_delete._rename
+
+        def no_undo(source, dest, name):
+            if self.ck.exists():
+                raise OSError("回收目录临时不可写")
+            return rename(source, dest, name)
+
+        with patch.object(task_delete, "_rename", side_effect=no_undo), \
+                patch.object(os, "fsync", side_effect=OSError("目录同步中断")):
+            failed = self.manager.restore(args)
+        self.assertEqual(failed["status"], "running")
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+        restarted = WorkbenchService(self.work).kernel_trash
+        with self.assertRaises(ValidationError):
+            restarted.purge(args)
+        settled = restarted.restore(args)
+        self.assertEqual((settled["restored_count"], settled["released_bytes"]), (1, 0))
+
+    def test_purge_reports_unlinked_item_when_sync_fails_after_unlink(self):
+        args = self.move()
+        with patch.object(os, "fsync", side_effect=OSError("目录同步中断")):
+            report = self.manager.purge(args)
+        self.assertEqual((report["removed_count"], report["trashed_count"]), (1, 0))
+        self.assertIn("同步", report["items"][0]["reason"])
+        self.assertNotIn("_purged", report["items"][0])
+        self.assertEqual(report["released_bytes"], 0)
+        with self.assertRaises(ConflictError):
+            WorkbenchService(self.work).kernel_trash.restore(args)
+
+    def test_purge_rollback_keeps_authenticated_file_restorable(self):
+        args = self.move()
+        unlink = os.unlink
+        calls = 0
+
+        def cannot_remove(name, **kwargs):
+            nonlocal calls
+            if name == self.ck.name:
+                calls += 1
+                if calls == 1:
+                    raise OSError("临时无法清除")
+            return unlink(name, **kwargs)
+
+        with patch.object(os, "unlink", side_effect=cannot_remove):
+            report = self.manager.purge(args)
+        self.assertEqual((report["removed_count"], report["trashed_count"]), (0, 1))
+        self.assertNotIn("_rollback", report["items"][0])
+        restored = WorkbenchService(self.work).kernel_trash.restore(args)
+        self.assertEqual(restored["restored_count"], 1)
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+
+    def test_expired_token_and_post_move_index_failure(self):
+        plan = self.manager.preview(self.selection)
+        args = {"token": plan["token"], "confirm": True}
+        with patch("planetary_workbench.data_kernel_trash.time.monotonic", return_value=float("inf")):
+            with self.assertRaisesRegex(ConflictError, "失效"):
+                self.manager.move(args)
+        self.assertTrue(self.ck.exists())
+        self.assertEqual(self.service.cleanup.history(), [])
+        args["token"] = self.manager.preview(self.selection)["token"]
+        with patch.object(self.inventory, "refresh", side_effect=OSError("索引不可写")):
+            receipt = self.manager.move(args)
+        self.assertEqual(receipt["trashed_count"], 1)
+        self.assertIn("索引不可写", receipt["refresh_warning"])
+        self.assertFalse(self.ck.exists())
+        self.assertEqual(self.manager.restore({"id": receipt["id"], "confirm": True})["restored_count"], 1)
+
+    def test_interrupted_move_preserves_new_names_and_restores_independent_files(self):
+        plan = self.manager.preview({"ids": [self.ckid, data_inventory._key(self.spk)]})
+        with patch("planetary_workbench.data_kernel_trash._save", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.manager.move({"token": plan["token"], "confirm": True})
+        self.ck.write_bytes(b"unrelated content")
+        new = WorkbenchService(self.work)
+        batch = {"id": new.cleanup.history()[0]["id"], "confirm": True}
+        receipt = new.kernel_trash.restore(batch)
+        self.assertEqual((receipt["restored_count"], receipt["trashed_count"]), (1, 1))
+        self.assertTrue(self.spk.is_file())
+        self.assertEqual(self.ck.read_bytes(), b"unrelated content")
+        self.ck.rename(self.root/"unrelated")
+        self.assertEqual(new.kernel_trash.restore(batch)["restored_count"], 2)
+        self.assertTrue(self.ck.read_bytes().startswith(b"DAF/CK"))
+
+    def test_interrupted_restore_reconciles_only_the_actual_original(self):
+        batch = self.move()
+        with patch("planetary_workbench.data_kernel_trash._save", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.manager.restore(batch)
+        new = WorkbenchService(self.work)
+        saved = self.ck.rename(self.root/"saved")
+        self.ck.write_bytes(saved.read_bytes())
+        self.assertEqual(new.kernel_trash.restore(batch)["restored_count"], 0)
+        self.ck.rename(self.root/"duplicate")
+        saved.rename(self.ck)
+        receipt = new.kernel_trash.restore(batch)
+        self.assertEqual((receipt["restored_count"], receipt["trashed_count"]), (1, 0))
+        self.assertEqual(receipt["released_bytes"], 0)
+        with self.assertRaises(ConflictError):
+            new.kernel_trash.purge(batch)
+
+    def test_interrupted_purge_does_not_count_missing_files_as_released(self):
+        batch = self.move()
+        with patch("planetary_workbench.data_kernel_trash._save", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.manager.purge(batch)
+        receipt = WorkbenchService(self.work).kernel_trash.purge(batch)
+        self.assertEqual((receipt["removed_count"], receipt["trashed_count"], receipt["released_bytes"]), (0, 0, 0))
+        self.assertEqual(receipt["skipped_count"], 1)
+        self.assertIn("无法核实", receipt["items"][0]["reason"])
+
+    def test_unavailable_batch_can_be_retried(self):
+        batch = self.move()
+        item = self.service.cleanup.history(batch["id"])["items"][0]
+        _, trash = task_delete._paths(item, batch["id"])
+        moved = trash.parent.rename(self.root/"offline")
+        receipt = self.manager.restore(batch)
+        self.assertEqual((receipt["trashed_count"], receipt["restored_count"]), (1, 0))
+        moved.rename(trash.parent)
+        self.assertEqual(self.manager.restore(batch)["restored_count"], 1)
+
     def test_preview_selection_and_cross_action_confirmations(self):
         with self.assertRaises(ValidationError):
             self.manager.preview(dict(path=str(self.ck)))
@@ -155,3 +328,89 @@ class KernelTrashTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.service.cleanup.execute({"token":plan["token"],"confirm":True})
         self.assertTrue(self.ck.is_file())
+
+    def interrupt_purge(self, *, crash=False):
+        args = self.move()
+        unlink = os.unlink
+
+        def cannot_remove(name, **kwargs):
+            if name == self.ck.name:
+                if crash:
+                    raise KeyboardInterrupt
+                raise OSError("文件清除中断")
+            return unlink(name, **kwargs)
+
+        with patch.object(os, "unlink", side_effect=cannot_remove), \
+                patch.object(os, "link", side_effect=OSError("撤销失败")):
+            if crash:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.manager.purge(args)
+            else:
+                receipt = self.manager.purge(args)
+                self.assertEqual((receipt["status"], receipt["removed_count"], receipt["released_bytes"]),
+                                 ("running", 0, 0))
+        item = self.service.cleanup.history(args["id"])["items"][0]
+        folder = self.ck.parent / task_files.TRASH / args["id"]
+        path, = folder.glob(".cleanup-*/" + self.ck.name)
+        self.assertEqual(path.read_bytes(), b"DAF/CK" + bytes(1024))
+        self.assertNotIn("_rollback", item)
+        return args, path
+
+    def test_interrupted_purge_rechecks_temporary_locations_before_counting_missing(self):
+        args, path = self.interrupt_purge(crash=True)
+        restarted = WorkbenchService(self.work).kernel_trash
+        receipt = restarted.purge(args)
+        self.assertEqual((receipt["status"], receipt["skipped_count"], receipt["released_bytes"]),
+                         ("running", 0, 0))
+        self.assertIn("还原", receipt["items"][0]["reason"])
+        with self.assertRaises(ValidationError):
+            restarted.purge(args)
+        self.ck.write_bytes(b"other")
+        blocked = restarted.restore(args)
+        self.assertEqual((blocked["restored_count"], blocked["status"]), (0, "running"))
+        self.assertTrue(path.exists())
+        self.assertEqual(self.ck.read_bytes(), b"other")
+        self.ck.rename(self.root / "other")
+        with patch.object(os, "fsync", side_effect=OSError("同步未完成")):
+            self.assertEqual(restarted.restore(args)["restored_count"], 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(self.ck.exists())
+        self.assertEqual(WorkbenchService(self.work).kernel_trash.restore(args)["restored_count"], 1)
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+
+    def test_isolated_kernel_keeps_receipt_until_exact_item_can_be_reviewed(self):
+        args, path = self.interrupt_purge()
+        restarted = WorkbenchService(self.work).kernel_trash
+        with self.assertRaises(ValidationError):
+            restarted.purge(args)
+        saved = path.rename(self.root / "different")
+        missing = restarted.restore(args)
+        self.assertEqual((missing["status"], missing["skipped_count"]), ("running", 0))
+        path.symlink_to(saved)
+        self.assertEqual(restarted.restore(args)["restored_count"], 0)
+        path.unlink()
+        path.write_bytes(saved.read_bytes())
+        self.assertEqual(restarted.restore(args)["restored_count"], 0)
+        self.assertFalse(self.ck.exists())
+        self.assertTrue(saved.exists() and path.exists())
+
+    def test_recover_only_one_kernel_and_preserve_other_isolated_items(self):
+        args, path = self.interrupt_purge()
+        unrelated = path.parent.parent / (".cleanup-" + "7"*32) / self.spk.name
+        unrelated.parent.mkdir()
+        unrelated.write_bytes(b"unrelated")
+        new = WorkbenchService(self.work)
+        touched = new.inventory
+        touched.refresh()
+        key = data_inventory._key(path)
+        with data_inventory._connection(touched.path) as db:
+            db.execute("INSERT INTO activity_tasks VALUES (?,?)", (key,self.tid))
+        self.assertEqual(new.kernel_trash.restore(args)["restored_count"], 0)
+        self.assertTrue(path.exists())
+        with data_inventory._connection(touched.path) as db:
+            db.execute("DELETE FROM activity_tasks WHERE id=? AND task_id=?", (key,self.tid))
+        receipt = new.kernel_trash.restore(args)
+        self.assertEqual((receipt["restored_count"], receipt["removed_count"], receipt["released_bytes"]),
+                         (1, 0, 0))
+        self.assertEqual(self.ck.read_bytes(), b"DAF/CK" + bytes(1024))
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")

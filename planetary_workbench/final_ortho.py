@@ -36,7 +36,9 @@ def reference_grid(grid,opts,warnings):
 
 
 def settings(raw):
-    base = {"mode","parent_id","resolution_m","image_ids","surface","tile_size","trace_m","sun_m"}
+    base = {"mode","parent_id","resolution_m","image_ids","surface","tile_size","trace_m","sun_m","follow_tiles"}
+    if "follow_tiles" in raw and (raw["follow_tiles"] is not True or "tile_size" in raw):
+        raise ValidationError("请选择沿用地形分块或指定像元边长")
     if set(raw)-base:
         raise ValidationError("仅能使用所选 DEM 对应的相机版本，请重新打开正射设置")
     ids = raw.get("image_ids")
@@ -74,8 +76,13 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     if set(opts["image_ids"])-by_id.keys():
         raise ValidationError("新增影像需先接入同版相机解。请从本次融合来源中选择")
     images,solution = derived.select_images(catalog.store.data_dir,source,[by_id[i] for i in opts["image_ids"]])
-    grid = make_grid(task["region"],opts["resolution_m"],kind="output",tile_size=opts.get("tile_size"))
     dem = source["grids"]["output"]
+    edge = opts.get("tile_size")
+    if opts.get("follow_tiles"):
+        from .production_grid import inherited_edge
+        edge = inherited_edge(task["region"], dem, opts["resolution_m"])
+    grid = make_grid(task["region"],opts["resolution_m"],kind="output",tile_size=edge,
+                     partition_scope=dem.get("partition_scope"))
     if grid["proj"]!=dem["proj"] or dem["radius_m"]!=1737400:
         raise ValidationError("正射格网与地形投影或月球基准不一致")
     if opts["trace_m"] > 512*dem["resolution_m"]:
@@ -84,6 +91,9 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     if sun and not dem["resolution_m"]<=sun<=512*dem["resolution_m"]:
         raise ValidationError(f"太阳方向的检查距离请填 {dem['resolution_m']:g}–{min(20000,512*dem['resolution_m']):g} 米，或填 0 关闭")
     warnings = ["按上游运行的相机和地形版本逐景正射。保留原定量单位，缺高程和插值邻域不完整处可能留空。"]
+    if opts.get("follow_tiles"):
+        blocks = grid["tiling"]
+        warnings.append(f"按上游地形块宽换算为 {edge} 像元，正射 {blocks['rows']} 行 × {blocks['cols']} 列。格距和成图范围保持不变。")
     if final and sum(result["fusion"]["fill"].values()):
         warnings.append("最终地形含补缺。每景将另存位置与插值邻域受补缺影响的标志。")
     if opts["trace_m"]:

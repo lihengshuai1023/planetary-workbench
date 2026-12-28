@@ -160,7 +160,11 @@ def prepare(root,task,request,source,net,tracks,mapping,originals,cameras):
     require(isinstance(request,dict),"请选择较细的逐景正射")
     bundle,split=views(root,task,request.get("run"),source,mapping)
     fine=transfer.originals(root,task,bundle,dict(images=bundle["camera"]))
-    pairs=transfer.correspond(originals,fine,cameras)
+    pairs=transfer.correspond(originals,fine,cameras,
+                              excluded=[m["prior"] for m in mapping if m.get("component",0) is None])
+    for pair,m in zip(pairs,mapping,strict=True):
+        if "component" in m:
+            pair["component"]=m["component"]
     require(all(m["product"]==f["product"] and m["prior"]==f["prior"]
                 for m,f in zip(mapping,pairs,strict=True)), "重测相机与原版顺序不符")
     res=bundle["grid"]["resolution_m"]

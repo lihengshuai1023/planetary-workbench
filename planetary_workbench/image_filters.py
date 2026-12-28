@@ -1,11 +1,12 @@
 """影像筛选。列表、跨页全选和条件勾选共用同一组范围定义。"""
 
-from datetime import date, datetime, timezone
+from datetime import date
 import math
 from pathlib import Path
 import re
 
 from .domain import ValidationError
+from .observation_time import in_date_range
 
 SENSORS = {"lroc_nac": "LROC NAC", "shadowcam": "ShadowCam"}
 AVAILABILITY = ("not_checked", "attributes_match", "missing", "not_file", "inaccessible",
@@ -49,20 +50,13 @@ def validate(filters, *, local=False):
     return filters
 
 
-def _day(value):
-    try:
-        moment = datetime.fromisoformat(value)
-        return (moment.astimezone(timezone.utc) if moment.tzinfo else moment).date().isoformat()
-    except (OverflowError, ValueError, TypeError):
-        return None
-
-
 def matches(filters, **fields):
+    if ("start" in filters or "end" in filters) and not in_date_range(
+            fields.get("observed"), filters.get("start"), filters.get("end")):
+        return False
     for key, expected in filters.items():
         if key in ("start", "end"):
-            day = _day(fields.get("observed"))
-            if not day or (day < expected if key == "start" else day > expected):
-                return False
+            continue
         elif key.startswith(("min_", "max_")):
             actual = fields.get(key[4:])
             if type(actual) not in (int, float) or not math.isfinite(actual):
@@ -91,15 +85,15 @@ def local_match(filters, path, product, instrument, level, size, availability, r
                    resolution=resolution, observed=observed)
 
 
-def online_sql(filters, where, args):
-    """索引的时间列已统一到 UTC。只向 SQL 写入固定列名，值始终参数化。"""
+def online_sql(filters, where, args, *, observed="observed"):
+    """UTC 时间表达式由索引内部指定，用户输入始终参数化。"""
     for key, value in filters.items():
         if key == "sensor":
             prefix = {"shadowcam": "luna_shadowcam_pds:", "lroc_nac": "luna_lroc_pds_nac_edrcdr:"}[value]
             where.append("instr(canonical,?)=1")
             args.append(prefix)
         elif key in ("start", "end"):
-            where.append("substr(observed,1,10)" + (">=?" if key == "start" else "<=?"))
+            where.append(f"substr({observed},1,10)" + (">=?" if key == "start" else "<=?"))
             args.append(value)
         else:
             column = {"resolution": "resolution", "emission": "emission", "incidence": "incidence"}[key[4:]]

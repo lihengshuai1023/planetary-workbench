@@ -79,6 +79,12 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(self.request.call_args.args[0].full_url,url)
         self.assertEqual(result["geometry"]["coordinates"][0][1],[-178,-87])
         self.assertNotIn("bounds",result)
+        both = xml.replace("</Target_Identification>", "</Target_Identification>"
+                           "<Target_Identification><name>Earth</name></Target_Identification>")
+        with patch.object(labels, "_read", return_value=both.encode()) as read:
+            with self.assertRaisesRegex(labels.MultipleTargets, "月球和地球"):
+                labels.lookup(ROW)
+            read.assert_called_once_with(url)
         for before,after in (("MOON","EARTH"), ("07:43","09:43"), ("m013049982se","m013049999se")):
             with self.subTest(change=before), self.assertRaises(ValidationError):
                 self.respond(xml.replace(before,after),url=url)

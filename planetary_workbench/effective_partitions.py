@@ -17,6 +17,10 @@ def block(window):
 def make(region, options):
     opts=partitions.validate(options)
     grid=cg.Grid(region,opts["sample_m"])
+    return plan_grid(grid,opts)
+
+
+def plan_grid(grid, opts):
     # 质量层先做半径 4 的趋势，再做半径 4 的残差统计。
     return partitions.build(grid,opts,minimum_pad=8)
 
@@ -158,13 +162,17 @@ def restore(searches,task_id,grid,scene):
     if not row or not row["examined"]:
         return None
     try:
+        from .effective_coverage import _fresh
+        meta=json.loads(row["metadata"])
+        if not _fresh(meta):
+            return None
         checked=int.from_bytes(unpack(row["examined"],grid.bytes),"little")
         valid=int.from_bytes(unpack(row["mask"],grid.bytes),"little")
         if checked & ~grid.inside or valid & ~checked:
             return None
         values=np.frombuffer(unpack(row["samples"],4*valid.bit_count()),dtype="<f4") if valid else None
-        return dict(meta=json.loads(row["metadata"]),checked=checked,valid=valid,values=values)
-    except ValidationError:
+        return dict(meta=meta,checked=checked,valid=valid,values=values)
+    except (ValidationError,ValueError,TypeError):
         return None
 
 
@@ -281,7 +289,8 @@ class Session:
         if old:
             if old["meta"]["level"]!=meta["level"]:
                 raise ValidationError("预览层级变化。请清除选块，勾选「忽略缓存重新分析」后重算全区")
-            reuse=old["checked"] & (~examined if self.force else g.inside)
+            # 强制重测在选块中途暂停时，未读完的目标块仍是旧数据，不可标作本轮已查。
+            reuse=old["checked"] & (~self.target if self.force else g.inside)
             examined|=reuse
             if old["valid"]:
                 at=np.flatnonzero(g.expand(old["valid"]))

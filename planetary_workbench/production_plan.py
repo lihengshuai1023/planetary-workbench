@@ -4,7 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
-from . import __version__
+from . import PRODUCTION_VERSION
 from .archive_files import attrs
 from .auditstate import fingerprint
 from .domain import ValidationError
@@ -52,6 +52,9 @@ def grid_options(raw):
     """分块预览和实际方案共用相同的格距与参考地形邻域校验。"""
     mode = raw["mode"]
     result = {"resolution_m": pixel_size(raw.get("resolution_m"))}
+    if "partition_scope" in raw:
+        from .production_scope import validate
+        result["partition_scope"]=validate(raw["partition_scope"])
     if "tile_size" in raw:
         if type(raw["tile_size"]) is not int or raw["tile_size"] not in TILE_SIZES:
             raise ValidationError("分块边长须选用 128–8192 之间的二次幂")
@@ -300,7 +303,7 @@ def mosaic_overlap(header, grid):
         return None
 
 
-def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None):
+def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None, mosaic_pixels=None):
     images = []
     dem_id = (task.get("reference_dem") or {}).get("product_id")
     for key in opts["image_ids"]:
@@ -323,6 +326,8 @@ def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None):
                 review = assess_header({**header, "workbench_product": ""})
                 if not review["candidate"]:
                     raise ValidationError("请提供单波段米制投影或经纬度的月球正射 GeoTIFF")
+                if mosaic_pixels is not None:
+                    mosaic_pixels.append(header["width"]*header["height"])
                 if grid:
                     record["extent_overlap"] = mosaic_overlap(header, grid)
                 record.update(
@@ -416,6 +421,7 @@ def _environment(report, steps, images, mode, warnings, blockers):
         if not data or not data.is_dir():
             blockers.append("请在「基础配置」中接入 ISISDATA")
         else:
+            nac_missing = None
             for image in images:
                 mission = "kplo" if image["sensor"] == "shadowcam" else "lro"
                 if image["level"] == "edr" and not (data / mission / "calibration").is_dir():
@@ -427,7 +433,14 @@ def _environment(report, steps, images, mode, warnings, blockers):
                 if image.get("lro_archive"):
                     continue
                 if not image.get("fallback"):
-                    missing = [d for d in ("ck", "spk") if not (data / mission / "kernels" / d).is_dir()]
+                    if mission == "lro":
+                        from .scene_kernels import missing_nac_dirs
+
+                        if nac_missing is None:
+                            nac_missing = missing_nac_dirs(data)
+                        missing = nac_missing
+                    else:
+                        missing = [d for d in ("ck", "spk") if not (data / mission / "kernels" / d).is_dir()]
                     if missing:
                         blockers.append(
                             f"{image['name']} 缺少 {mission}/kernels 下的 {'、'.join(missing)}。"
@@ -454,6 +467,10 @@ def estimate(images, opts, grids):
     # 原片隔离、定标/相机成果、重投影和临时瓦片。立体中间文件随纹理和搜索范围变化。
     total = sum(i["size"] for i in images) + pixels * 16
     total += sum(g["width"] * g["height"] for g in grids.values()) * (len(images) + 4) * 8
+    if opts["mode"] in MOSAIC and "trial" not in opts:
+        grid = grids["output"]
+        # 逐景贡献位图和可续算的块副本，按未压缩大小另留余量。
+        total += grid["width"] * grid["height"] * ((len(images)+14)//15) * 5
     if opts["mode"] in ("dom","ortho") and (opts.get("sun_m") or opts.get("trace_m")):
         grid=grids["output"]
         terrain=interpolation_grid(grid)
@@ -466,6 +483,12 @@ def estimate(images, opts, grids):
             from .stereo_trial import LIMIT
             # 各方法串行且只保留紧凑诊断；按允许的小窗上限预留，避免把多次试验算成多套全幅。
             pair_pixels = min(pair_pixels, 2*LIMIT**2)
+            if "zones" in opts["trial"] and "trial_pairs" not in opts:
+                # Retain each site's diagnostic bands and optional adjusted
+                # camera crops. The grouped estimator accounts for its own.
+                count=len(opts["trial"]["zones"])
+                total+=count*(len(opts["trial"]["methods"])*LIMIT**2*8+
+                              (pair_pixels*4 if opts["bundle"] else 0))
         if "map_spacing_m" in opts:
             from .stereo_trial import resample
             grid = grids.get("dem",grids["output"])
@@ -480,7 +503,7 @@ def estimate(images, opts, grids):
     return total + RESERVE
 
 
-def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
+def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alignment=False):
     from . import production_derived
     if isinstance(raw,dict) and raw.get("mode") in production_derived.MODES:
         return production_derived.plan(catalog,report,task_id,raw)
@@ -493,14 +516,21 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
     grids = {}
     if "resolution_m" in opts:
         grids["output"] = make_grid(task["region"], opts["resolution_m"], kind="dem" if mode == "dem" else "image",
-                                    tile_size=opts.get("tile_size"))
+                                    tile_size=opts.get("tile_size"),partition_scope=opts.get("partition_scope"))
     if "dem_resolution_m" in opts:
-        grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"))
+        grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"),
+                                 partition_scope=opts.get("partition_scope"))
     if "tile_size" in opts and mode in ("ortho","dom","stereo_dom"):
         # 地形外扩可能把最后一行、列分到新块。检查方案时就排除超限布局。
         interpolation_grid(grids.get("dem", grids["output"]))
     terrain = None
-    from .stereo_trial import needs_reference
+    # 范围提示不影响生产参数，不把它写进已冻结的算法输入和断点摘要。
+    extent_warnings = []
+    from .stereo_trial import check_trial_grid, needs_reference
+    if "trial" in opts:
+        warning = check_trial_grid(grids.get("dem",grids["output"]),opts["trial"])
+        if warning:
+            extent_warnings.append(warning)
     if mode in ("ortho", "dom") or needs_reference(opts):
         config = task.get("reference_dem")
         dem = _get_product(catalog, task_id, config["product_id"]) if config else None
@@ -513,9 +543,15 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
     if opts.get("camera_solution"):
         from .joint_adjustment import frozen
         solution=frozen(catalog.store.data_dir,task_id,opts["camera_solution"],opts["image_ids"])
-    images = _images(task, catalog, opts, prefix, solution, grid=grids.get("output"))
-    # 范围提示不影响生产参数，不把它写进已冻结的算法输入和断点摘要。
-    extent_warnings = []
+    # Preflight timing is advisory. Leave frozen ortho records, their space
+    # estimate and the hashes used for pause/resume unchanged.
+    mosaic_pixels=[]
+    images = _images(task, catalog, opts, prefix, solution, grid=grids.get("output"),mosaic_pixels=mosaic_pixels)
+    if mode in ("ortho", "dom") and not opts.get("partition_scope"):
+        from .dem_coverage import interpolation_warning
+        edge = interpolation_warning(review["coverage"], dem["metadata"]["raster_metadata"])
+        if edge:
+            extent_warnings.append(edge)
     if mode == "mosaic":
         overlap = [(i["name"],i.pop("extent_overlap",None)) for i in images]
         outside = [name for name,status in overlap if status is False]
@@ -542,6 +578,16 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         if key.split(".")[0] not in tools:
             raise ValidationError(f"本次流程不执行 {key.split('.')[0]}，请移除无关的自定义定标参数")
     warnings = [i["name"] + " · " + w for i in images for w in i.get("warnings", [])]
+    process_notes = []
+
+    def process_note(text):
+        # 仅改变预览层级。原文与顺序保留在冻结快照中，旧方案可照常复核。
+        process_notes.append(len(warnings))
+        warnings.append(text)
+
+    if opts.get("partition_scope"):
+        ids=opts["partition_scope"]["tile_ids"]
+        warnings.append(f"仅按选定的 {len(ids)} 个核心块与研究区的交集成图。覆盖和缺口只代表所选范围。")
     if solution:
         translated=any(r["correction"]=="asp_translation" for r in solution["updated"])
         label="原相机与配套 ASP 平移文件" if translated else "内嵌相机改正"
@@ -556,8 +602,12 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
     if audit:
         from . import final_ortho
         final_ortho.reference_grid(grids["output"],opts,warnings)
-    if "pairs" in opts:
+    if "trial_pairs" in opts:
+        warnings.append(f"仅试匹配第 {'、'.join(str(i+1) for i in opts['trial_pairs'])} 对。备用对按试验选择运行，正式生产仍按主对结果决定是否启用。")
+    elif "pairs" in opts:
         warnings.append(f"共 {len(opts['pairs'])} 对、去重后 {len(images)} 景。每景准备一次，按像对单独保存断点与 DEM。共用影像的高度误差可能相关")
+        if "backup_limits" in opts:
+            warnings.append("备用对还会检查主对的缺口和点云质量。任一所选指标未达标或缺少证据，均会启用对应备用对。")
     if mode == "geometry":
         warnings.append("只按半径 1737400 m 的月球球体校正，不消除地形起伏造成的位移")
     if mode in STEREO:
@@ -574,15 +624,22 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
             warnings.append("使用已有相机做双景匹配，未做平差。交会误差不能代替高程精度或外部控制点检核")
         from .stereo_trial import methods_for
         if "trial" in opts:
-            warnings.append("本次仅试匹配，逐个比较所选方法并输出落点与交会诊断。不会生成正式 DEM 或 DOM")
+            process_note("本次仅试匹配，逐个比较所选方法并输出落点与交会诊断。不会生成正式 DEM 或 DOM")
+            if "zones" in opts["trial"]:
+                from .stereo_trial import ZONES
+                trial=opts["trial"]
+                sites="、".join(ZONES[k] for k in trial["zones"])
+                attempts=len(opts.get("trial_pairs",[0]))*len(trial["zones"])*len(trial["methods"])
+                warnings.append(f"每对试验{sites}，共 {attempts} 次方法试验。相同范围只计一次，"
+                                "须有至少两个不同窗口可作同窗比较才综合推荐。")
         if "map_spacing_m" in opts:
             warnings.append("预投影复用任务参考 DEM 与当前相机，保留 ASP 头及反算来源。请核实地形在研究区外也有有效余量")
         if any(m.endswith("mgm") for m in methods_for(opts)):
-            warnings.append(
+            process_note(
                 "MGM 按瓦片顺序处理，相关运算内存目标为每瓦片 2048 MiB。纹理、光照和阴影会影响匹配"
             )
         if opts.get("auto_margin"):
-            warnings.append(
+            process_note(
                 f"按相机反算研究区，左右片各向外扩 {opts['auto_margin']} 像元。高差较大时可增大外扩量。"
                 + ("预留原片工作副本和每边最多 4096 像元的小窗" if "trial" in opts else "磁盘按全幅估算")
             )
@@ -624,6 +681,16 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         warnings.append(
             "按观测时段使用 NASA NAIF 的 LRO 姿态和轨道文件。启动后下载缺项到工作台缓存，复用前核对官方 MD5"
         )
+    elif lro and data and mode not in ("calibrate", "mosaic"):
+        from .scene_kernels import attach_cached_nac
+
+        try:
+            note = attach_cached_nac(catalog.store.data_dir, report["selected_prefix"], data, lro)
+            if note:
+                warnings.append(note)
+        except (OSError, ValidationError) as exc:
+            # 自动尝试不能代用户联网。沿用原来的逐景阻断并给出本地复查原因。
+            warnings.append("未能核实本地 NAC 核缓存 · " + str(exc)[:200])
     environment = _environment(report, steps, images, mode, warnings, blockers)
     minimum = estimate(images, opts, grids) + archive_bytes
     if terrain and mode in STEREO:
@@ -633,13 +700,13 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         blockers.append("工作台所在磁盘的可用空间不足，请缩小范围、减小立体窗口或分批运行")
     snapshot = {
         "schema": 1,
-        "version": __version__,
+        "version": PRODUCTION_VERSION,
         "task_id": task_id,
         "task_name": task["name"],
         "revision": task["revision"],
         "region": task.get("region"),
         "options": opts,
-        "title": f"多像对重建 · {len(opts['pairs'])} 对" if "pairs" in opts else "立体试匹配" if "trial" in opts else MODES[mode],
+        "title": f"多像对试匹配 · {len(opts['trial_pairs'])} 对" if "trial_pairs" in opts else f"多像对重建 · {len(opts['pairs'])} 对" if "pairs" in opts else "立体试匹配" if "trial" in opts else MODES[mode],
         "images": images,
         "reference": terrain,
         "grids": grids,
@@ -653,12 +720,18 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
             "reserve_bytes": RESERVE,
         },
     }
+    if grids and not legacy_alignment:
+        # 仅更改栅格方案的摘要。旧断点继续沿用当时的对齐策略。
+        snapshot["raster_alignment"] = "pixel_spacing_v1"
     if audit:
         from . import height_native
         snapshot["geometry"]=height_native.describe(report)
         snapshot["algorithm"]=final_ortho.signatures()
     if solution:
         snapshot["camera_solution"]=solution
+    if "selection_version" in opts:
+        from .production_pairs import verify_selection
+        verify_selection(catalog.store.data_dir,task_id,images,opts,task.get("region"))
     if "camera_change" in opts:
         from .camera_change import certify
         change=certify(catalog.store.data_dir,task,opts)
@@ -683,7 +756,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         predict(snapshot)
     if pair:
         snapshot["control_network"] = pair
-    return {
+    plan = {
         "snapshot": snapshot,
         "hash": fingerprint(snapshot),
         "free_bytes": free,
@@ -691,3 +764,9 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None):
         "blockers": list(dict.fromkeys(blockers)),
         "runnable": not blockers,
     }
+    if process_notes:
+        plan["process_note_indices"] = process_notes
+    if mosaic_pixels and snapshot.get("targets"):
+        from .production_targets import input_timing
+        plan["input_timing"]=input_timing(mosaic_pixels,snapshot["targets"]["settings"]["seconds_per_mpx"])
+    return plan

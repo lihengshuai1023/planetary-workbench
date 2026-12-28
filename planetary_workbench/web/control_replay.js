@@ -9,10 +9,10 @@
       <span class="spacer"></span><button id="cpr-close">关闭</button>
     </header>
     <div id="cpr-scroll">
-      <p class="muted">用本版调参点对照原相机、两种平移和已保存的联合解。按每景各自的原图量测回读，不求解、不修改相机。终检点不参与。</p>
+      <p class="muted">用本版调参点对照原相机、两种平移和已保存的相机解。按每景各自的原图量测回读，不求解、不修改相机。终检点不参与。</p>
       <details id="cpr-fine"></details>
       <div class="cn-row cpr-actions">
-        <label for="cpr-source">已有联合解</label><select id="cpr-source"></select>
+        <label for="cpr-source">已有相机解</label><select id="cpr-source"></select>
         <button id="cpr-check">核对两网</button>
         <button id="cpr-start" class="primary" disabled>开始复核</button>
       </div>
@@ -75,7 +75,7 @@
     s.reviewed=null;
     const currentSource=selected(s);
     showPreview(currentSource?.reason||(currentSource?"先核对同批原片、相机版本、研究区和调参分区。":
-        "当前任务还没有已完成的整网 Jigsaw 解。先在原控制网中完成联合平差。"),!!currentSource?.reason);
+        "当前任务还没有已完成的相机解。先在原控制网中完成平差。"),!!currentSource?.reason);
     controls(s);
   }
   function saveCsv(blob,name){
@@ -88,13 +88,13 @@
     const panel=node("details"),caption=node("summary","同点对比 · 查看两版相机的变化");
     panel.id="cpr-contrast";panel.append(caption);box.append(panel);
     if(!choices.length){
-      panel.append(node("p","在上方选择另一份联合解，用当前量测版本完成复核后，即可在此处对照同一批调参点。","muted"));
+      panel.append(node("p","在上方选择另一份相机解，用当前量测版本完成复核后，即可在此处对照同一批调参点。","muted"));
       return;
     }
     const select=node("select"),bar=node("div",undefined,"cn-row"),button=node("button","同点对比");
     const dest=node("div"),labelA=node("label","参照 A");
     select.id="cpr-first";button.id="cpr-compare";dest.id="cpr-changes";labelA.htmlFor=select.id;
-    for(const r of choices)select.append(option("联合解 "+short(r.source.id)+" · "+stamp(r.created_at),r.id));
+    for(const r of choices)select.append(option("相机解 "+short(r.source.id)+" · "+stamp(r.created_at),r.id));
     bar.append(labelA,select,node("span","当前 B · "+short(current.source.id)),button);
     panel.append(node("p","只比较两版都通过空间隔离、原像量测一致且两端均可定位的调参对。误差为两端相对平面差，单位为米。","muted"),bar,dest);
     select.onchange=()=>dest.replaceChildren();
@@ -155,6 +155,15 @@
       table(["all",...sensors].filter(k=>info.groups[k]).map(k=>row(title[k],info.groups[k]))));
     if(!g.common)dest.append(node("p","两版没有共同有效的量测对。请核对分组、拟合点间距及相机定位情况。","warning"));
     dest.append(node("p","差值为 B 减 A，负值表示相对误差减小。变化不超过 0.000001 米计为不变。显示小数位只用于分辨计算差异，同一地物可形成多对，不能据此判定绝对精度。","muted"));
+    if(info.sensitivity)dest.append(window.jointUI.sensitivity(s.table,info.sensitivity,"A","B",i=>(i+1)+" · "+info.products[i]));
+    if(info.envelopes&&g.common){
+      const detail=node("details"),names={inside_inside:"两版均在内",inside_outside:"仅 B 需外推",
+        outside_inside:"仅 A 需外推",outside_outside:"两版均需外推",unknown:"一版或两版支撑不明"};
+      const rows=Object.entries(names).filter(([key])=>info.envelopes[key]).map(([key,title])=>row(title,info.envelopes[key]));
+      detail.append(node("summary","按两版原图拟合支撑对照"),
+        node("p","两端都位于各自拟合点凸包内才算在内。任一端超出即属外推。这里只分组两版均可定位的调参对，凸包内也可能有局部空白。","muted"),table(rows));
+      dest.append(detail);
+    }
     const byScene=node("details"),items=info.scenes.map((v,i)=>row((i+1)+" · "+info.products[i],v));
     const zones=Object.entries(info.zones).map(([k,v])=>row(title[k]||k,v));
     byScene.append(node("summary","逐景、区域与未检范围"),node("p","每对分别计入两景。逐景数不能直接相加。位置分区仅统计共同量测，按两版各自的端点判断。","muted"),table([...items,...zones]));
@@ -181,12 +190,31 @@
       dest.append(list);
     }
   }
+  const methodName=o=>o?.method==="asp_translation"||o?.translated?"月固平移":"Jigsaw";
+  const modeName=o=>({joint:"整网",sensor:"按传感器分网",components:"按连通组分网"})[o?.mode]||"整网";
+  function readbackText(o){
+    if(!o)return "";
+    return modeName(o)+" · "+methodName(o)+" · "+o.groups+" 组"+
+      (o.isolated?" · "+o.isolated+" 景孤立，跳过相关轨迹 "+o.isolated_tracks+" 条":"")+
+      (o.cross_edges?" · 排除 "+o.cross_edges+" 条跨组量测连接":"");
+  }
   function render(s,data){
     const {plan:p,result:r}=data, box=el("results");
     const groups=r.screened.groups, total=groups.all, source=short(p.source.id);
     const heading=node("div",undefined,"cn-row");
-    heading.append(node("h3","调参组相对平面误差 · 联合解 "+source),node("span",undefined,"spacer"));
+    heading.append(node("h3","调参组相对平面误差 · 相机解 "+source),node("span",undefined,"spacer"));
     box.replaceChildren(heading);
+    if(p.readback){
+      box.append(node("p",readbackText(p.readback),"muted"));
+      if(p.readback.method==="asp_translation")
+        box.append(node("p","只在原相机上施加一次已核验的三维平移。这里比较平面相对偏差，高程精度需另用独立检查点检验。","muted"));
+      if(r.subnetworks?.length>1){
+        box.append(node("p","每组只比较组内的同点量测。汇总不包含组间偏移，不能据此判定各组已连通。"),
+          s.table(["分网","共同 / 候选","原相机 RMSE / m","改正后 RMSE / m","改正后 P90 / m"],
+            r.subnetworks.map(g=>["第 "+g.group+" 组",g.complete+" / "+g.total,number(g.common.before.rmse),
+              number(g.common.adjusted.rmse),number(g.common.adjusted.p90)])));
+      }
+    }
     if(r.locations==="adjusted_endpoints"&&total){
       const choice=node("select"),button=node("button","查看量测分布");
       choice.id="cpr-group";choice.setAttribute("aria-label","复核分组");
@@ -207,7 +235,7 @@
       heading.append(choice,button);
     }else if(total)box.append(node("p","早期复核记录未保存两端位置。可重新复核以查看地图。","muted"));
     const info=node("p",p.scene_map.length+" 景 · "+number(p.measurements)+" 处量测 · 原相机有效 "+
-       number(r.nominal_valid)+" 处 · 联合解有效 "+number(r.corrected_valid)+" 处","muted");
+       number(r.nominal_valid)+" 处 · 相机解有效 "+number(r.corrected_valid)+" 处","muted");
     box.append(info);
     if(p.same_version&&!r.remeasure)box.append(node("p","同一量测版本回读，仅复核计算能否复现。","muted"));
     if(total?.complete){
@@ -219,9 +247,9 @@
           number(g.common.adjusted.median),number(g.common.adjusted.p90)];
       });
       box.append(node("p","每行仅比较四种方法都有结果的量测对。误差单位为米，各组可重叠。"),
-        s.table(["分组","共同 / 候选","原相机 RMSE","平移 RMSE","均衡平移 RMSE","联合解 RMSE","联合解中位数","联合解 P90"],rows));
+        s.table(["分组","共同 / 候选","原相机 RMSE","平移 RMSE","均衡平移 RMSE","相机解 RMSE","相机解中位数","相机解 P90"],rows));
       const remarks=total.common.adjusted.rmse>Math.min(total.common.shift.rmse,total.common.balanced.rmse)?
-        "当前样本上有平移对照优于联合解。平移只用于诊断，不能替代三维相机。":"平移只用于诊断，不能替代三维相机。";
+        "当前样本上有平移对照优于相机解。平移只用于诊断，不能替代三维相机。":"平移只用于诊断，不能替代三维相机。";
       box.append(node("p",remarks+" 这些调参样本不能证明独立平面或高程精度。","muted"));
     }else box.append(node("p","没有四种方法共同可用的量测对。请检查取样范围、分区和相机回读状态。","error"));
     window.fineReview.render(s,data,box,live,saveCsv);
@@ -247,7 +275,7 @@
           rows.push([r.locations?link:title,g.complete+" / "+g.total,...["before","shift","balanced","adjusted"].map(
             m=>number(g.common[m].rmse)),number(g.common.adjusted.p90)]);
         }
-        table.replaceChildren(s.table(["点分布 · 查看位置","共同 / 候选","原相机 RMSE","平移 RMSE","均衡平移 RMSE","联合解 RMSE","联合解 P90"],rows));
+        table.replaceChildren(s.table(["点分布 · 查看位置","共同 / 候选","原相机 RMSE","平移 RMSE","均衡平移 RMSE","相机解 RMSE","相机解 P90"],rows));
       }
       filter.onchange=draw;draw();details.append(filter,table);box.append(details);
     }
@@ -264,7 +292,7 @@
     details.append(node("summary","逐景误差、支撑与版本依据"),
       node("p","原网 "+short(p.source.run_id)+" · 量测版 "+short(p.source.version)+" → 当前网 "+short(p.run_id)+
        " · 量测版 "+short(p.version)+"。调参分区边界隔离 "+number(p.pad_m)+" 米，原网拟合位置隔离 "+number(p.spacing_m)+" 米。"),
-      node("p","以下统计只取联合解回读成功且通过分区筛选的量测对。偏差为对景位置减本景位置，按地图 X、Y 方向统计。","muted"),
+      node("p","以下统计只取相机解回读成功且通过分区筛选的量测对。偏差为对景位置减本景位置，按地图 X、Y 方向统计。","muted"),
       s.table(["当前序号及影像","原景序号","有效对","RMSE","P90","X 偏差","Y 偏差"],lines));
     box.append(details);
   }
@@ -285,7 +313,7 @@
     if(s.running){
       el("source").value=state.source.id;
       const label=window.fineReview.monitor(s,state);
-      showPreview("正在使用联合解 "+short(state.source.id)+" 回读量测版本 "+short(state.version)+"。"+label);
+      showPreview("正在使用相机解 "+short(state.source.id)+" 回读量测版本 "+short(state.version)+"。"+label);
       el("progress").max=state.total;el("progress").value=state.completed;
       note(s.stopping?"正在停止，等待清理临时副本…":state.completed+" / "+state.total+" · "+state.message);
       s.timer=setTimeout(()=>operate(s,()=>load(s,id)),1400);
@@ -305,7 +333,7 @@
     }
   }
   function history(s,preferred){
-    const list=s.jobs.map(j=>option(stamp(j.created_at)+" · "+status[j.status]+" · 联合解 "+short(j.source.id)+
+    const list=s.jobs.map(j=>option(stamp(j.created_at)+" · "+status[j.status]+" · 相机解 "+short(j.source.id)+
       (j.remeasure?" · "+number(j.remeasure.resolution_m)+" 米重测":""),j.id));
     el("history").replaceChildren(...list);
     if(!list.length)el("history").append(option("暂无复核记录",""));
@@ -320,8 +348,8 @@
     window.fineReview.choose(s,data,()=>{if(live(s))reset(s);});
     s.jobs=data.history.filter(j=>j.version===s.data.version);
     el("source").replaceChildren(...s.sources.map(x=>option((x.reason?"分区或景数不符 · ":"")+stamp(x.created_at)+
-       " · "+x.scenes+" 景 · "+number(x.resolution)+" 米 · "+short(x.source.id),x.source.id)));
-    if(!s.sources.length)el("source").append(option("暂无整网联合解",""));
+       " · "+modeName(x)+" · "+methodName(x)+" · "+x.scenes+" 景 · "+number(x.resolution)+" 米 · "+short(x.source.id),x.source.id)));
+    if(!s.sources.length)el("source").append(option("暂无相机解",""));
     const chosen=s.jobs.find(active)||s.jobs.find(j=>j.id===preferred)||s.jobs[0];
     const preferredSource=s.sources.find(x=>x.source.id===(keep||chosen?.source.id))||s.sources.find(x=>!x.reason&&x.source.version!==s.data.version)||s.sources.find(x=>!x.reason);
     if(preferredSource)el("source").value=preferredSource.source.id;
@@ -329,7 +357,7 @@
     const activeJob=s.jobs.find(active);
     history(s,activeJob?.id||preferred);
     if(el("history").value)await load(s,el("history").value);
-    else note("选择已有联合解，核对后即可开始复核。");
+    else note("选择已有相机解，核对后即可开始复核。");
   }
   async function operate(s,fn){
     if(!live(s)||s.busy)return;
@@ -353,7 +381,7 @@
       showPreview((p.same_version?"原版自检 · ":"跨网复核 · ")+p.tested_scenes+" / "+p.scenes+" 景有调参量测 · "+
         number(p.tracks)+" 条轨迹 · "+number(p.measurements)+" 处量测 · 格宽 "+number(p.block_m)+" 米 · 拟合点隔离 "+
         number(p.spacing_m)+" 米 · 边界隔离 "+number(p.pad_m)+" 米 · 临时空间约 "+number(p.estimate_bytes/2**30,2)+" GiB"+
-        (p.omitted?" · 已排除 "+p.omitted+" 条重复轨迹":"")+
+        (p.readback?" · "+readbackText(p.readback):"")+(p.omitted?" · 已排除 "+p.omitted+" 条重复轨迹":"")+
         (p.history_checks?" · 另核验 "+p.history_checks+" 景 CDR 的转换历史与实际数据":"")+window.fineReview.preview(p));
     }catch(err){if(live(s))showPreview(err.message,true);}
   });
@@ -385,7 +413,7 @@
     el("fine").open=false;
     window.fineReview.init(el("fine"));
     el("version").textContent=data.images.length+" 景 · 量测版本 "+short(data.version);
-    note("正在查询同任务的联合解…");dialog.showModal();el("scroll").scrollTop=0;
+    note("正在查询同任务的相机解…");dialog.showModal();el("scroll").scrollTop=0;
     operate(s,()=>refresh(s));
   }
   window.cameraReplay={open,close(){dispose();if(dialog.open)dialog.close();}};

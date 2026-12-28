@@ -59,6 +59,33 @@ class Evidence(unittest.TestCase):
         part=evidence.freeze(self.plan,state,{},self.selected[:1])
         self.assertEqual(len(part["pairs"]),1)
 
+    def test_group_area_is_not_a_sum_or_a_whole_task_percentage(self):
+        info=evidence.freeze(self.plan,self.state,{},self.selected[1:])
+        batches=[dict(forecast=info,run="a",camera="A",selected=["x"]),
+                 dict(run="b",camera="B",selected=["y"])]
+        child=dict(selection_forecast=dict(batches=batches),targets=dict(version=2))
+        f=dict(stereo=dict(area_pixels=100,valid_pixels=90),direct=80,fill=dict(lola=5,interpolation=0),
+               histogram=dict(pairs=[10,80,10],disjoint=[10,90]),
+               group_support={"a":dict(area_pixels=50,pairs=[10,40],disjoint=[10,40]),
+                              "b":dict(area_pixels=60,pairs=[0,60],disjoint=[0,60])})
+        state=dict(completed=[dict(id="merged",kind="dem",result=dict(fusion=f,raster=dict(area_pixels=100,valid_pixels=95)))])
+        data=evidence.report(child,state,{})
+        a,b=data["batches"]
+        self.assertEqual(data["observed"]["stereo_percent"],90)
+        self.assertEqual(a["retained"]["repeat_percent"],0)
+        self.assertEqual(a["retained"]["stereo_percent"],80)
+        self.assertEqual(b["retained"]["stereo_percent"],100)
+        self.assertTrue(a["subset"])
+        self.assertNotIn("forecast",b)
+        run=dict(id="c"*32,history=[],selection_evidence=data)
+        self.assertIn("原核心区",str(list(delivery_present._selection_sections(run))))
+        with tempfile.TemporaryDirectory() as tmp:
+            delivery_present.csv_report(Path(tmp),dict(files=[],executions=[run]))
+            with (Path(tmp)/"selection-groups.csv").open(encoding="utf-8-sig") as stream:
+                rows=list(csv.DictReader(stream))
+            self.assertEqual([r["predicted_percent"] for r in rows],["17",""])
+        self.assertNotIn("retained",evidence.report(child,state,{"merged":"bad"})["batches"][0])
+
     def test_subset_and_interpolation(self):
         info=evidence.freeze(self.plan,self.state,{},self.selected[1:])
         child=dict(selection_forecast=info,targets=dict(version=2),rematch=dict(window=[1,1]))

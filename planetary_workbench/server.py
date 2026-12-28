@@ -3,6 +3,7 @@
 import hmac
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -11,20 +12,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 
-from .domain import ConflictError, ValidationError
+from .domain import ConflictError, ProductionBusyError, ValidationError
+from .dependencies import DependencySpaceError
 from .basemap import basemap_status
 from .importers import import_geojson
 from .production_grid import GridLimitError
 from .production_rematch import RematchBaselineError
 from .pair_geometry import SightRangeError
+from .joint_adjustment import SurfaceChoiceError
 
 WEB_ROOT = Path(__file__).parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8")}
 STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
+    ('input_guard.js','text/javascript; charset=utf-8'),
     ('image-picker.js','text/javascript; charset=utf-8'),
     ('search.js','text/javascript; charset=utf-8'),
+    ('record-json.js','text/javascript; charset=utf-8'),
     ('camera.js','text/javascript; charset=utf-8'),
     ('files.js','text/javascript; charset=utf-8'),
     ('batch.js','text/javascript; charset=utf-8'),
@@ -51,6 +56,7 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('result_pair_review.js','text/javascript; charset=utf-8'),
     ('result_rework.js','text/javascript; charset=utf-8'),
     ('result_issues.js','text/javascript; charset=utf-8'),
+    ('result_assessment.js','text/javascript; charset=utf-8'),
     ('result_terrain.js','text/javascript; charset=utf-8'),
     ('result_delivery.js','text/javascript; charset=utf-8'),
     ('result_planar.js','text/javascript; charset=utf-8'),
@@ -61,8 +67,11 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('compute_chain.js','text/javascript; charset=utf-8'),
     ('compute.js','text/javascript; charset=utf-8'),
     ('compute.css','text/css; charset=utf-8'),
+    ('timeline.js','text/javascript; charset=utf-8'),
+    ('timeline.css','text/css; charset=utf-8'),
     ('production_progress.js','text/javascript; charset=utf-8'),
     ('production.js','text/javascript; charset=utf-8'),
+    ('workflow_product.js','text/javascript; charset=utf-8'),
     ('workflow.js','text/javascript; charset=utf-8'),
     ('workflow.css','text/css; charset=utf-8'),
     ('production.css','text/css; charset=utf-8'),
@@ -80,6 +89,7 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('targets.css','text/css; charset=utf-8'),
     ('effective.css','text/css; charset=utf-8'),
     ('search_workspace.css','text/css; charset=utf-8'),
+    ('pair_conditions.js','text/javascript; charset=utf-8'),
     ('analysis.js','text/javascript; charset=utf-8'),
     ('analysis.css','text/css; charset=utf-8'),
     ('custom.js','text/javascript; charset=utf-8'),
@@ -122,12 +132,35 @@ class LocalServer(ThreadingHTTPServer):
     def __init__(self, service, port=0):
         self.service = service
         self.browser_mode = False
+        self._browser_pages = {}
         self.token = secrets.token_urlsafe(32)
         self._gate = threading.Lock()
         self._writers = 0
         self._archiving = False
         super().__init__(("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
+
+    def browser_heartbeat(self, payload):
+        """Track visits, including tabs opened by copying the same session."""
+        if not isinstance(payload, dict) or payload.get("state") not in ("open", "closing"):
+            raise ValidationError("无效的窗口状态")
+        page = payload.get("page")
+        # Older clients send only state. They share a single legacy entry.
+        if set(payload) != {"state"} and (
+                set(payload) != {"state", "page"} or
+                not isinstance(page, str) or not re.fullmatch("[a-f0-9]{32}", page)):
+            raise ValidationError("无效的窗口标识")
+        with self._gate:
+            now = time.monotonic()
+            self._browser_pages = {key: entry for key, entry in self._browser_pages.items()
+                                   if entry[1] > now}
+            # A delayed ping must not reopen a page after pagehide. A new
+            # visit (including pageshow from the back cache) has a new id.
+            if page is not None and self._browser_pages.get(page, (False,))[0]:
+                return
+            closing = payload["state"] == "closing"
+            self._browser_pages[page] = (closing, now + (12 if closing else 900))
+            self.close_after = max(expiry for _, expiry in self._browser_pages.values())
 
     def server_close(self):
         if hasattr(self.service,'results'):
@@ -141,6 +174,8 @@ class LocalServer(ThreadingHTTPServer):
     def start(self):
         if hasattr(self.service,"compute"):
             self.service.compute.ensure()
+            from .workflow_follow import ensure
+            ensure(self.service)
         thread = threading.Thread(target=self.serve_forever, name="workbench-api", daemon=True)
         thread.start()
         return thread
@@ -268,10 +303,7 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch_api(self, path):
         service = self.server.service
         if self.command=="POST" and path=="/api/browser" and self.server.browser_mode:
-            payload=self.read_json()
-            if payload not in ({"state":"open"},{"state":"closing"}):
-                raise ValidationError("无效的窗口状态")
-            self.server.close_after=time.monotonic() + (12 if payload["state"]=="closing" else 900)
+            self.server.browser_heartbeat(self.read_json())
             self.send_payload(200,{})
             return
         parts = path.split("/")
@@ -302,9 +334,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = list_dems(service, task_id)
             elif self.command == "POST" and action == ["import"]:
                 payload = self.read_json()
-                if not isinstance(payload, dict) or set(payload) != {"path"}:
+                if (not isinstance(payload, dict) or set(payload) not in ({"path"}, {"path","buffer_token"})
+                        or ("buffer_token" in payload and not isinstance(payload["buffer_token"], str))):
                     raise ValidationError("请选择一个本机参考 DEM 文件")
-                result = import_dem(service, task_id, payload["path"])
+                result = import_dem(service, task_id, payload["path"], buffer_token=payload.get("buffer_token"))
             elif self.command == "POST" and action == ["lola"]:
                 from .lola_catalog import search
                 task = service.store.get_task(task_id)
@@ -328,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and not action:
                 result = nets.overview(task_id)
             elif self.command == "GET" and action == ["runs"]:
-                result = nets.history(task_id)
+                result = nets.history(task_id, issues=[])
             elif len(action)>=2 and action[1]=="readbacks":
                 from . import joint_transfer_jobs as review
                 run=nets._folder(task_id,action[0])
@@ -419,8 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = nets.preview(task_id,self.read_json(14*1024**2))
             elif self.command == "POST" and not action:
                 result = nets.start(task_id, self.read_json(14*1024**2))
-            elif self.command == "POST" and len(action)==2 and action[1]=="retry" and self.read_json()=={}:
-                result = nets.retry(task_id, action[0])
+            elif self.command == "POST" and len(action)==2 and action[1]=="retry":
+                result = nets.retry(task_id, action[0],self.read_json(4096))
             elif self.command == "POST" and len(action)==2 and action[1]=="cancel" and self.read_json()=={}:
                 result = nets.cancel(task_id,action[0])
             elif self.command == "POST" and len(action)==2 and action[1]=="review":
@@ -494,9 +527,11 @@ class Handler(BaseHTTPRequestHandler):
                 result=saved(service,task_id,version=int(action[1]))
             elif action == ["smart-plan"] and self.command in ("GET","POST"):
                 from .selection_apply import saved
-                if self.command=="POST" and self.read_json()!={}:
+                request = self.read_json() if self.command=="POST" else {}
+                if request != {} and (not isinstance(request, dict) or set(request) != {"manifest_id"}
+                                      or not isinstance(request["manifest_id"], str) or not request["manifest_id"]):
                     raise ValidationError("选片复核不接受替换文件")
-                result=saved(service,task_id,refresh=self.command=="POST")
+                result=saved(service,task_id,refresh=self.command=="POST",manifest_id=request.get("manifest_id"))
             elif action == ["pairs"] and self.command == "GET":
                 result = service.pairs.status(task_id)
             elif action == ["pairs"] and self.command == "POST":
@@ -545,20 +580,36 @@ class Handler(BaseHTTPRequestHandler):
                 result=jobs.start(task_id,self.read_json())
             elif len(parts)==6 and parts[5]=='plan' and self.command=='POST':
                 result=jobs.plan(task_id,self.read_json())
+            elif len(parts)==6 and parts[5]=='group-sources' and self.command=='GET':
+                from . import terrain_groups
+                result=terrain_groups.catalog(service,task_id)
             elif len(parts)==6 and parts[5]=='tiling' and self.command=='POST':
                 from .production_grid import recommend_tiles
-                result=recommend_tiles(service,task_id,self.read_json(4096))
+                result=recommend_tiles(service,task_id,self.read_json(128*1024))
+            elif len(parts)==6 and parts[5]=='draft' and self.command in ('GET','PUT'):
+                from . import production_draft
+                result=(production_draft.load(service.store,task_id) if self.command=='GET' else
+                        production_draft.save(service.store,task_id,self.read_json()))
             elif len(parts)==6 and parts[5]=='inputs' and self.command=='GET':
                 service.store.get_task(task_id)
                 # 仅使用已检查的栅格类型，不为展示列表逐个打开用户文件。
                 with service.store.connection() as db:
                     result=[dict(row) for row in db.execute("""
                         SELECT p.id, p.path, p.size, t.selected, CAST(p.mtime_ns AS TEXT) AS mtime_ns,
+                               p.availability, p.availability_detail, p.availability_checked_at,
+                               json_extract(p.metadata, '$.raster_metadata.checked_at') AS raster_checked_at,
+                               json_extract(p.metadata, '$.raster_failure.checked_at') AS raster_failed_at,
+                               json_extract(p.metadata, '$.raster_failure.read_error') AS raster_read_error,
+                               json_extract(p.metadata, '$.raster_failure.check_incomplete') AS raster_incomplete,
+                               json_extract(p.metadata, '$.raster_failure.detail') AS raster_issue,
                                json_extract(p.metadata, '$.raster_metadata.workbench_product') AS workbench_product
                         FROM products p JOIN task_products t ON p.id=t.product_id
                         WHERE t.task_id=? ORDER BY p.path""", (task_id,))]
             elif len(parts)==6 and self.command=='GET':
                 result=jobs.detail(task_id,parts[5])
+            elif len(parts)==7 and parts[6]=='ortho-sources' and self.command=='GET':
+                from . import dom_groups
+                result=dom_groups.catalog(service,task_id,parts[5])
             elif len(parts)==7 and parts[6]=='weight-sources' and self.command=='GET':
                 from . import terrain_prior
                 service.store.get_task(task_id)
@@ -596,11 +647,16 @@ class Handler(BaseHTTPRequestHandler):
             elif len(parts)==6 and self.command=='GET':
                 result=service.transfers.get(task_id,parts[5])
             elif len(parts)==7 and self.command=='POST':
-                if self.read_json()!={}:raise ValidationError('下载操作不接受替换路径、来源或命令')
+                options=self.read_json()
+                allowed = ({"network", "engine", "budget_confirmation"} if parts[6] in ("retry", "resume") else
+                           {"network"} if parts[6] == "switch-network" else set())
+                if (not isinstance(options, dict) or set(options) - allowed
+                        or any(v is None for v in options.values())):
+                    raise ValidationError('下载操作不接受替换路径、来源或命令')
                 if parts[6]=='import':
                     result=service.transfers.import_images(task_id,parts[5],service.catalog)
                 else:
-                    result=service.transfers.action(task_id,parts[5],parts[6])
+                    result=service.transfers.action(task_id,parts[5],parts[6],**options)
             else:raise ValidationError('不支持的下载操作')
         elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['searches']:
             parts=path.split('/');task_id=parts[3]
@@ -649,7 +705,8 @@ class Handler(BaseHTTPRequestHandler):
                     result=service.searches.page(task_id,search_id,offset,query.get('q',[''])[0],
                                                  query.get('relation',['all'])[0],minimum,query.get('order',['source'])[0],
                                                  query.get('product_type',[''])[0],min_effective,query.get('effective_status',['all'])[0],
-                                                 self.image_conditions(query),min_scene_rate=min_scene_rate)
+                                                 self.image_conditions(query),min_scene_rate=min_scene_rate,
+                                                 threshold_view=query.get('threshold_view',['matched'])[0])
                     sizes = service.downloads.cached_sizes(task_id, search_id, [v["id"] for v in result["items"]])
                     for item in result["items"]:
                         if item["id"] in sizes:
@@ -692,8 +749,11 @@ class Handler(BaseHTTPRequestHandler):
                     if self.read_json()!={}:raise ValidationError('轮廓检查只使用检索记录保存的研究区，不接受替换区域')
                     result=service.searches.review_region(task_id,search_id)
                 elif len(parts)==7 and parts[6]=='additions' and self.command=='POST':
-                    if self.read_json()!={}:raise ValidationError('新增影像只从原检索记录核对')
-                    result=service.searches.select_additions(task_id,search_id)
+                    payload=self.read_json()
+                    if (not isinstance(payload,dict) or set(payload)-{'expected_selection_key'} or
+                            not isinstance(payload.get('expected_selection_key',''),str)):
+                        raise ValidationError('新增影像只从原检索记录核对')
+                    result=service.searches.select_additions(task_id,search_id,**payload)
                 elif len(parts)==7 and parts[6]=='complete' and self.command=='POST':
                     if self.read_json()!={}:raise ValidationError('补全检索只使用原检索快照')
                     result=service.searches.complete(task_id,search_id)
@@ -704,14 +764,22 @@ class Handler(BaseHTTPRequestHandler):
                     result=service.local_files.bind(task_id,search_id,self.read_json(128*1024))
                 elif len(parts)==7 and parts[6] in ('local-files','import-local') and self.command=='POST':
                     payload=self.read_json()
-                    if not isinstance(payload,dict) or set(payload)!={'manifest_id'}:
+                    options={}
+                    if parts[6]=='import-local' and isinstance(payload,dict) and 'expected_revision' in payload:
+                        revision=payload['expected_revision']
+                        if not isinstance(revision,str):
+                            raise ValidationError('请核对已显示的本地关联版本')
+                        options['expected_revision']=revision
+                    if not isinstance(payload,dict) or set(payload)!={'manifest_id',*options}:
                         raise ValidationError('本地检查仅接受已保存的清单编号')
                     method=service.local_files.scan if parts[6]=='local-files' else service.local_files.import_images
-                    result=method(task_id,search_id,payload['manifest_id'])
+                    result=method(task_id,search_id,payload['manifest_id'],**options)
                 elif len(parts)==7 and parts[6]=='files' and self.command=='POST':
                     payload=self.read_json()
                     if not isinstance(payload,dict) or set(payload)!={'product_id'} or not isinstance(payload['product_id'],str):raise ValidationError('文件发现只接受检索结果中的产品标识')
                     result=service.downloads.catalog(task_id,search_id,payload['product_id'])
+                elif len(parts)==7 and parts[6]=='batch-series' and self.command=='POST':
+                    result=service.downloads.series(task_id,search_id,self.read_json())
                 elif len(parts)==7 and parts[6]=='batch-files':
                     if self.command=='GET':
                         result=service.downloads.batch_preview(task_id,search_id)
@@ -729,6 +797,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(parts)==7 and parts[6]=='check-cart' and self.command=='POST':
                     if self.read_json()!={}:raise ValidationError('远端检查不接受自定义地址')
                     result=service.downloads.check(task_id,search_id)
+                elif len(parts)==7 and parts[6]=='manifest-budget' and self.command in ('GET','POST'):
+                    if self.command=='POST' and self.read_json()!={}:
+                        raise ValidationError('预算核对只接受已保存清单，不接受自定义地址')
+                    result=service.downloads.budget(task_id,search_id,query.get('id',[''])[0],
+                                                    check=self.command=='POST')
                 elif len(parts)==7 and parts[6]=='manifests':
                     if self.command=='GET':result=service.downloads.history(task_id,search_id)
                     elif self.command=='POST':result=service.downloads.create(task_id,search_id,self.read_json())
@@ -740,7 +813,8 @@ class Handler(BaseHTTPRequestHandler):
                     result=service.downloads.get(task_id,search_id,manifest_id)
                 elif len(parts)==7 and parts[6]=='detail' and self.command=='GET':result=service.searches.detail(task_id,search_id,query.get('id',[''])[0])
                 elif len(parts)==7 and parts[6]=='export.csv' and self.command=='GET':
-                    self.send_payload(200,service.searches.export(task_id,search_id).encode(),'text/csv; charset=utf-8');return
+                    key=query.get('selection_key',[None])[0]
+                    self.send_payload(200,service.searches.export(task_id,search_id,expected_key=key).encode(),'text/csv; charset=utf-8');return
                 else:raise ValidationError('不支持此检索操作')
             else:raise ValidationError('无效的检索接口')
         elif self.command == "GET" and path == "/api/capabilities":
@@ -770,8 +844,13 @@ class Handler(BaseHTTPRequestHandler):
             parts=path.split("/");job_id=parts[4]
             if len(parts)==5 and self.command=="GET":result=service.dependencies.job(job_id)
             elif len(parts)==6 and parts[5]=="start" and self.command=="POST":
-                if self.read_json()!={}:raise ValidationError("补充操作不接受自定义命令")
-                result=service.dependencies.start(job_id)
+                payload=self.read_json()
+                if payload=={}:
+                    result=service.dependencies.start(job_id)
+                elif isinstance(payload,dict) and set(payload)=={"require_existing"} and payload["require_existing"] is True:
+                    result=service.dependencies.start(job_id,require_existing=True)
+                else:
+                    raise ValidationError("补充操作不接受自定义命令")
             else:self.send_payload(404,{"error":"接口不存在"});return
         elif self.command == "GET" and path == "/api/basemap":
             result = basemap_status()
@@ -779,6 +858,14 @@ class Handler(BaseHTTPRequestHandler):
             result=service.basemaps.catalog()
         elif self.command=="GET" and path=="/api/lunar-tiles/config":
             result=service.tiles.config()
+        elif self.command=="GET" and path=="/api/navigation":
+            result=service.navigation_preferences()
+        elif self.command=="PUT" and path=="/api/navigation":
+            result=service.save_navigation_preferences(self.read_json(512))
+        elif self.command=="GET" and path=="/api/panels/expanded":
+            result=service.panel_preferences()
+        elif self.command=="PUT" and path=="/api/panels/expanded":
+            result=service.save_panel_preferences(self.read_json(512))
         elif self.command=="GET" and path=="/api/basemaps/preferences":
             result=service.basemaps.preferences()
         elif self.command=="PUT" and path=="/api/basemaps/preferences":
@@ -792,6 +879,13 @@ class Handler(BaseHTTPRequestHandler):
             expected={'files'} if path.endswith('/inspect') else {'files','feature_index','coordinate_system'}
             if not isinstance(payload,dict) or set(payload)!=expected:raise ValidationError('SHP 导入请求字段无效')
             result=inspect(payload['files']) if path.endswith('/inspect') else import_shape(payload['files'],payload['feature_index'],payload['coordinate_system'])
+        elif self.command == "POST" and path == "/api/regions/bounds":
+            from .domain import validate_region
+            from .meridian_regions import search_bounds
+            region = validate_region(self.read_json(1024*1024))
+            if region is None:
+                raise ValidationError("请提供要转换的研究区")
+            result = search_bounds(region)
         elif self.command == "POST" and path == "/api/regions/import":
             payload=self.read_json(1024*1024)
             if not isinstance(payload,dict):
@@ -819,9 +913,9 @@ class Handler(BaseHTTPRequestHandler):
                 result=[r["id"] for r in service.catalog.references(task_id) if r["selected"]]
             elif operation=="catalog-unlink" and self.command=="POST":
                 payload=self.read_json(1048576)
-                if not isinstance(payload,dict) or set(payload)!={"ids"}:
+                if not isinstance(payload,dict) or set(payload) not in ({"ids"},{"ids","require_selected"}):
                     raise ValidationError("请明确指定要移除的任务引用")
-                result=service.catalog.unlink(task_id,payload["ids"])
+                result=service.catalog.unlink(task_id,payload["ids"],require_selected=payload.get("require_selected",False))
             elif operation=="catalog-match" and self.command=="POST":
                 result=service.catalog.select_matching(task_id,self.read_json())
             elif operation=="footprints" and self.command=="GET":
@@ -850,29 +944,49 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload,dict):raise ValidationError("选择请求必须为对象")
                 result=service.catalog.select_one(task_id,payload.get("id"),payload.get("selected"))
             elif operation=="export.csv" and self.command=="GET":
-                self.send_payload(200,service.catalog.export_csv(task_id),"text/csv; charset=utf-8")
+                key=parse_qs(urlsplit(self.path).query).get("selection_key",[None])[0]
+                self.send_payload(200,service.catalog.export_csv(task_id,expected_key=key),"text/csv; charset=utf-8")
                 return
             elif operation in ('region.json','region.zip') and self.command=='GET':
                 from .region_export import export_region
                 is_json=operation=='region.json'
-                data=export_region(service.store.get_task(task_id),'json' if is_json else 'shp')
+                task=service.store.get_task(task_id)
+                expected=self.headers.get("X-Task-Revision")
+                if expected is not None and expected!=str(task["revision"]):
+                    raise ConflictError(f"任务已更新至版本 {task['revision']}。请重新打开任务，核对研究区后再导出。")
+                data=export_region(task,'json' if is_json else 'shp')
                 self.send_payload(200,data,'application/json; charset=utf-8' if is_json else 'application/zip');return
             elif operation=="history" and self.command=="GET":
                 result=service.store.history(task_id)
+            elif operation=="timeline" and self.command=="GET":
+                from .timeline import timeline
+                result=timeline(service,task_id)
             elif operation=="runs" and self.command=="GET":
                 result=service.jobs.list(task_id)
             elif operation=="runs" and self.command=="POST":
                 if self.read_json()!={}:
                     raise ValidationError("文件审计暂不接受命令或自定义执行参数")
                 result=service.jobs.start(task_id)
-            elif operation=="branch" and self.command=="POST":
+            elif operation in ("branch","branch-draft") and self.command=="POST":
                 payload=self.read_json()
                 if not isinstance(payload,dict):
                     raise ValidationError("分支请求必须为对象")
-                result=service.store.branch(task_id,payload.get("revision"),payload.get("name"))
+                if operation=="branch-draft" and not isinstance(payload.get("draft"),dict):
+                    raise ValidationError("缺少待另存的任务配置")
+                result=service.store.branch(task_id,payload.get("revision"),payload.get("name"),
+                                            draft=payload.get("draft") if operation=="branch-draft" else None)
             elif operation=="workflow-board" and self.command=="POST":
                 from .workflow_board import board
                 result = board(service, task_id, self.read_json())
+            elif operation=="workflow-product" and self.command=="POST":
+                from .workflow_product import change
+                result = change(service.production, task_id, self.read_json(4096))
+            elif operation=="workflow-register" and self.command=="POST":
+                from .workflow_path import register
+                result = register(service, task_id, self.read_json())
+            elif operation=="workflow-follow" and self.command=="POST":
+                from .workflow_follow import request
+                result = request(service, task_id, self.read_json())
             elif operation=="workflow" and self.command=="POST":
                 payload=self.read_json()
                 if not isinstance(payload,dict) or payload.get("target") is not None and not isinstance(payload["target"],str):
@@ -974,10 +1088,16 @@ class Handler(BaseHTTPRequestHandler):
         except (ValidationError, ConflictError) as exc:
             self.close_connection = True
             payload = {"error": str(exc)}
+            if isinstance(exc, ProductionBusyError):
+                payload["production_busy"] = True
             if isinstance(exc, GridLimitError):
                 payload["grid_issue"] = exc.issue
+            if isinstance(exc, DependencySpaceError):
+                payload["space_issue"] = exc.issue
             if isinstance(exc, RematchBaselineError):
                 payload["rematch_issue"] = {"baseline": True}
+            if isinstance(exc, SurfaceChoiceError):
+                payload["surface_sources"] = exc.sources
             if isinstance(exc, SightRangeError):
                 payload["sight_issue"] = {"distance":exc.suggested}
             self.send_payload(409 if isinstance(exc, ConflictError) else 400, payload)

@@ -85,6 +85,47 @@ print('processing',source.name,flush=True)
 """ + code + "\n")
         self.tool.chmod(0o755)
 
+    def test_publish_cleans_workspace_before_showing_success(self):
+        # Inspect the precise moment cleanup starts. Polling a fast worker
+        # sometimes misses the window between the two filesystem updates.
+        from contextlib import contextmanager
+        from planetary_workbench import command_jobs as jobs
+
+        for fail_cleanup in (False, True):
+            with self.subTest(fail_cleanup=fail_cleanup), tempfile.TemporaryDirectory() as folder:
+                run = Path(folder) / "task" / "run"
+                run.mkdir(parents=True)
+                plan = dict(task_id="task", engine="fixture", argv=[])
+                atomic_json(run / "plan.json", plan)
+                atomic_json(run / "state.json", dict(id="run", status="queued", argv=[]))
+                worker = jobs.Worker(run, jobs.fingerprint(plan))
+                observed = []
+
+                @contextmanager
+                def scratch(base):
+                    with tempfile.TemporaryDirectory(prefix="working-", dir=base) as temp:
+                        yield temp, ()
+                        observed.append(document(run / "state.json")["status"])
+                    if fail_cleanup:
+                        raise PermissionError("simulated cleanup error")
+
+                def stage(plan, work):
+                    target = work / "publish"
+                    target.mkdir()
+                    (target / "sample").write_bytes(b"done")
+                    return target, [dict(name="sample")]
+
+                with patch.object(jobs, "workspace", scratch), patch.object(worker, "poll"), \
+                        patch.object(worker, "stage", stage):
+                    worker.run_command()
+                self.assertEqual(observed, ["running"])
+                self.assertEqual((run / "results" / "sample").read_bytes(), b"done")
+                final = document(run / "state.json")
+                self.assertEqual(final["status"], "succeeded")
+                self.assertEqual("临时文件" in final["message"], fail_cleanup)
+                self.assertEqual(final["outputs"], [dict(name="sample")])
+                self.assertFalse(list(run.glob("working-*")))
+
     def test_preview_launch_history_and_registration(self):
         preview = self.jobs.preview(self.tid, self.body)
         self.assertEqual(preview["argv"], [str(self.tool), "FROM=input-001.cub", "TO=out.cub"])

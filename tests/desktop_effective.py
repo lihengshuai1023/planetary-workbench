@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import tempfile
+import time
 from unittest.mock import patch
 
 from desktop_appearance import snapshots
@@ -77,6 +78,22 @@ def run(root, args):
     more = list(examples(4))
     search(svc, other, more)
     masks(svc, other, [r["identifier"][:-1] for r in more])
+    check_task=svc.store.create_task({"name":"分批核验"})["id"]
+    fixture["adaptive"]=check_task
+    svc.store.update_task(check_task, {"revision":1,"task":{"name":"分批核验"},"region":REGION})
+    search(svc,check_task,list(examples(12)))
+    refine=svc.store.create_task({"name":"质量择优"})["id"]
+    fixture["refine"]=refine
+    svc.store.update_task(refine, {"revision":1,"task":{"name":"质量择优"},"region":REGION})
+    search(svc,refine,list(examples(16)))
+    def check_mask(grid,row,local,prefix,poll,local_only):
+        if analyze.call_count==10:
+            for _ in range(300):
+                poll()
+                time.sleep(.015)
+            raise AssertionError("未在第二景暂停")
+        return dict(status="estimated",source="离线核验",coverage=100,quality=.75),grid.inside,None,dict(
+            texture=grid.inside,signal=grid.inside)
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", args.dark)
     size = Gtk.Window.set_default_size
     capture, failed = snapshots(args.capture) if args.capture else (None, [])
@@ -84,13 +101,17 @@ def run(root, args):
     with (
         patch.object(Gtk.Window,"set_default_size", lambda win,w,h: size(win,args.width,args.height)),
         patch("planetary_workbench.download_manifest.discover", side_effect=catalog) as products,
-        patch("planetary_workbench.effective_coverage.analyze", side_effect=forbidden) as analyze,
+        patch("planetary_workbench.effective_coverage.analyze", side_effect=check_mask) as analyze,
         patch.object(svc.tiles, "tile", side_effect=forbidden) as tiles,
         patch.object(svc.transfers,"start",side_effect=forbidden) as jobs,
         patch.object(svc.production,"start",side_effect=forbidden) as production,
     ):
-        result = run_window(svc, fixture, capture, script_name="desktop_effective.js")
-        analyze.assert_not_called()
+        result = run_window(svc, fixture, capture, script_name="desktop_effective.js",
+                            checkpoint="gap-sites")
+        assert analyze.call_count==22 and len({call.args[1]["id"] for call in analyze.call_args_list[:10]})==10
+        assert len({call.args[1]["id"] for call in analyze.call_args_list[10:]})==12
+        assert len(ec.read(svc.searches,refine,cg.Grid(svc.store.get_task(refine)["region"]).key))==12
+        assert len(ec.read(svc.searches,check_task,cg.Grid(svc.store.get_task(check_task)["region"]).key))==9
         tiles.assert_not_called()
         jobs.assert_not_called()
         production.assert_not_called()

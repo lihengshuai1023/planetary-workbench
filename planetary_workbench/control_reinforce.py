@@ -36,31 +36,46 @@ def _rank(item):
 def _recommend(vertices,measured,choices,capacity):
     """First connect components, then add routes that avoid single points of failure."""
     ranked=sorted([p for p in choices if p["nearby"]],key=_rank)
+    return augment(vertices, measured, [(p["left"], p["right"]) for p in ranked], capacity)
+
+
+def augment(vertices, measured, available, capacity):
+    """Connect the components, then bypass weak links in input priority order.
+
+    A cut may split a component into more than two pieces. After each
+    proposed bypass, update each affected partition, not just a flag.
+    """
     links=set(measured)
     groups=_groups(vertices,links)
     selected=[]
-    for item in ranked:
-        a,b=item["left"],item["right"]
-        if groups[a]!=groups[b] and len(selected)<capacity:
+    for a,b in available:
+        if len(selected) >= capacity:
+            return selected
+        if groups[a]!=groups[b]:
             selected.append((a,b))
             links.add((a,b))
             groups=_groups(vertices,links)
-    bridges,cuts=_cuts(vertices,links,topology(vertices,links))
-    covered=set()
-    alternatives=[]
-    for item in ranked:
-        a,b=item["left"],item["right"]
-        if (a,b) in links or groups[a]!=groups[b]:
-            continue
-        need=_relief(bridges,a,b)|{len(bridges)+i for i in _relief(cuts,a,b)}
-        if need:
-            alternatives.append((item,need))
-    while alternatives and len(selected)<capacity:
-        best,need=min(alternatives,key=lambda it:(-len(it[1]-covered),_rank(it[0])))
-        if not need-covered:
+    bridges, cuts = _cuts(vertices,links,topology(vertices,links))
+    partitions = bridges + cuts
+    choices = {(a,b): _relief(partitions,a,b) for a,b in available
+               if (a,b) not in links and groups[a]==groups[b]}
+    while choices and len(selected)<capacity:
+        best = max(choices, key=lambda k: len(choices[k]))
+        need = choices.pop(best)
+        if not need:
             break
-        selected.append((best["left"],best["right"]))
-        covered.update(need)
+        selected.append(best)
+        a, b = best
+        for k in need:
+            part = partitions[k]
+            first, second = part[a], part[b]
+            for i in part:
+                if part[i] == second:
+                    part[i] = first
+        for (u,v), remaining in choices.items():
+            for k in need & remaining:
+                if partitions[k][u] == partitions[k][v]:
+                    remaining.remove(k)
     return selected
 
 

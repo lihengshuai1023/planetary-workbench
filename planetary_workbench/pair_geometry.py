@@ -53,6 +53,8 @@ def options(value, targets=None):
     if targets:
         s=targets["settings"]
         opts.update(spacing=s["dem_m"],coverage=s["coverage"],rmse=s["vertical_m"],repeat=s["repeat"])
+        if s.get("repeat_basis")=="disjoint":
+            opts["repeat_basis"]="disjoint"
     if (type(opts["step"]) is not int or opts["step"] not in (4,8,16)
             or opts["surface"] not in ("camera","reference","height")
             or opts["strategy"] not in ("quality","fewest","stability","compute")
@@ -291,6 +293,7 @@ def recommend(cells, points, images, records, opts, targets=None, poll=lambda **
     poll(stage="按重复覆盖次数和实际涉及影像数选择组合",completed=len(active),total=len(active))
     pixels={im["scene"]:im["samples"]*im["lines"] for im in images}
     result=solve(candidates,masks,set(masks),grid.inside,opts["coverage"],opts["repeat"],strategy=opts["strategy"],
+                 disjoint=opts.get("repeat_basis")=="disjoint",
                  gap_ok=gap if threshold is not None else None,locked=opts["locked"],poll=poll,pixels=pixels)
     selected=result["chosen"]
     sets={e.key:e for e in selected}
@@ -316,7 +319,7 @@ def recommend(cells, points, images, records, opts, targets=None, poll=lambda **
     layers.update(nac=n&~s,shadowcam=s&~n,both=n&s)
     support,layers["sharedRisk"]=_redundancy(cells,selected,masks,opts["repeat"],poll)
     maps={key:cg.overlay(grid,bits,COLORS[key]) for key,bits in layers.items()}
-    maps["counts"]=_count_map(grid,selected,masks)
+    maps["counts"]=_count_map(grid,selected,masks,result.get("disjoint"),poll)
     alternates=substitutes(grid,result,candidates,masks,set(masks),{},set(),None,poll,keep=keep)
     return dict(options=opts, target_version=version, support=support, cells=cells.describe(), images=inventory,
                 candidates=summary, eligible=len(candidates), groups=result["contributions"],

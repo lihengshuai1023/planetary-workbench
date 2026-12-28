@@ -17,7 +17,7 @@ else:
     import delivery_raster as raster
 
 
-def gaps(work,g,reasons):
+def gaps(work,g,reasons,*,sampled=False):
     table=np.load(work/"components.npy",mmap_mode="r")
     order=np.load(work/"order.npy",mmap_mode="r")
     res=g["resolution_m"]
@@ -29,16 +29,17 @@ def gaps(work,g,reasons):
         names=[k for k,b in reasons.items() if mask&b]
         yield dict(gap_id=int(i),pixels=int(v["n"]),edge=int(v["edge"]),surface_m2=float(v["surface_m2"]),
                     area_m2=res*res*int(v["n"]),col0=col,row0=row,left0=x,top0=y,columns=w,rows=h,bits=mask,
-                    reasons="|".join(names))
+                    reasons="|".join(names),**rd.gap_metrics(v,res,sampled=sampled))
 
 
-def table(work,g,reasons,folder,legend):
+def table(work,g,reasons,folder,legend,*,sampled=False):
     kept=[]
     with (folder/"gaps.csv").open("w",encoding="utf-8-sig",newline="") as f:
         keys="gap_id pixels edge surface_m2 area_m2 col0 row0 left0 top0 columns rows bits reasons meaning advice".split()
+        keys.extend("perimeter_m equivalent_width_m compactness box_fraction potential".split())
         writer=csv.DictWriter(f,fieldnames=keys)
         writer.writeheader()
-        for row in gaps(work,g,reasons):
+        for row in gaps(work,g,reasons,sampled=sampled):
             tags=[legend[k] for k in row["reasons"].split("|") if k]
             writer.writerow(dict(row,meaning="、".join(x[0] for x in tags),advice=" / ".join(x[1] for x in tags)))
             if len(kept)<15:
@@ -48,6 +49,7 @@ def table(work,g,reasons,folder,legend):
 
 SITE_FIELDS = {**dict.fromkeys("site_id category title unit verdict".split(),ogr.OFTString),
                **dict.fromkeys("rank_id row0 col0 left0 top0 columns rows pixels missing code".split(),ogr.OFTInteger),
+               **dict.fromkeys(["cell_accepted","win_accepted",*["win_"+k for k in rd.DECISION_CLASSES]],ogr.OFTInteger),
                **dict.fromkeys("x_m y_m metric".split(),ogr.OFTReal)}
 
 
@@ -68,10 +70,23 @@ def site_records(work,g,analysis,context):
             if not (l<=col<l+w and t<=row<t+h and bits[row,col]):
                 raise ValueError("风险点不在对应窗口或缺少原始风险标记")
             code=p["code"] if p["code"]>=0 else None
+            verdict=tags.get(str(code))
+            detail={k:None for k in SITE_FIELDS if k.startswith(("win_","cell_"))}
+            if key=="cross":
+                verdict={"unknown":"未知","unresolved":"冲突未决","review_nac":"复核 NAC · 未采用",
+                         "review_shadowcam":"复核 ShadowCam · 未采用",
+                         "candidate_nac":"NAC 候选","candidate_shadowcam":"ShadowCam 候选"}.get(p.get("representative"),"未知")
+                if p.get("representative","").startswith("candidate_"):
+                    verdict+=" · 已采纳" if p["manual"] else " · 未采用"
+            if "decisions" in p:
+                if sum(p["decisions"].values())!=p["pixels"]:
+                    raise ValueError("跨源冲突分区计数与窗口不一致")
+                detail.update({"win_"+k:v for k,v in p["decisions"].items()})
+                detail.update(cell_accepted=int(p["manual"]),win_accepted=p["accepted"])
             yield dict(site_id=key+"-"+str(p["number"]),category=key,title=info["title"],
                        rank_id=p["number"],row0=row,col0=col,x_m=x,y_m=y,
                        left0=l,top0=t,columns=w,rows=h,pixels=p["pixels"],missing=int(missing[row,col]),
-                       metric=p["metric"],unit=info["unit"],code=code,verdict=tags.get(str(code)))
+                       metric=p["metric"],unit=info["unit"],code=code,verdict=verdict,**detail)
 
 
 def site_table(work,g,analysis,context,folder):
@@ -150,9 +165,11 @@ def multipolygon(geom):
     return out
 
 
-def gap_layer(ds,ref,grid,work,reasons):
+def gap_layer(ds,ref,grid,work,reasons,*,sampled=False):
     fields={k:ogr.OFTInteger64 for k in "gap_id pixels edge col0 row0 left0 top0 columns rows bits".split()}
     fields.update(area_m2=ogr.OFTReal,surface_m2=ogr.OFTReal,reasons=ogr.OFTString)
+    fields.update(perimeter_m=ogr.OFTReal,equivalent_width_m=ogr.OFTReal,compactness=ogr.OFTReal,
+                  box_fraction=ogr.OFTReal,potential=ogr.OFTInteger64)
     layer=new_layer(ds,"gaps",ref,ogr.wkbMultiPolygon,fields)
     order=np.load(work/"order.npy",mmap_mode="r")
     if len(order)>180_000:
@@ -174,7 +191,7 @@ def gap_layer(ds,ref,grid,work,reasons):
     if gdal.Polygonize(band,band.GetMaskBand(),raw,0,[])!=0:
         raise ValueError("无法提取连通缺口轮廓")
     raw.ResetReading()
-    table={r["gap_id"]:r for r in gaps(work,grid,reasons)}
+    table={r["gap_id"]:r for r in gaps(work,grid,reasons,sampled=sampled)}
     layer.StartTransaction()
     for f in raw:
         item=table.pop(f.GetField("gap_id"),None)
@@ -258,7 +275,7 @@ def write(folder,work,req,analysis):
     layer=None
     counts=dict(aoi=1)
     if analysis:
-        counts["gaps"]=gap_layer(ds,ref,g,work,req["bits"])
+        counts["gaps"]=gap_layer(ds,ref,g,work,req["bits"],sampled=entry["layer"]["kind"]=="height_check")
         if analysis.get("review"):
             counts["review_sites"]=site_layer(ds,ref,work,g,analysis,req.get("context",{}))
         if analysis["peaks"]:

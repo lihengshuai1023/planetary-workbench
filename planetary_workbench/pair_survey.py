@@ -44,7 +44,7 @@ def terrain(catalog, task, solution, opts):
 
 def _read_inputs(service,tid,body,poll=lambda **kw:None,cache=None):
     initial=isinstance(body,dict) and body.get("initial") is True
-    allowed={"ids","revision","settings","target_version"}|({"initial","confirm_calibrated"} if initial else {"binding"})
+    allowed={"ids","revision","settings","target_version","partition_scope"}|({"initial","confirm_calibrated"} if initial else {"binding"})
     if (not isinstance(body,dict) or set(body)-allowed
             or type(body.get("revision")) is not int or not isinstance(body.get("ids"),list)
             or not 2<=len(body["ids"])<=64):
@@ -85,12 +85,21 @@ def _read_inputs(service,tid,body,poll=lambda **kw:None,cache=None):
     if not any(geo.pairs(images)):
         raise ValidationError("同源候选不足两次不同观测，跨传感器只用于几何控制")
     surface=terrain(service.catalog,task,solution,opts)
-    grid=coverage_grid.Grid(task["region"])
+    scope=None
+    if "partition_scope" in body:
+        from .production_scope import validate
+        from .selection_scope import restrict
+        scope=validate(body["partition_scope"])
+        grid,_,_=restrict(coverage_grid.Grid(task["region"],scope["options"]["sample_m"]),scope)
+    else:
+        grid=coverage_grid.Grid(task["region"])
     code=_code()
     provenance=dict(task=tid,revision=task["revision"],area=grid.key,binding=binding,
                     sources=[(im["id"],im["camera_sha256"],im["attrs"]) for im in images],
                     network=solution["network_sha256"],surface=fingerprint(surface),environment=fingerprint(environment),
                     algorithm=code,step=opts["step"],visibility_m=opts["visibility_m"])
+    if scope:
+        provenance["partition_scope"]=scope
     if initial:
         provenance.update(initial=True,confirm_calibrated=body.get("confirm_calibrated",False))
     return dict(task=task,opts=opts,goals=goals,solution=solution,environment=environment,surface=surface,
@@ -226,7 +235,8 @@ def comparison(service, tid, result, doc=None):
         from .selection_apply import saved
         doc = saved(service,tid)
     # 缺口补选以局部范围为分母，不能与全区复核百分比对照。
-    if not doc or doc.get("stale") or "repair" in doc.get("options",{}):
+    if (not doc or doc.get("stale") or "repair" in doc.get("options",{})
+            or doc.get("options",{}).get("partition_scope")!=result.get("partition_scope")):
         return None
     earlier = {tuple(sorted(g["scenes"])):g for g in doc["groups"] if len(g["scenes"])==2}
     if not earlier:
@@ -250,7 +260,8 @@ def comparison(service, tid, result, doc=None):
             status=entry["status"] if entry else "absent",chosen=bool(entry and entry["chosen"]),
             current=entry["expected"] if entry else None))
     return dict(version=doc["version"],mode=doc["options"]["mode"],mask=doc["options"].get("mask"),backups=reserves,
-                coverage=doc["coverage"],repeat=doc["options"].get("repeat",1),pairs=prior)
+                coverage=doc["coverage"],repeat=doc["options"].get("repeat",1),
+                repeat_basis=doc["options"].get("repeat_basis","pairs"),pairs=prior)
 
 
 def _record(source,result,requests=None):
@@ -273,6 +284,8 @@ def _record(source,result,requests=None):
         report["backups"]=reserves
     if result.get("prior"):
         report["previous"]={k:result["prior"][k] for k in ("version","coverage","repeat","mode","mask")}
+        if result["prior"].get("repeat_basis")=="disjoint":
+            report["previous"]["repeat_basis"]="disjoint"
     if result.get("before"):
         report["before"]=result["before"]
     return dict(schema=1, provenance=source["provenance"],pairs=pairs,report=report)
@@ -298,8 +311,11 @@ def certified(catalog,task,opts,solution):
     origin=data["provenance"]
     report=data["report"]
     survey=report["options"]
+    scope=opts.get("partition_scope")
+    if scope!=origin.get("partition_scope"):
+        raise ConflictError("生产选块与相机复核范围不同，请恢复原分区，或按当前选块重新复核")
     if (origin["task"]!=task["id"] or origin["revision"]!=task["revision"]
-            or origin["area"]!=coverage_grid.key(task["region"])
+            or origin["area"] not in coverage_grid.geometry_keys(task["region"],scope["options"]["sample_m"] if scope else 0)
             or origin["binding"]!=solution["binding"] or origin["network"]!=solution["network_sha256"]
             or data["pairs"]!=opts["pairs"] or report["target_version"]!=opts.get("target_version")):
         raise ConflictError("任务、相机版本、目标或像对分组与复核时不同，请重新复核或解除复核绑定")
@@ -358,8 +374,10 @@ class CameraSurvey:
             self._progress()
             from .selection_apply import saved
             online=saved(self.service,tid) or {}
+            scope=source["provenance"].get("partition_scope")
+            mismatch=bool(online) and online.get("options",{}).get("partition_scope")!=scope
             result=geo.recommend(cells,xyz,source["images"],records,opts,source["goals"],self._progress,
-                                 keep=prior_reserves(online))
+                                 keep=prior_reserves({} if mismatch else online))
             self._progress(stage="核对来源与上次选片结果")
             surface=source["surface"]
             label=surface.get("name") or (Path(surface["path"]).name if surface.get("path")
@@ -367,6 +385,10 @@ class CameraSurvey:
             result.update(task_id=tid,revision=task["revision"],binding=source["solution"]["binding"],
                           grid=source["grid"].description(),region=task["region"],reused=reused,
                           surface=dict(meta,label=label,kind=surface["kind"]),token=secrets.token_hex(24))
+            if scope:
+                result["partition_scope"]=scope
+            if mismatch:
+                result["different_scope"]=True
             result["prior"]=comparison(self.service,tid,result,online)
             if source["provenance"].get("initial"):
                 result.update(initial=True)
@@ -437,7 +459,7 @@ class CameraSurvey:
         from .control_network import _run
         if isinstance(body,dict) and body.get("initial") is True:
             return pair_initial.history(self.service,tid,body)
-        if not isinstance(body,dict) or set(body)-{"binding","ids","revision","target_version"}:
+        if not isinstance(body,dict) or set(body)-{"binding","ids","revision","target_version","partition_scope"}:
             raise ValidationError("请从已核验的解算组查看复核记录")
         source=_read_inputs(self.service,tid,body)
         run=_run(self.service.store.data_dir,tid,body["binding"]["run_id"])
@@ -458,6 +480,7 @@ class CameraSurvey:
                         [i[0] for i in prov["sources"]]!=body["ids"]):
                     continue
                 current=(prov["revision"]==body["revision"] and prov["area"]==source["grid"].key
+                         and prov.get("partition_scope")==source["provenance"].get("partition_scope")
                          and report["target_version"]==body.get("target_version"))
                 items.append(dict(hash=path.stem,modified=path.stat().st_mtime*1000,current=current,
                                   revision=prov["revision"],settings=report["options"],coverage=report["coverage"],
@@ -477,7 +500,7 @@ class CameraSurvey:
                 requests=body.pop("backups")
                 if not isinstance(requests,list):
                     raise ValidationError("请从本次相机复核中选择备用对")
-            source,_,_,_,result=self._current(tid,body,{"token"})
+            source,cells,xyz,records,result=self._current(tid,body,{"token"})
             initial=source["provenance"].get("initial")
             if not initial and not 1<=len(result["groups"])<=MAX_PAIRS:
                 raise ValidationError(f"请选择 1–{MAX_PAIRS} 对，调整条件后再试")
@@ -486,6 +509,10 @@ class CameraSurvey:
             if initial and requests:
                 raise ValidationError("请先完成联合平差，再按更新的相机核验备用对")
             record=_record(source,result,requests)
+            if requests:
+                from .pair_backup import freeze
+                report=record["report"]
+                report["spatial_support"]=freeze(report,cells,xyz,source["images"],records,self._progress)
             if initial:
                 key=pair_initial.save(self.service,tid,record)
                 return dict(hash=key,initial=True,ids=[i["id"] for i in source["images"]],pairs=record["pairs"],

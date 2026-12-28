@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 from .auditstate import atomic_json,fingerprint
 from .domain import ValidationError
 from .download_manifest import request
-from .laser_geometry import boxes,expanded,split,MAX_TILES
+from .laser_geometry import Area,boxes,expanded,split,MAX_TILES
 from .production import digest,document,directory
 
 GDS="https://oderest.rsl.wustl.edu/livegds/"
@@ -291,8 +291,9 @@ def _tile(root,release,box,job):
     key=fingerprint(["gds_point_v1",box,release])
     folder=directory(root,key,True)
     prior=verified(folder,key,job)
-    if prior and prior.get("box")==box and (
-            set(prior["files"])=={"spots.csv","spots.lbl"} if prior["count"] else not prior["files"]):
+    if (prior and prior.get("box")==box and prior.get("release")==release
+            and type(prior.get("count")) is int and prior["count"]>=0 and (
+            set(prior["files"])=={"spots.csv","spots.lbl"} if prior["count"] else not prior["files"])):
         return key,folder,prior
     return key,folder,None
 
@@ -360,6 +361,8 @@ def acquire_ode(root,plan,job):
             raise ValidationError("分片查询范围与估算不一致，请重新估算")
         if info:
             job.add(reused=1)
+        elif part.get("cached"):
+            raise ValidationError("已估算为复用的光斑分片已缺失或变化，请重新估算下载量")
         else:
             try:
                 item=gds(part["box"],"p",job)
@@ -384,10 +387,19 @@ def acquire_ode(root,plan,job):
     return attachments
 
 
-def plan_pgda(root,region,kind,job):
+def _cached_cloud(folder,key,url,version,job):
+    old=verified(folder,key,job)
+    if (old and old.get("version")==version and old.get("url")==url and set(old["files"])=={"spots.xyzi"}
+            and (folder/"spots.xyzi").stat().st_size==version["bytes"]):
+        return old
+
+
+def plan_pgda(root,region,kind,job,*,area=None):
     limit=int(kind[-2:])
     if not region or region.get("bounds",{}).get("south",90)>-limit:
         raise ValidationError(f"当前区域与南纬 {limit}° 以南产品无交集，请改选 ODE 按区取点")
+    if (area or Area(region,0)).grid["name"]!="Moon_South_Polar":
+        raise ValidationError("PGDA 南极点云仅用于南极投影区，请使用 ODE 检索其他位置")
     link=PGDA.format(limit)
     block,version=fetch(link,job,32,byte_range=(0,31))
     size=version["bytes"]
@@ -395,7 +407,7 @@ def plan_pgda(root,region,kind,job):
         raise ValidationError("PGDA 数据大小或版本无法确认，请改用本地点云")
     key=fingerprint([link,version])
     folder=directory(root,key,True)
-    old=verified(folder,key,job)
+    old=_cached_cloud(folder,key,link,version,job)
     return dict(kind=kind,url=link,version=version,key=key,estimated=size//32,
                 download=0 if old else size,cached=int(bool(old)),total=1)
 
@@ -407,17 +419,19 @@ def acquire_pgda(root,plan,job):
     if plan["url"]!=PGDA.format(int(plan["kind"][-2:])) or key!=fingerprint([plan["url"],version]):
         raise ValidationError("PGDA 版本与所选源不符")
     folder=directory(root,key,True)
-    old=verified(folder,key,job)
+    old=_cached_cloud(folder,key,plan["url"],version,job)
     target=folder/"spots.xyzi"
-    if old is not None and set(old["files"])=={target.name}:
+    if old is not None:
         job.add(reused=1)
         return target,old
+    if plan.get("cached"):
+        raise ValidationError("已估算为复用的 PGDA 点云已缺失或变化，请重新估算整包下载量")
     piece=folder/"cloud.part"
     journal=folder/"cloud.json"
     size=version["bytes"]
     try:
         book=document(journal) if journal.exists() else {}
-        prior=book.get("blocks",[]) if book.get("key")==key else []
+        prior=book["blocks"] if book.get("key")==key and isinstance(book.get("blocks"),list) else []
     except (ValidationError,TypeError,KeyError):
         prior=[]
     hashes=[]

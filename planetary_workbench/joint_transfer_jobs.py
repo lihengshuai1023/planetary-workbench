@@ -1,5 +1,4 @@
 """Asynchronous, read-only camera replays sharing the existing control slot."""
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -11,7 +10,7 @@ from . import joint_adjustment as joint, joint_transfer as transfer
 from .auditstate import atomic_json, fingerprint
 from .control_network import _id, HEX, checked_bytes
 from .domain import ConflictError, ValidationError
-from .production import ACTIVE, directory, document, locked
+from .production import ACTIVE, directory, document, locked, worker_locks
 from .store import now
 
 
@@ -49,9 +48,9 @@ def choices(service, task, run):
         except ValidationError as exc:
             reason = str(exc)
         for solution in cases:
-            if (solution["status"] == "succeeded" and solution["options"]["mode"] == "joint"
-                    and not solution["options"].get("height")):
+            if solution["status"] == "succeeded" and solution["options"]["mode"] in ("joint","sensor","components"):
                 candidates.append(dict(created_at=solution["created_at"], scenes=len(net["inputs"]),
+                          mode=solution["options"]["mode"],translated=bool(solution["options"].get("height")),
                           resolution=original["grid"]["resolution_m"], reason=reason,
                           source={k:solution[k] for k in ("run_id","version","id","solution_sha256")}))
     candidates.sort(key=lambda s:s["created_at"], reverse=True)
@@ -203,10 +202,8 @@ if __name__ == "__main__":
     work = Path(path)
     if not HEX.fullmatch(work.name) or work.parent.name != "readbacks" or work.parents[3].name != "control":
         raise ValidationError("复核任务目录异常")
-    for fd, target in ((slot,work.parents[3]/"slot.lock"),(worker,work/"worker.lock")):
-        if not os.path.samestat(os.fstat(int(fd)),target.stat()):
-            raise ValidationError("复核后台锁与工作目录不符")
-    execute(work,token)
+    with worker_locks(work, work.parents[3] / "slot.lock", (slot, worker)):
+        execute(work, token)
 
 
 def _comparison_input(run, ident):

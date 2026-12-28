@@ -17,6 +17,8 @@ def diagnose(a, valid, *, minimum_contrast=.015, minimum_isotropy=.1, minimum_sn
     """比较局部信号和噪声。暗区的微弱细节也能通过，不对低灰度作欠曝归因。"""
     none = np.zeros_like(valid)
     empty=(none,none,0.,none) if return_scores else (none,none,0.)
+    if risks is not None:
+        risks.update(noisy=none,directional=none)
     if (limits is None and valid.sum() < 16) or min(a.shape)<3:
         return empty
     low, high = np.percentile(a[valid], [1,99]) if limits is None else limits

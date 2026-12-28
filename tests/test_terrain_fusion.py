@@ -1,8 +1,14 @@
 """Independent checks of fusion accounting, registration and ray geometry."""
 import itertools
+import json
 import math
+from pathlib import Path
 import random
+import shutil
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from planetary_workbench.domain import ValidationError
 from planetary_workbench import production_derived,production_targets
@@ -14,6 +20,32 @@ except ImportError:
 
 
 class Options(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"),"需要 Node 运行融合交互")
+    def test_dialog_handoff(self):
+        subprocess.run(["node",str(Path(__file__).with_name("terrain_handoff.cjs"))],check=True,timeout=15)
+
+    def test_binding_must_match_lola_record(self):
+        from planetary_workbench import terrain_fusion,lola_catalog
+        from planetary_workbench.domain import validate_region
+        region=validate_region(dict(kind="rectangle",bounds=dict(west=39,east=39.01,south=-88.008,north=-88)))
+        row=lola_catalog.candidate(region,"LDEM_128")
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"terrain.tif"
+            path.write_bytes(b"test")
+            ref=dict(path=str(path),size=4)
+            manifest=dict(format="workbench_lola_v1",product=row,height_units="m",
+                height_reference="sphere_1737400",source_sha256="c"*64,tiff_bytes=4,tiff_sha256="d"*64)
+            def resolve(**options):
+                path.with_suffix(".lola.json").write_text(json.dumps(manifest|options))
+                return terrain_fusion.lola(None,dict(region=region))
+            with patch.object(production_derived,"resolve_reference",return_value=ref):
+                self.assertEqual(resolve()["lola_id"],"LDEM_128")
+                for changed in (dict(product=dict(row,id="LDEM_4")),dict(product=dict(row,width=4)),
+                                dict(product=dict(row,label_url="")),dict(source_sha256=None),
+                                dict(tiff_sha256=1),dict(tiff_bytes=4.0)):
+                    with self.subTest(changed=changed),self.assertRaises(ValidationError):
+                        resolve(**changed)
+
     def test_explicit_sources(self):
         raw=dict(mode="terrain_fusion",parent_id="f"*32,pair_ids=["d"*16])
         opts=production_derived.options(raw)

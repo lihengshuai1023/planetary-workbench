@@ -141,6 +141,31 @@ def regular_stat(parent, name):
     return info
 
 
+def checkpoint_files(target, job_id, file_id):
+    """仅盘点内置断点和 aria2 的两个已知文件，不跟随链接或递归扫描下载目录。"""
+    part = target.with_name(f".lunar-{job_id}-{file_id[:16]}.part")
+    pieces = part.with_name(part.name + ".pieces")
+    try:
+        info = part.lstat()
+        if stat.S_ISREG(info.st_mode):
+            yield part, info
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    try:
+        if not stat.S_ISDIR(pieces.lstat().st_mode):
+            return
+        with directory(pieces) as folder:
+            for name in ("image", "image.aria2"):
+                try:
+                    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    yield pieces / name, info
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+
+
 def rename_new(parent, temporary, name):
     """Atomically move a file or directory without replacing an existing destination."""
     import ctypes

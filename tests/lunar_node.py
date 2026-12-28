@@ -76,7 +76,8 @@ def execute(root,fixture,name,pause=False,retry_run=None):
         assert result["id"]==retry_run and result["completed"][:-1]==previous_steps
     assert all("node" not in s for s in result["completed"][:-1])
     report=result["completed"][-1]["node"]
-    assert report["checked"] and report["sent_files"]==review["route"]["files"]
+    assert report["checked"] and report["input_files"]==review["route"]["files"]
+    assert report["sent_files"]<=report["input_files"] and report["sent_bytes"]<=report["input_bytes"]
     print(report,flush=True)
     atomic_json(out,dict(id=result["id"],task=tid,hash=result["hash"]))
     svc.results.close()

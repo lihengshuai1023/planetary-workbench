@@ -1,7 +1,9 @@
 """用内存归档测试 LRO 时间选择、固定来源和校验，不接触本机核目录。"""
 
 import hashlib
+import http.client
 import io
+import json
 import tempfile
 import threading
 import unittest
@@ -50,6 +52,22 @@ class KernelTests(unittest.TestCase):
         self.payload = b"DAF/CK  " + bytes(2040)
         self.item = {"name": CK, "md5": md5(self.payload), "size": len(self.payload)}
 
+    def test_isis_kernel_alias_cannot_replace_an_existing_directory_or_unsafe_filename(self):
+        original = self.root / "场景" / CK
+        original.parent.mkdir()
+        original.write_bytes(self.payload)
+        with tempfile.TemporaryDirectory(dir=self.root) as wd:
+            work = Path(wd)
+            (work / "scene-spice").symlink_to(original.parent, target_is_directory=True)
+            with self.assertRaises(ValidationError):
+                lro.kernel_paths(work, {"ck": original})
+            with self.assertRaises(ValidationError):
+                lro.kernel_paths(work, {"ck": original.with_name("bad,other.bc")}, fallback=True)
+            alias = lro.kernel_paths(work, {"ck": original}, fallback=True)["ck"]
+            self.assertFalse(alias.is_absolute())
+            self.assertTrue((work / alias).samefile(original))
+        self.assertEqual(original.read_bytes(), self.payload)
+
     def test_index_is_checked_against_downloaded_pds_table(self):
         index, hashes = fixture()
         result = lro.parse_index(index, hashes)
@@ -74,6 +92,64 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(lro.choose(rows, IMAGE)["lrolc"]["name"], LROC)
         with self.assertRaisesRegex(ValidationError, "覆盖整景"):
             lro.choose(rows, IMAGE | {"stop": "2010-02-03T10:10:10"})
+        with self.assertRaisesRegex(ValidationError, "结束时间"):
+            lro.choose(rows, IMAGE | {"stop": "2009-12-31T10:10:10"})
+
+    def test_malformed_name_does_not_hide_valid_checksum_bound_rows(self):
+        index, hashes = fixture()
+        updated = index + index.splitlines()[0].replace(CK.encode(), b"lrosc_unsupported.bc")
+        hashes = hashes.replace(md5(index).encode(), md5(updated).encode())
+        self.assertEqual(lro.choose(lro.parse_index(updated, hashes), IMAGE)["lrosc"]["name"], CK)
+
+    def test_recheck_rebuilds_damaged_metadata_only_after_success(self):
+        saved = self.root / "index.json"
+        for bad in ('{"entries":', '{"entries":[]}', '{"entries":[{"name":"missing"}]}'):
+            saved.write_text(bad)
+            with patch.object(lro, "_open", side_effect=http.client.IncompleteRead(b"", 1)):
+                with self.assertRaisesRegex(ValidationError, "读取中断"):
+                    lro._index(self.root)
+            self.assertEqual(saved.read_text(), bad)
+            with patch.object(lro, "_read_index", side_effect=fixture()) as read:
+                result = lro._index(self.root)
+                self.assertEqual(lro._index(self.root), result)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(lro.choose(result, IMAGE)["lrosc"]["name"], CK)
+
+        meta = lro._target(self.root, self.item).with_suffix(".size.json")
+        for bad in ('{}', '{"size":true}', '{"size":12}', '{'):
+            meta.write_text(bad)
+            with patch.object(lro, "_probe", return_value=2048) as probe:
+                for _ in range(2):
+                    self.assertEqual(lro.archive_item(self.root, self.item)["size"], 2048)
+                probe.assert_called_once()
+            self.assertEqual(json.loads(meta.read_text()), {"size": 2048})
+
+    def test_old_cache_without_size_record_requires_correct_digest(self):
+        path = lro._target(self.root, self.item)
+        path.write_bytes(bytes(len(self.payload)))
+        with patch.object(lro, "_probe", side_effect=ValidationError("offline")), self.assertRaises(ValidationError):
+            lro.archive_item(self.root, self.item)
+        path.write_bytes(self.payload)
+        with patch.object(lro, "_open", side_effect=AssertionError):
+            self.assertEqual(lro.archive_item(self.root, self.item)["size"], len(self.payload))
+        self.assertEqual(json.loads(path.with_suffix(".size.json").read_text()), {"size": 2048})
+
+    def test_malformed_range_and_short_header_preserve_checkpoint(self):
+        for body in (self.payload[:6], self.payload[:1025]):
+            with patch.object(lro, "_open", return_value=Reply(body, "bytes 0-1023/2048")):
+                with self.assertRaisesRegex(ValidationError, "范围或文件头"):
+                    lro.archive_item(self.root, self.item)
+        with patch.object(lro, "_open", side_effect=[http.client.IncompleteRead(b"", 1),
+                                                     Reply(self.payload[:1024], "bytes 0-1023/2048")]):
+            self.assertEqual(lro.archive_item(self.root, self.item)["size"], 2048)
+        target = lro._target(self.root, self.item)
+        part = target.with_suffix(".bc.part")
+        part.write_bytes(self.payload[:100])
+        reply = Reply(self.payload[100:]+b"extra", "bytes 100-2047/2048")
+        with patch.object(lro, "_open", return_value=reply), self.assertRaisesRegex(ValidationError, "超过请求范围"):
+            lro.obtain(self.root, self.item, lambda: None, lambda *_: None)
+        self.assertFalse(target.exists())
+        self.assertEqual(part.read_bytes(), self.payload[:100])
 
     def test_only_three_fixed_kernel_types_are_permitted(self):
         self.assertTrue(lro._url(CK).endswith("/data/ck/" + CK))

@@ -401,7 +401,9 @@ def produce(req,inputs,files,flags,edge):
         layers.pop(key).FlushCache()
     if second:
         reviews=prof.generate(req,inputs,files,edge,reuse,op)
-        if not direct:
+        if direct:
+            prof=prof.engine(req["options"])
+        else:
             initial=tr.aligned("display-initial.tif",grid)
         inspected=tr.aligned("display-review.tif",grid)
         original=SeamStats(inputs)
@@ -428,6 +430,11 @@ def produce(req,inputs,files,flags,edge):
             if direct:
                 if np.any(np.abs(d)>prof.AMPLITUDE+1e-5):
                     raise ValueError("接缝引导超出亮度调整幅度，请复核过渡区域")
+                if "peak_limited" in prof.FLAGS:
+                    limited=(review&prof.FLAGS["peak_limited"])!=0
+                    if (np.any(np.abs(d[limited])>prof.PARAMETERS["protected_offset"]+1e-6)
+                            or np.any(np.abs(np.rint(v[limited])-np.rint(z[limited]))>1)):
+                        raise ValueError("峰谷保护区的显示改变量超过限制，请复核亮度和取整结果")
             else:
                 first,mask=geo.pixels(initial,outer)
                 first=np.where(ok,first,0.)

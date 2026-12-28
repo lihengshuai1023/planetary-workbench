@@ -1,6 +1,5 @@
 """继承独占锁的月球后台执行器。逐步验收并原子发布，始终保留原片。"""
 
-import fcntl
 import hashlib
 import os
 import re
@@ -8,16 +7,18 @@ import resource
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 from .archive_files import attrs
 from .auditstate import atomic_json
-from .camera_diagnostic import isolated_environment
+from .camera_diagnostic import isis_scratch, isolated_environment
 from .domain import ValidationError
 from .production import (
     artifact,
@@ -30,6 +31,7 @@ from .production import (
     parent_hashes,
     request_for,
     snapshot_for,
+    worker_locks,
 )
 from .production_inputs import check_source
 from . import production_recheck
@@ -37,7 +39,7 @@ from . import production_checkpoints as checkpoints, production_derived
 from .production_plan import RESERVE, auxiliary_signatures, options, processing_steps
 from .production_tools import STAGES, ToolError
 from .store import now
-from .run_scratch import workspace
+from .run_scratch import storage_hint, workspace
 
 TIMEOUTS = {
     "stereo": 8 * 3600,
@@ -86,6 +88,76 @@ def progress_label(tool, tail, work=None):
         if stages:
             return STEREO_STATUS.get(stages[-1].strip(), "")
     return ""
+
+
+def progress_activity(label, detail):
+    """把检查点阶段和工具进度合成一条提示，仅省略完全重复的阶段名。"""
+    stage, sep, counts = detail.partition(" · ")
+    if label.endswith(" · " + stage):
+        return label + sep + counts
+    return label + " · " + detail
+
+
+def _large_projection(command):
+    """按本次 ASP 实际投影窗口判断，不把整幅像元数套到单个分块上。"""
+    try:
+        res = float(command[command.index("--tr") + 1])
+        start = command.index("--t_projwin") + 1
+        left, top, right, bottom = map(float, command[start:start + 4])
+        return (res > 0 and right > left and top > bottom and
+                round((right - left) / res) * round((top - bottom) / res) >= 32_000_000)
+    except (ValueError, TypeError, IndexError, OverflowError):
+        return False
+
+
+class _ProjectionProgress:
+    """仅跟踪本次投影的写出进度。最终是否成功仍由退出码和栅格验收决定。"""
+    ceiling = 6 * 3600
+    grace = 20 * 60
+
+    def __init__(self, command, folder, timeout):
+        self.target = Path(folder) / command[-1]
+        self.large = _large_projection(command)
+        self.initial = self.limit = timeout
+        self.percent = None
+        self.size = 0
+        self.last_growth = 0
+
+    def sample(self, tail, elapsed):
+        # ASP 从 0% 起以回车覆盖进度条，最后一行可能只有星号，不能据此推断已完成。
+        bars = re.findall(r"(?:^|[\r\n])\[[*.]{8,160}\][ \t]+([0-9]{1,2}|100)%[ \t]*(?=[\r\n]|$)", tail)
+        percent = int(bars[-1]) if bars else None
+        advanced = False
+        if percent is not None and (self.percent is None or percent > self.percent):
+            advanced = percent > 0
+            self.percent = percent
+        try:
+            info = self.target.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size >= self.size + 65536:
+                self.size = info.st_size
+                advanced = True
+        except OSError:
+            pass  # 尚未创建输出或当前无法读取，计时继续。
+        if advanced:
+            self.last_growth = elapsed
+            if self.large:
+                self.limit = max(self.initial, min(self.ceiling, elapsed + self.grace))
+        detail = []
+        if self.percent is not None:
+            detail.append(f"投影 {self.percent}%")
+        elif self.size:
+            detail.append(f"临时文件 {self.size / 1024**2:.1f} MiB")
+        if elapsed - self.last_growth >= 300:
+            detail.append(f"{int((elapsed - self.last_growth) // 60)} 分未见增长")
+        if elapsed >= self.initial and self.limit > self.initial:
+            detail.append("已延时，最长 6 小时")
+        return " · ".join(detail)
+
+    def timeout_error(self, label):
+        reason = ("已达 6 小时上限" if self.limit == self.ceiling else
+                  "近 20 分钟未见进度或文件增长" if self.large else f"超过 {self.initial} 秒时限")
+        return ToolError(f"{label} 投影超时（{reason}）。已保存的步骤保留，未保存的投影需要重算。"
+                         "可先核验并重试，若仍超时，请缩小范围或改用较小的分块另建方案。")
 
 
 class Stop(Exception):
@@ -268,7 +340,8 @@ class Worker:
         if route and self.step["id"] == route["step"]:
             from .node_execution import perform
             return perform(self, route, tool, arguments)
-        return self.invoke(tool, [str(binary), *arguments], self.work, self.child_env)
+        with isis_scratch(self.child_env, self.work) as env:
+            return self.invoke(tool, [str(binary), *arguments], self.work, env)
 
     def invoke(self, tool, command, folder, env, *, restricted=False):
         preexec = None
@@ -278,6 +351,10 @@ class Worker:
                 _restrict_writes(folder)
         self.poll()
         timeout = TIMEOUTS.get(tool, 1800)
+        projection = None
+        if (tool == "mapproject_single" and not restricted and self.step.get("kind") in ("geometry", "ortho")
+                and re.fullmatch(r"(?:projected|tile-[0-9]+)\.tif", command[-1])):
+            projection = _ProjectionProgress(command, folder, timeout)
         stamp = time.monotonic()
         self.log(shlex.join(command))
         started = now()
@@ -308,10 +385,21 @@ class Worker:
                         next_update = time.monotonic() + 1
                     if tool in ("stereo", "parallel_stereo") and time.monotonic() >= next_update:
                         phase = progress_label(tool, _read_tail(log, 16384), self.work)
-                        if phase and self.state["activity"] != label + " · " + phase:
-                            self.save(activity=label + " · " + phase, command_started_at=started)
+                        activity = progress_activity(label, phase) if phase else label
+                        if phase and self.state["activity"] != activity:
+                            self.save(activity=activity, command_started_at=started)
                         next_update = time.monotonic() + 3
-                    if time.monotonic() - stamp > timeout:
+                    elapsed = time.monotonic() - stamp
+                    if projection and (elapsed + stamp >= next_update or elapsed > timeout):
+                        detail = projection.sample(_read_tail(log, 16384), elapsed)
+                        timeout = projection.limit
+                        activity = progress_activity(label, detail) if detail else label
+                        if self.state["activity"] != activity:
+                            self.save(activity=activity, command_started_at=started)
+                        next_update = stamp + elapsed + 15
+                    if elapsed > timeout:
+                        if projection:
+                            raise projection.timeout_error(label)
                         raise ToolError(f"{tool} 超过 {timeout} 秒时限，已终止")
                     if os.fstat(log.fileno()).st_size > 64 * 1024**2:
                         raise ToolError(f"{tool} 日志超出限制")
@@ -339,7 +427,8 @@ class Worker:
             self.poll(True)
         if proc.returncode:
             raise ToolError(
-                f"{tool} 退出码 {proc.returncode}，" + (tail.strip()[-1400:] or "请查看工具日志")
+                f"{tool} 退出码 {proc.returncode}，" +
+                (storage_hint(tool_log=tail) or tail.strip()[-1400:] or "请查看工具日志")
             )
         return tail
 
@@ -349,8 +438,13 @@ class Worker:
             production_derived.prepare(self)
         if "camera_solution" in self.plan:
             from .joint_adjustment import frozen, verify_terrain
-            proof=frozen(self.run.parents[2],self.plan["task_id"],self.plan["camera_solution"]["binding"],
-                         [i["id"] for i in self.plan["images"]],verify_control=True,poll=self.poll)
+            if "components" in self.plan["camera_solution"]:
+                from .terrain_groups import verify
+                proof=self.plan["camera_solution"]
+                verify(self.run.parents[2],self.plan["task_id"],self.plan["images"],proof,verify_control=True,poll=self.poll)
+            else:
+                proof=frozen(self.run.parents[2],self.plan["task_id"],self.plan["camera_solution"]["binding"],
+                             [i["id"] for i in self.plan["images"]],verify_control=True,poll=self.poll)
             if "locator" in self.plan["camera_solution"]:
                 proof["locator"]=self.plan["camera_solution"]["locator"]
             if proof!=self.plan["camera_solution"]:
@@ -548,7 +642,8 @@ class Worker:
             self.log(f"开始第 {self.state['attempt']} 次执行，方案 {self.state['hash']}")
             self.inputs()
             outcome=None
-            if "pairs" in self.opts:
+            from .production_pairs import branched
+            if branched(self.opts):
                 from .production_pairs import run
                 outcome=run(self)
             else:
@@ -558,11 +653,12 @@ class Worker:
             with locked(self.run / "control.lock", wait=True):
                 self.poll(True)
                 activity = "全部步骤已完成，科学精度待评估"
-                if "trial" in self.opts:
+                if "trial" in self.opts and outcome is None:
                     outcomes = [s["result"]["trial"]["success"] for s in self.state["completed"] if s["kind"]=="trial"]
-                    activity = f"试验完成 · {sum(outcomes)}/{len(outcomes)} 种方法取得区内落点"
+                    activity = f"试匹配 · {sum(outcomes)}/{len(outcomes)} 种方法取得区内落点，未生产 DEM"
                     if not any(outcomes):
-                        activity += "。请检查试验范围和失败原因"
+                        outcome = dict(status="failed",activity=activity,
+                                       error="试验窗内没有可用落点。请查看各方法记录，更换窗口或方法后再试。")
                 self.save(**(outcome or dict(status="succeeded",activity=activity)),active_step=None)
         except Stop as exc:
             self.save(
@@ -571,24 +667,26 @@ class Worker:
                 active_step=None,
             )
         except Exception as exc:  # noqa: BLE001 — 进程边界需要持久化意外错误
-            traceback.print_exc()
-            detail = str(exc)[:2000] or type(exc).__name__
-            self.log("处理失败 " + detail)
+            detail = storage_hint(exc) or str(exc)[:2000] or type(exc).__name__
+            # 日志也可能受配额限制。先尝试写入可恢复的终态，再附加诊断。
             self.save(status="failed", activity="处理失败", error=detail)
+            with suppress(OSError):
+                traceback.print_exc()
+            with suppress(OSError):
+                self.log("处理失败 " + detail)
 
 
 def main():
     run = Path(sys.argv[1])
-    fds = tuple(map(int, sys.argv[2:4]))
     os.umask(0o077)
     if not run.is_absolute() or run.resolve() != run:
         raise ValidationError("无效的工作目录")
     shared=document(run/"state.json").get("compute",{}).get("shared")
-    for fd, target in zip(fds, (run.parent.parent / "production.lock", run / "worker.lock")):
-        if not os.path.samestat(os.fstat(fd), target.stat()):
-            raise ValidationError("未继承本次实算锁")
-        mode=fcntl.LOCK_SH if shared and fd==fds[0] else fcntl.LOCK_EX
-        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    with worker_locks(run, run.parents[1] / "production.lock", sys.argv[2:4], shared=shared) as fds:
+        _run_locked(run, fds, sys.argv[4])
+
+
+def _run_locked(run, fds, token):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     # 子进程承接软限制，另以计时及剩余空间限制外部工具。
     for kind, limit in ((resource.RLIMIT_AS, 12 * 1024**3), (resource.RLIMIT_FSIZE, 24 * 1024**3)):
@@ -596,18 +694,14 @@ def main():
         if soft == resource.RLIM_INFINITY or soft > limit:
             resource.setrlimit(kind, (limit, hard))
     os.nice(5)
-    worker = Worker(run, fds, sys.argv[4])
+    worker = Worker(run, fds, token)
 
     def shutdown(*_):
         worker.stop = True
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    try:
-        worker.run_pipeline()
-    finally:
-        for fd in reversed(fds):
-            os.close(fd)
+    worker.run_pipeline()
 
 
 if __name__ == "__main__":

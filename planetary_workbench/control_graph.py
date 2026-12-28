@@ -263,10 +263,14 @@ def _summarize(images, pairs, points, excluded):
             warnings.append(f"{img['name']} 没有连入控制网")
         elif img["coverage"] < 20:
             warnings.append(f"{img['name']} 的同名点集中在不足 20% 的网格中")
+    if len(images) == 2 and all(img["measures"] and img["coverage"] < 20 for img in images):
+        warnings = ["两景的同名点各覆盖不足 20% 的网格，请核对重叠区内的点位分布"]
     groups = _components(len(images), pairs)
     if len(groups) > 1:
         warnings.insert(0, f"控制网分成 {len(groups)} 组，无法建立整网约束")
-    if not points:
+    if len(images) == 2 and not points:
+        warnings = ["两景间未保留同名点，无法建立连接。请核对影像重叠、纹理和筛选条件"]
+    elif not points:
         warnings.insert(0, "未保留同名点，请核对影像重叠、纹理和筛选条件")
     elif len(images) > 2 and not any(len(p["measures"]) > 2 for p in points):
         warnings.append("目前只有双景同名点，缺少三景及以上的共同量测")

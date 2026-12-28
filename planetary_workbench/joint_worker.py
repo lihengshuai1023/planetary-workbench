@@ -2,7 +2,6 @@
 from collections import defaultdict
 import json
 import math
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +13,7 @@ from .auditstate import atomic_json, fingerprint
 from .control_network import _version, _state, _stale
 from .domain import ValidationError
 from .joint_adjustment import verify_terrain
-from .production import document, digest, locked
+from .production import document, digest, locked, worker_locks
 from .production_inputs import describe_camera
 from .store import now
 
@@ -36,10 +35,12 @@ def read_rays(runtime,paths,tracks,required,limit,name,advance,translations=None
             mapped=runtime.query(path,[p for k,p in rows],f"{name}-{i}-{j}",
                                  translation=translations[i] if translations else None)
             for (code,xy),ray in zip(rows,mapped):
-                if (not ray or ray[-1]>limit or math.dist(xy,ray[:2])>1.e-5 or
+                if (not ray or not all(map(math.isfinite,ray)) or not 0<=ray[-1]<=limit or math.dist(xy,ray[:2])>1.e-5 or
                         not .95*metrics.RADIUS<math.hypot(*ray[2:5])<1.05*metrics.RADIUS):
                     if (code,i) in required:
-                        raise ValidationError(f"第 {i+1} 景拟合点 {code} 未通过相机往返（上限 {limit} px）。请检查原图坐标与地形范围")
+                        raise model.MeasurementProblem(
+                            f"第 {i+1} 景拟合点 {code} 未通过相机往返（上限 {limit} px）。请检查原图坐标与地形范围",
+                            [i],tracks,[(code,i)])
                     continue
                 rays[code,i]=ray
     return rays
@@ -188,13 +189,15 @@ def execute(work,token):
         status,message="cancelled","已停止，未发布改正相机"
     except Exception as exc:
         traceback.print_exc()
+        if isinstance(exc,model.MeasurementProblem):
+            state["review"]=exc.review
         status,message="failed",str(exc)[:1800] or "平差失败，请检查输入相机"
     state.update(status=status,message=message,finished_at=now())
     atomic_json(work/"state.json",state)
 
 
 if __name__=="__main__":
-    path,token,*handles=sys.argv[1:]
-    for handle in handles:
-        os.fstat(int(handle))
-    execute(Path(path),token)
+    path, token, *handles = sys.argv[1:]
+    work = Path(path)
+    with worker_locks(work, work.parents[3] / "slot.lock", handles):
+        execute(work, token)

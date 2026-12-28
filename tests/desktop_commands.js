@@ -31,7 +31,7 @@
   ];
   const files=Array.from({length:55},(_,i)=>({id:"item"+i,path:"/demo/input"+i+".cub",selected:i===0,size:4096}));
   files.push({id:"tif",path:"/demo/terrain.TIF",selected:false,size:5641});
-  let runs=[],presets=[],registered=false,previewBody=null;
+  let runs=[],presets=[],registered=false,previewBody=null,failCatalog=false;
   api=async(path,method,body)=>{
     if(path==="tasks/"+f.task+"/catalog-match"&&body?.operation==="count"){
       const ids=files.filter(file=>file.path.includes(body.filters.q)).map(file=>file.id);
@@ -40,6 +40,7 @@
     const match=path.match(/^tasks\/([^/]+)\/commands(?:\/(.*))?$/);
     if(!match)return original(path,method,body);
     const [,id,action]=match;
+    if(!action&&failCatalog)throw Error("模拟目录读取失败");
     if(!action)return {items:[command,readonly,asp,workflow],inputs:id===f.task?files:[],prefix:"/environment/isis"};
     if(action==="history")return id===f.task?runs:[];
     if(action==="detail/example")return {...command,parameters,description:"演示",examples:["example FROM=input.cub"]};
@@ -94,6 +95,11 @@
     el("restore").click();
     check(el("param-THREADS").value==="2"&&!el("param-PIXEL").value&&el("start").disabled,"恢复建议值未重置预览");
     q('#cmd-engine [data-engine="workflow"]').click();
+    await until(()=>!$("pipeline-editor").hidden&&q('#cmd-list [data-command="inspect_flow"]'),"流程默认应显示编辑器");
+    check(!el("search").getClientRects().length&&!el("reference").open&&
+      $("pipeline-search").getClientRects().length,"编辑时只显示添加步骤搜索");
+    el("reference").querySelector("summary").click();
+    q('#cmd-list [data-command="inspect_flow"]').click();
     await until(()=>el("detail").textContent.includes("工作台流程"),"流程筛选失败");
     check(el("actions").hidden,"只读流程可直接运行");
     q('#cmd-engine [data-engine="ISIS"]').click();
@@ -121,6 +127,7 @@
     await until(()=>el("preset-list").querySelector("button"),"预设读取");
     click("preset-list","应用");check(el("param-COUNT").value==="3","预设未应用");
     el("preview").click();await until(()=>!el("start").disabled,"预览命令");
+    check(document.activeElement===el("start"),"预览成功后应在运行按钮启用后聚焦");
     check(previewBody.params.FROM==="item50"&&previewBody.params.LIST.join(",")==="item0,item50","分页输入未保留顺序");
     input("param-COUNT","7");check(el("start").disabled,"改参后仍沿用此前的令牌");
     el("preview").click();await until(()=>!el("start").disabled,"重新预览");
@@ -130,7 +137,22 @@
     el("refresh").click();await until(()=>el("history").textContent.includes("登记到本地输入"),"登记入口");
     click("history","登记到本地输入");await until(()=>registered,"登记结果");
     click("history","复用参数");await until(()=>el("param-COUNT")?.value==="7","复用参数");
-    await openTask(f.other);go();await until(()=>el("param-FROM"),"切换任务");
+    const draft=async()=>{
+      q('#cmd-engine [data-engine="workflow"]').click();
+      await until(()=>!$("pipeline-editor").hidden,"打开流程草稿");
+      const title=$("pipeline-title");title.value="任务专属草稿";title.dispatchEvent(new Event("input"));
+      check(window.commandsUI.unsaved(),"独立草稿未标记");
+    };
+    await draft();
+    await openTask(f.other);await openTask(f.task);
+    check(!window.commandsUI.unsaved(),"已放弃草稿在返回原任务时复活");
+    go();await until(()=>el("param-FROM"),"返回原任务命令库");
+    await draft();
+    await openTask(f.other);failCatalog=true;go();
+    await until(()=>el("message").textContent.includes("模拟目录读取失败"),"目录加载错误");
+    check(el("browser").inert&&!q("#pipeline-list .pipeline-entry")&&!$("pipeline-title").value,"读取失败时泄漏了旧任务草稿");
+    failCatalog=false;el("refresh").click();await until(()=>el("param-FROM"),"重试切换任务");
+    check(!el("browser").inert,"读取恢复后命令库仍被锁定");
     el("param-FROM").click();check(!q("#cmd-picker-list input"),"输入串任务");
     el("picker-close").click();el("runs").click();await until(()=>el("history").textContent.includes("尚未"),"历史串任务");
     state.ok=true;

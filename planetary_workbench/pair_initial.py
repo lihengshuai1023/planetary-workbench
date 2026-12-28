@@ -123,7 +123,7 @@ def _records_for(service,tid,ids):
 
 
 def history(service,tid,body):
-    if set(body)-{"initial","ids","revision","target_version"}:
+    if set(body)-{"initial","ids","revision","target_version","partition_scope"}:
         raise ValidationError("请使用已登记的相机查看历史复核")
     ids=body.get("ids")
     validate(ids)
@@ -138,6 +138,7 @@ def history(service,tid,body):
         r=entry["report"]
         sources=prov["sources"]
         current=(prov["revision"]==task["revision"]==body.get("revision") and
+                 prov.get("partition_scope")==body.get("partition_scope") and
                  body.get("target_version")==r["target_version"] and
                  all(attrs.get(i)==a for i,_,a in sources) and
                  (r["options"]["surface"]!="camera" or sources[0][0]==ids[0]))
@@ -166,7 +167,8 @@ def previous(service,source,result):
         if entry is None:
             continue
         prov=entry["provenance"]
-        if (prov["area"]!=source["grid"].key or {i:sha for i,sha,_ in prov["sources"]}!=inputs):
+        if (prov["area"]!=source["grid"].key or prov.get("partition_scope")!=source["provenance"].get("partition_scope")
+                or {i:sha for i,sha,_ in prov["sources"]}!=inputs):
             continue
         old=entry["report"]
         score=(prov["surface"] in surfaces,old["options"]==result["options"])
@@ -187,4 +189,5 @@ def previous(service,source,result):
                          after=(current.get("angle") or {}).get("median") if current else None,
                          chosen=bool(current and current["chosen"])))
     return dict(hash=key,coverage=old["coverage"],repeat=old["options"]["repeat"],pairs=rows,
+                repeat_basis=old["options"].get("repeat_basis","pairs"),
                 settings_equal=best[1],terrain_equal=best[0])

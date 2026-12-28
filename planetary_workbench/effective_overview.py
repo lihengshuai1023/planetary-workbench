@@ -5,7 +5,7 @@ import zlib
 from heapq import nsmallest
 from itertools import islice
 
-from . import coverage_grid as cg, search_index
+from . import coverage_grid as cg, search_index, effective_partitions
 from .domain import ValidationError
 from .effective_coverage import PALETTE, _fresh, scene_id, study
 from .online_search import scene_key, scene_rows
@@ -138,6 +138,13 @@ def overview(service, task_id, search_id, body):
         coverage, overlap = grid.percent(union), grid.percent(repeated)
         layers["valid"] = cg.overlay(grid, union, PALETTE["valid"])
         layers["common"] = cg.overlay(grid, repeated, PALETTE["common"])
-    return dict(grid=grid.description(), partition_options=options,items=items, layers=layers, total=len(scenes),
+    # 沿用概览网格，只返回资源摘要。预览分块时才查询各块覆盖和贡献影像。
+    try:
+        plan = effective_partitions.plan_grid(grid, options)
+        estimate = dict(count=len(plan.tiles), workers=plan.workers, memory_mb=plan.memory_mb_estimate)
+    except ValidationError as error:
+        estimate = dict(error=str(error))
+    return dict(grid=grid.description(), partition_options=options, partition_estimate=estimate,
+                items=items, layers=layers, total=len(scenes),
                 pending=len(scenes)-sum(counts.values()), scene_known=scene_known,
                 coverage=coverage, overlap=overlap, **counts)

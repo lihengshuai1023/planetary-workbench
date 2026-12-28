@@ -3,7 +3,6 @@
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 from desktop_archive import Body, FIXTURES, WorkbenchService, run_window
 
@@ -40,9 +39,8 @@ def main(capture=None):
                                  pgg_search=footprint.wkb_hex, image_lines=52165 + n,
                                  resolution=1.50125 - n / 100, incidence_angle=88 + n / 100))
         group.update(data=rows[::2] + rows[1::2], total_count=len(rows))
-        with patch("desktop_archive.fixture_request", nac_catalog):
-            result = run_window(service, {"task": task["id"], "other": other["id"]}, capture,
-                                script_name="desktop_polar.js", response=response)
+        result = run_window(service, {"task": task["id"], "other": other["id"]}, capture,
+                            script_name="desktop_polar.js", response=response, archive_request=nac_catalog)
         print("WebKit 极区框选、NAC 按景合并与结果排序通过", result)
 
 

@@ -5,7 +5,7 @@ import csv
 import io
 from pathlib import Path
 
-from lunar_joint import wait
+from lunar_joint import verified_solution,wait
 from planetary_workbench import joint_support
 from planetary_workbench.production import document
 from planetary_workbench.service import WorkbenchService
@@ -14,7 +14,7 @@ from planetary_workbench.service import WorkbenchService
 def verify(root,args):
     app=WorkbenchService(root/"app")
     task=document(root/"binding.json")["task"]
-    history=app.control.history(task)
+    history=app.control.history(task,refresh=False)
     run=next(i for i in history if i["status"]=="succeeded" and i.get("guided") and
              (not args.run or i["id"]==args.run))
     rid=run["id"]
@@ -34,14 +34,15 @@ def verify(root,args):
                 assert cells.setdefault(tuple(cell),purpose)==purpose
     api=app.adjustments
     body=dict(version=version,options=dict(mode="joint",anchors=[0],surface_index=0))
+    started=None
     if args.start:
         assert not api.history(task,rid)
         plan=api.preview(task,rid,body)
         job=api.start(task,rid,dict(body,reviewed=plan["reviewed"]))
-        wait(lambda:next(i for i in api.history(task,rid) if i["id"]==job["id"]))
-    job=next(i for i in api.history(task,rid) if i["status"]=="succeeded")
-    result=api.detail(task,rid,job["id"])
-    assert not result["stale"]
+        started=wait(lambda:next(i for i in api.history(task,rid) if i["id"]==job["id"]))
+    job,result=verified_solution(api,task,rid,version,"joint",started)
+    if net["version"]!=version or job["network_sha256"]!=run["versions"][0]["sha256"]:
+        raise ValueError("量测网络版本或摘要与求解记录不一致")
     print("solver",result["tracks"],job["id"])
     for purpose in ("fit","tune","check"):
         binding=result["binding"]
@@ -73,7 +74,8 @@ def verify(root,args):
         identity=(indices[r["product_id"]],float(r["sample_zero"]),float(r["line_zero"]))
         assert endpoint_roles[identity]==r["purpose"]
         measured.add(identity)
-    assert len(measured)==len(endpoint_roles)
+    if not measured or measured!=set(endpoint_roles):
+        raise ValueError("未核对到完整的原像端点")
     print("unique native observations",len(measured))
 
 

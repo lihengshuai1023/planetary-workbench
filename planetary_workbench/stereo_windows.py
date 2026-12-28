@@ -30,13 +30,24 @@ def ground_points(region):
 
     # campt 使用纬度、正东经 0–360。取边界、内部及少量实际外环顶点。
     bounds = region["bounds"]
-    result = [
-        (lat, lon % 360)
+    samples = [
+        (lon, lat)
         for lat in axis(bounds["south"], bounds["north"])
         for lon in axis(bounds["west"], bounds["east"] + (360 if bounds["west"]>bounds["east"] else 0))
         if abs(lat) < 90
     ]
     geometry = region.get("unwrapped", region["geometry"])
+    if region.get("kind") in ("polygon","multipolygon"):
+        # Test in the same continuous longitude frame as the drawing. Points
+        # in a hole or the empty corners of a bounding box are not evidence.
+        try:
+            from shapely.geometry import Point, shape
+        except ImportError:
+            samples = []  # The exterior vertices below are still usable.
+        else:
+            polygon=shape(geometry)
+            samples=[p for p in samples if polygon.covers(Point(p))]
+    result=[(lat,lon%360) for lon,lat in samples]
     parts = geometry["coordinates"]
     if geometry["type"] == "Polygon":
         parts = [parts]
@@ -99,6 +110,11 @@ def parse_window(text, requested, width, height, margin, *, corrected=None):
         points,evidence=corrected(ground,points)
     if len(points) < 3:
         raise ValidationError("可反算的研究区采样点不足。请核对两景重叠或手动指定匹配窗口")
+    # Test the unpadded span, not the number of hits. A narrow image can
+    # cross the projected area between two samples outside opposite edges.
+    for axis,limit in zip(zip(*points),(width,height)):
+        if max(axis)<-.5 or min(axis)>=limit-.5:
+            raise ValidationError("研究区反算范围在影像外，外扩不能代替重叠。请核对影像或手动指定匹配窗口")
     # Padding expands a crop but cannot be an observed projection.
     xs, ys = zip(*points,*evidence.pop('bounds_padding',()))
     x0 = max(0, math.floor(min(xs)) - margin)
@@ -111,7 +127,7 @@ def parse_window(text, requested, width, height, margin, *, corrected=None):
         "window": [x0, y0, x1 - x0, y1 - y0],
         "requested": len(requested),
         "projected": len(points),
-        "inside": sum(0 <= x < width and 0 <= y < height for x, y in points),
+        "inside": sum(-.5 <= x < width-.5 and -.5 <= y < height-.5 for x, y in points),
         "margin_px": margin,
         **evidence,
     }
@@ -140,11 +156,21 @@ def grid_points(grid):
     return valid[::max(1,math.ceil(len(valid)/80))]
 
 
+def location_points(plan,grid=None):
+    """试匹配或返工小窗优先。常规生产的自动裁窗只采样已冻结选区。"""
+    if grid is None:
+        grids=plan.get("grids",{})
+        candidate=grids.get("dem") or grids.get("output")
+        if candidate and candidate.get("partition_scope"):
+            grid=candidate
+    return grid_points(grid) if grid else ground_points(plan["region"])
+
+
 def locate(ctx, cube, index, margin, *, grid=None):
     from .production_inputs import describe_camera
 
     data = describe_camera(ctx.work / cube, declared=True)
-    points = grid_points(grid) if grid else ground_points(ctx.plan["region"])
+    points = location_points(ctx.plan,grid)
     (ctx.work / "ground.csv").write_text("".join(f"{lat},{lon}\n" for lat, lon in points), encoding="ascii")
     report = ctx.work / f"positions{index}.pvl"
     ctx.command(

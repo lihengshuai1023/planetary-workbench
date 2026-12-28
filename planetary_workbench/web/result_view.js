@@ -1,6 +1,7 @@
 "use strict";
 (() => {
   const el=id=>$("rv-"+id),dialog=el("dialog");
+  const runLabel=option=>option.text.includes(option.value.slice(0,8))?option.text:option.value.slice(0,8)+" · "+option.text;
   const fmt=(v,n=3)=>Number.isFinite(v)?v.toLocaleString("zh-CN",{maximumFractionDigits:n}):"—";
   const number=v=>Number.isFinite(v)?Number(v.toPrecision(8)).toString():"缺测";
   const unit=k=>({radiance:"辐亮度",iof:"I/F",display:"显示值",relative:"相对值",m:"m",px:"像元",
@@ -9,8 +10,12 @@
   let state=null;
   const valid=s=>s&&s===state&&current?.id===s.task&&dialog.open;
   const active=(s,t)=>valid(s)&&s.seq===t;
-  function notify(text,error=false){
+  function notify(text,error=false,field=""){
     el("message").textContent=text;el("message").classList.toggle("error",error);
+    el("message").dataset.field=field;
+  }
+  function clearHint(field){
+    if(el("message").dataset.field===field)notify("");
   }
   function base(book,a,band=1){return {version:book.version,layer:a.id,band};}
   async function call(s,action,data={},book=s.book,signal=s.control.signal){
@@ -66,13 +71,17 @@
     const s=state;state=null;
     if(!s)return;
     releaseLayers(s);
-    s.control.abort();s.flag?.search?.abort();
+    // 关窗后旧查找的 finally 不再更新共用控件，此处同时恢复上一处和下一处。
+    stopSeek(s);s.control.abort();
     s.terrain?.close();s.xy?.leave();s.cleanup?.();
     if(s.map){s.map.setTarget(null);s.map.dispose();}
     if(dialog.open)dialog.close();
   }
-  el("close").onclick=close;
-  dialog.onclose=()=>{if(!dialog.open)close();};
+  const canClose=()=>!state?.xy||state.xy.canClose();
+  el("close").onclick=()=>{if(canClose())close();};
+  dialog.oncancel=event=>{if(!canClose())event.preventDefault();};
+  // 显式关闭后，迟到的 close 事件不得再关闭刚从运行列表打开的独立交付窗口。
+  dialog.onclose=()=>{if(state&&!dialog.open)close();};
   function features(s){
     const vector=s.marks;
     if(!vector)return;
@@ -88,7 +97,7 @@
       else if(xy.length===2)vector.addFeature(new ol.Feature(new ol.geom.LineString(xy)));
       if(s.drawingSeam)for(const p of xy)vector.addFeature(new ol.Feature(new ol.geom.Point(p)));
     }
-    for(const frame of [bounds,s.impactWindow]){
+    for(const frame of [bounds,s.impactWindow,s.meshWindow]){
       if(!frame)continue;
       const [l,t,w,h]=frame,[x,,,y]=s.grid.extent,r=s.grid.resolution_m;
       const left=x+l*r,top=y-t*r,right=left+w*r,bottom=top-h*r;
@@ -126,14 +135,26 @@
     const vectors=new ol.layer.Vector({source:s.marks,zIndex:10,style:f=>f.get("aoi")?outline:f.get("scope")==="impact"?impact:f.get("scope")?scopeLine:mark});
     const map=s.map=new ol.Map({target:el("map"),layers:[vectors],view:v,pixelRatio:1,
       controls:[new ol.control.Zoom()],maxTilesLoading:5});
-    map.on("singleclick",ev=>{if(!s.spots?.click(ev))pick(s,ev.coordinate);});
+    let drag=null;
+    map.addInteraction(new ol.interaction.Pointer({
+      handleDownEvent(ev){
+        drag=ev.originalEvent.button===0&&s.drawingSeam&&s.seamDrag?.(ev.pixel,map);
+        return !!drag;
+      },
+      handleDragEvent(ev){if(drag)drag(ev.coordinate,false);},
+      handleUpEvent(ev){
+        if(drag)drag(ev.coordinate,true,ev.originalEvent.type==="pointercancel");
+        drag=null;return false;
+      }
+    }));
+    map.on("singleclick",ev=>{if(s.drawingSeam||!s.spots?.click(ev))pick(s,ev.coordinate);});
     map.on("pointermove",ev=>{
-      if(!valid(s)||!s.grid)return;
+      if(!valid(s)||!s.ready||!s.grid)return;
       const [x,y]=ev.coordinate,g=s.xy?.peer()?.grid||s.grid;
       const c=Math.floor((x-g.extent[0])/g.resolution_m),r=Math.floor((g.extent[3]-y)/g.resolution_m);
       el("coordinate").textContent=`X ${fmt(x,2)} · Y ${fmt(y,2)} m${c<0||r<0||c>=g.width||r>=g.height?" · 图幅外":" · 行 "+r+" 列 "+c}`;
     });
-    map.on("moveend",()=>{if(valid(s))drawGuide(s);});
+    map.on("moveend",()=>{if(valid(s)&&s.map===map){drawGuide(s);s.terrain?.moved();}});
     features(s);fit(s);
   }
   function newTile(s,book,layer,config,onRight=false,overlay=false){
@@ -211,7 +232,6 @@
     }
     const layer=s.layer,mode=s.comparing?"values":el("style").value;
     let palette=s.preset.palette,range=s.range;
-    const azimuth=el("az").valueAsNumber,sun=el("sun").valueAsNumber;
     if(mode==="slope"){palette="heat";range=[0,90];}
     if(mode==="shade"){palette="grey";range=[0,255];}
     if(mode==="aspect"){palette="aspect";range=[0,360];}
@@ -220,8 +240,15 @@
     el("split").hidden=el("divider").hidden=method!=="swipe";
     el("stretch").hidden=mode!=="values"||["category","flags"].includes(layer.type);
     el("style-label").hidden=s.comparing||layer.type!=="elevation";
-    const config={...base(s.book,layer,s.band),mode,palette,range,azimuth,sun};
-    const names=[layer.title];
+    // 仅模拟阴影需要光照角。编辑中的空值或越界值不应阻止原图或对照图加载。
+    const config={...base(s.book,layer,s.band),mode,palette,range};
+    if(mode==="shade")Object.assign(config,s.light);
+    else{
+      el("az").value=s.light.azimuth;el("sun").value=s.light.sun;
+      clearHint("light");
+    }
+    if(el("stretch").hidden)clearHint("range");
+    const names=[productTitle(layer)];
     const flags=s.flag&&!s.comparing&&mode==="values";
     el("flag-tools").hidden=!flags;
     if(flags){
@@ -234,7 +261,7 @@
       const p=s.second;
       if(!el("match").checked){palette=p.info.palette;range=p.info.range;}
       newTile(s,p.book,p.layer,{...base(p.book,p.layer),mode:"values",palette,range});
-      names.splice(0,1,"B · 格内平均高差与光斑变化");
+      names.splice(0,1,"色带 · B 版格内平均高差（米）");
     }else if((method==="seams"||method==="switches")&&s.stats?.seams){
       const p=s.second;
       if(!el("match").checked){palette=p.info.palette;range=p.info.range;}
@@ -250,17 +277,31 @@
       names.push(method==="changes"?"两图有值范围":"B − A");
     }else{
       if(config.flag_overlay){
-        newTile(s,s.book,s.flag.background,{...base(s.book,s.flag.background),mode:"values",palette:"grey",range:[0,255]});
+        const {background,backgroundRange}=s.flag;
+        newTile(s,s.book,background,{...base(s.book,background),mode:"values",palette:"grey",range:backgroundRange});
         newTile(s,s.book,layer,config,false,true);
       }else newTile(s,s.book,layer,config);
       if(method){
         const p=s.second;
         const same=el("match").checked;
-        const item=newTile(s,p.book,p.layer,{...base(p.book,p.layer),mode:"values",palette:same?palette:p.info.palette,
-          range:same?range:p.info.range},true);
-        if(method==="blink")s.timer=setInterval(()=>{if(valid(s))item.setVisible(!item.getVisible());},900);
-        if(layer.kind==="height_check"&&p.layer.title===layer.title)names[0]="A / B · "+layer.title;
-        else names.push(p.layer.title);
+        const display={palette:same?palette:p.info.palette,range:same?range:p.info.range};
+        const item=p.cross?
+          newTile(s,s.book,layer,{...base(s.book,layer,s.band),mode:"mapped",peer:p.payload,...display},true):
+          newTile(s,p.book,p.layer,{...base(p.book,p.layer),mode:"values",...display},true);
+        const label=productTitle(p.layer);
+        const equal=label===names[0];
+        const [a,b]=equal?versionTags(s.book,p.book):[names[0],label];
+        const caption=equal?names[0]+" · ":"";
+        if(method==="blink"){
+          const show=()=>caption+(item.getVisible()?"B "+b:"A "+a);
+          names[0]=show();
+          s.timer=setInterval(()=>{
+            if(!valid(s))return;
+            item.setVisible(!item.getVisible());
+            el("map-label").replaceChildren(node("span",show()));
+          },900);
+        }else if(equal&&s.book.run===p.book.run)names[0]="A / B · "+label;
+        else names[0]=caption+"A "+a+" / B "+b;
       }
     }
     if(s.issues&&!method&&s.issues.visible){
@@ -271,7 +312,7 @@
     el("map-label").replaceChildren(node("span",names.join(" / ")));
     legend(palette,range,s.preset,layer);
     if(flags){
-      el("min").textContent=config.flag_overlay?"判读图":"未选中";
+      el("min").textContent=config.flag_overlay?(layer.role==="contributors"?"镶嵌图":"判读图"):"未选中";
       el("max").textContent="选中标记";
       if(config.flag_overlay){
         const canvas=el("legend").querySelector("canvas"),ctx=canvas.getContext("2d");
@@ -300,6 +341,7 @@
     root.append(node("p","点击地图查看原始像元。行列从 0 开始，位置取像元中心。"));
     if(a.role==="source_review")root.append(node("p","各项可重叠。点选查看主景、信号比和异源备选。备选仅供对照，未参与自动换景。","muted"));
     if(a.role==="alternative_source")root.append(node("p","仅在主景信号或纹理偏弱且有异源备选时显示编号。请先核对几何与光照。","muted"));
+    if(a.kind==="mosaic")root.append(node("p",a.role==="contributors"?"每个波段最多列出 15 景。可筛选某景的贡献区域，点选会列出全部波段的实际来源。":s.book.layers.some(b=>b.step===a.step&&b.role==="contributors")?"点选查看实际参与镶嵌的影像及权重。覆盖景数包括有值但未采用的影像。":"这次运行只保存了覆盖景数，无法追溯每格来源。","muted"));
     if(a.role==="source_signal")root.append(node("p","原始正射邻域均值绝对值与该景噪声估计之比。低值不代表缺测，留空表示缺少证据或原图无值。","muted"));
     if(a.type==="flags")root.append(node("p","橙色表示选中的标记。缩略图汇总块内标记，点选显示原格全部标记。","muted"));
     if(a.type==="count")root.append(node("p","缩略图显示块内均值，点选显示实际次数。","muted"));
@@ -322,7 +364,7 @@
   function showValues(s,response){
     resetReadings();
     const root=el("readout"),[top,...rest]=response.values;
-    root.replaceChildren(node("h3","原值与来源"));
+    root.replaceChildren(node("h3",s.comparing&&s.second?"A 版原值与来源":"原值与来源"));
     root.append(node("p",response.inside?infoText(top):"研究区外","rv-value"),
       node("p",`行 ${response.row} · 列 ${response.column}（零基）`),
       node("p",`经度 ${fmt(response.lon,6)}° · 纬度 ${fmt(response.lat,6)}°`,"muted"),
@@ -335,32 +377,38 @@
     if(pairs)root.append(pairs);
     const sources=window.resultSources?.panel(s,response,call);
     if(sources)root.insertBefore(sources,root.children[2]);
+    const tools=node("div",undefined,"rv-cell-actions");
     if(response.adjacent){
       const {row,column,delta_m}=response.adjacent;
-      const other=node("button",`相邻最大高差 ${fmt(Math.abs(delta_m),2)} m · 查邻格`);
+      root.append(node("p",`相邻最大高差 ${fmt(Math.abs(delta_m),2)} m`));
+      const other=node("button","查邻格");
       other.title=`第 ${row} 行第 ${column} 列 · 邻格减本格 ${fmt(delta_m,3)} m`;
       other.onclick=()=>pick(s,[s.grid.extent[0]+(column+.5)*s.grid.resolution_m,
         s.grid.extent[3]-(row+.5)*s.grid.resolution_m]);
-      root.append(other);
+      tools.append(other);
       if(Math.abs(delta_m)>3*s.grid.resolution_m)root.append(node("p","相邻起伏较大，建议核查原始落点和交会误差。","muted"));
     }
     if(!s.issues&&s.layer.kind==="dem"&&s.layer.role==="product"&&
        !s.comparing&&!rest.some(v=>v.role==="direct_count")){
-      const locate=node("button","从原始点云核查落点");
+      const locate=node("button","核查点云落点");
       locate.title="根据已保存的 ASP 点云复算格内落点数，并标出全图缺口和风险。";
-      locate.onclick=()=>el("gaps").click();root.append(locate);
+      locate.onclick=()=>el("gaps").click();tools.append(locate);
     }
+    if(tools.childElementCount)root.append(tools);
     const list=node("dl");
     if("slope" in response)list.append(node("dt","坡度"),node("dd",response.slope==null?"待核验":fmt(response.slope,2)+"°"),
       node("dt","坡向"),node("dd",response.aspect==null?"未定义":fmt(response.aspect,2)+"°"));
     for(const value of rest){
-      if(value.role==="weights"&&!value.value)continue;
+      if(value.role==="contributors"||(value.role==="weights"&&!value.value))continue;
       const dt=node("dt",value.role==="weights"?value.label:value.title),dd=node("dd",infoText(value));
       dt.title=value.id+" · "+value.sha256;
       list.append(dt,dd);
     }
     root.append(list);
-    if(s.book.camera?.id){
+    if(s.book.camera_ids?.length){
+      const action=s.book.mode==="dom_fusion"?"检查接缝时可回到原正射组。":"逐对复核可回到原组。";
+      root.append(node("p","分组相机版本 "+s.book.camera_ids.map(k=>k.slice(0,12)).join("、")+" · "+action,"muted"));
+    }else if(s.book.camera?.id){
       root.append(node("p","相机版本 "+s.book.camera.id.slice(0,12),"muted"));
       if(window.cameraChange?.supported(s.run)){
         const change=node("button","更换相机 · 预演重算","rv-open");
@@ -368,12 +416,27 @@
         root.append(change);
       }
     }
-    if(s.layer.kind==="mosaic")root.append(node("p","该镶嵌只记录景数，逐像元贡献来源待核验。","muted"));
+    if(s.layer.kind==="mosaic"){
+      const m=response.mosaic;
+      if(!m)root.append(node("p","这次运行只保存了覆盖景数，无法追溯每格来源。","muted"));
+      else if(m.inputs.length){
+        const rule=m.blend==="first"?"按顺序取首景":"等权均值";
+        root.append(node("h3",`实际贡献 ${m.inputs.length} / ${m.available} 景 · ${rule}`));
+        const names=node("dl");
+        for(const src of m.inputs)names.append(node("dt",src.label),node("dd",fmt(src.weight*100,3)+"%"));
+        root.append(names);
+      }else root.append(node("p","该格没有可用输入。","muted"));
+    }
     if(s.layer.kind==="dom_fusion")root.append(node("p",s.layer.role==="coarse"?"精修前的单景择优结果，按精修前来源查值。":"分源图保留各自单位。频带权重仅用于最终显示图。","muted"));
-    if(s.layer.kind==="height_check")root.append(node("p","高差为 DEM 减 LOLA，独立性见本次检验记录。","muted"));
+    if(s.layer.kind==="height_check")root.append(node("p","高差为 DEM 减参照点高程，来源和独立性见本次检验记录。","muted"));
     if(s.layer.type==="elevation")root.append(node("p","高程相对半径 1,737,400 米月球球面。坡向从当地真北顺时针计算。","muted"));
     if(s.layer.kind==="dom_fusion"&&s.layer.role==="weights")root.append(node("p","当前波段 "+top.label));
-    if(s.comparing&&response.b){
+    if(s.comparing&&response.peerProblem){
+      const card=el("compared-values");
+      const text="B · "+response.peerProblem+"，此处无法做差。";
+      card.append(node("p","A · "+infoText(top)),node("p",text));card.hidden=false;
+      root.prepend(node("p",text));
+    }else if(s.comparing&&response.b){
       const card=el("compared-values");
       let aSource="",bSource="";
       if(s.stats?.seams){
@@ -395,6 +458,11 @@
         row.append(node("strong",label+" · "+infoText(r)));
         if(source)row.append(node("br"),source);
         card.append(row);
+      }
+      if("aligned_b" in response){
+        const text=response.delta==null?"该格缺少共同有效支撑，无法做差":
+          "B 对齐至 A 格网 "+fmt(response.aligned_b,6)+" · B − A "+fmt(response.delta,6)+" "+unit(s.layer.unit);
+        card.append(node("p",text));root.prepend(node("p",text));
       }
       const details=node("button","行 "+response.row+" · 列 "+response.column+" · 查看来源");
       details.onclick=()=>root.scrollIntoView({block:"start"});
@@ -453,6 +521,352 @@
   function download(text,name,type="text/csv;charset=utf-8"){
     const a=node("a");a.download=name;a.href=URL.createObjectURL(new Blob([text],{type}));a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    return a.href;
+  }
+  function orderDifferences(title,render){
+    const sort=node("select");
+    sort.setAttribute("aria-label",title+"排序");
+    for(const [key,label] of Object.entries({default:"原顺序",lost:"失去覆盖最多",gained:"新增覆盖最多",peak:"绝对差最大",rmse:"RMSE 最大"})){
+      sort.add(new Option(label,key));
+    }
+    sort.onchange=render;
+    return sort;
+  }
+  function rankedDifferences(items,key,metric=x=>x){
+    const score=item=>{
+      const r=metric(item);
+      if(key==="peak")return r.peak?Math.abs(r.peak.delta):-1;
+      return r[key]??-1;
+    };
+    return key==="default"?items:[...items].sort((a,b)=>score(b)-score(a));
+  }
+  // Pin references rather than raster copies. Restoring a group never starts
+  // a full-grid calculation; joint statistics require a separate click.
+  const seriesKey=b=>JSON.stringify([b.run,b.layer,b.band]);
+  const seriesRef=({run,layer,band,version,sha256})=>({run,layer,band,version,sha256});
+  function productTitle(a){
+    if(a.id==="dem/product"&&a.title==="DEM 与交会误差栅格")return "高程 DEM";
+    if(a.id==="mosaic/product"&&a.title==="正射镶嵌与重叠统计")return "正射 DOM";
+    return a.title;
+  }
+  function versionTags(a,b){
+    const labels=[a,b].map(book=>Array.from($("prod-runs").options).find(o=>o.value===book.run)?.dataset);
+    const methods=labels.map(o=>o?.method);
+    if(methods.every(Boolean)){
+      if(labels.every(o=>o.adjustment)&&labels[0].adjustment!==labels[1].adjustment)
+        return labels.map(o=>o.method+" · "+o.adjustment);
+      if(methods[0]!==methods[1])return methods;
+    }
+    return [a.run.slice(0,8),b.run.slice(0,8)];
+  }
+  function layerLabel(a){
+    const step=a.step_title;
+    if(!step||step===a.title||a.title.startsWith(step))return productTitle(a);
+    return step.startsWith(a.title)?step:a.title+" · "+step;
+  }
+  function peerLabel(s,b){
+    const book=b.run===s.book.run?s.book:s.other;
+    const layer=book?.run===b.run&&book.version===b.version&&book.layers.find(a=>a.id===b.layer);
+    const labels=s.differences.labels,key=seriesKey(b);
+    if(layer)labels.set(key,layerLabel(layer));
+    return b.run.slice(0,8)+" · "+(labels.get(key)||b.layer);
+  }
+  function seriesChanges(result,s,data,peers,jump){
+    if(!data.pairs?.length)return;
+    const u=unit(s.layer.unit);
+    result.append(node("h4","每版相对 A 的变化"),node("p",
+      "按 A 研究区 "+fmt(data.anchor_area)+" 个格心逐版比较，排除内环。B 范围外或重采样支撑不全时列作不可评估。"+
+      (s.layer.type==="count"?"计数为零仍是有效数值。":"")+"各版样本可能不同。","muted"));
+    for(const [i,t] of data.pairs.entries()){
+      const b=peers[i],block=node("details");
+      block.append(node("summary",`B${i+1} · ${peerLabel(s,b)} · 新增 ${fmt(t.gained)} · 失去 ${fmt(t.lost)}`));
+      block.append(node("p",`双方有值 ${fmt(t.common)} 格 · 均缺测 ${fmt(t.neither)} · 不可评估 ${fmt(t.unassessed)}（B 范围外 ${fmt(t.outside_b)}，支撑不全 ${fmt(t.unsupported)}）`));
+      const metric=(title,r)=>r.common?
+        `${title} ${fmt(r.common)} 格 · B − A 均值 ${fmt(r.bias,5)} · RMSE ${fmt(r.rmse,5)} · MAE ${fmt(r.mae,5)} ${u}`:
+        title+"无可计算差值的格子。";
+      block.append(node("p",metric("本组共同有值",t)));
+      if(t.sources){
+        block.append(node("p",metric("双方确认未补缺",t.unfilled)));
+        for(const [k,label] of [["a","A"],["b","B"],["gained","新增"],["lost","失去"]]){
+          if((k==="lost"||k==="gained")&&!t[k])continue;
+          const source=t.sources[k];
+          const text=[["unfilled","未补缺"],["lola","LOLA 补缺"],["interpolation","插值"],
+            ["reviewed","人工采纳"],["reference","参考面"],["unknown","来源未知"]]
+            .filter(([key])=>source[key]).map(([key,name])=>name+" "+fmt(source[key])).join(" · ");
+          if(text)block.append(node("p",label+" 有值格 · "+text));
+        }
+        block.append(node("p","补缺不增加立体实测支撑。重采样格可涉及多种来源，不能直接相加。","muted"));
+      }
+      for(const [k,label] of [["peak","最大绝对差"],["gained","新增"],["lost","失去"],["neither","均缺测"],
+        ["unassessed","不可评估"],["lola_a","A 的 LOLA 补缺"],["lola_b","B 的 LOLA 补缺"]]){
+        const site=k==="peak"?t.peak:t.sites?.[k];
+        if(!site)continue;
+        const btn=node("button","定位"+label+(k==="peak"?" "+fmt(Math.abs(site.delta),5)+" "+u:"示例"));
+        btn.type="button";btn.title="A · 零基行 "+site.row+"，列 "+site.column;
+        btn.onclick=()=>jump(b,site);
+        block.append(btn);
+      }
+      result.append(block);
+    }
+  }
+  function restorePanel(s){
+    el("series-store")?.remove();
+    if(!s.layer||s.layer.kind==="height_check"||!s.preset)return;
+    const a=s.layer;
+    if(!(["count","metric","residual","elevation"].includes(a.type)&&a.role!=="weights"||
+         a.type==="image"&&["iof","radiance"].includes(a.unit)&&["nac","shadowcam"].includes(a.sensor)))return;
+    const anchor={...base(s.book,s.layer,s.band),run:s.book.run,sha256:s.layer.sha256};
+    const key=JSON.stringify(anchor);
+    if(s.differences?.key!==key)s.differences={key,records:new Map(),labels:new Map(),sort:"default"};
+    const state=s.differences;
+    const box=node("details"),title=node("summary"),list=node("div"),result=node("div"),hint=node("p","","muted");
+    box.id="rv-series-store";
+    const restore=node("button","恢复对照组"),save=node("button","保存对照组"),calc=node("button","统计逐版变化与全组共同有值格");
+    for(const b of [save,restore,calc])b.type="button";
+    box.append(title,node("p","固定 A 图层，最多对照 12 项。计算后点保存可一并记录统计，重开时核对版本再恢复。","muted"),
+      restore,save,list,calc,hint,result);
+    el("change-info").before(box);
+    const active=()=>valid(s)&&state===s.differences&&s.comparing&&box.isConnected;
+    const refs=()=>[...state.records.values()].map(item=>seriesRef(item.b));
+    const peersKey=()=>JSON.stringify(refs());
+    function update(keepStats=false){
+      if(!active())return;
+      if(!keepStats){result.replaceChildren();hint.textContent="";}
+      const n=state.records.size;
+      title.textContent="保存与恢复对照组"+(n?" · "+n+" 项":"");
+      save.textContent=n?"保存对照组":"清除本图层已存对照";
+      calc.disabled=!n;
+      list.replaceChildren();
+      const remove=k=>{state.records.delete(k);update();state.redraw?.();};
+      for(const [k,{b,cells}] of state.records){
+        const row=node("div",undefined,"rv-summary-actions"),view=node("button",peerLabel(s,b)+
+          (cells?"":" · 待重算")),drop=node("button","移出");
+        view.title=b.run+" · "+b.layer;
+        view.type=drop.type="button";
+        view.onclick=()=>{
+          el("run-b").value=b.run;
+          if(!el("run-b").value){notify("找不到已存版本，请先核对运行记录。",true);return;}
+          compareVersion(s,b);
+        };
+        drop.onclick=()=>remove(k);row.append(view,drop);list.append(row);
+      }
+    }
+    state.update=update;
+    async function act(op){
+      if(!active())return;
+      let peers=refs(),savedKey=peersKey();
+      if(op==="save"&&!confirm(peers.length?"保存当前对照组并替换此 A 图层上次保存的组合？":"清除本图层保存的对照组？原始成果将保留。"))return;
+      const args=base(s.book,s.layer,s.band);
+      if(op!=="read")args.peers=peers;
+      save.disabled=restore.disabled=calc.disabled=true;
+      hint.textContent=op==="compare"?"正在按 A 格网逐块核对所有版本的共同有效区…":"正在核对记录…";
+      hint.className="muted";if(op!=="save")result.replaceChildren();
+      try{
+        let data=await call(s,"series_"+op,args);
+        if(!active())return;
+        if(peersKey()!==savedKey){hint.textContent="操作时组合已变，请重新核对。";return;}
+        if(op==="read"){
+          if(!data.peers.length){hint.textContent="该任务的本版 A 图层尚无保存记录。";return;}
+          if(peers.length&&!confirm("恢复将替换当前对照列表。继续吗？")){hint.textContent="已保留当前组合。";return;}
+          const old=state.records;
+          state.records=new Map(data.peers.map(b=>{
+            const k=seriesKey(b),entry=old.get(k);
+            return [k,!data.stale&&entry&&entry.b.sha256===b.sha256&&entry.b.version===b.version?entry:{b}];
+          }));
+          update();state.redraw?.();
+          if(!data.result){
+            hint.textContent=data.stale?"已恢复编号，但运行状态、样本或统计依据已变化。请核对原图层，移除失效版本后重新计算。":
+              "已恢复编号，尚无保存的统计。点计算后可再次保存。";
+            if(data.stale)hint.className="error";
+            return;
+          }
+          peers=refs();savedKey=peersKey();
+          data={...data.result,calculated:data.calculated};
+        }
+        if(op==="save")hint.textContent=peers.length?"已保存 "+peers.length+" 项"+(data.calculated?"及已算统计。":"的编号。若需保存统计，请计算后再次保存。")+
+          "可在本步骤的质检交付中选择该对照组。":"本图层对照组已清除。";
+        else{
+          hint.textContent=(data.calculated?(op==="read"?"已恢复 ":"已按当前版本重算 ")+new Date(data.calculated).toLocaleString("zh-CN")+" 的统计。":"")+
+            "研究区交集 "+fmt(data.area)+" 格 · 全部有值 "+fmt(data.common)+" 格。"+
+            (data.common?"全组 B − A 使用同一批格，差值不代表独立精度。":"全组没有共同样本，仍可逐版检查。");
+          if(data.common)for(const [i,t] of data.results.entries()){
+            const p=peers[i];
+            result.append(node("p",p.run.slice(0,8)+" · "+p.layer+" · 均值 "+fmt(t.bias,5)+" · RMSE "+fmt(t.rmse,5)+" · MAE "+fmt(t.mae,5)+" "+unit(s.layer.unit)));
+          }
+          seriesChanges(result,s,data,peers,async(b,site)=>{
+            const current=()=>active()&&savedKey===peersKey();
+            const matches=()=>s.second?.book.run===b.run&&s.second.book.version===b.version&&
+              s.second.layer.id===b.layer&&s.second.layer.sha256===b.sha256&&s.second.payload.band===b.band;
+            if(!current())return;
+            if(!matches()){
+              el("run-b").value=b.run;
+              if(!el("run-b").value)return notify("该对照版本已不可用，请重新选择。",true);
+              await compareVersion(s,b);
+            }
+            if(!current()||!matches())return;
+            tool(s,"point");
+            s.map.getView().setCenter(site.point);
+            s.map.getView().setResolution(s.grid.resolution_m/3);
+            pick(s,site.point);
+          });
+          if(data.versions){
+            const info=node("details"),weights=data.weights;
+            const single=data.versions.every(v=>v.matching&&!v.weighting);
+            info.append(node("summary",single?"匹配方法、相机与控制网":"相机、控制网与贡献变化"));
+            if(!single)info.append(node("p","在共同有值格中，仅比较同格网且有逐对权重记录的版本。各版纯立体权重和均为 1 的共 "+
+              fmt(weights.cells)+" 格，排除补缺和人工采纳。缺记录或需要重采样的版本不参与贡献比较。","muted"));
+            for(const [i,v] of data.versions.entries()){
+              const value=weights.contributions[i],w=v.weighting;
+              const match=({asp_bm:"BM",asp_mgm:"MGM",map_bm:"预投影 BM",map_mgm:"预投影 MGM",local_mgm:"局部 MGM",custom:"自定义"})[v.matching];
+              const method=w?({baseline:"默认权重",local:"局部调权",tune:"调参组先验与局部调权"})[w.mode]||"调权方式未知":
+                match?match+" 匹配":"调权方式未知";
+              info.append(node("strong",(i?"B"+i:"A")+" · "+v.run.slice(0,8)+" · "+method+
+                (w?.enabled===false?"（已回退默认）":w?.enabled&&w?.prior!=null?" · NAC 先验 "+fmt(w.prior,4):"")));
+              const short=id=>String(id??"").slice(0,10)||"未知";
+              for(const c of v.cameras){
+                const local=c.basis==="run_bundle";
+                const control=local&&!c.run_id?"自动匹配":"控制网 "+short(c.run_id)+" · 版本 "+short(c.version);
+                const line=node("p",(local?"本次平差":"相机 "+short(c.id))+" · "+control);
+                const refs=local?[c.left_adjust_sha256,c.right_adjust_sha256]:[c.id];
+                line.title=[...refs,c.run_id,c.version,c.network_sha256].filter(Boolean).join(" / ");info.append(line);
+              }
+              if(!v.cameras.length)info.append(node("p","相机与控制网版本未知"));
+              if(single)continue;
+              const delta=value?.nac_delta_vs_a;
+              info.append(node("p",value?"平均贡献 · NAC "+fmt(value.nac*100,2)+"% · ShadowCam "+fmt(value.shadowcam*100,2)+"%"+
+                (i&&delta!=null?" · NAC 较 A "+(delta>0?"+":"")+fmt(delta*100,2)+" 个百分点":""):"同格贡献未知"));
+            }
+            result.append(info);
+          }
+          const out=node("button","导出共同样本统计 JSON");out.type="button";
+          out.onclick=()=>download(JSON.stringify({schema:"lunar-series-v1",anchor,peers,unit:s.layer.unit,
+            difference:"B - A",...data},null,2),"lunar-common.json","application/json");
+          result.append(out);
+        }
+      }catch(e){if(active()){hint.textContent=e.message;hint.className="error";}}
+      finally{if(active()){save.disabled=restore.disabled=false;calc.disabled=!state.records.size;}}
+    }
+    restore.onclick=()=>act("read");save.onclick=()=>act("save");calc.onclick=()=>act("compare");
+    update();
+  }
+  function differenceSeries(box,s,data){
+    const state=s.differences,id=seriesKey(data.b);
+    const prior=state?.records.get(id);
+    if(!state)return;
+    if(id===seriesKey(data.a))return;
+    if(prior&&!prior.cells&&prior.b.version===data.b.version&&prior.b.sha256===data.b.sha256){
+      state.records.set(id,data);state.update(true);
+    }
+    const add=node("button"),panel=node("details"),summary=node("summary"),list=node("div");
+    const order=orderDifferences("多版对照",render),csv=node("button","导出对照表 CSV"),json=node("button","导出多版明细 JSON");
+    add.className="rv-pin";panel.className="rv-series";order.value=state.sort;
+    add.type=csv.type=json.type="button";
+    panel.append(summary,node("p","下方仅列本次已计算的逐版结果。各版有效范围不同，可在上方保存组合、统一按共同有值格重新统计。","muted"),order,list,csv,json);
+    add.onclick=()=>{
+      if(!state.records.has(id)&&state.records.size>=12)return notify("每组最多 12 个对照，请先移出部分版本。",true);
+      state.records.set(id,data);state.update();
+      render();panel.open=true;
+    };
+    function render(){
+      state.sort=order.value;
+      const pinned=state.records.get(id);
+      add.disabled=pinned?.b.sha256===data.b.sha256&&pinned?.b.version===data.b.version&&!!pinned;
+      add.textContent=add.disabled?"已加入多版对照":pinned?"更新此版对照":"加入多版对照";
+      const computed=[...state.records].filter(([,item])=>item.cells);
+      panel.hidden=!computed.length;
+      summary.textContent="多版对照 · "+computed.length+" 项";
+      const entries=rankedDifferences(computed,state.sort,([,item])=>({
+        lost:item.cells.a_only,gained:item.cells.b_only,peak:item.statistics?.greatest_absolute_difference_on_a,rmse:item.statistics?.rmse
+      }));
+      list.replaceChildren();
+      const rows=[["run_a","layer_a","band_a","version_a","sha256_a","run_b","layer_b","band_b","version_b","sha256_b",
+        "method_b_to_a","unit","region","both","only_b","only_a","neither","bias","rmse","mae","peak_delta"]];
+      const identity=x=>[x.run,x.layer,x.band,x.version,x.sha256];
+      for(const [k,item] of entries){
+        const {a,b,cells:c,statistics:t}=item;
+        const view=node("button",peerLabel(s,b)+(k===id?" · 当前 B":"")),remove=node("button","移出");
+        view.type=remove.type="button";
+        view.title=b.run+" · "+b.layer+" · "+b.sha256;
+        view.disabled=add.disabled&&k===id;
+        view.onclick=()=>{
+          el("run-b").value=b.run;
+          if(!el("run-b").value){notify("找不到该版本，请重新打开成果。",true);return;}
+          compareVersion(s,b);
+        };
+        remove.onclick=()=>{state.records.delete(k);state.update();render();};
+        const line=node("div",undefined,"rv-summary-actions");
+        line.append(view,remove);
+        list.append(line,node("p",`共同 ${fmt(c.both)} / ${fmt(c.region)} 格 · 新增 ${fmt(c.b_only)} · 失去 ${fmt(c.a_only)}`+
+          (t?` · RMSE ${fmt(t.rmse,5)} · 最大绝对差 ${fmt(Math.abs(t.greatest_absolute_difference_on_a?.delta),5)} ${unit(item.unit)}`:" · 无共同有效格")));
+        rows.push([...identity(a),...identity(b),item.method_b_to_a,item.unit,c.region,c.both,c.b_only,c.a_only,c.neither,t?.bias,t?.rmse,t?.mae,t?.greatest_absolute_difference_on_a?.delta]);
+      }
+      const field=x=>typeof x==="string"?'"'+x.replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"':x;
+      csv.onclick=()=>download(rows.map(r=>r.map(field).join(",")).join("\r\n"),"lunar-comparisons.csv");
+      json.onclick=()=>download(JSON.stringify({schema:"lunar-comparisons-v1",comparisons:entries.map(([,item])=>item)},null,2),"lunar-comparisons.json","application/json");
+    }
+    box.append(add,panel);
+    state.redraw=render;render();
+  }
+  function exportDifference(box,s,other,layer,result){
+    const source=(book,a,band)=>{
+      const {resolution_m,extent,proj}=book.grids[a.grid];
+      return {...base(book,a,band),run:book.run,unit:a.unit,sha256:a.sha256,resolution_m,extent,proj};
+    };
+    const {area,common,gained,lost,neither,bias,rmse,mae}=result;
+    const data={schema:"lunar-difference-v1",a:source(s.book,s.layer,s.band),b:source(other,layer,1),
+      method_b_to_a:result.alignment||"same_grid",difference:"B - A",unit:s.layer.unit,
+      cells:{region:area,both:common,b_only:gained,a_only:lost,neither},
+      regions:result.regions,region_bounds:"A: [col0,row0,col1,row1), zero based",
+      statistics:common?{bias,rmse,mae,min:result.min,max:result.max,higher:result.higher,lower:result.lower,
+        greatest_absolute_difference_on_a:result.peak}:null,
+      note:"在两研究区交集内按 A 格心统计。差值仅使用共同有值格，不能据此判定独立精度。"};
+    const save=node("button","导出差分统计 JSON");
+    save.type="button";
+    save.onclick=()=>download(JSON.stringify(data,null,2),"lunar-difference.json","application/json");
+    function jump(point){
+      if(!valid(s)||s.stats!==result)return;
+      tool(s,"point");
+      s.map.getView().setCenter(point);
+      s.map.getView().setResolution(s.grid.resolution_m/3);
+      pick(s,point);
+    }
+    if(result.peak){
+      box.append(node("p",`B 较大 ${fmt(result.higher)} 格 · 较小 ${fmt(result.lower)} 格 · 最大绝对差 ${fmt(Math.abs(result.peak.delta),6)} ${unit(s.layer.unit)}`));
+      if(result.peak.delta){
+        const button=node("button","定位最大差值");
+        button.type="button";
+        button.onclick=()=>jump(result.peak.point);
+        box.append(button);
+      }
+    }
+    box.append(save);
+    if(result.regions?.length){
+      const details=node("details"),csv=node("button","导出分区 CSV");
+      details.append(node("summary","按分区复查差值与覆盖变化"),
+        node("p","按 A 图幅划分最多 4 × 4 区，编号从左上角开始。点分区定位该区绝对差最大处。无共同有效格时仅列覆盖变化。","muted"));
+      const rows=[["zone_row","zone_col","col0","row0","col_end_exclusive","row_end_exclusive",
+        "both","only_b","only_a","neither","bias","rmse","mae","peak_delta","peak_column","peak_row","x_m","y_m",
+        "unit","method_b_to_a","sha256_a","sha256_b"]];
+      const list=node("div"),sort=orderDifferences("问题区",render);
+      function render(){
+        rows.length=1;
+        list.replaceChildren();
+        for(const r of rankedDifferences(result.regions,sort.value)){
+          const text=`${r.row+1} 行 ${r.column+1} 列 · ${r.common} 格共同 · 新增 ${r.gained} · 失去 ${r.lost}`;
+          if(r.peak){
+            const button=node("button",text);
+            button.type="button";button.onclick=()=>jump(r.peak.point);
+            list.append(button,node("p",`RMSE ${fmt(r.rmse,5)} · 最大处 B − A ${fmt(r.peak.delta,5)} ${unit(s.layer.unit)}`));
+          }else list.append(node("p",text));
+          rows.push([r.row+1,r.column+1,...r.bounds,r.common,r.gained,r.lost,r.neither,r.bias,r.rmse,r.mae,r.peak?.delta,
+            r.peak?.column,r.peak?.row,...(r.peak?.point||[null,null]),data.unit,data.method_b_to_a,data.a.sha256,data.b.sha256]);
+        }
+      }
+      render();
+      csv.type="button";csv.onclick=()=>download(rows.map(r=>r.join(",")).join("\r\n"),"lunar-difference-regions.csv","text/csv");
+      details.append(sort,list,csv);box.append(details);
+    }
+    differenceSeries(box,s,data);
   }
   el("csv").onclick=()=>{
     const s=state,p=s.profile;if(!p)return;
@@ -496,7 +910,7 @@
   el("undo").onclick=()=>{state.points.pop();refreshProfile(state);};
   el("restart").onclick=()=>{state.points=[];refreshProfile(state);};
   async function pick(s,xy){
-    if(!valid(s)||!s.layer||!s.map)return;
+    if(!valid(s)||!s.ready||!s.layer||!s.map)return;
     if(s.xy?.pick(xy))return;
     if(s.pickHook&&s.pickHook(xy))return;
     const [l,b,r,t]=s.grid.extent;
@@ -508,29 +922,43 @@
     resetReadings();s.clearRepair?.();s.point=xy;features(s);sidebar("right",true);
     const request=++s.query;
     try{
-      const response=await call(s,"probe",{...base(s.book,s.layer,s.band),point:xy});
+      const align=s.comparing&&s.second&&s.stats?.alignment;
+      const response=await call(s,"probe",{...base(s.book,s.layer,s.band),point:xy,
+        ...(align||s.comparing&&s.second?.cross?{peer:s.second.payload}:{})});
       if(!valid(s)||request!==s.query)return;
       const p=s.comparing&&s.second;
-      if(p){
+      if(p&&response.inside){
         const [x0,y0,x1,y1]=p.book.grids[p.layer.grid].extent;
-        if(xy[0]>=x0&&xy[0]<x1&&xy[1]<=y1&&xy[1]>y0){
-          const other=await call(s,"probe",{...base(p.book,p.layer),point:xy},p.book);
-          if(s.second!==p)return;
-          response.b=other.values[0];response.peerValues=other.values;
-        }
+        const point=p.cross?response.peer_point:[response.x,response.y];
+        if(point&&point[0]>=x0&&point[0]<x1&&point[1]<=y1&&point[1]>y0){
+          if(response.in_common_area===false)response.peerProblem="A 格心落在 B 研究区外或孔洞内";
+          else{
+            const other=await call(s,"probe",{...base(p.book,p.layer),point},p.book);
+            if(s.second!==p)return;
+            if(!other.inside)response.peerProblem="B 对应原格中心在研究区外";
+            else{response.b=other.values[0];response.peerValues=other.values;}
+          }
+        }else response.peerProblem="此处在 B 图幅外";
       }
       if(!valid(s)||request!==s.query)return;
       showValues(s,response);
-      notify("读数来自原始格网，缩放和配色不改变原值。");
+      if(s.comparing&&s.stats?.spot_warning)notify(s.stats.spot_warning,true);
+      else notify(align?"按 A 格心定位 B 原格。定量差值仅在两图共同有效时计算。":"读数来自原始格网，缩放和配色不改变原值。");
+      return response;
     }catch(e){if(valid(s)&&request===s.query)notify(e.message,true);}
   }
 
 
   function versionLabel(book){
     const labels={adaptive:"局部匀光与精修",multiscale:"多尺度融合",best:"单景择优"};
-    if(book.mode==="height_check"&&book.parent)return "DEM "+book.parent.slice(0,8)+" · 检验 "+book.run.slice(0,8);
+    if(book.mode==="height_check"&&book.parent){
+      const o=Array.from($("prod-runs").options).find(item=>item.value===book.run);
+      return [o?.dataset.heightDem||"DEM "+book.parent.slice(0,8),o?.dataset.heightMode||"取样未核实",
+        "检验 "+book.run.slice(0,8)].join(" · ");
+    }
     const label=book.mode==="dom_fusion"?labels[book.blend]:null;
-    return book.run.slice(0,8)+" · "+(label||book.title);
+    const meta=Array.from($("prod-runs").options).find(o=>o.value===book.run)?.dataset;
+    return [book.run.slice(0,8),meta?.method,meta?.adjustment,label||book.title].filter(Boolean).join(" · ");
   }
   function goToCell(s,toggle,r){
     tool(s,"point");toggle.click();
@@ -628,7 +1056,7 @@
     root.append(node("p","比较共同有值的相邻格，数值为 A、B 各自的平均亮度跳变（0–255）。局部对比度和真实地形也会影响结果。","muted"),details);
     box.append(root);
   }
-  async function second(s){
+  async function second(s,initialSpots=false){
     s.spots?.reset();
     const ticket=++s.otherSeq;
     const book=s.other,layer=book?.layers.find(k=>k.id===el("layer-b").value);
@@ -642,41 +1070,61 @@
     el("method").value="swipe";draw(s);
     if(!book||!layer||!s.layer)return;
     const g=book.grids[layer.grid];
-    if(g.proj!==s.grid.proj){notify("请在两个版本中选择相同月球投影的图层。",true);return;}
+    const cross=g.proj!==s.grid.proj;
     const ready=()=>valid(s)&&s.comparing&&s.otherSeq===ticket;
     try{
       const info=await call(s,"inspect",base(book,layer),book);
       if(!ready())return;
       const peer={...base(book,layer),run:book.run};
-      s.second={payload:peer,info,book,layer};
+      s.second={payload:peer,info,book,layer,cross};
       const same=layer.type===s.layer.type&&layer.unit===s.layer.unit&&layer.sensor===s.layer.sensor;
       el("match").disabled=!same;el("match").checked=same;
       const choices=el("method").options;
       choices[2].disabled=choices[3].disabled=true;
       el("method").disabled=false;
       draw(s);
-      el("change-info").textContent=s.layer.kind==="height_check"&&layer.kind==="height_check"?"核对光斑分组与共同有效样本…":"正在核对共同有效像元…";
+      el("change-info").textContent=s.layer.kind==="height_check"&&layer.kind==="height_check"?"核对点集分组与共同有效样本…":"正在核对共同有效像元…";
       const result=await call(s,"compare",{...base(s.book,s.layer,s.band),peer});
       if(!ready())return;
       s.stats=result;
       if(s.point)pick(s,s.point);
       choices[2].disabled=false;choices[3].disabled=!result.numeric||!result.common;
       const box=el("change-info");box.replaceChildren();
-      if(result.seams||result.spots){
-        box.append(node("p","A · "+versionLabel(s.book)),node("p","B · "+versionLabel(book)));
+      if(s.book.camera_ids?.length||book.camera_ids?.length){
+        const ids=b=>b.camera_ids?.length?b.camera_ids:[b.camera?.id||"待核验"];
+        for(const [k,v] of [["A",s.book],["B",book]])
+          box.append(node("p",k+" 相机版本 · "+ids(v).map(i=>i.slice(0,12)).join("、"),"muted"));
+      }
+      if(result.spot_warning)box.append(node("p",result.spot_warning,"prod-gap"));
+      if(result.seams||result.spots||result.spot_warning){
+        const repeat=(result.spots||result.spot_warning)&&s.book.parent&&s.book.parent===book.parent&&s.book.run!==book.run;
+        box.append(node("p","A · "+versionLabel(s.book)),node("p","B · "+(repeat?"同一 DEM 复检 · ":"")+versionLabel(book)));
         if(result.seams&&s.book.display_options&&book.display_options){
-          const labels={source_review:"主景质量复核",guard_edges:"避让亮度突变",sun_guided:"光照择优",transition:"跨源过渡",halo_guard:"明暗带保护",seam_tone:"接缝引导",seam_pairs:"接缝两景复核"};
+          const labels={source_review:"主景质量复核",guard_edges:"避让亮度突变",sun_guided:"光照择优",transition:"跨源过渡",halo_guard:"明暗带保护",seam_tone:"接缝引导",protect_peaks:"原有峰谷保护",seam_pairs:"接缝两景复核"};
           for(const [key,label] of Object.entries(labels)){
             const a=s.book.display_options[key],b=book.display_options[key];
             if(a!==b)box.append(node("p",label+" · "+(a?"A 开启，B 关闭":"A 关闭，B 开启")));
           }
         }
       }
-      box.append(node("p",`共同 ${fmt(result.common)} · 新增 ${fmt(result.gained)} · 失去 ${fmt(result.lost)} · 均缺 ${fmt(result.neither)} 格`));
+      if(result.alignment){
+        const label={average:"按面积加权平均",bilinear:"双线性插值",nearest:"最近邻，仅比较有值范围",
+          projected_linear:"跨投影，按 A 格心双线性采样，未做面积平均",
+          projected_nearest:"跨投影，按 A 格心取最近邻，仅比较有值范围"}[result.alignment];
+        box.append(node("p",`B（${fmt(result.resolution_b,4)} m）→ A（${fmt(result.resolution_a,4)} m） · ${label}`),
+          node("p","按两研究区交集内的 A 格心统计。邻域不全或有缺测时不外推，格数变化也可能来自重采样。","muted"));
+      }
+      if(!result.spots)box.append(node("p",result.area?`共同 ${fmt(result.common)} · 仅 B ${fmt(result.gained)} · 仅 A ${fmt(result.lost)} · 均缺 ${fmt(result.neither)} 格`:"两研究区内没有共同格心。"));
+      if(result.spot_warning){
+        notify(result.spot_warning,true);
+        return;
+      }
       if(result.spots){
-        s.spots.report(box,result.spots);
-      }else if(result.spot_warning)box.append(node("p",result.spot_warning,"muted"));
-      else if(result.seams){
+        const markers=s.spots.report(box,result.spots,result,initialSpots);
+        if(initialSpots&&markers&&el("method").value==="swipe"){
+          el("method").value="spots";draw(s);
+        }
+      }else if(result.seams){
         if(result.common&&result.switches){
           switchOption.disabled=switchOption.hidden=!result.switches.pairs.length;
           sourceReview(s,box,result.switches);
@@ -684,10 +1132,12 @@
         seamOption.disabled=seamOption.hidden=!result.seams.union.n;
         if(result.seams.union.n)seamReview(s,box,result.seams);
         else box.append(node("p","共同有效区内没有可对照的换源接缝。","muted"));
-      }else if(result.numeric&&result.common)box.append(node("p",`B − A · 均值 ${fmt(result.bias,6)} · RMSE ${fmt(result.rmse,6)} ${unit(layer.unit)}`));
+      }else if(result.numeric&&result.common)box.append(node("p",`B − A · 均值 ${fmt(result.bias,6)} · RMSE ${fmt(result.rmse,6)} · MAE ${fmt(result.mae,6)} ${unit(layer.unit)}`));
       else box.append(node("p",result.numeric?"无共同有效样本，不能做差。":"定量单位或类型不支持差分，可对比有值范围。","muted"));
-      if(result.spot_warning)notify(result.spot_warning,true);
-      else if(result.spots)notify("逐光斑对照按同轨、同一位置核对。栅格差分使用各格平均高差。");
+      if(result.numeric&&!result.spots&&!result.seams)exportDifference(box,s,book,layer,result);
+      if(result.spots)notify(initialSpots&&el("method").value==="spots"?
+        "平差前 → 平差后。橙色圆点为变差，绿色菱形为改善。点击标记查看同一点的高差。":
+        "逐点对照按同一观测组、同一位置核对。栅格差分使用各格平均高差。");
       else notify(result.seams?"仅比较显示亮度变化，原始辐射值和绝对定位精度需单独核验。":"差值只统计共同有值区。两版本的差异不能代替独立精度检验。");
     }catch(e){
       if(ready()){
@@ -696,7 +1146,7 @@
       }
     }
   }
-  async function compareVersion(s){
+  async function compareVersion(s,pinned=null,expected=null){
     s.spots?.reset();
     const key=++s.otherSeq,rid=el("run-b").value;
     s.second=s.other=s.stats=null;s.query++;
@@ -714,25 +1164,45 @@
         const when=book.created?new Date(book.created).toLocaleString("zh-CN"):"";
         selected.textContent=versionLabel(book)+" · "+when;
       }
-      const layers=book.layers.filter(k=>book.grids[k.grid].proj===s.grid.proj&&k.bands===1);
-      for(const a of layers)el("layer-b").add(new Option((["dom_fusion","height_check"].includes(book.mode)?"":a.step+" · ")+a.title,a.id));
-      if(!layers.length){el("change-info").textContent="该版本没有可对比的同投影标量图层。";return;}
+      const layers=book.layers.filter(k=>k.bands===1);
+      for(const a of layers){
+        const option=new Option(layerLabel(a)+(book.grids[a.grid].proj===s.grid.proj?"":" · 跨投影"),a.id);
+        option.title=a.id;
+        el("layer-b").add(option);
+      }
+      if(!layers.length){el("change-info").textContent="该版本没有可对比的标量图层。";return;}
+      if(expected&&(book.version!==expected||!layers.some(a=>a.id===s.layer.id))){
+        el("layer-b").selectedIndex=-1;
+        el("change-info").textContent="对照检验已变化，请关闭地图后重新打开。";
+        return;
+      }
       const candidates=layers.filter(a=>rid!==s.book.run||a.id!==s.layer.id);
       const rank=a=>{
         const g=book.grids[a.grid];
-        const same=g.width===s.grid.width&&g.height===s.grid.height&&g.resolution_m===s.grid.resolution_m&&
+        const same=g.proj===s.grid.proj&&g.width===s.grid.width&&g.height===s.grid.height&&g.resolution_m===s.grid.resolution_m&&
           g.extent.every((v,i)=>v===s.grid.extent[i]);
-        return (same?100:0)+(a.type===s.layer.type?20:0)+(a.unit===s.layer.unit?10:0)+
+        return (same?3:0)+(a.type===s.layer.type?20:0)+(a.unit===s.layer.unit?10:0)+
           (a.id===s.layer.id?8:0)+(a.role===s.layer.role?4:0)+(a.sensor===s.layer.sensor?1:0);
       };
       const companion=rid===s.book.run&&s.layer.role==="unadjusted"&&
         candidates.find(a=>a.step===s.layer.step&&a.role==="product");
-      const other=companion||candidates.sort((a,b)=>rank(b)-rank(a))[0]||layers[0];
+      const saved=pinned&&layers.find(a=>a.id===pinned.layer);
+      if(pinned&&(!saved||saved.sha256!==pinned.sha256||book.version!==pinned.version)){
+        el("change-info").textContent="版本或文件已变化，请重新选择图层并核对差分。";
+        el("layer-b").selectedIndex=-1;
+        return;
+      }
+      const other=(expected&&layers.find(a=>a.id===s.layer.id))||saved||companion||candidates.sort((a,b)=>rank(b)-rank(a))[0]||layers[0];
       el("layer-b").value=other.id;
-      await second(s);
-    }catch(e){if(valid(s)&&key===s.otherSeq)notify(e.message,true);}
+      await second(s,!!expected);
+    }catch(e){
+      if(valid(s)&&key===s.otherSeq){
+        el("change-info").textContent=e.message;
+        notify(e.message,true);
+      }
+    }
   }
-  function compare(s,on){
+  function compare(s,on,expected=null){
     if(!s?.layer)return;
     s.xy?.leave();s.query++;s.otherSeq++;s.comparing=on;
     if(s.flag){stopSeek(s);el("flag-tools").hidden=on;}
@@ -742,10 +1212,10 @@
     if(on){
       s.terrain?.reset();s.hideIssues?.();
       sidebar("right",true);el("right").scrollTop=0;
-      el("run-b").replaceChildren(...[...$("prod-runs").options].map(a=>new Option((a.value===s.book.run?"当前 · ":"")+a.value.slice(0,8)+" · "+a.text,a.value)));
+      el("run-b").replaceChildren(...[...$("prod-runs").options].map(a=>new Option((a.value===s.book.run?"当前 · ":"")+runLabel(a),a.value)));
       el("run-b").value=s.initialPeer||s.book.run;
       if(!el("run-b").value&&s.initialPeer)el("run-b").add(new Option("父版 · "+s.initialPeer.slice(0,8),s.initialPeer,true,true));
-      s.initialPeer=null;compareVersion(s);
+      s.initialPeer=null;restorePanel(s);compareVersion(s,null,expected);
     }else{
       s.second=s.stats=null;draw(s);
       if(s.point)pick(s,s.point);
@@ -754,7 +1224,7 @@
   el("versus").onclick=()=>compare(state,!state.comparing);
   el("method").onchange=()=>{
     draw(state);
-    if(el("method").value==="spots")notify("光斑标记显示各分区内所选方向的极值。点选标记查看同一光斑的两版高差。");
+    if(el("method").value==="spots")notify("标记显示分区内的变化极值。橙色圆点为变差，绿色菱形为改善。点选标记核对高差。");
     else if(el("method").value==="switches")notify("橙色换为 NAC，紫色换为 ShadowCam，蓝色为同传感器换景，绿色待核验。缩小时优先显示跨传感器变化，点选可查原格。");
     else if(el("method").value==="seams")notify("蓝色为 A 独有，橙色为 B 新增，紫色为两版保留的接缝。点选可核对两版主来源。");
     if(el("method").value==="changes")notify("蓝色为 A 独有，绿色为 B 新增，紫色为共同有值，深色为均缺测。");
@@ -770,12 +1240,13 @@
     root.replaceChildren();
     let lastStep;
     for(const a of s.book.layers){
-      if(term&&![a.title,a.name,a.id,a.step_title].join(" ").toLowerCase().includes(term))continue;
+      const title=productTitle(a);
+      if(term&&![title,a.title,a.name,a.id,a.step_title].join(" ").toLowerCase().includes(term))continue;
       if(lastStep!==a.step){
         if(a.title!==a.step_title)root.append(node("h4",a.step_title));
         lastStep=a.step;
       }
-      const choose=node("button",a.title);
+      const choose=node("button",title);
       choose.title=a.name+" · "+unit(a.unit);choose.dataset.layer=a.id;
       choose.setAttribute("aria-current",String(a===s.layer));choose.onclick=()=>select(s,a);
       root.append(choose);
@@ -784,18 +1255,24 @@
   }
   el("search").oninput=()=>{if(state?.book)layers(state);};
   function range(s,values){
+    clearHint("range");
     s.range=values;el("low").value=values[0];el("high").value=values[1];draw(s);
   }
   el("apply").onclick=()=>{
     const bounds=[el("low").valueAsNumber,el("high").valueAsNumber];
-    if(!bounds.every(Number.isFinite)||bounds[0]>=bounds[1])return notify("请输入有效范围，下限需小于上限。",true);
+    if(!bounds.every(Number.isFinite)||bounds[0]>=bounds[1])return notify("请输入有效范围，下限需小于上限。",true,"range");
     range(state,bounds);
   };
   el("auto").onclick=()=>range(state,state.preset.range);
   for(const key of ["style","az","sun"])el(key).onchange=()=>{
-    if(!el("az").checkValidity()||!el("sun").checkValidity())return notify("请核对光源方位与高度。",true);
+    if(!valid(state)||!state.ready)return;
+    if(el("style").value==="shade"&&!state.comparing){
+      if(!el("az").checkValidity()||!el("sun").checkValidity())
+        return notify("方位需为 0–360°，高度需为 0–90°。仍显示上次有效光照。",true,"light");
+      state.light={azimuth:el("az").valueAsNumber,sun:el("sun").valueAsNumber};
+      notify("山体阴影仅模拟指定光源的明暗，不能用于实测光照判定。",false,"light");
+    }
     draw(state);
-    if(el("style").value==="shade")notify("山体阴影仅模拟指定光源的明暗，不能用于实测光照判定。");
   };
   el("band").onchange=()=>select(state,state.layer,+el("band").value);
   function stopSeek(s){
@@ -806,9 +1283,10 @@
     el("flag-prev").disabled=el("flag-next").disabled=false;
     el("flag-found").textContent="已停止查找";
   }
-  function flagControls(s,a){
+  async function flagControls(s,a,seq){
     const menu=el("flag-filter");
-    menu.replaceChildren(new Option("全部标记","0"));
+    const mosaic=a.role==="contributors";
+    menu.replaceChildren(new Option(mosaic?"本波段全部来源":"全部标记","0"));
     const entries=Object.entries(a.bits);
     const group=Number(a.attention||0);
     if(group&&!a.bits[group])menu.add(new Option("仅待复查位置",String(group)));
@@ -818,10 +1296,20 @@
       item.disabled=count===0;
       menu.add(item);
     }
-    const background=a.kind==="dom_fusion"&&s.book.layers.find(b=>b.step===a.step&&b.grid===a.grid&&b.role==="product");
-    const flag=s.flag={background,mask:group,index:null};
+    const background=(a.kind==="dom_fusion"||a.role==="contributors")&&s.book.layers.find(b=>b.step===a.step&&b.grid===a.grid&&b.role==="product");
+    // The quantitative mosaic can be negative or a small fraction. Match
+    // the product's stretch, even for a constant raster without a preview.
+    let backgroundRange=[0,255];
+    if(mosaic&&background){
+      const [lo,hi]=background.range||[];
+      backgroundRange=Number.isFinite(lo)&&Number.isFinite(hi)&&lo<hi?[lo,hi]:
+        (await call(s,"inspect",base(s.book,background))).range;
+      if(!active(s,seq))return;
+    }
+    const flag=s.flag={background,backgroundRange,mask:group,index:null};
     menu.value=String(group);
     el("flag-overlay").checked=!!background;
+    el("flag-over").replaceChildren(el("flag-overlay"),mosaic?"叠加在镶嵌图上":"叠加在判读图上");
     el("flag-over").hidden=!background;
     el("flag-found").textContent=group?"已选需复查的位置，点「下一处」定位。":"按行列逐格定位，支持逆向查找。";
     menu.onchange=()=>{
@@ -834,6 +1322,7 @@
   }
   function locationForm(show){
     const s=state;
+    clearHint("location");
     if(show){
       if(!valid(s)||!s.grid||!s.preset)return;
       const g=s.grid,p=s.point;
@@ -861,13 +1350,26 @@
     view.setResolution(Math.min(view.getResolution(),res/4));
     return pick(s,xy);
   }
+  async function locatePeak(s,id,expected){
+    const layer=s.layer,cell=s.preset.peak;
+    if(layer.id!==id||layer.kind!=="height_check"||layer.role!=="absolute"||layer.sha256!==expected.sha256){
+      notify("检验图层已变化，未定位原最大高差。请刷新后重试。",true);return;
+    }
+    if(!cell||!Number.isInteger(cell.row)||cell.row<0||cell.row>=s.grid.height||
+       !Number.isInteger(cell.column)||cell.column<0||cell.column>=s.grid.width||
+       !Number.isFinite(cell.value)||!Number.isFinite(expected.magnitude)||
+       Math.abs(cell.value-expected.magnitude)>2e-6*Math.max(1,expected.magnitude)){
+      notify("无法核实最大高差位置，请用逐点高差表核对。",true);return;
+    }
+    const data=await locateCell(s,cell.row,cell.column);
+    if(data?.inside&&valid(s)&&s.layer===layer)
+      notify("已定位最大绝对高差所在格。同一格可能有多个点，可用逐点高差表核对。");
+  }
   el("jump").onclick=()=>{
     if(state?.pickHook){notify(state.drawingSeam?"请先完成边界或取消绘制，再定位行列。":"请先取消框选，再定位行列。",true);return;}
     locationForm(true);
   };
-  el("location").oninput=()=>{
-    if(el("message").classList.contains("error")&&/^[行列]号需填写/.test(el("message").textContent))notify("");
-  };
+  el("location").oninput=()=>clearHint("location");
   el("abort-jump").onclick=()=>{locationForm(false);el("jump").focus();};
   el("location").onkeydown=e=>{
     if(e.key==="Escape"){e.preventDefault();e.stopPropagation();el("abort-jump").click();}
@@ -880,7 +1382,7 @@
     for(const id of ["row","column"]){
       const input=el(id);
       if(!input.validity.valid||!Number.isInteger(input.valueAsNumber)){
-        notify((id==="row"?"行":"列")+"号需填写 0 到 "+input.max+" 之间的整数。",true);
+        notify((id==="row"?"行":"列")+"号需填写 0 到 "+input.max+" 之间的整数。",true,"location");
         input.focus();return;
       }
     }
@@ -926,24 +1428,49 @@
   el("flag-prev").onclick=()=>flagSeek(true);
   el("flag-stop").onclick=()=>stopSeek(state);
 
+  // 先撤下旧图层及其可导出内容。新运行的目录或图层核验失败时，仍允许手动选择可用层。
+  function recovery(s,title,action,run){
+    const seq=s.seq;
+    el("recover-title").textContent=title;
+    el("recover-action").textContent=action;
+    el("recover-action").onclick=()=>{if(active(s,seq)&&!s.ready)run();};
+    el("recover").hidden=false;
+  }
+  function layerReady(s,ready){
+    s.ready=ready;
+    el("map").inert=!ready;
+    el("recover").hidden=true;
+    el("recover-action").onclick=null;
+    for(const k of ["fit","point","line","versus"])el(k).disabled=!ready;
+    for(const k of ["settings","legend","scale"])el(k).hidden=!ready;
+    el("compare").hidden=!ready||!s.comparing;
+    if(ready)return;
+    el("export").onclick=null;
+    for(const k of ["export","gaps","jump","csv"])el(k).disabled=true;
+    for(const k of ["xy","terrain","profile","split","flag-tools"])el(k).hidden=true;
+    for(const k of ["change-info","readout","coordinate","map-label","grid"])el(k).replaceChildren();
+    el("map").dataset.loaded="0";
+    s.points=[];s.point=s.hover=s.profile=null;
+    s.marks?.clear();
+    resetReadings();
+  }
+
   async function select(s,a,band=1){
     if(!valid(s))return;
     const seq=++s.seq;
-    stopSeek(s);s.flag=null;el("flag-tools").hidden=true;
-    locationForm(false);el("jump").disabled=true;
+    const xy=s.point;
+    stopSeek(s);s.flag=null;
+    locationForm(false);
     el("flag-filter").replaceChildren();el("map").setAttribute("aria-busy","true");
-    el("export").disabled=true;el("xy").hidden=true;
     s.spots?.reset();s.xy?.leave();s.terrain?.close();s.hideIssues?.();
     s.otherSeq++;s.query++;
-    s.preset=s.second=s.stats=null;
+    s.preset=s.second=s.stats=null;el("series-store")?.remove();
     releaseLayers(s);
+    layerReady(s,false);
     const first=!s.grid||s.grid.proj!==s.book.grids[a.grid].proj;
-    const xy=s.point;
+    if(s.layer?.id!==a.id||s.band!==band)s.differences=null;
     s.layer=a;s.band=band;
-    el("map-label").textContent="";
     el("style").value="values";
-    el("readout").replaceChildren();
-    el("coordinate").textContent="";
     for(const button of el("layers").querySelectorAll("button"))button.setAttribute("aria-current",String(a.id===button.dataset.layer));
     notify("核对原始文件、月球坐标与网格…");
     try{
@@ -955,30 +1482,43 @@
       el("band").replaceChildren(...info.bands.map((name,i)=>new Option(name,i+1)));
       el("band").value=band;
       el("grid").textContent=`${s.grid.width} × ${s.grid.height} · ${fmt(s.grid.resolution_m,4)} m/像元 · ${a.type==="elevation"?"高程 / m":unit(a.unit)} · ${s.grid.name.includes("North")?"月球北极":s.grid.name.includes("South")?"月球南极":"月球等距圆柱"}`;
-      if(a.type==="flags")flagControls(s,a);
+      if(a.type==="flags"){
+        await flagControls(s,a.role==="contributors"?{...a,bits:info.bits,bit_counts:info.bit_counts}:a,seq);
+        if(!active(s,seq))return;
+      }
+      layerReady(s,true);
       tool(s,"point");range(s,info.range);
       if(first)fit(s);
-      if(s.comparing)compareVersion(s);
+      if(s.comparing){restorePanel(s);compareVersion(s);}
       if(xy&&!first&&ol.extent.containsCoordinate(s.grid.extent,xy))pick(s,xy);
       s.terrain?.attach(a);
       if(s.layerHook)s.layerHook(a);
       s.xy?.available(a);
       el("export").disabled=!s.book.layers.some(l=>l.step===a.step&&l.role==="product");
-      el("export").onclick=()=>window.resultDelivery.show(s.run,a.step,s.book);
-    }catch(e){if(active(s,seq))notify(e.message,true);}
+      el("export").onclick=()=>{if(active(s,seq)&&s.ready)window.resultDelivery.show(s.run,a.step,s.book);};
+      return true;
+    }catch(e){
+      if(active(s,seq)){
+        s.preset=null;layerReady(s,false);
+        notify(e.message,true);
+        recovery(s,"未能读取「"+a.title+"」","重试此图层",()=>select(s,a,band));
+      }
+    }
     finally{if(active(s,seq))el("map").setAttribute("aria-busy","false");}
   }
-  async function show(run,id,issues=false,peer=null){
+  async function show(run,id,issues=false,peer=null,spotVersions=null){
+    if(!current?.id||run?.task_id!==current.id||!canClose())return;
     close();
     const s=state={run,task:run.task_id,seq:0,query:0,otherSeq:0,tileSeq:0,
+      light:{azimuth:Number(el("az").defaultValue),sun:Number(el("sun").defaultValue)},
       control:new AbortController(),urls:new Set(),pending:new Set(),images:[],points:[],tool:"point",comparing:false};
-    for(const k of ["layers","map","map-label","readout","grid","coordinate","change-info"])el(k).replaceChildren();
-    locationForm(false);el("jump").disabled=true;
-    el("flag-tools").hidden=true;el("flag-filter").replaceChildren();
+    layerReady(s,false);
+    for(const k of ["layers","map","flag-filter"])el(k).replaceChildren();
+    locationForm(false);el("map").setAttribute("aria-busy","true");
     el("search").value="";
     el("run").textContent=`${run.title} · 版本 ${run.revision} · ${run.id.slice(0,8)}`;
     el("title").textContent="查看成果";
-    for(const k of ["split","profile","compare","band-label","sunlight","issue-panel"])el(k).hidden=true;
+    for(const k of ["band-label","sunlight","issue-panel"])el(k).hidden=true;
     el("stretch").open=false;
     press(el("versus"),false);press(el("point"),true);press(el("line"),false);
     sidebar("left",true);sidebar("right",true);el("right").scrollTop=el("left").scrollTop=0;
@@ -986,22 +1526,158 @@
     try{
       const book=await call(s,"layers");
       if(!valid(s))return;
+      if(book.run!==s.run.id)throw Error("运行记录不一致，请重新打开成果。");
+      if(spotVersions&&book.version!==spotVersions.before)throw Error("当前检验已变化，请关闭地图后重新打开。");
       s.book=book;
       if(!book.layers.length)throw Error("该运行暂无已核验且可定位的月球栅格。");
-      const tools={valid,call,base,el,notify,press,draw,pick,select,sidebar,compare,tool,fmt,features,download};
+      const tools={valid,call,base,el,notify,clearHint,press,draw,pick,select,sidebar,compare,tool,fmt,features,download};
       s.spots=window.resultSpots?.install(s,tools);
       s.terrain=window.resultTerrain?.install(s,tools);
       window.resultIssues?.install(s,tools);
       window.resultRework?.install(s,tools);
       s.xy=window.resultPlanar?.install(s,tools);
       layers(s);
-      await select(s,book.layers.find(l=>l.id===id)||book.layers[0]);
+      const initial=id==null?book.layers[0]:book.layers.find(l=>l.id===id);
+      if(!initial){
+        notify("指定图层已不可用，请从左侧选择其他图层。",true);
+        recovery(s,"请选择其他可用图层","查看图层列表",()=>{
+          sidebar("left",true);el("search").value="";layers(s);
+          el("layers").querySelector("button")?.focus();
+        });
+        return;
+      }
+      if(!await select(s,initial)||!valid(s)||s.layer!==initial)return;
       el("layers").querySelector('[aria-current="true"]')?.scrollIntoView({block:"nearest"});
-      if(issues&&valid(s)&&s.preset)el("gaps").click();
-      if(peer&&valid(s)&&s.preset){s.initialPeer=peer;compare(s,true);}
-    }catch(e){if(valid(s))notify(e.message,true);}
+      if(issues&&valid(s)&&s.preset){
+        if(typeof issues!=="object")el("gaps").click();
+        else if(issues.heightPeak)await locatePeak(s,id,issues.heightPeak);
+        else if(issues.version!==book.version||s.layer.id!==id)notify("成果版本或图层已变化，未套用原位置。",true);
+        else if(issues.xy)await s.xy?.openReport(issues.xy);
+        else await s.restoreIssue?.(issues);
+      }
+      if(peer&&valid(s)&&s.ready&&s.layer===initial){s.initialPeer=peer;compare(s,true,spotVersions?.after);}
+    }catch(e){
+      if(valid(s)){
+        notify(e.message,true);
+        if(!s.ready)recovery(s,"未能载入成果图层","重新读取",()=>show(run,id,issues,peer,spotVersions));
+      }
+    }
+    finally{if(valid(s)&&!s.seq)el("map").setAttribute("aria-busy","false");}
   }
-  function action(run,step,root){
+  function heightDifference(current,excluded,selectable){
+    const reasons=new Set();
+    let uncertain=false;
+    for(const option of excluded){
+      const peer=option.dataset;
+      if(peer.heightSource==="conflict"){reasons.add("取样记录");continue;}
+      const known=["heightPoints","heightUse","heightAlgorithm","heightDiameter"].every(k=>current[k]&&peer[k]);
+      const different=key=>current[key]&&peer[key]&&current[key]!==peer[key];
+      const changes=[];
+      if(different("heightDiameter"))changes.push("取样直径");
+      if(different("heightUse"))changes.push("检验用途");
+      if(different("heightPoints")||different("heightKind"))changes.push("点集或观测分组");
+      if(different("heightAlgorithm")&&!different("heightKind"))changes.push("检验算法版本");
+      if(!changes.length||(!known&&!different("heightDiameter")))uncertain=true;
+      for(const label of changes)reasons.add(label);
+    }
+    const prefix=selectable?"另有 "+excluded.length+" 份检验未列入，":"";
+    const labels=[...reasons];
+    if(!labels.length)return prefix+"检验条件不同，记录不足以确认具体差异，请核对原检验方案。";
+    if(labels.length===1&&!uncertain){
+      if(labels[0]==="检验算法版本")return prefix+"冻结点集和取样直径相同，检验算法版本不同，请用同一版本检验两版 DEM。";
+      if(labels[0]==="取样直径"){
+        const mode=current.heightDiameter==="0"?"中心取样":"直径 "+current.heightDiameter+" m";
+        return prefix+"取样直径不同，请按当前设置（"+mode+"）检验另一版 DEM。";
+      }
+      if(labels[0]==="检验用途")return prefix+"检验用途不同，请选择同一用途的检验记录。";
+      if(labels[0]==="取样记录")return prefix+"其他检验的取样记录与冻结方案不一致，请核对原检验记录。";
+      return prefix+"点集或观测分组不同，请选择同一冻结点集和分组。";
+    }
+    return prefix+labels.join("、")+"存在差异，"+(uncertain?"部分记录待核实，":"")+"请用同一版本和相同条件检验两版 DEM。";
+  }
+  function heightPeers(id,title){
+    const options=[...$("prod-runs").options];
+    const currentOption=options.find(o=>o.value===id);
+    const sampling=currentOption?.dataset.heightSampling;
+    const name=title??currentOption?.dataset.title;
+    const completed=options.filter(o=>o.value!==id&&o.dataset.status==="succeeded");
+    const peers=completed.filter(o=>o.dataset.title===name&&o.dataset.heightSource!=="conflict");
+    const conflict=currentOption?.dataset.heightSource==="conflict";
+    const matches=peers.filter(o=>!conflict&&sampling&&o.dataset.heightSampling===sampling);
+    const unverified=peers.filter(o=>!conflict&&(!sampling||!o.dataset.heightSampling));
+    // 不同标题只能说明差异。菜单只提供线索，仍须在打开时核对两端。
+    const excluded=completed.filter(o=>o.dataset.title===name&&o.dataset.heightSource==="conflict"||
+      sampling&&o.dataset.heightSampling&&o.dataset.heightSampling!==sampling);
+    return {currentOption,conflict,matches,unverified,excluded};
+  }
+  function hasHeightPeer(id,parent){
+    const {currentOption,matches}=heightPeers(id);
+    const d=currentOption?.dataset;
+    return !!(d?.status==="succeeded"&&d.heightParent===parent&&d.title&&
+      matches.some(o=>o.dataset.heightParent&&o.dataset.heightParent!==parent));
+  }
+  function heightChooser(run,step,source,matches,unverified,selectedPeer){
+    const select=node("select"),compareSpots=node("button","同点对照","rv-open");
+    const pending=new Set(unverified);
+    const candidates=new Map([...matches,...unverified].map(o=>[o.value,o]));
+    const parent=run.snapshot?.upstream?.id||source?.dataset.heightParent;
+    const same=o=>parent&&o.dataset.heightParent===parent;
+    // heightSampling already identifies the points, purpose and algorithm.
+    // Their separate hints come and go as unrelated inspections are added.
+    const identity=({value,dataset:d})=>[value,d.status,d.title,d.heightParent,
+      d.heightSampling,d.heightSource,d.heightDiameter];
+    const token=(a,b)=>JSON.stringify([run.task_id,run.id,parent,identity(a),identity(b)]);
+    // During a history refresh the previous card is still mounted. A lone
+    // default is not a user choice when a second match becomes available.
+    const prior=selectedPeer?$("prod-results")?.querySelector?.(".rv-spot-revisions select"):null;
+    const saved=candidates.get(selectedPeer);
+    const validSaved=saved&&source&&(prior?prior.dataset.choice===token(source,saved):!pending.has(saved));
+    const restore=validSaved&&(!prior?.dataset.automatic||matches.length===1);
+    const changed=selectedPeer&&!validSaved;
+    select.setAttribute("aria-label","相同检验用途的对照版本");
+    if(matches.length!==1||changed||selectedPeer===""){
+      const label=!candidates.size?"原对照检验已不可用":changed?"原选择已变化，请重新选择":
+        !matches.length?"请选择待核对的检验":"请选择对照检验";
+      select.add(new Option(label,""));
+    }
+    for(const o of candidates.values()){
+      const title=[same(o)?"同一 DEM 复检":"",pending.has(o)?"待核对":"",o.dataset.heightDem||runLabel(o),
+        o.dataset.heightMode||"取样未核实","检验 "+o.value.slice(0,8)].filter(Boolean).join(" · ");
+      const item=new Option(title,o.value);item.title=runLabel(o);select.add(item);
+    }
+    if(restore)select.value=selectedPeer;
+    select.disabled=!candidates.size;
+    compareSpots.type="button";
+    compareSpots.dataset.spots=step.id;
+    function sync(automatic){
+      const choice=candidates.get(select.value);
+      select.dataset.automatic=automatic?"1":"";
+      select.dataset.choice=choice&&source?token(source,choice):"";
+      select.title=select.selectedOptions?.[0]?.textContent||"";
+      compareSpots.disabled=!select.dataset.choice;
+      compareSpots.title=compareSpots.disabled?"请先选择对照检验":same(choice)?
+        "比较同一 DEM 的两次检验记录":"核对同一组检核点的两版高差";
+    }
+    sync(!restore||!!prior?.dataset.automatic);
+    select.onchange=()=>sync(false);
+    compareSpots.onclick=()=>{
+      const menu=$("prod-runs");
+      if(compareSpots.disabled||!select.value||menu.value!==run.id||select.isConnected===false)return;
+      const live=[...menu.options],a=live.find(o=>o.value===run.id),b=live.find(o=>o.value===select.value);
+      if(!a||!b||token(a,b)!==select.dataset.choice){
+        select.replaceChildren(new Option("检验已变化，请刷新运行记录",""));
+        select.disabled=compareSpots.disabled=true;
+        return;
+      }
+      sync(false);
+      show(run,step.id+"/product",false,select.value);
+    };
+    const tools=node("div",undefined,"rv-spot-revisions");
+    if(parent)tools.append(node("span","当前 "+(source?.dataset.heightDem||"DEM "+parent.slice(0,8))));
+    tools.append(node("span","对照版本"),select,compareSpots);
+    return tools;
+  }
+  function action(run,step,root,selectedPeer){
     if(!["dem","ortho","geometry","mosaic","reference","terrain_pair","dom_fusion","height_check"].includes(step.kind))return;
     window.resultRework?.report(run,step,root);
     window.resultRefresh?.report(run,step,root);
@@ -1010,23 +1686,29 @@
     const q=node("button",step.kind==="height_check"?"定位未检区":"定位缺口","rv-open");
     q.dataset.issues=step.id;q.onclick=()=>show(run,step.id+"/product",true);root.append(q);
     if(step.kind==="height_check"){
-      const others=[...$("prod-runs").options].filter(o=>o.value!==run.id&&o.dataset.title===run.title&&o.dataset.status==="succeeded");
-      if(others.length){
-        const select=node("select");
-        select.setAttribute("aria-label","相同检验用途的对照版本");
-        for(const o of others)select.add(new Option(o.value.slice(0,8)+" · "+o.text,o.value));
-        const compareSpots=node("button","同点对照","rv-open");
-        compareSpots.dataset.spots=step.id;
-        compareSpots.title="核对同一组激光光斑的两版高差";
-        compareSpots.onclick=()=>show(run,step.id+"/product",false,select.value);
-        const tools=node("div",undefined,"rv-spot-revisions");
-        if(run.snapshot.upstream?.id)tools.append(node("span","当前 DEM "+run.snapshot.upstream.id.slice(0,8)));
-        tools.append(node("span","对照版本"),select,compareSpots);root.append(tools);
+      const worst=window.heightCheckUI?.peak?.(step.result?.validation,run.snapshot?.laser);
+      const file=step.files?.find(f=>f.role==="absolute");
+      if(file?.sha256&&worst?.magnitude>0){
+        const raster=step.result.raster;
+        const locate=raster?.height*raster?.width<=4*1024**2||
+          step.files.some(f=>f.role==="spots"&&Number.isSafeInteger(f.size)&&f.size>0&&f.size<=16*1024**2);
+        const button=node("button",locate?"定位最大高差":"查看绝对高差图","rv-open");
+        button.dataset.peak=step.id;
+        button.title=locate?"查看绝对高差最大的格子，相同最大值定位其中一格":"大图及逐点表较大，可用逐点高差表核对位置";
+        button.onclick=()=>show(run,step.id+"/absolute",locate?{heightPeak:{...worst,sha256:file.sha256}}:false);
+        root.append(button);
       }
+      const {currentOption,conflict,matches,unverified,excluded}=heightPeers(run.id,run.title);
+      const count=matches.length+unverified.length;
+      if(excluded.length&&!conflict&&currentOption)
+        root.append(node("p",heightDifference(currentOption.dataset,excluded,count),"muted"));
+      if(currentOption&&!conflict&&(count||selectedPeer!=null))
+        root.append(heightChooser(run,step,currentOption,matches,unverified,selectedPeer));
     }
-    const exportQA=node("button","导出质检","rv-open");
+    const exportQA=node("button","导出成果与质检","rv-open");
     exportQA.dataset.delivery=step.id;
     exportQA.onclick=()=>window.resultDelivery.show(run,step.id);root.append(exportQA);
   }
-  window.resultView={action,show,close};
+  window.resultView={action,show,close,canClose,hasHeightPeer,unsaved:()=>!!state?.xy?.unsaved(),
+    exported:(uri,ok)=>state?.xy?.exported(uri,ok)};
 })();

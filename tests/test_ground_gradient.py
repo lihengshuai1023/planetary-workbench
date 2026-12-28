@@ -50,7 +50,7 @@ class GradientOptions(unittest.TestCase):
         self.assertEqual(calls,[(ground.WORKER,"coverage"),(ground.GRADIENT,"pair"),(ground.WORKER,"old"),(ground.REVISIT,"dense")])
 
 
-EXPERIMENT="""
+SETUP="""
 import runpy,sys,numpy as np,cv2 as cv,json
 from osgeo import gdal,osr
 gdal.UseExceptions()
@@ -74,6 +74,40 @@ def save(name,data,kind="ortho",origin=0):
     b.WriteArray(data)
     b=None
     ds=None
+"""
+
+
+REVISIT="""
+import ground_revisit as dense
+grad=dense.grad
+h,w=112,896
+a=cv.GaussianBlur(np.random.default_rng(43).normal(size=(h,w)).astype("f4"),(0,0),1.9)
+b=-a
+a[:,380:620]=-9999.
+save("a",a)
+save("b",b)
+save("dem",np.full_like(a,-1100),"reference")
+req=dict(run="x",options=o,views=[dict(path=f+".tif") for f in "ab"],terrain=dict(path="dem.tif"),
+         hints=[],revisit="test")
+original=grad.measure(req)
+held=[r for r in original["points"] if r["purpose"]!="fit"]
+assert {r["purpose"] for r in original["points"]}=={"fit","tune","check"}
+calls=[]
+refine=grad.refine
+def trace(*args):
+    calls.append(args[2])
+    return refine(*args)
+grad.refine=trace
+result=dense.measure(req)
+assert result["revisit"]["previous_candidates"]==original["proposed"]
+assert result["revisit"]["held"]==len(held)
+assert [r for r in result["points"] if r["purpose"]!="fit"]==held
+assert result["proposed"]["gradient_dense"] < len(calls) < (
+    result["proposed"]["gradient_dense"]+original["proposed"]["gradient"])
+"""
+
+
+EXPERIMENT=SETUP+"""
 rng=np.random.default_rng(34)
 h,w=640,866
 terrain=cv.GaussianBlur(rng.normal(size=(h,w)).astype("f4"),(0,0),1.9)
@@ -176,6 +210,18 @@ assert lib["correlation"]([p,q],[x,x],6) is None
 
 @unittest.skipUnless(PREFIX,"需要 GDAL、OpenCV 与 NumPy")
 class GradientExperiment(unittest.TestCase):
+    def test_revisit_counts_sparse_fit_seeds_without_measuring_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env=child_environment(PREFIX)
+            env.update(HOME=tmp,TMPDIR=tmp,GDAL_PAM_ENABLED="NO",PROJ_NETWORK="OFF")
+            opts=ground.options(dict(methods=["gradient"],block=256,stride=3,holdout="both",
+                                     gradient_search=24,search=22,spacing=24,maximum=75))
+            opts["row_offsets"]=ground.partition(dict(width=896,height=112),opts)["offsets"]
+            proc=subprocess.run([str(Path(PREFIX)/"bin/python"),"-I","-B","-c",SETUP+REVISIT,
+                                 str(ground.GRADIENT),json.dumps(opts)],cwd=tmp,env=env,timeout=9,
+                                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+            self.assertEqual(proc.returncode,0,proc.stdout[-1800:])
+
     def test_relief_in_opposite_and_perpendicular_illumination(self):
         with tempfile.TemporaryDirectory() as tmp:
             env=child_environment(PREFIX)

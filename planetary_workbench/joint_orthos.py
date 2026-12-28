@@ -59,14 +59,25 @@ def locations(ev,grid,shared,side):
 
 
 def _selection(source,edge):
-    return {k:[source[k][i] for i in edge] if k in ("camera","ortho","sensors") else source.get(k)
-            for k in ("run","run_sha256","camera","ortho","terrain","grid","previous","region_sha256","sensors")}
+    selected={k:source.get(k) for k in ("run","run_sha256","terrain","grid","previous","region_sha256")}
+    for key in ("camera","ortho","sensors"):
+        if key=="sensors" and key not in source:
+            continue  # Earlier frozen plans recorded the sensors only in the production snapshot.
+        values=source.get(key)
+        if (not isinstance(values,list) or len(values)!=len(source["camera"]) or
+                not all(0<=i<len(values) for i in edge)):
+            raise ValidationError("原构网记录的景序或传感器信息不完整，请检查原正射运行")
+        selected[key]=[values[i] for i in edge]
+    return selected
 
 
 def _verify(book,images,expected):
     book.verify()
     steps={v["step"] for v in expected["ortho"]}
-    if (len(steps)!=2 or expected!=_bindings(book.path,book.state,book.snap,book.invalid,images,only=steps) or
+    bindings=_bindings(book.path,book.state,book.snap,book.invalid,images,only=steps)
+    # Pin the verified value on the first read so the post-read check covers it too.
+    expected.setdefault("sensors",bindings["sensors"])
+    if (len(steps)!=2 or expected!=bindings or
             any(img.get("sha256")!=cam["sha256"] for img,cam in zip(images,expected["camera"],strict=True))):
         raise ValidationError("相机、正射、地形或研究区与构网记录不符，请回到原版成果核对")
     for img in images:

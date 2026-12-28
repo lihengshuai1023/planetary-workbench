@@ -31,7 +31,7 @@ PREFETCH = 4
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
-        raise ValidationError("LRO 核文件归档发生重定向，未跟随")
+        raise ValidationError("核文件归档发生重定向，未跟随")
 
 
 def _url(name):
@@ -52,16 +52,25 @@ def _open(url, headers=None):
     response = urllib.request.build_opener(NoRedirect()).open(req, timeout=30)
     if response.geturl() != url or response.headers.get("Content-Encoding", "identity") != "identity":
         response.close()
-        raise ValidationError("LRO 归档地址或编码发生变化")
+        raise ValidationError("核文件归档地址或编码发生变化")
     return response
 
 
-def _read_index(filename):
-    with _open(VOLUME + "index/" + filename) as response:
-        data = response.read(LIMIT + 1)
-    if not data or len(data) > LIMIT:
-        raise ValidationError("LRO 索引表为空或过大")
+def _listing(url, label):
+    try:
+        with _open(url) as response:
+            data = response.read(LIMIT + 1)
+            length = response.headers.get("Content-Length")
+            if (response.status != 200 or not data or len(data) > LIMIT
+                    or (length is not None and length != str(len(data)))):
+                raise ValidationError(label + "响应状态或长度异常，请重新检查")
+    except (http.client.HTTPException, TimeoutError) as exc:
+        raise ValidationError(label + "读取中断，请稍后重新检查") from exc
     return data
+
+
+def _read_index(filename):
+    return _listing(VOLUME + "index/" + filename, "LRO 索引表")
 
 
 def _utc(value):
@@ -90,12 +99,14 @@ def parse_index(index, checksums):
         name = fields[8].strip()
         if name.split("_", 1)[0] not in KINDS:
             continue
-        key = _url(name)[len(VOLUME) :]
-        if fields[2].strip() != key.rsplit(".", 1)[0] + ".lbl" or key not in hashes:
-            continue
         try:
+            key = _url(name)[len(VOLUME) :]
             start, stop = (_utc(value) for value in fields[:2])
         except ValueError:
+            continue
+        if stop < start:
+            continue
+        if fields[2].strip() != key.rsplit(".", 1)[0] + ".lbl" or key not in hashes:
             continue
         result.append(
             {"name": name, "start": start.isoformat(), "stop": stop.isoformat(), "md5": hashes[key]}
@@ -106,14 +117,17 @@ def parse_index(index, checksums):
 
 
 def choose(index, image, kinds=KINDS):
+    start, stop = _utc(image["start"]), _utc(image["stop"])
+    if stop < start:
+        raise ValidationError("影像观测结束时间早于开始时间，请核对影像标签")
     selected = {}
     for key in kinds:
         matches = [
             item
             for item in index
             if item["name"].startswith(key + "_")
-            and _utc(item["start"]) <= _utc(image["start"])
-            and _utc(image["stop"]) <= _utc(item["stop"])
+            and _utc(item["start"]) <= start
+            and stop <= _utc(item["stop"])
         ]
         if not matches:
             raise ValidationError(
@@ -121,9 +135,7 @@ def choose(index, image, kinds=KINDS):
             )
 
         def balance(item):
-            margin = min(
-                _utc(image["start"]) - _utc(item["start"]), _utc(item["stop"]) - _utc(image["stop"])
-            )
+            margin = min(start - _utc(item["start"]), _utc(item["stop"]) - stop)
             return margin, int(item["name"].split("_v")[1][:2])
 
         selected[key] = max(matches, key=balance)
@@ -142,7 +154,8 @@ def _probe(item):
     with _open(_url(item["name"]), {"Range": "bytes=0-1023"}) as r:
         span = re.fullmatch(r"bytes 0-1023/(\d+)", r.headers.get("Content-Range", ""))
         magic = b"DAF/CK" if item["name"].endswith(".bc") else b"DAF/SPK"
-        if r.status != 206 or not span or not r.read(1024).startswith(magic):
+        head = r.read(1024) if r.status == 206 and span else b""
+        if len(head) != 1024 or not head.startswith(magic) or r.read(1):
             raise ValidationError("LRO 核文件的范围或文件头无效")
         return int(span[1])
 
@@ -154,30 +167,64 @@ def _target(folder, item):
     return folder / (item["md5"] + "-" + item["name"])
 
 
-def _index(folder):
+def _cached_index(folder, *, fresh=False):
+    """只读本机已有索引。离线核对历史同名副本时不要求索引是当天的。"""
     path = folder / "index.json"
-    if path.is_file() and not path.is_symlink() and 0 <= time.time() - path.stat().st_mtime < 24 * 3600:
-        return small_json(path, LIMIT)["entries"]
-    table = parse_index(_read_index("index.tab"), _read_index("checksum.tab"))
+    if not path.is_symlink() and path.is_file() and (
+            not fresh or 0 <= time.time() - path.stat().st_mtime < 24 * 3600):
+        try:
+            rows = small_json(path, LIMIT).get("entries")
+            if isinstance(rows, list) and rows:
+                for item in rows:
+                    _target(folder, item)
+                    if _utc(item["start"]) > _utc(item["stop"]):
+                        break
+                else:
+                    return rows
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+            pass
+    return []
+
+
+def _index(folder):
+    rows = _cached_index(folder, fresh=True)
+    if rows:
+        return rows
+    path = folder / "index.json"
+    try:
+        table = parse_index(_read_index("index.tab"), _read_index("checksum.tab"))
+    except csv.Error as exc:
+        raise ValidationError("LRO 索引表格式异常，请稍后重新检查") from exc
     atomic_json(path, {"entries": table})
     return table
 
 
 def archive_item(folder, item):
     """同一官方摘要复用文件头检查，新旧准备入口共享结果。"""
-    meta = _target(folder, item).with_suffix(".size.json")
+    target = _target(folder, item)
+    meta = target.with_suffix(".size.json")
     if meta.is_file() and not meta.is_symlink():
-        size = small_json(meta, 1024)["size"]
-    else:
         try:
-            size = _probe(item)
-        except (TimeoutError, urllib.error.URLError) as exc:
-            if not isinstance(getattr(exc, "reason", exc), TimeoutError):
-                raise
-            size = _probe(item)
+            size = small_json(meta, 1024).get("size")
+            if type(size) is int and 1024 <= size <= MAX_FILE:
+                return {**item, "size": size, "url": _url(item["name"])}
+        except (ValueError, RecursionError):
+            pass
+    # Legacy caches may have a verified kernel but no separate size record.
+    size = target.stat().st_size if target.is_file() and not target.is_symlink() else 0
+    if not 1024 <= size <= MAX_FILE or not _matches(target, {**item, "size": size}, lambda: None):
+        for attempt in range(2):
+            try:
+                size = _probe(item)
+                break
+            except (TimeoutError, urllib.error.URLError, http.client.HTTPException) as exc:
+                if not isinstance(getattr(exc, "reason", exc), (TimeoutError, http.client.HTTPException)):
+                    raise
+                if attempt:
+                    raise ValidationError("LRO 核文件头读取中断，请稍后重新检查") from exc
     if type(size) is not int or not 1024 <= size <= MAX_FILE:
         raise ValidationError("LRO 核文件体积无效或超出单文件 1 GiB 限制")
-    if not meta.exists():
+    if not meta.is_symlink():
         atomic_json(meta, {"size": size})
     return {**item, "size": size, "url": _url(item["name"])}
 
@@ -235,6 +282,8 @@ def _block(item, start, end, poll):
                     if not part:
                         raise OSError("LRO 归档数据提前结束")
                     buf.extend(part)
+                if response.read(1):
+                    raise ValidationError("LRO 归档返回数据超过请求范围，未写入该数据块")
                 return buf
         except urllib.error.HTTPError as exc:
             if exc.code < 500 or attempt == 2:
@@ -300,11 +349,13 @@ def obtain(folder, item, poll, progress):
     part = target.with_suffix(target.suffix + ".part")
     if part.is_symlink() or (part.exists() and (not part.is_file() or part.stat().st_nlink != 1)):
         raise ValidationError("核文件暂存路径无效")
-    reserve_auxiliary(folder.parent, item["size"] - (part.stat().st_size if part.exists() else 0))
+    offset = part.stat().st_size if part.exists() else 0
+    if offset > item["size"]:
+        raise ValidationError("核文件暂存内容超出预期长度，请核对后移走 " + str(part))
+    reserve_auxiliary(folder.parent, item["size"] - offset)
     with part.open("ab") as stream:
-        offset = stream.tell()
-        if offset > item["size"]:
-            raise ValidationError("核文件暂存内容超出预期长度")
+        if offset != stream.tell():
+            raise ValidationError("核文件续传位置已变化，请重新检查")
         _download(stream, item, poll, progress)
     if not _matches(part, item, poll):
         part.unlink()
@@ -347,6 +398,37 @@ def overlay(work, data, clock, mission="lro"):
     return root
 
 
+def kernel_paths(work, files, *, fallback=False):
+    """spiceinit 限用已核实的原文件。仅为含特殊字符的原路径建本步骤的只读用途别名。"""
+    result = {}
+    folder = work / ("fallback-spice" if fallback else "scene-spice")
+    created = False
+    for key, source in files.items():
+        path = Path(source)
+        if re.fullmatch(r"[A-Za-z0-9_./-]+", str(path)):
+            result[key] = path
+            continue
+        # ISIS 将 CK/SPK 的括号和逗号解释为参数，部分版本还会把中文转成 ?。
+        # 让日志和内嵌相机表仍可辨识原始核文件名，正式记录保留原路径与校验结果。
+        if not path.is_absolute() or not re.fullmatch(r"[A-Za-z0-9_-]+[A-Za-z0-9_.-]*", path.name):
+            raise ValidationError("核文件名含 ISIS 无法识别的字符，请检查核文件")
+        alias = folder / path.name
+        try:
+            if not created:
+                folder.mkdir(mode=0o700)
+                created = True
+            info = path.stat()
+            if not path.is_file() or path.is_symlink():
+                raise ValidationError("核文件已变化，请重新检查相机方案")
+            alias.symlink_to(path)
+            if not os.path.samestat(info, alias.stat()):
+                raise ValidationError("核文件已变化，请重新检查相机方案")
+        except OSError as exc:
+            raise ValidationError("核文件临时路径不可用，请检查工作目录与文件名") from exc
+        result[key] = alias.relative_to(work)
+    return result
+
+
 def prepare_nac(ctx):
     from .data_inventory import record_use
 
@@ -364,9 +446,8 @@ def prepare_nac(ctx):
         if not source.is_file() or attrs(source.stat()) != item["attrs"]:
             raise ValidationError("本地 LRO 核文件发生变化，请重新检查方案")
         files[key] = source
-    if any(any(c in str(p) for c in "(),+$\r\n") for p in files.values()):
-        raise ValidationError("LRO 核文件路径包含 ISIS 参数分隔符")
     record_use(ctx.run.parents[2], [p.resolve() for p in files.values()], ctx.state["task_id"])
+    files = kernel_paths(ctx.work, files)
     root = overlay(ctx.work, Path(ctx.env["isisdata"]), files["sclk"].name)
     ctx.child_env.update(ISISDATA=str(root), SPICEROOT=str(root))
     return [

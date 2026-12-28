@@ -8,12 +8,12 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
     <div class="cn-row">
       <button type="button" id="cn-crater-load">读取检测记录</button>
       <button type="button" id="cn-crater-detect">去命令库检测</button>
+      <button type="button" id="cn-crater-clear" hidden>全部取消</button>
     </div>
     <p id="cn-crater-status" role="status"></p>
     <div id="cn-crater-list" hidden>
       <div class="cn-row">
         <button type="button" id="cn-crater-latest">为未选影像补入最新记录</button>
-        <button type="button" id="cn-crater-clear">全部取消</button>
       </div>
       <div id="cn-crater-files"></div>
       <label class="check" id="cn-crater-confirm-row" hidden><input type="checkbox" id="cn-crater-confirm">
@@ -59,7 +59,7 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
     label.append(input);
     el(i<6?"common":"advanced").append(label);
   }
-  let stamp="",scope="",serial=0,files=[],loading=false,blocked=false;
+  let stamp="",scope="",serial=0,revision=0,files=[],loading=false,blocked=false;
   let retained=new Map();
   function remember(){
     for(const f of files)retained.set(f.camera,{sha:f.sha256,file:f.file,choice:f.select.value,original:f.original.value});
@@ -71,6 +71,7 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
   };
   function controls(){
     const disabled=blocked||loading;
+    el("clear").hidden=![...retained.values()].some(r=>r.choice||r.file.files.length);
     for(const i of box.querySelectorAll("button,select,input"))i.disabled=disabled;
     if(!disabled){
       el("latest").disabled=!files.some(f=>f.jobs.length&&!f.select.value);
@@ -79,6 +80,8 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
     }
   }
   function count(){
+    revision++;
+    remember();
     const manual=files.filter(f=>f.select.value==="manual");
     const n=files.filter(f=>f.select.value).length;
     el("total").textContent=`已选 ${n} / ${files.length} 景 · ${manual.length} 景手动导入`+
@@ -131,10 +134,13 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
       file.type="file";file.accept=".csv,text/csv";
       file.setAttribute("aria-label","导入 "+r.name+" 的检测表");
       file.onchange=count;
-      if(saved?.choice){
+      if(saved){
         select.value=saved.choice;original.value=saved.original;
-        if(select.selectedIndex<0||original.selectedIndex<0){
+        if(select.selectedIndex<0||saved.choice==="manual"&&original.selectedIndex<0){
           select.value="";original.value="";file.value="";dropped++;
+        }else if(original.selectedIndex<0){
+          // Losing a former CSV's base map does not invalidate a command job.
+          original.value="";file.value="";
         }
       }else if(before?.choice)dropped++;
       showName();
@@ -160,6 +166,7 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
       else remember();
       scope=next;
       serial++;stamp=key();files=[];loading=false;
+      el("confirm").checked=false;
       el("files").replaceChildren();el("list").hidden=el("settings").hidden=true;
       status(c?.ids.some(id=>retained.get(id)?.choice)?"所选相机已变。请重新读取记录，核对保留的检测表。":
         "先选相机，再读取同版正射的 YOLO 结果或导入每景 CSV。");
@@ -180,20 +187,23 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
         return;
       }
       const dropped=draw(data.items,data.previous||[]);
-      if(dropped)status(dropped+" 景旧记录或原图已失效，请重新选择。",true);
-      else status("找到 "+files.filter(f=>f.jobs.length).length+" 景有同版检测记录。手动 CSV 需核对原图和格网，合计最多 6 MiB。");
+      const notices=[...(data.issues||[])];
+      if(dropped)notices.push(dropped+" 景旧记录或原图已失效，请重新选择");
+      const found="找到 "+files.filter(f=>f.jobs.length).length+" 景有同版检测记录。";
+      status(found+(notices.length?notices.join("。")+"。":"手动 CSV 需核对原图和格网，合计最多 6 MiB。"),!!notices.length);
     }catch(error){if(valid())status(error.message,true);}
     finally{if(valid()){loading=false;controls();}}
   }
   async function read(){
     if(loading)throw Error("正在核对正射版本，请稍候。");
-    if(!files.length&&context()?.ids.some(id=>retained.get(id)?.choice)){
+    if(stamp!==key()||(!files.length&&context()?.ids.some(id=>retained.get(id)?.choice))){
       box.open=true;
       throw Error("所选相机已变，先读取检测记录并核对，或点击「全部取消」。");
     }
     const selected=files.filter(f=>f.select.value);
     if(!selected.length)return;
     if(selected.length<2)throw Error("请为至少两景选择检测记录或 CSV，或点「全部取消」。");
+    const seq=serial,rev=revision;
     const params={signal:el("signal").value,allocation:el("allocation").value,
       methods:["vote","graph"].filter(id=>el(id).checked)};
     for(const [id] of numeric)params[id]=el(id).value?el(id).valueAsNumber:null;
@@ -212,11 +222,12 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
         if((size+=file.size)>6*1024**2)throw Error("检测表合计超过 6 MiB，建议使用本任务检测记录。");
         try{record.text=new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer());}
         catch{throw Error("无法读取 "+item.name+" 的检测表，请使用 UTF-8 编码的 CSV。");}
+        if(seq!==serial||rev!==revision||stamp!==key())throw Error("所选相机或检测设置已变，请重新核对检测表。");
       }
     }
     return {catalogues,confirmed,params};
   }
-  box.addEventListener("input",changed);
+  box.addEventListener("input",()=>{revision++;changed();});
   box.addEventListener("invalid",e=>{
     box.open=true;
     if(el("more").contains(e.target))el("more").open=true;
@@ -231,6 +242,7 @@ window.createGroundCraters=({request,context,changed,prepare})=>{
       }else if(f.jobs.length&&!f.select.value)f.select.value=f.jobs[0].id;
     }
     count();
+    if(id==="clear")status("已取消所有撞击坑检测表。");
   };
   function reset(){
     scope=stamp="";retained=new Map();serial++;files=[];loading=false;box.open=false;

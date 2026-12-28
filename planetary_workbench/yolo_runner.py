@@ -104,6 +104,18 @@ def scaled(data, valid, limits):
     return out
 
 
+def _full_range(band, width, height):
+    """抽样全空或单值时才分块确认，避免细条、稀疏有效区被等距采样跳过。"""
+    lo, hi = math.inf, -math.inf
+    for y in range(0, height, 1024):
+        for x in range(0, width, 1024):
+            data, valid = read_pixels(band, x, y, min(1024, width-x), min(1024, height-y))
+            if valid.any():
+                values = data[valid]
+                lo, hi = min(lo, float(values.min())), max(hi, float(values.max()))
+    return (lo, hi) if lo <= hi else (0., 0.)
+
+
 def image_info(path, settings):
     import numpy as np
     from osgeo import gdal
@@ -130,6 +142,8 @@ def image_info(path, settings):
             limits = float(lo), float(hi)
         else:
             limits = (0., 0.)
+        if limits[0] == limits[1] and max(ds.RasterXSize, ds.RasterYSize) > 4096:
+            limits = _full_range(band, ds.RasterXSize, ds.RasterYSize)
     return ds, limits
 
 
@@ -145,23 +159,43 @@ def windows(width, height, tile, large):
                     yield size, x, y, dx, dy, group + int(bool(dx or dy))
 
 
+def _bounds(x, y, w, h, width, height):
+    # 表内的中心以左上像元外角为原点。右、下边恰落在像元边界时不含外侧像元。
+    if min(w, h) <= 0:
+        return None
+    x0, y0 = math.floor(round(x-w/2, 8)), math.floor(round(y-h/2, 8))
+    x1, y1 = math.ceil(round(x+w/2, 8)), math.ceil(round(y+h/2, 8))
+    if 0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height:
+        return x0, y0, x1, y1
+
+
 def candidate(coords, confidence, window, valid, settings):
     size, x, y, dx, dy, group = window
     precision = 6 if group % 2 else 4
+    if not all(map(math.isfinite, coords)) or not 0 <= confidence <= 1:
+        raise ValueError("模型返回了无效的检测框或置信度")
+    rows, cols = valid.shape
+    # 先查模型坐标，避免越界部分被小数位舍入抹去。允许单精度归一化误差。
+    u, v, du, dv = coords
+    if min(u-du/2, v-dv/2, cols/size-u-du/2, rows/size-v-dv/2) < -1e-7:
+        return None
     cx, cy, w, h = (round(v, precision)*size for v in coords)
     if not (w > 0 and h > 0 and settings.min_aspect <= w/h <= settings.max_aspect):
         return None
     if (dx and abs(cx-dx) >= w/2) or (dy and abs(cy-dy) >= h/2):
         return None
-    # 与原 ShadowCam 流程一致，整个框都必须有效。右侧和底部填充区不参与输出。
-    x0, y0 = max(0, int(cx-w/2)), max(0, int(cy-h/2))
-    x1, y1 = math.ceil(cx+w/2), math.ceil(cy+h/2)
-    rows, cols = valid.shape
-    if (x1 > cols and cols < size) or (y1 > rows and rows < size):
+    # 整个输出框都必须有效。整块和带填充的边缘块使用相同的四边检查。
+    box = round(x+cx, 1), round(y+cy, 1), round(w, 1), round(h, 1)
+    bounds = _bounds(box[0]-x, box[1]-y, box[2], box[3], cols, rows)
+    if not bounds:
+        # 较大切片先对归一化数值取整，可能使原本恰好贴边的框越界。
+        box = round(x+u*size, 1), round(y+v*size, 1), round(du*size, 1), round(dv*size, 1)
+        bounds = _bounds(box[0]-x, box[1]-y, box[2], box[3], cols, rows)
+    if not bounds:
         return None
-    if not (0 <= cx < cols and 0 <= cy < rows and valid[y0:y1+1, x0:x1+1].all()):
-        return None
-    return round(x+cx, 1), round(y+cy, 1), round(w, 1), round(h, 1), round(confidence, 3)
+    x0, y0, x1, y1 = bounds
+    if valid[y0:y1, x0:x1].all():
+        return *box, round(confidence, 3)
 
 
 def infer(ds, limits, detector, settings, streams, progress):
@@ -208,17 +242,26 @@ def export(path, raw, ds, limits, draw):
     with raw.open(encoding="utf-8", newline="") as src, path.with_suffix(".csv").open("x", newline="") as dst:
         writer = csv.writer(dst)
         writer.writerow(COLUMNS)
-        reader = csv.DictReader(src)
+        reader = csv.DictReader(src, strict=True)
         if reader.fieldnames != COLUMNS:
             raise ValueError("原始检测表列名与 MatchCrater 不一致")
         for item in reader:
-            values = [float(item[k]) for k in COLUMNS[1:]]
-            x, y, w, h = values[:4]
+            try:
+                if None in item or None in item.values():
+                    raise ValueError
+                values = [float(item[k]) for k in COLUMNS[1:]]
+                x, y, w, h, score, radius = values
+                if (not all(map(math.isfinite, values)) or min(w, h, radius) <= 0
+                        or not 0 <= score <= 1 or not (0 <= x < width and 0 <= y < height)):
+                    raise ValueError
+            except ValueError as exc:
+                raise ValueError(f"原始检测表第 {reader.line_num} 行无效，请核对坐标、尺寸和置信度") from exc
             if (x,y,w,h) in seen:
                 continue
-            # 对舍入后的最终框在整景坐标复核，避免切片边缘把相邻的无效像素漏掉。
-            x0, y0 = max(0, int(x-w/2)), max(0, int(y-h/2))
-            x1, y1 = min(width, math.ceil(x+w/2)+1), min(height, math.ceil(y+h/2)+1)
+            bounds = _bounds(x, y, w, h, width, height)
+            if not bounds:
+                continue
+            x0, y0, x1, y1 = bounds
             if not read_pixels(band, x0, y0, x1-x0, y1-y0)[1].all():
                 continue
             writer.writerow([len(seen), *values])
@@ -235,10 +278,15 @@ def detect(path, settings, detector, tmp, progress):
     with ExitStack() as stack:
         streams = [stack.enter_context((tmp / (path.name + label)).open("x")) for label in LABELS]
         before = infer(ds, limits, detector, settings, streams, progress)
-    notify(progress + " · 正在合并分块并去除重复检测")
-    folder = str(tmp) + os.sep
-    detector.nms_crater(path.name, folder, folder)
-    count = export(path, tmp/(path.name+".csv"), ds, limits, settings.draw)
+    table = tmp/(path.name+".csv")
+    if before:
+        notify(progress + " · 正在合并分块并去除重复检测")
+        folder = str(tmp) + os.sep
+        detector.nms_crater(path.name, folder, folder)
+    else:
+        # 各版本的外部去重程序对零行输入处理不同。空表同样保留表头和可选预览。
+        table.write_text(",".join(COLUMNS)+"\n", encoding="utf-8")
+    count = export(path, table, ds, limits, settings.draw)
     info = dict(size=[ds.RasterXSize, ds.RasterYSize], count=count, device=settings.device,
                 stretch=limits, before_nms=before)
     Path("."+path.stem+".json").write_text(json.dumps(info), encoding="utf-8")

@@ -61,6 +61,18 @@ class CustomRegistryTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             library.detail(self.store, entry["name"])
 
+    def test_unreadable_previous_definition_does_not_block_other_commands(self):
+        valid = self.save()
+        with self.store.connection() as db:
+            db.execute("INSERT INTO custom_commands VALUES (?,?)", ("custom_broken", "{"))
+        rows = {item["name"]:item for item in library.commands(self.store)}
+        self.assertTrue(rows[valid["name"]]["runnable"])
+        self.assertFalse(rows["custom_broken"]["runnable"])
+        with self.assertRaisesRegex(ValidationError, "原记录已保留"):
+            library.detail(self.store, "custom_broken")
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT spec FROM custom_commands WHERE name='custom_broken'").fetchone()[0], "{")
+
     def test_minimal_native_program_and_preset_removal(self):
         spec = {"program": "/usr/bin/true", "title": "无参数命令", "id": "test_noop"}
         entry = library.save(self.store, {"spec": spec, "replace": False})
@@ -77,6 +89,36 @@ class CustomRegistryTests(unittest.TestCase):
         with self.store.connection() as db:
             self.assertEqual([r[0] for r in db.execute("SELECT name FROM command_presets")], ["crop"])
         self.assertTrue(Path(spec["program"]).is_file())
+
+    def test_other_window_cannot_replace_or_remove_changed_definition(self):
+        from types import SimpleNamespace
+        from planetary_workbench import command_api
+        from planetary_workbench.command_jobs import CommandJobs
+
+        first = self.save()
+        service = SimpleNamespace(store=self.store, commands=CommandJobs, environment=lambda: {})
+        task = self.store.create_task({"name": "核对定义"})["id"]
+        def read():
+            return command_api.dispatch(service, task, ["detail", first["name"]], "GET", None)
+
+        seen = read()
+        self.assertNotIn("definition_revision", seen["spec"])
+        self.assertNotIn("definition_revision", library.detail(self.store, first["name"]))
+        edit = dict(spec=seen["spec"] | dict(title="新标题"), replace=True,
+                    expected_revision=seen["definition_revision"])
+        remove = dict(name=first["name"], expected_revision=seen["definition_revision"])
+        library.save(self.store, edit)
+        current = read()
+        self.assertNotEqual(seen["definition_revision"], current["definition_revision"])
+        with self.assertRaises(ConflictError):
+            library.remove(self.store, remove)
+        with self.assertRaises(ConflictError):
+            library.save(self.store, edit | dict(spec=seen["spec"]))
+        self.assertEqual(read()["title"], "新标题")
+        library.remove(self.store, dict(name=first["name"], expected_revision=current["definition_revision"]))
+        with self.assertRaises(ConflictError):
+            library.save(self.store, edit | dict(expected_revision=current["definition_revision"]))
+        self.assertFalse(library.commands(self.store))
 
     def test_declared_order_flags_and_presets(self):
         entry = self.save()

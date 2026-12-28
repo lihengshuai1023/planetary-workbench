@@ -15,9 +15,12 @@
     ["cell_limit","每格匹配上限",0,500,20,"按 8 × 8 网格控制点位密度，填 0 不限。"]
   ];
   let task,epoch=0,jobSeq=0,historySeq=0,timer,watchId,handOff,prefix;
-  let planReview=null,chosenOrder="",pageTicket=0,searchDelay;
+  let planReview=null,chosenOrder=[],maxEdges=null,pageTicket=0,searchDelay;
   let runs=[],inputs=[],files=new Map(),chosen=new Set(),page=0,busy=false;
+  let historyReady=false,readingVersion=false;
+  let catalogPending=false,catalogFocus=false,choiceAvailable=false,matchAvailable=false;
   let network=null,baseId=null,pairIndex=0,dual=false,focus=null,excluded=new Set();
+  let csvDisplay=false;
   let refs=[],byImage=[],pointMap=new Map(),filtered=[],position=-1;
   let viewers=[],pictures=new Map(),imageRequest=null,frame=0;
   const root=()=>`tasks/${task}/control`;
@@ -32,7 +35,8 @@
   function option(title,value){
     const o=node("option",title);o.value=value;return o;
   }
-  function message(text="",error=false){
+  function message(text="",error=false,field=""){
+    el("message").dataset.field=field;
     el("message").hidden=!text;el("message").textContent=text;
     el("message").classList.toggle("error",error);
   }
@@ -59,70 +63,285 @@
     el("review").hidden=!inspect;el("build").hidden=inspect;
     val("build-tab",!inspect);val("inspect-tab",inspect);
     el("inspect-tab").disabled=!network;
+    window.jointUI.showOffer(task,offerHint);
     if(inspect)paint();
   }
   function side(filter){
     el("filter").hidden=!filter;el("points").hidden=filter;
     val("filter-tab",filter);val("points-tab",!filter);
+    el("reset").hidden=!filter&&!unsaved();
+  }
+  function retrySelection(){
+    const [id,version]=el("history").value.split("/");
+    const run=runs.find(v=>v.id===id);
+    const item=run?.versions.find(v=>v.id===version);
+    const selected=network?.run_id===id&&network?.version===version;
+    const guided=!!(run?.guided||selected&&network?.schedule?.guided);
+    const failed=guided&&selected?network.schedule?.pairs.filter(p=>p.planned&&p.failure!=null).length:
+      run?.failed_pairs?.length;
+    let problem="";
+    if(version){
+      if(unsaved())problem="请先另存当前修改，再从已保存版本重试。";
+      else if(!selected||!item?.sha256)problem="请刷新记录并打开要保留的量测版本。";
+      else if(network.stale)problem="原始影像已变化，请重新核查输入。";
+    }
+    return {id,version,run,item,guided,failed,problem};
+  }
+  function offerHint(){
+    if(busy||readingVersion)return ["正在核对控制网版本…","build-tab"];
+    if(!historyReady)return ["控制网记录读取失败，请刷新。","refresh"];
+    if(network){
+      if(unsaved())return ["请先另存量测或筛选修改，再核对参数。",el("review").hidden?"inspect-tab":"save"];
+      if(network.stale)return ["当前版本的原像已变化，请换一个版本或重新构网。","history"];
+      const version="已打开量测版本 "+network.version.slice(0,8);
+      return el("review").hidden?[version+"，切到「查看与筛选」后点「联合平差」。","inspect-tab"]:
+        [version+"，点「联合平差」核对参数。","bundle"];
+    }
+    if(el("history").value.includes("/"))return ["未能打开所选版本，请刷新或改选其他版本。","refresh"];
+    if(runs.some(run=>run.versions.length))return ["请在上方历史记录中选择保存的量测版本。","history"];
+    if(runs.some(active))return ["控制网正在构建，完成后再核对参数。","history"];
+    if(!inputs.length)return ["暂无控制网。先导入至少 2 景重叠影像，再构网。","add-images"];
+    if(el("choices").querySelector("#cn-add-images"))return ["尚无保存版本。请先补充影像，至少需要 2 景可用的重叠影像。","add-images"];
+    return ["尚无保存版本。选择影像后构建控制网或导入已有量测。","find"];
+  }
+  const useTable=()=>!guided()&&!!el("import-file").files[0];
+  const camera=image=>/\.cub$/i.test(image.name)&&(!image.space||image.space==="unprojected_cube");
+  function pairRoute(){
+    const p=network?.pairs[pairIndex];
+    const sole=network?.images.length===2&&network.pairs.length===1;
+    if(!p||!dual&&!sole)return null;
+    const images=[network.images[p.left],network.images[p.right]];
+    if(!images.every(camera)||network.summary.ground?.fit||!(p.kept>=30&&p.kept<=6000))return null;
+    return {ids:images.map(i=>i.id),sole,label:(p.left+1)+" ＋ "+(p.right+1)};
+  }
+  function reviewHint(route){
+    if(excluded.size)return "已标记剔除 "+excluded.size+" 个点。另存后重新计算连通性。";
+    if(!network.version)return "这是筛选预览。另存为新版本后可导出或平差，原版本保留。";
+    if(network.stale)return "来源已变化。可查看历史记录，若使用替换影像请重新构网。";
+    if(!network.summary.kept)return "暂无保留匹配。请看质量详情中的剔除原因，或手工新增同名点。";
+    if(route)return route.sole?"双景平差会带入影像处理，核对定标和相机后再运行。":
+      "双景平差仅带入第 "+route.label+" 景。联合平差使用整个控制网。";
+    if(!network.images.every(camera))return "本版可查看或导出。相机平差需用未投影、带相机表的 CUB 构网。";
+    if(network.summary.ground?.fit)return "本版含外部地控，请在联合平差中核对地控约束。";
+    if(dual||network.images.length===2)return "当前像对需保留 30–6,000 个直接匹配点才能带入双景平差。";
+    if(!network.summary.connected)return "请在质量详情检查连接，补充同名点或按连通组分别解算。";
+    return "多景用联合平差生成相机版本。只处理两景时，在像对检查中选一对。";
   }
   function buttons(){
+    window.jointUI.showOffer(task,offerHint);
     const running=runs.find(active);
-    el("start").disabled=busy||!!running||!prefix||chosen.size<2||chosen.size>64;
-    el("import").disabled=el("start").disabled;
-    el("plan").disabled=busy||!prefix||chosen.size<2||chosen.size>64;
+    const blocked=busy||!prefix||chosen.size<2||chosen.size>64;
+    el("template").disabled=busy||chosen.size<2||chosen.size>64;
+    el("template").textContent=chosen.size>=2?"下载量测模板 · "+chosen.size+" 景":"选满 2 景后可下载量测模板";
+    el("import").disabled=blocked||!!running;
+    el("plan").disabled=blocked||tooManyPairs()||useTable();
+    el("start").disabled=el("plan").disabled||!!running||!!planReview?.empty;
     el("preflight").disabled=busy||!!running||chosen.size<2||chosen.size>64;
-    const source=runs.find(v=>v.id===el("history").value.split("/")[0]);
-    el("retry").hidden=!source?.resumable||active(source);
-    el("retry").textContent=source?.failed_pairs?.length?"重试失败像对":"断点续算";
-    el("retry").disabled=busy||!!running;
+    const {run:source,version,guided,failed,problem}=retrySelection();
+    const retry=el("retry");
+    retry.hidden=!source||active(source)||!(version?failed:source.resumable);
+    retry.textContent=!version?"断点续算":"继承本版 · 重试 "+failed+" 对";
+    retry.title=problem||(version?"保留本版量测、锁定和用途，另建控制网且只重试仍失败的像对。"+(guided?"":"须有完整的原 SIFT 特征断点。"):"");
+    retry.disabled=busy||!!running;
     el("history").disabled=busy||!runs.length;
-    for(const key of ["refresh","cancel","apply","json","csv","save","adjust","reset"])el(key).disabled=busy;
+    el("history").hidden=!runs.length;
+    const watching=running&&el("history").value===running.id;
+    el("watch").hidden=!running||!!watching;
+    el("watch").disabled=busy;
+    el("cancel").hidden=!watching;
+    for(const key of ["refresh","cancel","apply","json","csv","save","adjust","reset","import-clear"])el(key).disabled=busy;
     if(!network)return;
     const saved=network.version&&!excluded.size;
+    if(el("impact"))el("impact").disabled=busy||!saved;
     el("new").disabled=el("edits").disabled=busy||!saved||network.stale;
     el("json").disabled=el("csv").disabled=busy||!saved;
+    el("json").hidden=el("csv").hidden=!saved;
+    el("save").hidden=!!saved;
+    el("reset").hidden=!!saved&&el("filter").hidden;
+    el("reset").textContent=excluded.size?"撤销全部标记":network.version?"还原参数":"返回保存版";
     el("save").disabled=busy||!!saved;
     el("apply").disabled=busy||!!excluded.size;
     el("apply").title=excluded.size?"先另存或取消手动剔除标记":"修改阈值后可再次筛选";
-    el("replay").hidden=!network.schedule?.guided;
+    el("replay").hidden=!network.schedule?.guided||!saved;
     el("replay").disabled=busy||!saved;
     el("replay").title=saved?"用已有联合解回读本版本调参组，不启动平差":"先另存量测版本";
     el("bundle").disabled=busy||!saved;
-    el("bundle").title=saved?"用此版本的原像量测求解，或查看历史相机解":"先另存量测版本";
+    el("bundle").hidden=!saved;
+    el("bundle").textContent=network.stale?"查看平差记录":"联合平差";
+    el("bundle").title=!saved?"先另存量测版本":network.stale?"来源有变化，可查看历史记录":"用此版本的原像量测求解，或查看历史相机解";
     el("pair").disabled=!network.pairs.length;
     el("filter-tab").hidden=network.schedule?.mode==="import"||!!network.schedule?.guided;
-    const pair=network.pairs[pairIndex];
-    const cub=pair&&[pair.left,pair.right].every(i=>/\.cub$/i.test(network.images[i].name));
-    el("adjust").hidden=!(dual&&saved&&cub&&!network.stale&&pair.kept>=30);
-    el("adjust").title="还需已定标并具备相机信息的两景 CUB";
-    el("note").textContent=(network.stale?"来源影像已变化，仅供复查。":"")+
-      (excluded.size?`已标记剔除 ${excluded.size} 个点，另存后重新计算连通性。`:
-        !saved?"当前为筛选预览，另存后可导出。":dual&&cub?"平差需至少 30 条保留匹配和已定标相机影像。":"原图像素中心坐标在界面和 JSON 从 0 起算，CSV 从 1 起算。");
+    const route=saved&&!network.stale&&pairRoute();
+    el("adjust").hidden=!route;
+    el("adjust").disabled=busy||!route;
+    el("adjust").title="将本版直接量测和两景 CUB 带入影像处理，不会自动运行";
+    el("adjust").classList.toggle("primary",!!route?.sole);
+    el("bundle").classList.toggle("primary",!!saved&&!route?.sole&&!network.stale&&
+      !!network.summary.kept&&network.images.every(camera));
+    el("note").textContent=reviewHint(route);
   }
   function setBusy(value){
     busy=value;buttons();
     for(const id of ["setup","filter"])for(const input of el(id).querySelectorAll("input,select"))input.disabled=value;
+    // 影像列表在参数表单之外。预览和提交期间也要固定所选影像及其顺序。
+    for(const input of el("choices").querySelectorAll("input"))input.disabled=value||!files.get(input.value)?.eligible;
+    const add=el("add-images");
+    if(add)add.disabled=value;
+    for(const button of el("chosen").querySelectorAll("button"))button.disabled=value;
+    el("all").disabled=value||!matchAvailable;
+    el("conditions").disabled=value||!choiceAvailable;
+    el("clear").disabled=value||!chosen.size;
+    el("ground-remove").disabled=value;
     groundFields();
+    if(!busy&&catalogPending)catalogAdded(task);
+    else if(!busy&&catalogFocus)focusCatalog(task);
   }
-  async function action(work){
+  function markedInputs(){
+    return inputs.filter(f=>guided()?ground.ids.includes(f.id):f.selected);
+  }
+  function markedButton(){
+    const marked=markedInputs(),count=marked.filter(f=>f.eligible).length;
+    const button=el("selected");
+    button.hidden=!inputs.length||!marked.length;
+    button.disabled=busy||!count||count>64;
+    button.textContent=guided()?"载入本次全部相机":"载入本地勾选"+(count?" "+count+" 景":"");
+    button.title=count>64?"已超过 64 景，请按条件选择或手动勾选":
+      !count?"本地输入中没有已勾选的可用影像":"替换当前构网选择，保留本地输入的勾选";
+  }
+  // Connections are undirected. Keep the first entry's order and orientation
+  // for the user, and never rewrite the field while the user is typing.
+  const linkKey=(a,b)=>Math.min(a,b)+"-"+Math.max(a,b);
+  function readLinks(text=el("direct").value,size=chosen.size){
+    const rows=[],keys=new Set();
+    let error="",duplicates=0;
+    const words=text.replace(/[０-９]/g,c=>String(c.charCodeAt(0)-0xff10))
+      .replace(/\s+/g," ").replace(/ ?[-‐‑‒–—−－+＋] ?/g,"-").split(/[,，、;； ]+/);
+    for(const word of words){
+      if(!word)continue;
+      const match=/^(\d+)-(\d+)$/.exec(word);
+      const a=Number(match?.[1])-1,b=Number(match?.[2])-1;
+      const reason=!match?"请用短横线连接两个序号，例如 1-3, 2-4。":
+        a===b?"两端不能是同一景，请使用两个不同的序号。":
+        Math.min(a,b)<0||Math.max(a,b)>=size?
+          (size<2?"请先选至少 2 景影像。":"影像序号应在 1 到 "+size+" 之间。"):"";
+      if(reason){
+        error||="「"+word.slice(0,24)+"」"+reason;
+        rows.push({word});
+        continue;
+      }
+      const key=linkKey(a,b);
+      if(keys.has(key)){duplicates++;continue;}
+      keys.add(key);
+      rows.push({word:(a+1)+"-"+(b+1),key,pair:[a,b]});
+    }
+    if(!error&&maxEdges&&keys.size>maxEdges)error="手动像对最多 "+maxEdges+" 条。";
+    return {rows,keys,count:keys.size,duplicates,error};
+  }
+  function linkError(links){
+    if(el("mode").value==="all")return "";
+    return links.error||(!links.count&&el("mode").value==="manual"?"请至少指定一对影像，例如 1-2。":"");
+  }
+  function updateOrder(){
+    const ids=[...chosen],appendOnly=chosenOrder.every((id,i)=>ids[i]===id);
+    if(appendOnly&&ids.length===chosenOrder.length)return;
+    planReview=null;
+    if(el("message").dataset.field==="links")message();
+    const note=el("link-update");
+    note.hidden=true;
+    // The typed indices are positions. After a removal, retain only the same two image IDs.
+    if(!appendOnly&&el("direct").value){
+      const links=readLinks(el("direct").value,chosenOrder.length);
+      const positions=new Map(ids.map((v,i)=>[v,i+1])),kept=[];
+      let removed=0;
+      for(const {word,pair} of links.rows){
+        if(!pair){kept.push(word);continue;}
+        const [a,b]=pair.map(i=>positions.get(chosenOrder[i]));
+        if(a&&b&&a!==b)kept.push(a+"-"+b);
+        else removed++;
+      }
+      el("direct").value=kept.join(", ");
+      if(ids.length&&kept.join(",")!==links.rows.map(r=>r.word).join(",")){
+        note.textContent="已按新序号保留 "+(links.count-removed)+" 对"+(removed?"，移除 "+removed+" 条失效连接":"")+"。";
+        note.hidden=false;
+      }
+    }
+    chosenOrder=ids;
+  }
+  const pairCount=()=>chosen.size*(chosen.size-1)/2;
+  const tooManyPairs=()=>el("mode").value==="all"&&maxEdges&&pairCount()>maxEdges;
+  const hasMatchTable=()=>!!guided()&&!!el("ground-file").files?.length;
+  const usesNeighbors=mode=>mode==="auto"||mode==="bypass"||mode==="overlap"&&!guided();
+  function planning(){
+    const mode=el("mode").value,manual=mode==="manual",all=mode==="all";
+    const links=readLinks(),error=linkError(links),withTable=hasMatchTable();
+    const over=tooManyPairs()?pairCount()+" 对超过上限 "+maxEdges+" 对，请改用「优先重叠」或减少影像。":"";
+    el("mode").setCustomValidity(over);
+    el("mode-note").textContent=over||{
+      auto:guided()?"按拟合区的共同纹理和邻近纹理优先尝试。":"优先匹配重叠区，足迹未知时尝试相邻序号。",
+      overlap:guided()?"有共同采样的像对全部加入，另保留指定像对。":"自动只补已知共区的像对。手动指定或选片带入的像对仍会尝试。",
+      bypass:"为只有一条连接的部分尝试补充路径，减少单对失败的影响。",
+      manual:withTable?"下方至少指定一对，匹配表中的像对也会尝试。":"只尝试下方指定的像对。",
+      all:"逐一尝试全部 "+pairCount()+" 对，不单独设置优先连接。影像越多，匹配耗时越长。"
+    }[mode];
+    el("mode-note").className=over?"error":"muted";
+    const importing=useTable(),ready=chosen.size>=2;
+    el("strategy").hidden=!ready||importing;
+    if(error&&ready&&!importing)el("links").open=true;
+    if(over||error||el("links").open&&!all&&links.count)el("strategy").open=true;
+    const modeName=mode==="auto"&&links.count?"自动":el("mode").selectedOptions?.[0]?.textContent||"优先重叠";
+    el("strategy-state").textContent=modeName+
+      (all?" · 共 "+pairCount()+" 对":error?" · 请检查连接":links.count?" · "+(manual?"":"优先 ")+links.count+" 对":"")+
+      (withTable&&!all?" · 含匹配表":"");
+    el("preflight").title=all?"查看相机推荐，保持全部组合":manual?"将相机推荐加入手动指定的像对":"按所选影像内嵌相机预估同源像对，加入优先匹配列表";
+    const neighborLimit=usesNeighbors(mode);
+    el("neighbors").closest("label").hidden=!neighborLimit;
+    el("neighbors").disabled=busy||!neighborLimit;
+    el("neighbors").placeholder=guided()||chosen.size>12?"自动 · 6":"自动 · 不限";
+    el("links").hidden=all;
+    el("direct").disabled=busy||all;
+    el("direct").setCustomValidity(error);
+    el("link-count").textContent=links.count?links.count+" 对":links.error?"待修正":manual?"必填":"可选";
+    el("link-info").textContent=error||(links.duplicates?"重复或反向填写的像对只计一次。":"")+
+      (manual?(withTable?"与匹配表合并去重，不另补像对。":"只匹配指定的像对，不自动补充。"):"指定像对优先列入计划，已知无共区的像对也可补试。");
+    el("link-info").className=error?"error":"muted";
+    el("matching-state").textContent=(el("model").value==="affine"?"仿射":"单应")+" · "+
+      (el("features").value||"—")+" 特征 · "+(el("tolerance").value||"—")+" px";
+    el("environment").hidden=!!prefix||!inputs.length;
+    el("import-box").hidden=!!guided()||!ready&&!importing;
+    el("import").hidden=el("import-clear").hidden=!importing;
+    el("settings").hidden=importing;
+    if(importing)el("import-box").open=true;
+    const preview=chosen.size>12&&!planReview;
+    el("plan").hidden=preview||importing||!ready||!prefix;
+    el("start").hidden=importing||!inputs.length;
+    el("start").textContent=preview?"先预览匹配范围":guided()?"匹配并反投到原图":"匹配并构建控制网";
+    if(importing)el("build-note").textContent="使用 "+el("import-file").files[0].name+"，跳过自动匹配。";
+    else if(!ready||!prefix)el("build-note").textContent="";
+  }
+  el("configure").onclick=()=>$("environment").click();
+  async function action(work,field=""){
     if(busy)return;
     const ticket=epoch;
     setBusy(true);message();
     try{await work(()=>live(ticket));}
-    catch(error){if(live(ticket))message(error.message,true);}
+    catch(error){if(live(ticket))message(error.message,true,field);}
     finally{if(live(ticket))setBusy(false);}
   }
 
   function showChosen(){
     craterForm.sync(busy||!guided());
-    const order=JSON.stringify([...chosen]);
-    if(chosenOrder!==order){planReview=null;el("direct").value="";chosenOrder=order;}
+    updateOrder();planning();
     for(const i of el("choices").querySelectorAll("input"))i.checked=chosen.has(i.value);
-    el("ready").textContent="已选 "+chosen.size+" / 64 景";
+    el("ready").textContent=chosen.size?"已选 "+chosen.size+" / 64 景":"自动匹配";
+    el("guide").textContent=!inputs.length?"从重叠影像中找出同一地物的位置，保留原始影像。":
+      !chosen.size?"勾选 2–64 景有重叠的影像。这里的选择不改变本地勾选。":
+      chosen.size===1?"再选 1 景有重叠的影像。":"";
+    el("clear").hidden=!chosen.size;
     el("chosen").replaceChildren();
     for(const id of chosen){
       const file=files.get(id),r=row(),title=node("span",(el("chosen").childElementCount+1)+" · "+file.name);title.title=file.path;
-      const remove=btn("移除",()=>{chosen.delete(id);showChosen();});
+      const remove=btn("移除",()=>{if(!busy){chosen.delete(id);showChosen();}});
+      remove.disabled=busy;
       r.append(title,remove);el("chosen").append(r);
     }
     const ancestry=new Set(),related=[];
@@ -133,34 +352,43 @@
     }
     if(related.length)el("chosen").append(node("p","同源提醒 · "+related.slice(0,3).join("、")+" 与前面影像有共同来源。可用于配准验证，不能当作独立观测。","error"));
     el("initial-min_views").max=Math.max(2,chosen.size);
-    el("clear").disabled=!chosen.size;
-    el("build-note").textContent=prefix?
-      (chosen.size>=2?"共 "+(chosen.size*(chosen.size-1)/2)+" 种组合，可预览实际尝试范围。":"")+"构建影像间同名点。":"未检测到可用的匹配环境，请先检查运行环境。";
+    el("clear").disabled=busy||!chosen.size;
+    if(!useTable())el("build-note").textContent=chosen.size>=2&&prefix&&!tooManyPairs()?
+      (chosen.size===2?"仅此一对。匹配后可检查同名点分布。":"共 "+fmt(pairCount())+" 种组合，预览可核对计划尝试的像对。"):"";
     buttons();
   }
   function choices(){
     const query=el("find").value.trim().toLowerCase(),limit=60;
     const pool=inputs.filter(f=>!guided()||ground.ids.includes(f.id));
     const items=pool.filter(f=>[f.name,f.path,f.product].join(" ").toLowerCase().includes(query));
+    el("find").hidden=el("all").parentElement.hidden=!pool.length;
+    el("count").parentElement.hidden=!pool.length;
+    el("prev-page").hidden=el("next-page").hidden=items.length<=limit;
     const apply=ids=>{chosen=new Set(ids);showChosen();message("已选 "+chosen.size+" 景，未改变本地输入勾选。");};
-    el("all").disabled=!items.some(f=>f.eligible);
+    const count=items.filter(f=>f.eligible).length;
+    matchAvailable=count>0;
+    el("all").textContent=(query?"选中筛选结果":"全选可用")+(count?" "+fmt(count)+" 景":"");
+    el("all").disabled=busy||!matchAvailable;
     el("all").onclick=()=>{
       if(busy)return;
       try{apply(window.imagePicker.combine(chosen,items.filter(f=>f.eligible).map(f=>f.id),"add",64));}
       catch(e){message(e.message,true);}
     };
-    el("conditions").disabled=!pool.some(f=>f.eligible);
+    const usable=pool.filter(f=>f.eligible);
+    choiceAvailable=usable.length>0;
+    el("conditions").disabled=busy||!choiceAvailable;
     el("conditions").onclick=()=>{
       if(busy)return;
       const source=inputs;
-      window.imagePicker.inputs({title:"按条件选择控制网影像",items:pool.filter(f=>f.eligible),
+      window.imagePicker.inputs({title:"按条件选择控制网影像",items:usable,
         query:el("find").value,chosen,max:64,valid:()=>source===inputs&&!busy,change:apply});
     };
     const list=el("choices");list.replaceChildren();
     for(const file of items.slice(page*limit,(page+1)*limit)){
       const label=node("label"),box=node("input"),text=node("span");
-      box.type="checkbox";box.value=file.id;box.disabled=!file.eligible;box.checked=chosen.has(file.id);
+      box.type="checkbox";box.value=file.id;box.disabled=busy||!file.eligible;box.checked=chosen.has(file.id);
       box.onchange=()=>{
+        if(busy||!file.eligible){box.checked=chosen.has(file.id);return;}
         if(box.checked&&chosen.size>=64){box.checked=false;message("最多添加 64 景影像，请先移除不需要的影像。",true);return;}
         if(box.checked)chosen.add(file.id);else chosen.delete(file.id);
         message();showChosen();
@@ -168,40 +396,106 @@
       label.title=file.path;
       text.append(node("strong",file.name),node("small",file.reason||file.path));
       label.append(box,text);
-      if(file.selected)label.append(node("em","任务已选"));
+      if(file.selected)label.append(node("em","本地已勾选"));
       list.append(label);
     }
-    if(!items.length)list.append(node("p",inputs.length?"未找到匹配的影像。":"请先从「本地输入」登记影像，返回后即可选择。","muted"));
-    el("count").textContent=fmt(items.length)+" 个文件 · 第 "+(page+1)+" / "+Math.max(1,Math.ceil(items.length/limit))+" 页";
+    if(!inputs.length||!guided()&&!query&&usable.length<2){
+      const empty=inputs.length?row():node("div",undefined,"cn-empty");
+      const add=btn(inputs.length?"补充影像 / 目录":"导入影像 / 目录",()=>$("catalog-import").click());
+      add.id="cn-add-images";add.classList.add("primary");add.disabled=busy;
+      if(inputs.length)empty.append(node("p","可用 "+usable.length+" 景，构网至少需要 2 景重叠影像。","muted"));
+      else empty.append(node("strong","还没有任务影像"),node("p","导入至少 2 景有重叠的影像，然后在这里勾选。原文件保留在原位置。","muted"));
+      empty.append(add);list.prepend(empty);
+    }else if(!items.length){
+      list.append(node("p",pool.length?"未找到匹配的影像。":"本次相机已不可用，请核对原正射运行。","muted"));
+      if(pool.length)list.append(btn("清除搜索",()=>{el("find").value="";page=0;choices();el("find").focus();}));
+    }
+    el("count").textContent=fmt(items.length)+" 个文件"+(items.length>limit?" · 第 "+(page+1)+" / "+Math.ceil(items.length/limit)+" 页":"");
     el("prev-page").disabled=!page;el("next-page").disabled=(page+1)*limit>=items.length;
     list.scrollTop=0;
   }
   el("find").oninput=()=>{page=0;choices();};
   el("prev-page").onclick=()=>{page--;choices();};
   el("next-page").onclick=()=>{page++;choices();};
-  el("clear").onclick=()=>{chosen.clear();showChosen();message();};
+  el("clear").onclick=()=>{if(!busy){chosen.clear();showChosen();message();}};
   el("selected").onclick=()=>{
-    const selected=inputs.filter(f=>guided()?ground.ids.includes(f.id):f.selected),valid=selected.filter(f=>f.eligible);
+    if(busy)return;
+    const selected=markedInputs(),valid=selected.filter(f=>f.eligible);
+    if(!inputs.length){message("当前任务没有影像，请先到「本地输入」导入影像并勾选。",true);return;}
     if(!valid.length||valid.length>64){message(!valid.length?"请在本地输入中勾选可用影像。":"已勾选 "+valid.length+" 景可用影像，请手动选择其中 2–64 景。",true);return;}
     chosen=new Set(valid.map(f=>f.id));showChosen();
     message(selected.length>valid.length?"已跳过 "+(selected.length-valid.length)+" 个不可用文件。":"");
   };
+  function appendLinks(incoming){
+    if(incoming.error)return {error:incoming.error};
+    const before=readLinks();
+    if(before.error)return {error:before.error};
+    const extra=incoming.rows.filter(r=>!before.keys.has(r.key));
+    const count=before.count+extra.length;
+    if(maxEdges&&count>maxEdges)return {error:`合并后共 ${count} 对，超过上限 ${maxEdges} 对。请减少指定像对后再试。`};
+    if(extra.length){
+      const hadPreview=!!planReview;
+      el("direct").value=[...before.rows,...extra].map(r=>r.word).join(", ");
+      el("link-update").hidden=true;
+      planReview=null;
+      planning();buttons();
+      if(hadPreview&&!useTable()&&prefix)el("build-note").textContent="指定像对已改变，请重新预览匹配范围。";
+    }
+    return {added:extra.length,count};
+  }
+  function receiveLinks(links,first=false){
+    const mode=el("mode").value,manual=mode==="manual";
+    const raw=links.join(", "),incoming=readLinks(raw);
+    const start=first?`已带入 ${chosen.size} 景`:`已保存相机估算，保留 ${chosen.size} 景`;
+    if(incoming.error||!incoming.count){
+      const showDraft=first&&mode!=="all"&&!el("direct").value;
+      if(showDraft)el("direct").value=raw;
+      planning();
+      message(start+"。"+(incoming.error||"未收到可用的像对。")+(showDraft?"请核对像对序号。":"推荐未合并，原有连接未改变。"),true,"links");
+      return;
+    }
+    if(mode==="all"){
+      const over=tooManyPairs();
+      const info=over?"「全部组合」"+el("mode-note").textContent:
+        `「全部组合」共 ${pairCount()} 对，已包含推荐的 ${incoming.count} 对，不单独设置优先连接。连通性以实际匹配为准。`;
+      message(start+"。"+info,!!over,"links");
+      return;
+    }
+    const {added,count,error}=appendLinks(incoming);
+    if(error){
+      planning();
+      message(start+"。未合并推荐像对，原有连接已保留。"+error,true,"links");
+      return;
+    }
+    const kind=manual?"指定":"优先";
+    const summary=!added?`推荐的 ${incoming.count} 对均已包含，仍${kind} ${count} 对`:
+      first&&added===count?`${kind} ${count} 对`:`新增 ${added} 对，共${kind} ${count} 对`;
+    const scope=manual?(hasMatchTable()?"与匹配表中的像对合并去重。":"仅尝试指定像对。"):count===pairCount()?"已包含全部组合，无需自动补充。":
+      mode==="overlap"?(guided()?"补入全部有共同采样的像对。":"自动只补已知共区的像对。"):
+      mode==="bypass"?"系统可补充重叠像对和绕行连接。":"系统可按当前规则自动补充像对。";
+    const next=useTable()?"当前使用量测表，移除后可预览匹配范围。":!prefix?"请先配置匹配环境。":
+      scope+`点「${el("plan").hidden?"先预览匹配范围":"预览匹配范围"}」核对计划，连通性以实际匹配为准。`;
+    message(start+" · "+summary+"。"+next,false,"links");
+  }
   el("preflight").onclick=()=>action(async valid=>{
     const ids=[...chosen];
-    await window.cameraReview.initial(ids,({links})=>{
-      if(!valid()||JSON.stringify(ids)!==JSON.stringify([...chosen]))throw Error("控制网输入已变化，请重新复核。");
-      const old=el("direct").value.trim().split(/[,，、;；\s]+/).filter(Boolean);
-      const combined=new Set(old);
-      for(const link of links)combined.add(link);
-      el("direct").value=[...combined].join(", ");
-      planReview=null;
-      message(`已保存内嵌相机估算，带入 ${links.length} 对优先匹配。保留全部 ${chosen.size} 景和原有连接，桥接仍需实际匹配。`);
-      el("direct").closest("details")?.setAttribute("open","");
+    await window.cameraReview.initial(ids,({ids:reviewed=ids,links})=>{
+      if(!valid()||JSON.stringify(ids)!==JSON.stringify([...chosen])||JSON.stringify(ids)!==JSON.stringify(reviewed))
+        throw Error("控制网输入或顺序已变化，请重新复核。");
+      receiveLinks(links);
     });
   });
-  el("setup").addEventListener("invalid",e=>{if(e.target.closest("details"))e.target.closest("details").open=true;},true);
+  el("settings-scroll").addEventListener("focusin",e=>{
+    const field=e.target.closest("label")||e.target;
+    field.scrollIntoView({block:"nearest",inline:"nearest"});
+  });
+  el("setup").addEventListener("invalid",e=>{
+    for(let d=e.target.closest("details");d;d=d.parentElement.closest("details"))d.open=true;
+  },true);
   let ground=null;
   const guided=()=>ground&&el("guided").checked;
+  // 搜索和分页只改变显示。地形辅助的相机范围则对所有入口生效。
+  const available=ids=>new Set(ids.filter(id=>files.get(id)?.eligible&&(!guided()||ground.ids.includes(id))));
   const craterForm=window.createGroundCraters({
     request,changed:()=>{
       planReview=null;
@@ -298,10 +592,10 @@
     splitHint();
     const enabled=!!guided();
     el("guided-box").hidden=!ground;
-    el("selected").textContent=enabled?"载入本次全部相机":"使用已勾选";
+    markedButton();
     el("ground-fields").hidden=!enabled;
     el("layout-check").disabled=el("layout-apply").disabled=!enabled||busy;
-    el("normal").hidden=el("import-box").hidden=enabled;
+    el("normal").hidden=enabled;
     el("ground-info").textContent=ground?`正射版本 ${ground.run.slice(0,8)}。仅选择同次运行的相机。各景独立量测，再用实际地形反投原图。留出格仅用于相对检验。`:"";
     for(const id of ["ground-fields","normal"]){
       for(const input of el(id).querySelectorAll("input,select"))input.disabled=busy||el(id).hidden;
@@ -310,33 +604,36 @@
     el("gradient-fields").hidden=!gradient;
     el("gradient-search").disabled=busy||!gradient;
     el("gradient").setAttribute("aria-expanded",String(gradient));
-    el("start").textContent=enabled?"匹配并反投到原图":"构建控制网";
+    planning();
     craterForm.sync(busy||!enabled);
   }
   el("ground-parallel").onchange=()=>{
     planReview=null;
     el("parallel-note").hidden=el("ground-parallel").value==="1";
   };
-  el("ground-remove").onclick=()=>{el("ground-file").value="";planReview=null;};
+  el("ground-remove").onclick=()=>{
+    const file=el("ground-file");
+    if(!file.files?.length)return;
+    file.value="";file.onchange?.();
+    planReview=null;planning();buttons();
+    el("build-note").textContent="已移除匹配表，构建前可重新预览。";
+    if(el("message").dataset.field==="links")message();
+  };
   el("guided").onchange=()=>{
     planReview=null;page=0;groundFields();
     if(guided()){
-      const available=ground.ids.filter(id=>files.get(id)?.eligible);
       const original=chosen.size;
-      chosen=new Set([...chosen].filter(id=>available.includes(id)));
+      chosen=available([...chosen]);
       if(chosen.size<original)message("地形辅助模式只使用同一次正射的相机，已移出其他文件。");
     }
     choices();showChosen();
   };
   el("ground-more").addEventListener("invalid",()=>el("ground-more").open=true,true);
   async function buildBody(){
-    const links=el("direct").value.trim().split(/[,，、;；\s]+/).filter(Boolean).map(v=>{
-      const match=/^(\d+)[-–+](\d+)$/.exec(v);
-      if(!match)throw Error("手动像对请按影像序号填写，例如 1-3, 2-4。");
-      return [Number(match[1])-1,Number(match[2])-1];
-    });
-    const connections={mode:el("mode").value,links};
-    if(el("neighbors").value)connections.neighbors=el("neighbors").valueAsNumber;
+    const mode=el("mode").value,links=readLinks(),error=linkError(links);
+    if(error)throw Error(error);
+    const connections={mode,links:mode==="all"?[]:links.rows.map(r=>r.pair)};
+    if(usesNeighbors(mode)&&el("neighbors").value)connections.neighbors=el("neighbors").valueAsNumber;
     if(guided()){
       const file=el("ground-file").files[0];
       if(file&&(!file.size||file.size>3*1024**2))throw Error("请选择非空、3 MiB 以内的匹配表。");
@@ -355,15 +652,16 @@
   function startWatch(run){
     dropNetwork();watchId=run.id;tab(false);listRuns([run,...runs.filter(r=>r.id!==run.id)],run.id);
   }
-  function showPlan(schedule,networkData){
+  function showPlan(schedule,networkData,onAdded){
     const box=node("div"),s=schedule;
-    const why={import:"导入量测",unknown:"足迹待核验",texture:"共同纹理",overlap:"足迹相交",disjoint:"无共区",not_requested:"手动范围外",manual:"手动指定",all:"全部组合"};
+    const why={import:"导入量测",unknown:"足迹待核验",texture:"共同纹理",overlap:"足迹相交",disjoint:"无共区",not_requested:"手动范围外",manual:"指定像对",all:"全部组合"};
     const source=networkData?networkData.images:[...chosen].map(k=>files.get(k));
     const seen=new Map((networkData?.pairs||[]).map(p=>[p.left+"-"+p.right,p]));
     if(s.guided){
       const g=s.guided;
       why.texture=g.support?"拟合区有共同纹理":"正射共同有值";why.unknown="采样待核验";
       why.interior="窗口内有值";why.nearby="纹理邻近";
+      if(g.hints>0)box.append(node("p","匹配表中的像对已与指定像对合并去重。实际连接要等匹配完成后确认。","muted"));
       box.append(node("p",`地形辅助 · ${g.resolution_m} 米/像素 · ${s.count} 对 · 每对最多拟合 ${s.max_matches} 点 · 外部配对表 ${g.hints} 个候选`));
       if(g.parallel>1)box.append(node("p",`同时匹配上限 ${g.parallel} 对。按本机资源调整，按方案顺序组网。`,"muted"));
       if(g.options.methods?.length){
@@ -414,44 +712,65 @@
       box.append(node("p",`已核对 ${fmt(s.rows)} 条量测 · ${fmt(s.count)} 条原始拟合连接 · CSV 摘要 ${s.sha256.slice(0,12)}`));
     }else{
     box.append(node("p",`计划尝试 ${s.count} / ${s.total} 对 · 足迹待核验 ${s.unlocated.length} 景 · 预期 ${s.possible.count} 个连接组 · 每对最多保留 ${s.max_matches} 条候选`));
-    box.append(node("p","轮廓重叠以较小足迹为分母。纹理仅统计研究区内的共同采样格，外围连接仍可保留。实际连通性取决于量测。","muted"));
+    const priority=s.pairs.some(p=>p.reason==="manual")?"手动指定或选片带入的像对优先列入计划。":"";
+    box.append(node("p",priority+"轮廓重叠以较小足迹为分母。纹理仅统计研究区内的共同采样格，外围连接仍可保留。实际连通性取决于量测。","muted"));
+    }
+    if(s.bypass){
+      const {before:a,after:b,added,capacity}=s.bypass;
+      box.append(node("p",`初次规划补绕行 ${added} 对（最多 ${capacity} 对） · 预计分组 ${a.count} → ${b.count} · 单路连接 ${a.weak_edges.length} → ${b.weak_edges.length} · 关键中转景 ${a.articulations.length} → ${b.articulations.length}`));
+      box.append(node("p","以上仅按"+(s.guided?"拟合区共同或邻近纹理":"足迹重叠或共同纹理")+
+        "估计，未把未知连接算入。请在构网后用连接图复核实测结果。","muted"));
     }
     if(s.possible.count>1)box.append(node("p","可能分组　"+s.possible.components.map(g=>g.map(i=>i+1).join("、")).join("　|　")+"。可补试跨组像对。","warning"));
     const tools=row(),toggle=node("select"),prev=btn("上一页",()=>draw(-1)),next=btn("下一页",()=>draw(1)),range=node("span"),tableBox=node("div");
     for(const [v,t] of [["","全部组合"],["planned","计划尝试"],["omitted","未安排"],...(s.guided?.support?[["cross","计划跨源"],["thin","计划无共同纹理"],...(s.pairs.some(p=>p.denser)?[["denser","加密补试"]]:[])]:[]),["failed","匹配失败"]])
       if(v!=="failed"||networkData)toggle.append(option(t,v));
     toggle.setAttribute("aria-label","筛选连接范围");tools.append(toggle,range,node("span",undefined,"spacer"),prev,next);
+    if(s.bypass?.added)toggle.append(option("自动补绕行 · "+s.bypass.added+" 对","bypass"));
     box.append(tools,tableBox);let offset=0;
     toggle.onchange=()=>{offset=0;draw(0);};
     function draw(delta){
       const rows=s.pairs.filter(p=>{
         const v=toggle.value;
+        if(v==="bypass")return p.bypass;
         return !v||(v==="denser"&&p.denser)||(v==="cross"&&p.planned&&p.cross)||(v==="thin"&&p.planned&&!p.common_texture)||(v==="planned"&&p.planned)||(v==="omitted"&&!p.planned)||(v==="failed"&&(p.failure||seen.get(p.left+"-"+p.right)?.failed));
       });
       offset=Math.max(0,Math.min(Math.max(0,Math.ceil(rows.length/50)-1),offset+delta));
       prev.disabled=!offset;next.disabled=(offset+1)*50>=rows.length;
       range.textContent=rows.length+" 对 · 第 "+(offset+1)+" 页";
+      const listed=networkData?null:readLinks().keys;
       const body=rows.slice(offset*50,offset*50+50).map(p=>{
         const a=p.left,b=p.right,actual=seen.get(a+"-"+b),code=(a+1)+"-"+(b+1);
         const status=p.failure?"失败 · "+p.failure:actual?(actual.failed?"失败":actual.kept?"保留 "+actual.kept:"未保留"):p.planned?(networkData&&s.guided?"未成边":"待尝试"):"未尝试";
-        const group=node("span",code);
+        const group=node("span",code+(p.bypass?" · 绕行":""));
         if(!networkData&&!p.planned){
-          const add=btn("加入",()=>{
-            el("direct").value=[el("direct").value,code].filter(Boolean).join(", ");
-            planReview=null;add.disabled=true;add.textContent="已加入";
-            el("build-note").textContent="已增加手动连接，请重新预览实际尝试范围。";
-          });group.append(" ",add);
+          const included=listed.has(linkKey(a,b));
+          const add=btn(included?"已加入":"加入",()=>{
+            const ids=[...chosen];
+            if(ids[a]!==source[a].id||ids[b]!==source[b].id){
+              add.disabled=true;group.append(node("span","影像已变更，请重新预览。","error"));return;
+            }
+            const {error,added}=appendLinks(readLinks(code));
+            add.disabled=true;
+            if(error)group.append(node("span",error,"error"));
+            else{
+              add.textContent="已加入";
+              if(added)onAdded?.(added);
+            }
+          });
+          add.disabled=included;group.append(" ",add);
         }
         const guidedRow=outcome=>{
           const label=source[a].name+" ＋ "+source[b].name;
           if(!s.guided.support)return [group,label,why[p.reason],fmt(p.common_texture),outcome];
           const counts=node("span",fmt(p.common_samples)+" / "+fmt(p.common_texture));
           counts.title="拟合区窗口共同有值 "+fmt(p.common_interior)+" 格，搜索窗内双向邻近纹理 "+fmt(p.nearby)+" 格";
-          return [group,label,(p.cross?"跨源 · ":"")+(p.denser?"加密补试":why[p.reason]),counts,outcome];
+          const reason=p.reason==="unknown"&&p.common_samples>0?"共同有值，拟合区支撑不足":why[p.reason];
+          return [group,label,(p.cross?"跨源 · ":"")+(p.denser?"加密补试":reason),counts,outcome];
         };
         if(s.guided&&networkData&&p.rejected){
           const details=node("details");
-          const names={landmark:"坑附近纹理",crater:"MatchCrater 提名",...groundMethods,gradient_dense:"方向梯度加密",dense_budget:"达到本对加密计算上限",gradient_reciprocal:"梯度反查不一致",gradient_empty:"梯度窗口无共区",gradient_weak:"梯度窗口纹理不足",unmeasured_crater:"坑附近纹理未通过",cluster:"邻近重复",geometry:"平移不一致",edge:"边缘或无效",reverse_edge:"反查无支持",ambiguous:"主峰不明确",inconsistent:"多尺度或反查不一致",weak_edge:"分布不足",holdout_buffer:"分区缓冲",empty_windows:"空窗",weak_windows:"弱纹理窗",tile_limit:"窗内限额",pair_limit:"像对限额",too_few:"数量不足",terrain:"缺地形",camera:"相机核验失败",duplicate:"重复位置",track_conflict:"同景位置冲突",holdout_conflict:"拟合与留出点冲突"};
+          const names={landmark:"坑附近纹理",crater:"MatchCrater 提名",...groundMethods,gradient_dense:"方向梯度加密",dense_budget:"达到本对加密计算上限",gradient_reciprocal:"梯度反查不一致",gradient_empty:"梯度窗口无共区",gradient_weak:"梯度窗口纹理不足",unmeasured_crater:"坑附近纹理未通过",cluster:"邻近重复",geometry:"平移不一致",edge:"边缘或无效",reverse_edge:"反查无支持",ambiguous:"主峰不明确",inconsistent:"多尺度或反查不一致",weak_edge:"分布不足",holdout_buffer:"分区缓冲",empty_windows:"空窗",weak_windows:"弱纹理窗",tile_limit:"窗内限额",pair_limit:"像对限额",too_few:"数量不足",terrain:"缺地形",camera:"相机核验失败",duplicate:"重复位置",track_conflict:"同景位置冲突",holdout_conflict:"拟合与留出点冲突",reviewed:"已人工复核或锁定",reserved_pixel:"与受保护量测落在同一像元"};
           const held=actual?.check_tracks??p.check??p.held??0,tune=actual?.tune_tracks??p.tune??0;
           const risk=actual?.kept&&actual.kept<=s.guided.options.minimum;
           details.append(node("summary",status+" · 留出调参 "+tune+" / 终检 "+held+(risk?" · 支撑薄弱":"")+(actual?.kept&&!held?" · 缺终检":""),risk||actual?.kept&&!held?"warning":""));
@@ -486,33 +805,97 @@
       "正在逐景复核旧底图与当前正射图。双向定位可能需要几分钟…":"正在核对月球坐标、足迹和已分析的纹理…");
     const data=await request("/plan",body);
     if(!valid())return;
-    planReview=data.reviewed;message();
-    el("build-note").textContent=`尝试 ${data.schedule.count} / ${data.schedule.total} 对 · `+(data.schedule.guided?"按同版正射匹配":data.schedule.unlocated.length+" 景足迹未知");
-    el("report").querySelector("h2").textContent="匹配范围预览";
-    el("report-body").replaceChildren(showPlan(data.schedule,null));
+    const ids=[...chosen];
+    if(catalogPending||ids.length!==body.ids.length||ids.some((id,i)=>id!==body.ids[i])){
+      planReview=null;
+      message("影像已变化，请重新预览匹配范围。",true);
+      return;
+    }
+    planReview={token:data.reviewed,empty:data.schedule.count===0};message();
+    el("build-note").textContent=`计划尝试 ${data.schedule.count} / ${data.schedule.total} 对 · `+(data.schedule.guided?"按同版正射匹配":data.schedule.unlocated.length+" 景足迹未知");
+    const report=el("report"),title=report.querySelector("h2"),feedback=node("div");
+    title.textContent="匹配范围预览";
+    let added=0;
+    const changed=n=>{
+      added+=n;
+      title.textContent="匹配范围已修改";
+      feedback.className="cn-row cn-plan-changed";
+      const hint=node("span",`已加入 ${added} 对。下表仍为修改前的计划。`);
+      hint.setAttribute("role","status");
+      const refresh=btn("重新预览",()=>{
+        if(!report.open||busy)return;
+        report.close();
+        // Large sets hide this button behind the guided first step. Always
+        // invoke the preview handler here, never the submit handler.
+        el("plan").click();
+      });
+      feedback.replaceChildren(hint,refresh);
+    };
+    el("report-body").replaceChildren(feedback,showPlan(data.schedule,null,changed));
+    if(planReview.empty){
+      const msg="没有可尝试的像对。请在预览表中加入确认有重叠的像对，或更换影像和连接方式。";
+      feedback.append(node("p",msg,"warning"));
+      el("build-note").textContent+="。"+msg;
+    }
     if(data.lineage_warning){
       el("report-body").prepend(node("p",data.lineage_warning,"warning"));
       el("build-note").textContent+=" · "+data.lineage_warning;
     }
-    el("report").showModal();
+    report.showModal();report.scrollTop=0;
   }
-  el("setup").oninput=()=>{planReview=null;el("build-note").textContent="设置已改变，构建前可重新预览。";};
+  el("setup").oninput=event=>{
+    planReview=null;
+    if(el("message").dataset.field==="links")message();
+    if(event.target===el("direct"))el("link-update").hidden=true;
+    if(event.target===el("mode")&&el("mode").value==="manual")el("links").open=true;
+    planning();buttons();
+    if(!useTable())el("build-note").textContent=tooManyPairs()||chosen.size<2||!prefix?"":"设置已改变，构建前可重新预览。";
+  };
   el("plan").onclick=()=>{if(el("setup").reportValidity())action(async valid=>{const body=await buildBody();if(valid())await previewPlan(valid,body);});};
   el("setup").onsubmit=event=>{
-    event.preventDefault();if(!leave())return;
+    event.preventDefault();if(useTable()||el("start").disabled||!leave())return;
     action(async valid=>{
       const body=await buildBody();if(!valid())return;
       const originals=Object.values(body.guided?.detections?.catalogues||{}).some(r=>r.original);
       if((chosen.size>12||originals)&&!planReview)return previewPlan(valid,body);
       if(originals)message("复核当前文件和冻结的位置。确认无变化后构网…");
-      if(planReview)body.reviewed=planReview;
+      if(planReview)body.reviewed=planReview.token;
       const run=await request("",body);
       if(valid())startWatch(run);
     });
   };
+  el("import-file").addEventListener("change",()=>{
+    if(!busy&&el("message").dataset.field==="import")message();
+    if(!busy){planReview=null;planning();buttons();}
+  });
+  el("import-clear").onclick=()=>{
+    if(busy)return;
+    el("import-file").value="";el("import-file").dispatchEvent(new Event("change",{bubbles:true}));
+    showChosen();
+    (el("start").disabled?el("find"):el("start")).focus();
+  };
+  function measureTemplate(images){
+    const quote=value=>'"'+String(value).replaceAll('"','""')+'"';
+    const rows=["point_id,file,image_id,sample_1based,line_1based,purpose"];
+    for(const image of images){
+      const name=/^[\s]*[=+@-]/.test(image.name)?"'"+image.name:image.name;
+      rows.push(["P001",quote(name),quote(image.id),"","","fit"].join(","));
+    }
+    return "\uFEFF"+rows.join("\r\n")+"\r\n";
+  }
+  el("template").onclick=()=>{
+    const images=[...chosen].map(id=>files.get(id));
+    if(busy||images.length<2||images.length>64||images.some(v=>!v))return;
+    const blob=new Blob([measureTemplate(images)],{type:"text/csv;charset=utf-8"});
+    const link=node("a");
+    link.href=URL.createObjectURL(blob);link.download="control-measures-template.csv";link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    message("模板已列出 "+images.length+" 景。请填入实测列、行，新增点时复制影像行并更换点号。");
+  };
   el("import").onclick=()=>{
     const file=el("import-file").files[0],ids=[...chosen];
-    if(!file||!file.size||file.size>6*1024**2)return message("请选择非空的 UTF-8 量测 CSV，最大 6 MiB。",true);
+    if(guided()||el("import").disabled)return;
+    if(!file||!file.size||file.size>6*1024**2)return message("请选择非空的 UTF-8 量测 CSV，最大 6 MiB。",true,"import");
     if(!leave())return;
     action(async valid=>{
       let csv;
@@ -521,32 +904,46 @@
       if(!valid())return;
       message("正在核对原像、点号和留出分组…");
       const run=await request("/import",{ids,csv});
-      if(valid()){el("import-file").value="";message();startWatch(run);}
-    });
+      if(valid()){el("import-file").value="";showChosen();message();startWatch(run);}
+    },"import");
   };
   el("retry").onclick=()=>{
-    const id=el("history").value.split("/")[0];
+    const {id,version,item,problem}=retrySelection();
+    if(problem)return message(problem,true);
     if(!id||!leave())return;
-    action(async valid=>{const run=await request("/"+id+"/retry",{});if(valid())startWatch(run);});
+    const body=version?{version,sha256:item.sha256}:{};
+    action(async valid=>{const run=await request("/"+id+"/retry",body);if(valid())startWatch(run);});
   };
   function listRuns(records,select){
+    historyReady=true;
     runs=records;
     layoutChoices();
     const history=el("history"),previous=history.value;
     history.replaceChildren();
     for(const run of records){
-      const base=stamp(run.created_at)+" · "+run.inputs.length+" 景 · "+(run.imported?"导入 · ":run.guided?"地形辅助 · ":"");
-      if(!run.versions.length)history.append(option(base+stages[run.status],run.id));
-      run.versions.forEach((v,i)=>history.append(option(base+"筛选 "+(run.versions.length-i)+" · "+fmt(v.summary.points," 点"),run.id+"/"+v.id)));
+      const base=stamp(run.created_at)+" · "+run.inputs.length+" 景"+(run.imported?" · 导入":run.guided?" · 地形辅助":"");
+      if(!run.versions.length)history.append(option(base+" · "+stages[run.status],run.id));
+      run.versions.forEach((v,i)=>{
+        const label=v.id.slice(0,8)+" · "+fmt(v.summary.points," 点")+" · 筛选 "+(run.versions.length-i);
+        history.append(option(label+" · "+base,run.id+"/"+v.id));
+      });
     }
     if(!history.length)history.append(option("暂无控制网记录",""));
-    const key=select||(network?network.run_id+"/"+baseId:previous);
+    const key=select??(network?network.run_id+"/"+baseId:previous);
     if([...history.options].some(o=>o.value===key))history.value=key;
+    else if(key!==undefined){
+      // 运行完成后，同一条记录变成版本列表。不能回退到别的运行。
+      const completed=records.find(r=>r.id===key)?.versions[0];
+      if(completed)history.value=key+"/"+completed.id;
+      else if(records.length){
+        const empty=option("选择历史记录","");empty.disabled=true;history.prepend(empty);history.value="";
+      }
+    }
     const running=runs.find(active);
     el("activity").hidden=!running;
     clearTimeout(timer);
     if(running){
-      el("stage").textContent=running.message+(running.reused?.images||running.reused?.pairs?` · 已复用 ${running.reused.images} 景、${running.reused.pairs} 对`:"")+(running.total?` · ${running.completed} / ${running.total}`:"");
+      el("stage").textContent=running.id.slice(0,8)+" · "+running.message+(running.reused?.images||running.reused?.pairs?` · 已复用 ${running.reused.images} 景、${running.reused.pairs} 对`:"")+(running.total?` · ${running.completed} / ${running.total}`:"");
       if(running.total){el("progress").max=running.total;el("progress").value=running.completed;}
       else el("progress").removeAttribute("value");
       timer=setTimeout(poll,1100);
@@ -570,42 +967,67 @@
       if(live(owner)&&historySeq===ticket){message(error.message,true);timer=setTimeout(poll,3000);}
     }
   }
+  el("watch").onclick=()=>{
+    const running=runs.find(active);if(busy||!running)return;
+    el("history").value=running.id;
+    changeHistory();
+    el("history").focus();
+  };
   el("cancel").onclick=()=>action(async valid=>{
-    const running=runs.find(active);if(!running)return;
+    const running=runs.find(active);if(!running||el("history").value!==running.id)return;
     const result=await request("/"+running.id+"/cancel",{});
     if(valid()){historySeq++;listRuns(runs.map(r=>r.id===result.id?result:r));}
   });
-  function changeHistory(){
+  function changeHistory(keepDraft=false){
     const [id,version]=el("history").value.split("/");
     const run=runs.find(r=>r.id===id);if(!run)return;
     if(!leave()){el("history").value=network.run_id+"/"+baseId;return;}
     watchId=null;buttons();
-    if(version)loadNetwork(id,version);
+    if(version)return loadNetwork(id,version);
     else{
-      dropNetwork();tab(false);message(active(run)?"":run.message,["failed","interrupted"].includes(run.status));
-      chosen=new Set(run.inputs.filter(f=>files.get(f.id)?.eligible).map(f=>f.id));
-      showChosen();
+      dropNetwork();tab(false);
+      const notes=[active(run)?"":run.message];
+      if(!keepDraft){
+        const same=!!ground&&run.guided===ground.run;
+        if(run.guided&&!same)notes.push("地形辅助需从原正射重新带入。");
+        else if(guided()&&!same)notes.push("已切回直接构网。");
+        el("guided").checked=same;planReview=null;page=0;el("find").value="";
+        chosen=available(run.inputs.map(f=>f.id));
+        if(chosen.size!==run.inputs.length)notes.push("已跳过 "+(run.inputs.length-chosen.size)+" 景不可用影像。");
+        groundFields();choices();showChosen();
+      }
+      message(notes.filter(Boolean).join(" "),["failed","interrupted"].includes(run.status));
       if(active(run))watchId=id;
     }
   }
-  el("history").onchange=changeHistory;
+  el("history").onchange=()=>changeHistory();
   async function loadNetwork(id,version){
+    if(network&&(network.run_id!==id||baseId!==version)){
+      dropNetwork();tab(false);buttons();
+    }
     const owner=epoch,seq=++jobSeq;
+    readingVersion=true;window.jointUI.showOffer(task,offerHint);
     el("history").value=id+"/"+version;message("正在读取控制网…");
     try{
       const data=await request("/"+id+"/review",{version});
       if(!live(owner)||jobSeq!==seq)return;
       message();setNetwork(data,version,true);
     }catch(error){if(live(owner)&&jobSeq===seq)message(error.message,true);}
+    finally{if(live(owner)&&jobSeq===seq){readingVersion=false;window.jointUI.showOffer(task,offerHint);}}
   }
   function dropNetwork(){
+    readingVersion=false;
+    el("origin")?.remove();
     clearTimeout(searchDelay);pageTicket++;window.measurementUI.close();window.controlSupport.close();window.connectivityUI.close();window.jointUI.close();window.cameraReplay.close();jobSeq++;network=null;excluded.clear();baseId=null;focus=null;refs=[];byImage=[];pointMap.clear();filtered=[];
     disconnect();discardPictures();
+    el("records").open=false;el("edit-search").value="";listEdits();csvDisplay=false;
+    for(const k of ["summary","point","point-list","index","range","pair-select"])el(k).replaceChildren();
   }
   function setNetwork(data,version,reset=false,keep=false){
+    if(network?.run_id!==data.run_id||network?.version!==data.version)el("origin")?.remove();
     clearTimeout(searchDelay);pageTicket++;
     if(reset||network?.run_id!==data.run_id){
-      discardPictures();pairIndex=0;dual=false;
+      discardPictures();pairIndex=0;dual=false;el("records").open=false;
     }
     network=data;baseId=version;if(!keep)excluded.clear();focus=null;
     const w=data.window;
@@ -624,7 +1046,8 @@
       pair.first=refs.length;
       for(const match of pair.matches){
         const i=refs.length,track=match[6];
-        refs.push({pair,match,listed:!track||!listed.has(track)});
+        const former=!track&&match[7]==="手动排除"?data.excluded_labels?.[match[8]??i+1]:null;
+        refs.push({pair,match,former,listed:!track||!listed.has(track)});
         if(track)listed.add(track);
         byImage[pair.left].push(i);byImage[pair.right].push(i);
       }
@@ -640,11 +1063,15 @@
   }
   function listEdits(){
     const entries=Object.values(network?.overrides||{}),q=el("edit-search").value.trim().toLowerCase();
-    el("edit-search").hidden=entries.length<=150;
+    const imported=network?.schedule?.mode==="import"||network?.schedule?.guided;
+    const held=network?.summary?.reviewed;
+    el("records").hidden=!entries.length;
+    el("record-label").textContent=(imported?"原图量测":"人工记录")+" · "+fmt(entries.length)+" 点"+(held?.tune||held?.check?"（含留出）":"");
+    el("edit-search").hidden=entries.length<=150&&!q;
     const types={horizontal:"平面",height:"高程",xyz:"三维"};
     const label=t=>t.track_id+" · "+window.measurementUI.stateName[t.status]+(types[t.kind]?" · "+types[t.kind]:"");
     const matches=q?entries.filter(t=>label(t).toLowerCase().includes(q)):entries;
-    el("edits").replaceChildren(option((network?.schedule?.mode==="import"||network?.schedule?.guided?"量测记录":"人工记录")+" · "+matches.length+(matches.length>150?"（前 150 条）":""),""),
+    el("edits").replaceChildren(option(!matches.length?"无符合条件的记录":"选点看原图"+(matches.length>150?"（前 150 条）":q?" · "+matches.length+" 条":""),""),
       ...matches.slice(0,150).map(t=>option(label(t),t.track_id)));
     el("edits").hidden=!entries.length;
   }
@@ -655,10 +1082,18 @@
     const origin=network,owner=epoch;
     const call=(kind,body)=>request("/"+origin.run_id+"/"+kind,{...body,base_version:origin.version});
     action(async valid=>{
-      const track=await call("point",{track_id:id});
+      let track;
+      try{track=await call("point",{track_id:id});}
+      catch(e){
+        if(!pair.review)throw e;
+        if(valid()&&origin===network&&pair.review.live())pair.review.warn(e.message);
+        return;
+      }
       if(!valid()||origin!==network)return;
+      if(pair.review&&!pair.review.live())return;
       window.measurementUI.open(origin,track,pair,call,(i,signal)=>artifact("image/"+i,signal),data=>{
         if(origin!==network||!live(owner))return;
+        if(pair.review)window.jointUI.close();
         setNetwork(data,data.version);
         const index=refs.findIndex(r=>r.match[6]===data.edit_track);
         if(index>=0){
@@ -666,7 +1101,7 @@
           setFocus(index,true);
         }
         const record=data.overrides[data.edit_track];
-        message("已另存 "+data.edit_track+" · "+window.measurementUI.stateName[record.status]+"。可从人工记录重新查看。");
+        message("已另存 "+data.edit_track+" · "+window.measurementUI.stateName[record.status]+"。可查看变更影响，复核父版相机和运行。");
         poll();
       });
     });
@@ -693,8 +1128,19 @@
   }
   el("filter").onsubmit=e=>{e.preventDefault();refilter(false);};
   el("reset").onclick=()=>{
-    if(network.version)restoreFilters();
-    else if(leave())loadNetwork(network.run_id,baseId);
+    if(busy||!network)return;
+    if(excluded.size){
+      if(excluded.size>1&&!confirm("撤销本次全部 "+excluded.size+" 个剔除标记？已保存版本保持不变。"))return;
+      excluded.clear();showPoint();buttons();
+      message("已撤销全部剔除标记，本版量测保持不变。");
+      el("points-tab").focus();
+    }else if(network.version){
+      restoreFilters();
+      el("thresholds-ratio").focus();
+    }else if(leave()){
+      el("history").focus();
+      loadNetwork(network.run_id,baseId);
+    }
   };
   el("save").onclick=()=>refilter(true);
   el("build-tab").onclick=()=>tab(false);
@@ -702,19 +1148,48 @@
   el("points-tab").onclick=()=>side(false);
   el("filter-tab").onclick=()=>side(true);
 
+  function sourceReview(data){
+    const changed=data.stale_images||[],info=node("details",undefined,"cn-source-review");
+    info.append(node("summary",changed.length+" 景原片已变化或无法读取 · 核对文件"));
+    for(const i of changed){
+      const image=data.images[i],name=node("div","第 "+(i+1)+" 景 · "+image.name);
+      name.title=image.path||image.name;info.append(name);
+    }
+    info.append(node("p","请核对原文件的位置和版本。若使用替换影像，请重新构网并平差。"));
+    return info;
+  }
+  function qualityWarnings(){
+    const warnings=network.summary.warnings;
+    // 已保存的旧版本仍含多景提示。只调整展示，不改动存档。
+    if(network.images.length!==2)return warnings;
+    return warnings.flatMap(w=>{
+      if(w!=="1 条连接缺少绕行路径，建议补选桥接影像")return [w];
+      return network.support?.without_checks||network.summary.reviewed?.check?[]:["未留出终检点，不能仅凭拟合偏差判断两景的相对精度"];
+    });
+  }
   function summary(){
     const s=network.summary,block=el("summary");block.replaceChildren();
-    for(const [n,title] of [[network.images.length,"景"],[s.points,"同名点"],[s.measures,"量测"],[s.kept,"保留匹配"]]){
+    const held=s.reviewed?.tune||s.reviewed?.check;
+    for(const [n,title] of [[network.images.length,"景"],[s.points,held?"拟合点":"同名点"],[s.measures,held?"拟合量测":"量测"],[s.kept,"保留匹配"]]){
+      if(title==="保留匹配"&&network.images.length===2&&s.kept===s.points)continue;
       const span=node("span");span.append(node("strong",fmt(n)),title);block.append(span);
     }
     block.append(node("span",s.connected?"全网连通":s.components.length+" 个连通组","cn-tag"+(s.connected?"":" cn-alert")));
     const singles=s.components.filter(c=>c.length===1).map(c=>c[0]+1);
     if(singles.length)block.append(node("span","孤立影像 "+singles.join("、"),"cn-tag cn-alert"));
-    if(s.reviewed?.tune||s.reviewed?.check)block.append(node("span",`调参 ${s.reviewed.tune||0} · 终检 ${s.reviewed.check||0}`,"cn-tag"));
+    if(held)block.append(node("span",`另留出　调参 ${s.reviewed.tune||0} · 终检 ${s.reviewed.check||0}`,"cn-tag"));
     if(network.window)block.append(node("span","仅绘制本批匹配","cn-tag"));
     if(!network.version)block.append(node("span","预览","cn-tag cn-alert"));
     if(s.excluded)block.append(node("span","累计手动剔除 "+s.excluded,"muted"));
-    block.append(node("span",undefined,"spacer"),btn("质量详情"+(s.warnings.length?" · "+s.warnings.length+" 条提示":""),quality));
+    block.append(node("span",undefined,"spacer"));
+    if(network.version&&network.base_version){
+      const impact=btn("变更影响",showImpact);impact.id="cn-impact";
+      impact.title="与父版比较并定位相关相机解和生产运行";
+      block.append(impact);
+    }
+    const count=qualityWarnings().length;
+    block.append(btn("质量详情"+(count?" · "+count+" 条提示":""),quality));
+    if(network.stale_images?.length)block.append(sourceReview(network));
   }
   function table(headers,rows){
     const t=node("table"),head=t.createTHead().insertRow(),body=t.createTBody();
@@ -724,6 +1199,48 @@
       for(const cell of cells)row.insertCell().append(cell);
     }
     return t;
+  }
+  function showImpact(){
+    if(!network?.version||!network.base_version||unsaved()||busy)return;
+    const source=network,owner=epoch,dialog=el("report"),body=el("report-body");
+    const here=()=>live(owner)&&network===source&&!unsaved();
+    action(async valid=>{
+      const report=await request("/"+source.run_id+"/support",{view:"impact",base_version:source.version});
+      if(!valid()||!here()||report.version!==source.version||report.parent!==source.base_version)return;
+      const ids=list=>list.map(i=>i+1).join("、")||"无";
+      async function parent(preferred){
+        if(!here())return;
+        dialog.close();
+        await loadNetwork(source.run_id,report.parent);
+        if(live(owner)&&network?.run_id===source.run_id&&network.version===report.parent&&preferred)showAdjustment(preferred);
+      }
+      const view=id=>btn(id,async()=>{
+        if(!here())return;
+        dialog.close();
+        try{await window.productionUI.showRun(id);}
+        catch(e){if(live(owner))message(e.message,true);else status(e.message,true);}
+      });
+      dialog.querySelector("h2").textContent="量测版本变更影响";
+      body.replaceChildren(btn("查看父版 "+report.parent.slice(0,8),()=>parent()),
+        node("p",`当前版本 ${report.version.slice(0,8)} · 拟合地物变化 ${report.fit_tracks} 个 · 留出记录变化 ${report.held_tracks} 个 · 双景直接量测变化 ${report.pairs.length} 对`),
+        node("p","拟合量测直接变化的影像序号　"+ids(report.direct)));
+      if(report.held_tracks)body.append(node("p","调参或终检记录有变化，请按同一留出集合重新核对结果。","warning"));
+      if(report.direct.length){
+        body.append(node("p","以下为父版的关联记录。列出涉及变化的整组相机，含锚景。用新量测生产时请重新求解并核对下游，旧版可回看。","muted"));
+        if(report.solutions.length)body.append(table(["相机解编号 · 点击回看","需复核的解算组（景号）"],
+          report.solutions.map(r=>[btn(r.id,()=>parent({id:r.id,sha256:r.sha256})),r.groups.map(ids).join(" / ")])));
+        else body.append(node("p","未查到可核验的关联相机解。"));
+        const kinds={pair:"双景量测",camera:"改正相机",derived:"上游引用"};
+        const states={queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",interrupted:"已中断",cancelled:"已停止"};
+        if(report.runs.length)body.append(table(["生产运行编号 · 点击回看","方案","状态","引用依据"],
+          report.runs.map(r=>[view(r.id),r.title,states[r.status]||r.status,
+            kinds[r.kind]+" · "+(r.via?r.via.slice(0,8):"景号 "+ids(r.indices))])));
+        else body.append(node("p","未查到可核验的关联生产运行。"));
+        body.append(node("p","仅按本任务内的版本和冻结快照追溯。上游引用表示可能受影响，实际变化仍需复核。","muted"));
+      }else body.append(node("p","未发现拟合输入变化。仅编辑锁或留出记录变化时，不推断相机需要更新。"));
+      for(const issue of report.issues)body.append(node("p",issue,"warning"));
+      dialog.showModal();
+    });
   }
   const rejection=p=>Object.entries(p.rejected||{}).map(([reason,n])=>reason+" "+n).join(" · ");
   function supplementControls(){
@@ -747,7 +1264,7 @@
         open.textContent=panel.hidden?"查看补试连接":"收起补试";
         return;
       }
-      if(unsaved()){info.textContent="请先另存量测或清除待剔除的标记，再打开初始自动版本。";return;}
+      if(unsaved()){info.textContent="请先另存量测或清除待剔除的标记，再从已保存版本补试。";return;}
       open.disabled=true;info.textContent="正在核对原版影像、相机和测量方法…";
       try{
         const data=await query({});
@@ -768,7 +1285,10 @@
       let offset=0,preview=null,ticket=0,sending=false;
       const tools=row(),filter=node("select"),box=node("div"),range=node("span"),bottom=row();
       info.textContent=`实测 ${data.current.count} 组 · ${data.current.weak_edges.length} 条连接没有绕行路径 · 可补试 ${entries.length} 对`;
-      const notice=node("p","补试沿用原自动版本的相机、参数、分组和检测表，另建控制网。人工编辑保留在原版本。只在实测通过后计入连通。","muted");
+      const keep=data.inherit;
+      const notice=node("p",keep?
+        `从已保存的 ${source.version.slice(0,8)} 分支。沿用 ${keep.tracks} 个地物、${keep.measures} 条量测，含 ${keep.inactive} 条停用量测和 ${keep.locked} 个带锁地物。新提名与人工记录、分组或锁定冲突时保留原量测，冲突另列复核。`:
+        "补试沿用原自动版本的相机、参数、分组和检测表，另建控制网。只在实测通过后计入连通。","muted");
       for(const [key,label] of [["all","全部候选"],["selected","已勾选"],["joins","跨组"],["bypass","可绕行"],["cross","跨源"]])
         filter.append(option(label,key));
       if(dense.length){
@@ -884,7 +1404,8 @@
           preview=d.reviewed;
           hint.className=reuse_possible?"":"warning";
           hint.textContent=(retry.length?`拟合区加密 ${retry.length} 对，采用间距仍为 ${d.summary.spacing} px。`:"")+`共尝试 ${count} 对。若补试均成功，连通组 ${a.count} → ${b.count}，缺少绕行路径的连接 ${a.weak_edges.length} → ${b.weak_edges.length}，关键中转景 ${a.articulations.length} → ${b.articulations.length}。`+
-            (reuse_possible?`原 ${previous} 对中 ${cached} 对有缓存，逐一核验并复用。缺失或损坏的匹配重算，全部量测重新反投。`:
+            (d.summary.inherit?`复核原像及父版本摘要，保留已审核量测。仅匹配本次勾选的 ${selected.size} 对，每对最多 ${maximum} 个拟合点。原版仍可打开。`:
+            reuse_possible?`原 ${previous} 对中 ${cached} 对有缓存，逐一核验并复用。缺失或损坏的匹配重算，全部量测重新反投。`:
               `总点数受限，每对上限从 ${previous_max} 降至 ${maximum}，需重新匹配全部像对。`);
         }catch(e){
           if(ready()&&ticket===id){preview=null;hint.className="warning";hint.textContent=e.message;}
@@ -897,6 +1418,53 @@
       if(route)focusRoute();else{change();show(0);}
     }
     return pane;
+  }
+  function inheritedReview(supplement){
+    const source=network,owner=epoch,keep=supplement.inherit;
+    const panel=node("section",undefined,"cn-supplement"),tools=row(),content=node("div");
+    const parent=btn(supplement.retry?"查看重试前版本":"查看补试前版本",()=>{
+      if(!live(owner)||network!==source||!leave())return;
+      el("report").close();
+      loadNetwork(supplement.parent,supplement.version);
+    });
+    tools.append(parent);
+    panel.append(node("p",`从 ${supplement.version.slice(0,8)} 继承 ${keep.tracks} 个地物、${keep.measures} 条量测，新增 ${supplement.additional_tracks} 个地物。旧版保留原有编辑与分组。`),tools,content);
+    if(!supplement.conflicts||!source.version)return panel;
+    const reason={reviewed:"已人工复核或锁定",holdout_conflict:"用途不一致",track_conflict:"地物或同景位置冲突",
+      reserved_pixel:"与受保护量测落在同一像元"};
+    const open=btn("复核隔离提名 · "+supplement.conflicts,()=>show(0));
+    open.id="cn-inherited-conflicts";tools.append(open);
+    let ticket=0;
+    async function show(page){
+      const id=++ticket;
+      const valid=()=>id===ticket&&live(owner)&&network===source&&panel.isConnected;
+      content.replaceChildren(node("p","正在核对补试版本…"));
+      try{
+        const result=await request("/"+source.run_id+"/supplement",{version:source.version,conflict_page:page});
+        if(!valid())return;
+        const pages=Math.ceil(result.total/25),nav=row();
+        if(page)nav.append(btn("上一页",()=>show(page-1)));
+        nav.append(node("span",`第 ${page+1} / ${pages} 页`));
+        if(page+1<pages)nav.append(btn("下一页",()=>show(page+1)));
+        const entries=result.items.map(item=>{
+          const [left,right]=item.pair,links=row();
+          for(const code of item.tracks){
+            const action=btn(code,()=>{
+              if(!valid()||unsaved())return;
+              el("report").close();editor(code,{left,right,proposal:item});
+            });
+            action.disabled=!!source.stale||unsaved();
+            links.append(action);
+          }
+          const coords=item.native.map(v=>v.map(k=>k.toFixed(2)).join(", ")).join(" ↔ ");
+          return [`${left+1}–${right+1}`,reason[item.reason]||item.reason,
+            ({fit:"拟合",tune:"调参",check:"终检"})[item.purpose],coords,links];
+        });
+        content.replaceChildren(node("p","此处保留补试时的冲突证据，未自动采用。点地物编号查原图并独立核实，修改需另存版本。请勿将留出点用于拟合。","warning"),nav,
+          table(["景对","隔离原因","提名用途","提名列、行（0 基）","复核原量测"],entries));
+      }catch(error){if(valid())content.replaceChildren(node("p",error.message,"warning"));}
+    }
+    return panel;
   }
   function sceneSupport(index,binding,peer=null,focusGap=null){
     if(!network?.version||unsaved())return;
@@ -950,11 +1518,14 @@
     }
     if(network.support){
       const v=network.support;
-      b.append(node("p","唯一支撑地物 "+(v.single_tracks.join("、")||"无")+" · 缺少绕行路径 "+
+      if(network.images.length===2){
+        if(v.weak_edges.length)b.append(node("p","双景只有一条连接，没有绕行路径。无需为此增加第三景，请核对同名点及其分布。"));
+        if(v.single_tracks.length)b.append(node("p","唯一支撑地物 "+v.single_tracks.join("、")));
+      }else b.append(node("p","唯一支撑地物 "+(v.single_tracks.join("、")||"无")+" · 缺少绕行路径 "+
         (v.weak_edges.map(([a,z])=>(a+1)+"–"+(z+1)).join("、")||"无")+" · 多条匹配共用同一地物 "+v.repeated_tracks+" 个"));
       b.append(node("p","支持跨度为原图列、行方向的最外侧量测间距占比。边界外缺少直接量测，跨度内仍可能有空白。","muted"));
     }
-    for(const warning of s.warnings)b.append(node("p",warning,"warning"));
+    for(const warning of qualityWarnings())b.append(node("p",warning,"warning"));
     b.append(node("p","占格率表示 8 × 8 网格中含量测的格子比例。像对取两景较低值。拟合偏差以原图像素计，无法据此判定相机重投影精度。","muted"));
     if(unsaved())b.append(node("p","另存筛选版本后可检查每一景的量测分布和空白区。","muted"));
     b.append(table(["序号","影像","尺寸","特征","量测","占格率","列 / 行跨度","逐景复核"],network.images.map((f,i)=>
@@ -975,13 +1546,24 @@
       log.ontoggle=()=>{if(log.open&&log.children.length===1)log.append(showPlan(network.schedule,network));};
       b.prepend(log);
       const plan=network.schedule;
+      if(plan.sift_retry){
+        const t=plan.sift_retry;
+        b.prepend(node("p",`继承 SIFT 版本 ${t.version.slice(0,8)} · 只重试 ${t.pairs.length} 对 · 隔离与原版占用像元相交的候选 ${t.isolated} 条`),
+          btn("查看重试前版本",()=>{
+            if(!leave())return;
+            el("report").close();loadNetwork(t.parent,t.version);
+          }));
+      }
       const canDensify=plan.guided?.options?.methods?.includes("gradient")&&
         plan.pairs.some(p=>p.planned&&!p.denser&&!p.measured&&(p.nearby||p.common_interior));
-      if(plan.guided?.support&&(plan.count<plan.total||canDensify)&&network.version&&!network.base_version&&!network.stale)
+      if(plan.guided?.support&&(plan.count<plan.total||canDensify)&&network.version&&!network.stale)
         b.prepend(supplementControls());
       if(plan.supplement){
         const a=plan.supplement;
-        b.prepend(node("p",`补试来源 ${a.parent.slice(0,8)} · 增加 ${a.links.length} 对${a.densify?.length?" · 加密 "+a.densify.length+" 对":""} · 实测连通组 ${a.current.count} → ${network.support.count} · 缺少绕行路径 ${a.current.weak_edges.length} → ${network.support.weak_edges.length} 条`));
+        if(a.inherit)b.prepend(inheritedReview(a));
+        const scope=a.retry?`重试 ${a.retry.length} 对 · 仍失败 ${plan.pairs.filter(p=>p.planned&&p.failure!=null).length} 对`:
+          `增加 ${a.links.length} 对${a.densify?.length?" · 加密 "+a.densify.length+" 对":""}`;
+        b.prepend(node("p",`来源 ${a.parent.slice(0,8)} · ${scope} · 实测连通组 ${a.current.count} → ${network.support.count} · 缺少绕行路径 ${a.current.weak_edges.length} → ${network.support.weak_edges.length} 条`));
       }
     }
     el("report").querySelector("h2").textContent="控制网质量";el("report").showModal();
@@ -1010,21 +1592,46 @@
     window.cameraReplay.open(network,(suffix="",body)=>request("/"+run+"/readbacks"+suffix,body),
       (path,body)=>artifact("readbacks/"+path,undefined,body),table);
   };
-  el("bundle").onclick=()=>{
+  function showAdjustment(preferred=null){
     if(!network?.version||unsaved())return message("请先另存量测与筛选版本。",true);
-    const run=network.run_id;
+    const source=network,run=source.run_id,owner=epoch;
+    const review={
+      load:(binding,index,filters)=>request("/"+run+"/support",{view:"residuals",base_version:source.version,binding,index,...filters}),
+      open:(row,batch=[row],reviewUI)=>{
+        // A failed solver has only diagnostic locations, no frozen residual table.
+        if(!reviewUI){
+          if(!live(owner)||network!==source||source.stale||unsaved())return;
+          window.jointUI.close();
+          return editor(row.track,{left:row.index,right:row.peer??(row.index===0?1:0)});
+        }
+        const navigate=position=>{
+          if(!live(owner)||network!==source||source.stale||unsaved()||!batch[position]||!reviewUI.live())return;
+          const {track,index,peer,rejected,length}=batch[position];
+          editor(track,{left:index,right:peer??(index===0?1:0),
+            review:{position,total:batch.length,navigate,peer,rejected,length,...reviewUI}});
+        };
+        navigate(0);
+      }
+    };
     window.jointUI.open(network,(suffix="",body)=>request("/"+run+"/solutions"+suffix,body),
-      path=>artifact("solutions/"+path),table,sceneSupport,connectivity);
-  };
-  el("adjust").onclick=()=>action(async()=>{
-    const p=network.pairs[pairIndex];
-    await window.productionUI.useNetwork([p.left,p.right].map(i=>network.images[i].id),{run_id:network.run_id,version:network.version});
-    status("已带入控制网与两景影像，请核对相机信息和双景平差方案。");
+      path=>artifact("solutions/"+path),table,sceneSupport,connectivity,preferred,review);
+  }
+  el("bundle").onclick=()=>showAdjustment();
+  el("adjust").onclick=()=>action(async valid=>{
+    const source=network,route=pairRoute(),index=pairIndex,mode=dual;
+    const stillHere=()=>valid()&&source===network&&index===pairIndex&&mode===dual&&
+      !!source?.version&&!source.stale&&!unsaved();
+    if(!route||!stillHere())return;
+    const used=await window.productionUI.useNetwork(route.ids,{run_id:source.run_id,version:source.version},stillHere);
+    if(used===false){
+      if(stillHere())message("已取消带入，保留当前控制网和原处理设置。");
+    }else if(current?.id===source.task_id)status("已带入控制网 "+source.version.slice(0,8)+" 和两景影像，请检查双景平差方案。");
   });
 
   // 原图坐标从像素中心 0 开始；预览图和画布尺寸均不参与几何筛选。
   const measure=(ref,index)=>ref.match.slice(ref.pair.left===index?0:2,ref.pair.left===index?2:4);
-  const labelFor=i=>refs[i].match[6]||"候选 "+(refs[i].match[8]??(i+1));
+  const candidateFor=i=>"候选 "+(refs[i].match[8]??(i+1));
+  const labelFor=i=>refs[i].match[6]||refs[i].former||candidateFor(i);
   const qualityOf=ref=>ref.match[7]||"保留";
   function matchesFilter(ref,mode){
     return !mode||(mode==="kept")===!!ref.match[6];
@@ -1035,7 +1642,8 @@
     filtered=[];
     for(let i=start;i<end;i++){
       const ref=refs[i];
-      if((dual||ref.listed)&&matchesFilter(ref,mode)&&(!query||labelFor(i).toLowerCase().includes(query)))filtered.push(i);
+      if((dual||ref.listed)&&matchesFilter(ref,mode)&&
+         (!query||labelFor(i).toLowerCase().includes(query)||ref.former&&candidateFor(i).includes(query)))filtered.push(i);
     }
     position=filtered.indexOf(focus);
     if(position<0&&focus!==null&&refs[focus].match[6])position=filtered.findIndex(i=>refs[i].match[6]===refs[focus].match[6]);
@@ -1070,18 +1678,38 @@
     const point=el("point"),list=el("point-list");point.replaceChildren();list.replaceChildren();
     if(focus===null){
       const pair=network.pairs[pairIndex];
-      point.append(node("p",dual&&pair.note?pair.note:network.summary.candidates?"没有符合显示条件的点。":"没有候选匹配。请在质量详情中检查像对说明。","muted"));return;
+      point.append(node("p",dual&&pair?.note?pair.note:network.summary.candidates?"没有符合显示条件的点。":"没有候选匹配。请在质量详情中检查像对说明。","muted"));
+      const query=el("id").value.trim();
+      if(query&&!el("records").hidden){
+        point.append(btn("在原图记录中查找",()=>{
+          el("records").open=true;el("edit-search").value=query;listEdits();
+          el("edit-search").hidden=false;el("edit-search").focus();
+        }));
+      }
+      return;
     }
     const ref=refs[focus],p=ref.pair,match=ref.match,id=match[6],marked=excluded.has(id);
     point.append(node("span",marked?"待剔除":id?"保留":"剔除","cn-tag"+(!id||marked?" cn-alert":"")),node("strong",labelFor(focus)));
-    if(!id)point.append(node("p",qualityOf(ref),"error"));
-    point.append(node("p",`像对 ${p.left+1} ＋ ${p.right+1} · 近邻比 ${fmt(match[4],"",3)} · 偏差 ${fmt(match[5]," px")}`));
+    if(!id)point.append(node("p",qualityOf(ref)+(ref.former?" · "+candidateFor(focus):""),"error"));
+    const metrics=["像对 "+(p.left+1)+" ＋ "+(p.right+1)];
+    if(Number.isFinite(match[4]))metrics.push("近邻比 "+fmt(match[4],"",3));
+    if(Number.isFinite(match[5]))metrics.push("偏差 "+fmt(match[5]," px"));
+    point.append(node("p",metrics.join(" · ")));
     const track=pointMap.get(id)?.measures||[[p.left,...match.slice(0,2)],[p.right,...match.slice(2,4)]];
     const d=node("details");d.open=true;
-    d.append(node("summary",track.length+" 景量测 · 列 / 行（0 基）"));
-    for(const [index,x,y] of track){
-      const loc=node("p",(index+1)+"　"+fmt(x)+" / "+fmt(y),"muted");loc.title=network.images[index].name;d.append(loc);
+    const title=node("summary"),mode=node("label",undefined,"cn-xy-mode"),toggle=node("input"),coords=node("div");
+    toggle.type="checkbox";toggle.id="cn-xy-base";toggle.checked=csvDisplay;
+    mode.append(toggle,"按 CSV 从 1 起算");mode.title="仅切换这里的显示。原图编辑和 JSON 从 0 起算。";
+    d.append(title,mode,coords);
+    function drawCoords(){
+      const base=csvDisplay?1:0;
+      title.textContent=track.length+" 景量测 · 列 / 行（从 "+base+" 起）";
+      coords.replaceChildren(...track.map(([index,x,y])=>{
+        const loc=node("p",(index+1)+"　"+fmt(x+base)+" / "+fmt(y+base),"muted");
+        loc.title=network.images[index].name;return loc;
+      }));
     }
+    toggle.onchange=()=>{csvDisplay=toggle.checked;drawCoords();};drawCoords();
     point.append(d,btn("放大定位",()=>centerFocus(true)));
     if(!dual)point.append(btn("检查像对",()=>choosePair(network.pairs.indexOf(p),focus)));
     if(id&&network.version&&!network.stale)point.append(btn("原图量测",()=>editor(id,p)));
@@ -1090,7 +1718,9 @@
         if(busy)return;
         if(excluded.has(id))excluded.delete(id);else excluded.add(id);
         showPoint();buttons();paint();
+        el("mark").focus({preventScroll:true});
       });
+      mark.id="cn-mark";
       mark.title="标记后另存筛选结果，原版本保持不变";point.append(mark);
     }
     // 只绘制当前位置附近的一页，长列表也能逐点查看。
@@ -1098,7 +1728,7 @@
     for(let k=begin;k<Math.min(filtered.length,begin+40);k++){
       const i=filtered[k],r=refs[i],b=btn("",()=>setFocus(i,true));
       b.setAttribute("aria-current",String(k===position));
-      const info=excluded.has(r.match[6])?"待剔除":r.match[6]?fmt(r.match[5]," px"):qualityOf(r);
+      const info=excluded.has(r.match[6])?"待剔除":r.match[6]?(Number.isFinite(r.match[5])?fmt(r.match[5]," px"):"保留"):qualityOf(r);
       b.append(node("span",labelFor(i)),node("small",info));
       b.title=info;list.append(b);
     }
@@ -1293,56 +1923,186 @@
   el("pair").onclick=()=>choosePair(focus===null?pairIndex:network.pairs.indexOf(refs[focus].pair),focus);
   el("grid").onclick=()=>{if(network.window)return pageMatches({pair:null,text:""});dual=false;showViews();};
 
+  async function nearbyMeasurements(source,owner,bar){
+    const info=node("span","正在核对问题位置附近的原版拟合点…","muted");
+    bar.append(info);
+    const liveBar=()=>bar.isConnected&&live(owner)&&network?.run_id===source.run_id&&network.version===source.version;
+    try{
+      const data=await source.review.nearby();
+      if(!liveBar())return;
+      if(data.origin.run_id!==source.run_id||data.origin.version!==source.version||
+         data.options.purpose!=="fit")throw Error("拟合点版本已变，未带入位置。");
+      if(!data.markers.length){
+        info.textContent=data.total?"当前版本没有可定位的拟合点，请手动查看原像。":"当前范围关联的影像没有保留的直接拟合连接。";
+        return;
+      }
+      const guided=data.basis==="guided";
+      info.textContent=(guided?"按构网时两端位置":"按改正相机两端位置")+" · 框内 "+data.inside+
+        " 条 · 可定位 "+data.located+" / "+data.total+" 条拟合连接";
+      const menu=node("select");
+      menu.setAttribute("aria-label","问题位置附近的拟合同名点");
+      for(const [i,m] of data.markers.entries()){
+        const distance=m.inside?"两端在框内":"框外最远端距框 "+fmt(m.distance," m");
+        menu.append(option(m.track+" · "+m.edge.map(k=>k+1).join(" ＋ ")+" · "+distance,i));
+      }
+      const currentMarker=()=>data.markers[Number(menu.value)];
+      async function locate(){
+        if(!liveBar())return;
+        const m=currentMarker();
+        const i=network.pairs.findIndex(p=>p.left===m.edge[0]&&p.right===m.edge[1]);
+        if(i<0)return message("这条直接连接已不可用，请重新打开原版本。",true);
+        if(network.window)await pageMatches({pair:i,text:m.track,state:"kept"},m.track);
+        if(!liveBar()||currentMarker()!==m)return;
+        const index=refs.findIndex(r=>r.pair===network.pairs[i]&&r.match[6]===m.track);
+        if(index<0)return message("当前页未找到对应量测，请按点号核对原网。",true);
+        if(!network.window){el("state").value="kept";choosePair(i,index);}
+        setFocus(index);centerFocus(true);
+      }
+      const focusHere=btn("图上定位",()=>locate().catch(fail));
+      const open=btn("查看两景原像",()=>{
+        if(!liveBar())return;
+        const m=currentMarker();
+        const defect=(m.inside?"两端在框内":"较远端距框 "+fmt(m.distance," m"))+
+          (guided?" · 构网时位置":" · 两端相对平面差 "+fmt(Math.hypot(...m.adjusted)," m"));
+        window.jointObservations.open(data,{...m,guided,defect});
+      });
+      bar.append(menu,focusHere,open);
+      if(data.inside)await locate();
+    }catch(error){if(liveBar())info.textContent=error.message+" 可手动核对原网。";}
+  }
+  async function reviewOrigin(source,owner){
+    const {ids,label,projection,back}=source.review;
+    const indices=ids.map(id=>network.images.findIndex(f=>f.id===id));
+    const match=indices.length===2&&indices.every(i=>i>=0)&&indices[0]!==indices[1]?
+      network.pairs.findIndex(p=>indices.includes(p.left)&&indices.includes(p.right)):-1;
+    if(match>=0)await choosePair(match);
+    if(!live(owner)||network?.run_id!==source.run_id||network.version!==source.version)return;
+    const bar=node("div",undefined,"cn-row"),text=node("span",label);
+    bar.id="cn-origin";
+    text.title=projection||"";
+    if(ids.length&&match<0)text.append(node("span"," · 此网络没有这两景的直接匹配边","prod-gap"));
+    if(source.adjustment)bar.append(btn("核对原相机解 "+source.adjustment.id.slice(0,8),()=>showAdjustment(source.adjustment)));
+    bar.prepend(text);
+    bar.append(btn("返回问题位置",()=>{
+      if(unsaved())return message("请先另存控制网或还原未保存的调整，再返回成果。",true);
+      back().catch(fail);
+    }),btn("收起",()=>bar.remove()));
+    el("message").after(bar);
+    if(source.review.nearby&&!network.stale)await nearbyMeasurements(source,owner,bar);
+  }
   async function open(){
     const changed=task!==current.id,requested=handOff?.ids,links=handOff?.links,version=handOff?.version;
-    const back=handOff?.ground?.resume;
+    const back=handOff?.ground?.resume,runId=handOff?.runId;
+    // Returning from local selection with the same images is a merge. The
+    // draft positions are remapped by image id in updateOrder before merging.
+    const returning=!changed&&links?.length&&!ground&&!handOff.ground;
+    const reuse=returning&&requested.length===chosen.size&&requested.every(id=>chosen.has(id));
+    const previous=!changed&&!handOff?el("history").value:null;
+    const building=previous!==null&&!el("build").hidden;
     ground=handOff?.ground?{run:handOff.ground.run,version:handOff.ground.version,ids:back?.allIds||requested}:!handOff&&!changed?ground:null;
     handOff=null;close();task=current.id;
-    window.jointUI.showOffer(task);
     const owner=epoch;
     if(changed){
       chosen.clear();el("setup").reset();el("find").value="";el("overlay").checked=el("link").checked=true;page=0;
+      el("normal").open=el("links").open=el("strategy").open=el("import-box").open=false;
     }
     el("guided").checked=!!ground&&(!!requested||el("guided").checked);
+    if(changed||requested){
+      el("link-update").hidden=true;el("settings-scroll").scrollTop=0;
+      if(!reuse){
+        chosenOrder=[];el("direct").value="";el("links").open=false;
+        if(requested&&!(returning&&el("mode").value==="all"))el("mode").value="auto";
+      }
+    }
     if(requested)el("find").value="";
     resetLayout();el("layout").open=false;
-    el("ground-file").value="";planReview=null;
+    if(previous===null){el("ground-file").value="";el("ground-file").onchange?.();}
+    planReview=null;
     setBusy(true);tab(false);message("正在读取任务影像和控制网记录…");
     el("choices").replaceChildren();el("chosen").replaceChildren();el("history").replaceChildren();
     try{
       const data=await request();if(!live(owner))return;
-      prefix=data.prefix;inputs=data.inputs;files=new Map(inputs.map(f=>[f.id,f]));
-      chosen=new Set((requested||[...chosen]).filter(id=>files.get(id)?.eligible));
+      prefix=data.prefix;maxEdges=data.max_edges;inputs=data.inputs;files=new Map(inputs.map(f=>[f.id,f]));
+      const draft=requested||[...chosen];
+      chosen=available(draft);
       message();page=0;choices();showChosen();
-      listRuns(data.runs,data.runs[0]?.id);
+      const key=version?version.run_id+"/"+version.version:runId??(requested?"":previous??data.runs[0]?.id);
+      listRuns(data.runs,key);
+      if(key&&!el("history").value){
+        message("指定的构网记录已不可用，请重新选择历史记录。",true);return;
+      }
       if(version){
         await loadNetwork(version.run_id,version.version);
+        if(live(owner)&&network?.run_id===version.run_id&&network.version===version.version){
+          if(version.review)await reviewOrigin(version,owner);
+          else if(version.adjustment)showAdjustment(version.adjustment);
+        }
       }else if(requested){
-        el("mode").value="auto";planReview=null;
-        el("direct").value=chosen.size===requested.length?(links||[]).join(", "):"";
-        if(chosen.size!==requested.length)message("有影像无法用于构网，请检查本地输入。",true);
+        if(chosen.size!==requested.length)message("有影像无法用于构网，未带入推荐像对。请检查本地输入。",true);
+        else if(links?.length){
+          if(!reuse)el("strategy").open=false;
+          receiveLinks(links,true);
+        }
         else message(`已带入 ${chosen.size} 景本地影像。请核对匹配设置后构建控制网。`);
-      }else if(data.runs.length)changeHistory();
+      }else if(el("history").value){
+        const same=previous===el("history").value;
+        await changeHistory(same);
+        if(!live(owner))return;
+        if(same&&building&&network)tab(false);
+      }
+      if(!requested&&draft.length!==chosen.size&&previous!==null&&!network)
+        message("有影像已不可用，请核对构网选择。",true);
     }catch(error){if(live(owner))message(error.message,true);}
     finally{if(live(owner))setBusy(false);}
     if(back&&live(owner)&&guided()){
       el("mode").value=back.mode;el("neighbors").value=back.neighbors;
       if(chosen.size===requested.length)el("direct").value=back.direct;
+      el("links").open=back.mode==="manual";
+      planning();buttons();
       if(back.matchFile){
         // A FileList is live in some WebKit builds. Rebuild it after reset.
         const picked=new DataTransfer();
-        picked.items.add(back.matchFile);el("ground-file").files=picked.files;
+        picked.items.add(back.matchFile);el("ground-file").files=picked.files;el("ground-file").onchange?.();
       }
       await craterForm.resume(back.saved);
     }
   }
   function close(){
     craterForm.reset();
+    historyReady=false;
+    catalogPending=catalogFocus=choiceAvailable=matchAvailable=false;
     epoch++;historySeq++;watchId=null;clearTimeout(timer);el("report").close();
-    runs=[];prefix=null;inputs=[];files.clear();dropNetwork();el("activity").hidden=true;
+    runs=[];prefix=maxEdges=null;inputs=[];files.clear();dropNetwork();el("activity").hidden=true;
   }
-  function useInputs(ids,links=[],ground=null){handOff={ids,links,ground};window.workbenchView.show("control-panel");}
-  function showVersion(version){handOff={version};window.workbenchView.show("control-panel");}
+  function transfer(next){
+    handOff=next;
+    // 用户可取消离开尚未保存的版本，取消后不应在下一次刷新时再带入。
+    try{window.workbenchView.show("control-panel");}finally{handOff=null;}
+  }
+  function useInputs(ids,links=[],ground=null){transfer({ids,links,ground});}
+  function catalogAdded(id){
+    if(id!==task||!live(epoch))return;
+    catalogPending=busy;
+    if(busy)return;
+    action(async valid=>{
+      const data=await request();
+      if(!valid()||catalogPending)return;
+      const first=!inputs.length;
+      prefix=data.prefix;maxEdges=data.max_edges;
+      inputs=data.inputs;files=new Map(inputs.map(f=>[f.id,f]));
+      chosen=available([...chosen]);
+      planReview=null;page=0;
+      if(first){el("find").value="";el("settings-scroll").scrollTop=0;}
+      choices();showChosen();
+    });
+  }
+  function focusCatalog(id){
+    if(id!==task||!live(epoch))return;
+    catalogFocus=busy;
+    if(!busy&&inputs.length&&!el("find").hidden&&!document.querySelector("dialog[open]"))el("find").focus();
+  }
+  function showVersion(version){transfer({version});}
   el("refresh").onclick=()=>{if(leave())open();};
-  window.controlUI={open,close,useInputs,showVersion,unsaved,canLeave:()=>task!==current?.id||leave()};
+  window.controlUI={open,close,catalogAdded,focusCatalog,useInputs,showVersion,sourceReview,unsaved,canLeave:()=>task!==current?.id||leave(),
+    showRun(runId){transfer({runId});}};
 })();

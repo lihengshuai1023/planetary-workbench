@@ -167,8 +167,6 @@ class Partition:
 def seeds(left, right, origin, core_bounds, opts, reach):
     """One well-textured centre per cell, independent of other tiles' results."""
     h, w = left["mask"].shape
-    for v in (left, right):
-        v["gradient"] = gradient_image(v["norm"])
     a, b = [np.maximum(0., cv.cornerMinEigenVal(v["norm"], blockSize=15, ksize=3)) for v in (left, right)]
     quality = np.sqrt(a*b)
     quality[(left["dist"] <= MARGIN) | (right["dist"] <= RADIUS+5)] = 0
@@ -189,7 +187,7 @@ def seeds(left, right, origin, core_bounds, opts, reach):
                 yield xx+u, yy+v
 
 
-def candidates(sources, opts, proposed, rejected):
+def candidates(sources, opts, proposed, rejected, *, holdout_only=False):
     width, height = sources[0].RasterXSize, sources[0].RasterYSize
     reach = min(opts["search"], opts.get("gradient_search", 32))
     halo = 2*reach+2*MARGIN
@@ -212,6 +210,10 @@ def candidates(sources, opts, proposed, rejected):
                 if not left or not right:
                     rejected["gradient_weak"] += 1
                     continue
+                count_only = holdout_only and purpose == "fit"
+                if not count_only:
+                    for v in (left, right):
+                        v["gradient"] = gradient_image(v["norm"])
                 accepted = []
                 for a in seeds(left, right, (x0,y0), (x,y,x1,y1), opts, reach):
                     p = [a[0]+x0,a[1]+y0]
@@ -219,6 +221,8 @@ def candidates(sources, opts, proposed, rejected):
                         rejected["holdout_buffer"] += 1
                         continue
                     proposed["gradient"] += 1
+                    if count_only:
+                        continue
                     g = refine(left, right, a, opts, reach)
                     if isinstance(g, str):
                         rejected[g] += 1
@@ -268,7 +272,7 @@ def merge(rows, opts, surface, gt, rejected):
             yield dict(row,xy=xy,xyz=xyz)
 
 
-def measure(req):
+def measure(req, *, holdout_only=False):
     opts = req["options"]
     sources = [core.raster(r, req["run"], "ortho") for r in req["views"]]
     left, right = sources
@@ -281,7 +285,7 @@ def measure(req):
     proposed, rejected = Counter(), Counter()
     hints, evidence = core.crater_hints(req["craters"],opts) if "craters" in req else ([],None)
     other = [m for m in opts["methods"] if m != "gradient"]
-    rows = list(candidates(sources, opts, proposed, rejected))
+    rows = list(candidates(sources, opts, proposed, rejected, holdout_only=holdout_only))
     if other or hints or req["hints"]:
         regular = dict(opts,methods=other)
         if not opts["stride"]:
@@ -295,6 +299,8 @@ def measure(req):
                 boxes = [item for item in hints if item["purpose"] == purpose]
                 batch = core.candidates(*views, regular, seeds, rejected, proposed, boxes)
                 rows.extend(p for p in batch if p["purpose"] == purpose)
+    if holdout_only:
+        rows = [r for r in rows if r["purpose"] != "fit"]
     points = list(merge(rows, opts, surface, gt, rejected))
     return dict(proposed=dict(proposed),rejected=dict(rejected),points=points,craters=evidence)
 

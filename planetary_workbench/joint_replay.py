@@ -121,6 +121,25 @@ def valid_ray(xy,ray,tolerance):
                 and .95*joint_diagnostics.RADIUS<math.hypot(*ray[2:5])<1.05*joint_diagnostics.RADIUS)
 
 
+def correction(record,*,verify=False):
+    if record.get("correction")=="embedded_jigsaw" and record.get("adjustment") is None and not record.get("adjust_path"):
+        return None
+    info=record.get("adjustment")
+    shift=info.get("translation_m") if isinstance(info,dict) else None
+    if (record.get("correction")!="asp_translation" or not record.get("prior_pointing") or
+            record.get("updated_pointing")!=record["prior_pointing"] or
+            not isinstance(shift,list) or len(shift)!=3 or
+            not all(type(v) in (int,float) and math.isfinite(v) for v in shift)):
+        raise ValidationError("请核对相机改正方式。内嵌姿态与外部月固平移不可叠加")
+    if verify:
+        from . import height_solution,production_cameras
+        if not record.get("adjust_path"):
+            raise ValidationError("月固平移文件缺失，请在原版本中核对相机")
+        path=height_solution.verify_adjustment(Path(record["adjust_path"]),record)
+        production_cameras.check(path,info)
+    return shift
+
+
 def reproject(runtime,tracks,originals,cameras,surface,tolerance,advance):
     """Run the two immutable camera states against each end's own measurement."""
     refs=defaultdict(list)
@@ -133,8 +152,7 @@ def reproject(runtime,tracks,originals,cameras,surface,tolerance,advance):
     for i,items in sorted(refs.items()):
         image,record=originals[i],cameras[i]
         advance(i,record,len(items))
-        if record["correction"]!="embedded_jigsaw":
-            raise ValidationError("本次姿态回读只支持内嵌改正相机")
+        translation=correction(record,verify=True)
         nominal=check_source(image)
         corrected=check_source(record)
         if (camera_native.pointing_hash(nominal)!=record["prior_pointing"]
@@ -152,7 +170,8 @@ def reproject(runtime,tracks,originals,cameras,surface,tolerance,advance):
             for mode,path,out in (("before",nominal,before),("solved",corrected,after)):
                 for j in range(0,len(items),12000):
                     selected=items[j:j+12000]
-                    rays=runtime.query(path,[p for _,p in selected],f"transfer-{i}-{mode}-{j}",read_only=True)
+                    args={"translation":translation} if mode=="solved" and translation is not None else {}
+                    rays=runtime.query(path,[p for _,p in selected],f"transfer-{i}-{mode}-{j}",read_only=True,**args)
                     for (key,p),r in zip(selected,rays,strict=True):
                         if valid_ray(p,r,tolerance):
                             out[key,i]=r
@@ -179,6 +198,8 @@ def assess(tracks,cameras,solution,before,after,grids,training,map_point,pad_m,*
         reason=eligible(list(locations.values()),grids,training,pad_m)
         reasons[reason]+=1
         for a,b in t["edges"]:
+            if cameras[a].get("group")!=cameras[b].get("group"):
+                raise ValidationError("调参量测跨越独立分网，请分组复核")
             sensor=cameras[a]["sensor"] if cameras[a]["sensor"]==cameras[b]["sensor"] else "cross"
             row=dict(point=key,purpose="tune",a=a,b=b,sensor=sensor,zone="unknown",eligibility=reason)
             if not include_raw and reason != "used":
@@ -201,7 +222,13 @@ def assess(tracks,cameras,solution,before,after,grids,training,map_point,pad_m,*
             rows.append(row)
     def summary(items):
         return joint_diagnostics.summarize(items,len(cameras))["tune"]
+    eligible_rows=[r for r in rows if r["eligibility"]=="used"]
+    partitions=defaultdict(list)
+    for row in eligible_rows:
+        partitions[cameras[row["a"]].get("group",0)].append(row)
     return dict(track_status=dict(reasons),train_measures=training.size,
+                subnetworks=[dict(group=i+1,**joint_diagnostics._group(partitions[i]))
+                             for i in range(len(bench))],
                 fit_gap_m=training.distance,boundary_pad_m=pad_m,
-                all_tune=summary(rows) if include_raw else None,screened=summary([r for r in rows if r["eligibility"]=="used"]),
+                all_tune=summary(rows) if include_raw else None,screened=summary(eligible_rows),
                 pairs=rows,scope="relative_tune_only")

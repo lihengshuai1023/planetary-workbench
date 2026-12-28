@@ -57,10 +57,13 @@ def locate(api,task,body,job):
         origin=other["id"]
         try:
             base=api._root(origin)
-            datasets=directory(base,"datasets")
+            paths=list(directory(base,"datasets").iterdir())
         except KeyError:
             continue
-        for path in datasets.iterdir():
+        except (OSError,ValidationError):
+            skipped+=1
+            continue
+        for path in paths:
             job.check()
             if not laser.HEX.fullmatch(path.name) or path.is_symlink() or not (path/"frozen.json").is_file():
                 continue
@@ -69,8 +72,11 @@ def locate(api,task,body,job):
                 _,meta,split=laser.partition(base,path.name,stamp)
                 if not contains(meta,area):
                     continue
-                checked=bool(previous_check(api.store.data_dir,path,meta["source_hash"]))
-            except (KeyError,OSError,TypeError,ValueError):
+                compare=laser_split.comparison_only(split)
+                checked=bool(previous_check(api.store.data_dir,path,meta["source_hash"],poll=job.check))
+            except InterruptedError:
+                raise
+            except (KeyError,OSError,TypeError,ValueError,RecursionError):
                 skipped+=1
                 continue
             existing=(origin==task["id"] and fingerprint(task["region"])==meta["region_hash"]
@@ -78,7 +84,8 @@ def locate(api,task,body,job):
             rows.append(dict(origin=origin,task_name=other["name"],collection=path.name,reviewed=stamp,
                              name=meta["name"],created=meta["created"],points=meta["stats"]["points"],
                              frame=meta["frame"],orbits=meta["stats"]["orbits"],bytes=meta["bytes"],
-                             existing=existing,checked=checked,source=meta["source_hash"],frozen=split["created"]))
+                             existing=existing,checked=checked,comparison_only=compare,
+                             source=meta["source_hash"],frozen=split["created"]))
     rows.sort(key=lambda r:(not r["existing"],r["bytes"],r["collection"]))
     return dict(items=rows,skipped=skipped,revision=task["revision"],buffer_m=area.buffer)
 
@@ -98,9 +105,12 @@ def crop(task,root,source,body,job,check=lambda:None):
     inherit_check(root.parents[1],source.parents[1],folder,meta["source_hash"])
     region=fingerprint(task["region"])
     if source==root and meta["region_hash"]==region and area.buffer==meta["area"]["buffer_m"]:
+        check()
         return laser._summary(meta)
     parent=dict(task=meta["task"],collection=meta["id"],region=meta["region_hash"],sha256=meta["sha256"],
                 reviewed=split["reviewed"],frozen=split["created"],source=meta["source_hash"])
+    if laser_split.comparison_only(split):
+        parent["comparison_only"]=True
     key=fingerprint([region,area.buffer,parent,"laser_subset_v1"])[:32]
     target=directory(root,"datasets",True)
     dest=target/key
@@ -109,6 +119,7 @@ def crop(task,root,source,body,job,check=lambda:None):
         _,existing,_=laser.partition(root,key,prev.get("reviewed"),job.check)
         if existing.get("parent")!=parent:
             raise ValidationError("本机点集的上游记录不一致，请核对原始获取记录")
+        check()
         return laser._summary(existing)
     laser_sources.space(root,meta["bytes"]*2)
     job.update(stage="按新范围逐光斑裁剪，保持原整轨分组")

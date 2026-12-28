@@ -48,6 +48,12 @@ class PipelineInputTests(unittest.TestCase):
         self.assertEqual(self.load(self.folder, True)["ids"], expected)
         self.assertTrue(all(set(row) == {"id", "path", "selected", "size"} for row in plain["inputs"]))
 
+    def test_directories_differing_only_in_final_space_are_distinct(self):
+        self.image("已选/邻居.cub")
+        wanted = self.image("已选 /本次.cub")
+        data = self.load(wanted.parent)
+        self.assertEqual([r["path"] for r in data["inputs"]], [str(wanted)])
+
     def test_explicit_xml_only_supplies_listed_files(self):
         a, b = self.image("a.cub"), self.image("b.cub")
         xml = a.with_suffix(".xml")

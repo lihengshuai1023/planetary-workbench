@@ -764,7 +764,9 @@ def _value(param, value):
         return list(value)
     if not isinstance(value, str) or len(value) > 2048 or not value.isprintable():
         raise ValidationError(f"{name} 应为不含控制字符的短文本")
-    value = value.strip()
+    # 本机路径按原值核对，去掉末尾空格可能指向另一个文件。
+    if param["mode"] != "file":
+        value = value.strip()
     if param["mode"] == "input":
         if not _ID.fullmatch(value):
             raise ValidationError(f"{name} 请从当前任务选择影像")

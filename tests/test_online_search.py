@@ -202,6 +202,22 @@ class SearchTests(unittest.TestCase):
         rows=list(csv.reader(io.StringIO(self.client.export(self.task['id'],page['id']))))
         self.assertTrue(rows[1][4].startswith("'="))
 
+    def test_search_connection_errors_explain_recovery(self):
+        cases = [
+            (TimeoutError('timed out'), '响应超时'),
+            (urllib.error.URLError(TimeoutError('timed out')), '响应超时'),
+            (urllib.error.URLError('timed out'), '响应超时'),
+            (urllib.error.URLError('offline'), '检查网络'),
+            (urllib.error.HTTPError(search.ENDPOINT, 429, 'Too many requests', {}, None), '过于频繁'),
+            (urllib.error.HTTPError(search.ENDPOINT, 503, 'Service unavailable', {}, None), 'HTTP 503'),
+        ]
+        for exc, reason in cases:
+            with self.subTest(reason=reason), patch.object(search, 'metadata_request', side_effect=exc):
+                with self.assertRaisesRegex(ValidationError, reason) as caught:
+                    search.fetch(search.ENDPOINT)
+                self.assertIs(caught.exception.__cause__, exc)
+                self.assertNotIn('urlopen', str(caught.exception))
+
     def test_network_bounds_bad_json_redirect_and_nonfinite_values(self):
         with self.assertRaises(ValidationError):
             search.MetadataSource().redirect_request(None,None,302,'',{},'https://elsewhere.invalid')
@@ -237,6 +253,7 @@ class SearchApiTests(unittest.TestCase):
                 self.assertEqual(json.loads(call(path+'/selection','PUT',{'ids':[item['id']],'selected':True}))['selected_count'],1)
                 chosen=json.loads(call(path+'/selection?q=ignore&offset=0'))
                 self.assertEqual(chosen,dict(selected_ids=[item['id']],offset=0,has_more=False,
+                    selection_key=search.fingerprint([item['id']]),
                     items=[dict(id=item['id'],scene='M013049982S',observed_at=item['observed_at'],footprint=item['footprint'])]))
                 self.assertEqual(json.loads(call(path+'/selection?offset=50'))['items'],[])
                 for bad in ('-1','1.5'):

@@ -19,6 +19,18 @@ from .store import now
 MODELS={"joint":"整网联合","components":"按连通组","sensor":"按传感器分网"}
 
 
+class SurfaceChoiceError(ValidationError):
+    """Explain only the participating scenes, without exposing local directories."""
+
+    def __init__(self, indices, surfaces):
+        super().__init__("各景形状面不同。请核对地形来源，在「共同地形」中选一景。只修改相机副本。")
+        groups={}
+        for i,surface in zip(indices,surfaces,strict=True):
+            row=groups.setdefault(surface["label"],dict(ids=[],name=surface["name"],kind=surface["kind"]))
+            row["ids"].append(i)
+        self.sources=list(groups.values())
+
+
 def launch(work,slot,s,module,label):
     """Use the control slot until the isolated worker exits, including cancellation."""
     sha=s["plan_sha256"]
@@ -90,7 +102,7 @@ def verify_terrain(terrain,*,full=False,poll=lambda:None):
             raise ValidationError("求解所用形状面发生变化，请重新核验")
 
 
-def frozen(root,task_id,binding,image_ids,*,full=False,verify_control=False,poll=lambda:None):
+def frozen(root,task_id,binding,image_ids,*,full=False,verify_control=False,poll=lambda:None,with_split=False):
     """Resolve one correction per scene: embedded pointing OR a separate ASP file."""
     if not isinstance(binding,dict) or set(binding)!={"run_id","version","id","solution_sha256"}:
         raise ValidationError("需要指定完整的相机解版本")
@@ -128,7 +140,10 @@ def frozen(root,task_id,binding,image_ids,*,full=False,verify_control=False,poll
         elif "adjustment" in record:
             raise ValidationError("相机改正方式不唯一，请重新选择版本")
         outputs.append(item)
-    return dict(binding=binding,updated=outputs,surface=result["surface"],network_sha256=token)
+    proof=dict(binding=binding,updated=outputs,surface=result["surface"],network_sha256=token)
+    if with_split and result.get("laser"):
+        proof["laser_split"]={k:result["laser"][k] for k in ("collection","reviewed","source","sha256")}
+    return proof
 
 
 class JointAdjustment:
@@ -138,12 +153,23 @@ class JointAdjustment:
     def _network(self,task,ident):
         return self.service.control._folder(task,ident)
 
-    def history(self,task,ident,*,refresh=True):
+    def history(self,task,ident,*,refresh=True,issues=None):
         run=self._network(task,ident)
         if not (run/"solutions").exists():
             return []
-        items=[status(w,refresh=refresh) for w in directory(run,"solutions").iterdir() if HEX.fullmatch(w.name)
-               and not w.is_symlink() and (w/"state.json").is_file()]
+        items=[]
+        for work in directory(run,"solutions").iterdir():
+            if not HEX.fullmatch(work.name) or work.is_symlink() or not (work/"state.json").is_file():
+                continue
+            try:
+                row=status(work,refresh=refresh)
+                if issues is not None and not all(isinstance(row[k],str) and row[k] for k in ("created_at","status")):
+                    raise ValidationError("相机解状态不完整")
+                items.append(row)
+            except (ValueError,KeyError,TypeError,AttributeError,RecursionError) as exc:
+                if issues is None or isinstance(exc.__cause__,OSError):
+                    raise
+                issues.append("相机解 "+work.name[:8]+" 的记录无法读取，已跳过")
         return sorted(items,key=lambda s:s["created_at"],reverse=True)
 
     def plan(self,task,ident,body):
@@ -171,10 +197,12 @@ class JointAdjustment:
         groups,excluded=model.partition(tracks,cameras,opts)
         used={i for group in groups for i in group["ids"]}
         surface_index=opts["surface_index"]
-        if surface_index is None:
+        if opts.get("surface_model")=="lola128":
+            surface=native.local_lola(runtime["data"])
+        elif surface_index is None:
             candidates=[native.surface(cameras[i]["shape"],runtime["data"]) for i in sorted(used)]
             if len({s["label"] for s in candidates})>1:
-                raise ValidationError("各景形状面不同。请在共同地形中选一景作为依据，仅在副本中统一")
+                raise SurfaceChoiceError(sorted(used), candidates)
             surface=candidates[0]
         else:
             surface=native.surface(cameras[surface_index]["shape"],runtime["data"])
@@ -189,6 +217,8 @@ class JointAdjustment:
             raise ValidationError(f"独立相机副本与平差记录需预留约 {estimated/1024**3:.2f} GiB，请先清理工作台存储")
         warnings=["固定每组一景及与它关联的地面点。仅解姿态，位置和地面点半径不自由调整。",
                   "影像留出用于相对平面检验，无法据此确认独立高程或绝对平面精度。"]
+        if opts.get("surface_model")=="lola128":
+            warnings.append("临时相机副本使用本机 LOLA 全球地形（约 237 米/格）。它只反映较大范围起伏，不能代替局部地形，也不能用同源激光证明独立精度。")
         if "height" in opts:
             warnings=["仅固定每组锚相机和各景姿态。其余相机各解一个月固三维平移，地面点 XYZ 可调。",
                       "仅使用拟合组。不能以同源高差、第三景预测或平移对照判定独立精度。"]
@@ -219,7 +249,17 @@ class JointAdjustment:
 
     def preview(self,task,ident,body):
         plan=self.plan(task,ident,body)
+        # An optional hint only. Switching models creates a new plan whose
+        # fingerprint includes the chosen file and must be reviewed separately.
+        available=False
+        if "height" not in plan["options"] and plan["surface"]["kind"]=="ellipsoid":
+            try:
+                native.local_lola(plan["runtime"]["data"])
+                available=True
+            except ValidationError:
+                pass
         return {k:plan[k] for k in ("groups","excluded","tracks","warnings","estimate_bytes","surface")} | dict(
+            lola128_available=available,
             laser=plan.get("laser"),ground=plan.get("ground"),reviewed=fingerprint(plan),shapes=[c["shape"] for c in plan["cameras"]])
 
     def start(self,task,ident,body):

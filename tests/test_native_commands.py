@@ -6,6 +6,7 @@ from unittest.mock import patch
 from planetary_workbench import command_library, pipelines
 from planetary_workbench.command_jobs import CommandJobs
 from planetary_workbench.domain import ConflictError, ValidationError
+from planetary_workbench.service import WorkbenchService
 from test_command_jobs import CommandFixture
 
 
@@ -109,6 +110,57 @@ Path(a['PREFIX']+'Island.1').write_text('1')
             with self.subTest(value=value), self.assertRaises(ValidationError):
                 args = {"KEYWORD": "Low", "VALUE": "-90", key: value}
                 self.plan("editlab", FROM=self.image, **args)
+
+    @unittest.skipIf(CommandJobs.disabled_reason(), "需要写入隔离")
+    def test_each_declared_output_requires_a_distinct_result(self):
+        fields = field("FROM", "cube") + field("MAGNITUDE", "cube", "output") + field("PHASE", "cube", "output")
+        self.tool("fft", fields, "Path(a['PHASE']).write_bytes(Path(a['FROM']).read_bytes())")
+        outputs = dict(MAGNITUDE="demo.cub", PHASE="demo-phase.cub")
+        state = self.wait(self.start("fft", FROM=self.image, **outputs))
+        self.assertEqual(state["status"], "failed", state)
+        self.assertIn("demo.cub", state["message"])
+        self.assertFalse(state["outputs"])
+        # 兼容自动追加扩展名和按分片生成多份文件的 ISIS 工具。
+        self.tool("fft", fields, """
+for name in ("demo-phase.1.cub", "demo-phase.2.cub", "demo_001.cub"):
+    Path(name).write_bytes(Path(a["FROM"]).read_bytes())
+""")
+        self.assertEqual(len(self.execute("fft", FROM=self.image, **outputs)["outputs"]), 3)
+
+    @unittest.skipIf(CommandJobs.disabled_reason(), "需要写入隔离")
+    def test_unicode_task_library_keeps_isis_temp_files_private_for_commands_and_steps(self):
+        self.service = WorkbenchService(self.root / "中文 任务库")
+        self.service.dependencies.configure({"prefix": str(self.prefix), "isisdata": None})
+        self.jobs = self.service.commands
+        self.tid = self.service.store.create_task({"name": "定标"})["id"]
+        image = self.local("含 空格.cub")
+        # shadowcamcal 根据 TMPDIR 自行生成中间影像，即便 FROM 和 TO 都是英文短文件名。
+        self.tool("shadowcamcal", field("FROM", "cube") + field("TO", "cube", "output"), """
+import os
+tmp = Path(os.environ["TMPDIR"])
+assert not str(Path.cwd()).isascii() and str(tmp).isascii() and tmp.is_absolute()
+work = Path.cwd().parent
+for name in ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
+    assert Path(os.environ[name]).samefile(work)
+assert Path(os.environ["SPICEQL_CACHE_DIR"]).samefile(work / "spiceql-cache")
+(tmp / "temp.load.shc_cal.cub").write_bytes(b"private")
+try:
+    (tmp / ".." / "outside-worker").write_bytes(b"must fail")
+except PermissionError:
+    pass
+else:
+    raise AssertionError("写入越过命令工作目录")
+assert Path(a["FROM"]).parent == Path(".") and Path(a["TO"]).parent == Path(".")
+Path(a["TO"]).write_bytes(Path(a["FROM"]).read_bytes() + b".cal")
+""")
+        run = self.execute("shadowcamcal", FROM=image, TO="one.cub")
+        self.assertEqual([o["name"] for o in run["outputs"]], ["one.cub"])
+        _, outputs = self.flow([
+            dict(name="shadowcamcal", params={"TO": "a.cub"}, bindings={"FROM": {"kind": "each"}}),
+            dict(name="cubeatt", params={"TO": "b.cub"}, bindings={"FROM": dict(kind="step", step=0, output="a.cub")})
+        ], [image])
+        self.assertEqual(outputs, {"a.cub": b"IsisCube synthetic.cal", "b.cub": b"IsisCube synthetic.cal"})
+        self.assertEqual((self.root / "含 空格.cub").read_bytes(), b"IsisCube synthetic")
 
     @unittest.skipIf(CommandJobs.disabled_reason(), "需要写入隔离")
     def test_tile_output_binds_real_filename_and_editlab_only_changes_copy(self):

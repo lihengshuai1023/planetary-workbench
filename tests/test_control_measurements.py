@@ -37,6 +37,56 @@ def network(n=3, chain=False):
 
 
 class Measures(unittest.TestCase):
+    def test_pair_has_one_route_but_a_holdout_is_a_separate_question(self):
+        state,raw,_ = network(2)
+        for image in raw["images"]:
+            image["features"] = 64
+        matches = raw["pairs"][0]["matches"] = []
+        for i in range(64):
+            x,y = i%8*50+2,i//8*50+2
+            matches.append([i,i,x,y,x,y,.45,.4])
+        net = network_data(state,raw,{})
+        net["version"] = "1"*32
+        self.assertEqual(net["support"]["weak_edges"],[[0,1]])
+        self.assertEqual(net["summary"]["warnings"],["未留出终检点，不能仅凭拟合偏差判断两景的相对精度"])
+        edit = draft(cm.record(net,net["points"][0]["id"]))
+        tuned = cm.revise(net,dict(edit,purpose="tune"))
+        self.assertEqual(tuned["summary"]["warnings"],net["summary"]["warnings"])
+        held = cm.revise(net,dict(edit,purpose="check"))
+        self.assertEqual(held["summary"]["warnings"],[])
+        self.assertEqual(held["summary"]["points"],63)
+        self.assertEqual(held["support"]["weak_edges"],[[0,1]])
+        # Terrain-assisted networks already report whether each link has test points.
+        net["schedule"] = {"guided":{"options":{"minimum":4}}}
+        guided = cm.revise(net,dict(edit,purpose="tune"))
+        self.assertEqual(guided["support"]["without_checks"],[[0,1]])
+        self.assertEqual(len(guided["summary"]["warnings"]),1)
+        self.assertIn("终检留出点",guided["summary"]["warnings"][0])
+        for row in matches:
+            row[5] = 2+row[0]//8
+        uneven = network_data(state,raw,{})
+        warnings = [w for w in uneven["summary"]["warnings"] if "20%" in w]
+        self.assertEqual(warnings,["1.cub 的同名点集中在不足 20% 的网格中"])
+
+    def test_pair_messages_group_only_shared_causes_and_preserve_multi_image_bridges(self):
+        state,raw,net = network(2)
+        self.assertEqual(sum("20%" in w for w in net["summary"]["warnings"]),1)
+        empty = network_data(state,raw,{"min_pair":12})
+        self.assertFalse(empty["summary"]["connected"])
+        self.assertEqual(empty["summary"]["components"],[[0],[1]])
+        self.assertEqual(len(empty["summary"]["warnings"]),1)
+        self.assertIn("未保留同名点",empty["summary"]["warnings"][0])
+        item = draft(cm.record(empty,None))
+        item.update(measures=[row(0,70,70),row(1,71,70)],links=[[0,1]])
+        one = cm.revise(empty,item)
+        self.assertEqual(one["support"]["single_tracks"],[item["track_id"]])
+        self.assertEqual(one["support"]["below_minimum"],[[0,1]])
+        self.assertIn("低于自动匹配点数门槛","".join(one["summary"]["warnings"]))
+        self.assertIn("唯一连接","".join(one["summary"]["warnings"]))
+        _,_,chain = network(3,chain=True)
+        self.assertIn("2 条连接缺少绕行路径，建议补选桥接影像",chain["summary"]["warnings"])
+        self.assertEqual(chain["support"]["articulations"],[1])
+
     def test_move_preserves_identity_recomputes_error_and_holds_out_after_rescreen(self):
         state,raw,base = network()
         before = deepcopy(base)

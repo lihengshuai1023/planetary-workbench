@@ -313,7 +313,12 @@ class NativeSamples(unittest.TestCase):
             atomic_json(path,doc)
             opts.update(camera_review=key,target_version=2)
             self.assertEqual(survey.certified(fake,task,opts,solution)["hash"],key)
-            for change in (dict(target_version=3),dict(pairs=opts["pairs"][::-1]),dict(resolution_m=2)):
+            historical=dict(doc,provenance=dict(base,area=cg.key(task["region"],version=2)))
+            previous=fingerprint(historical)
+            atomic_json(survey._file(root,"task",solution["binding"],previous,True),historical)
+            self.assertEqual(survey.certified(fake,task,dict(opts,camera_review=previous),solution)["hash"],previous)
+            for change in (dict(target_version=3),dict(pairs=opts["pairs"][::-1]),dict(resolution_m=2),
+                           dict(partition_scope={"tile_ids":["R1C1"]})):
                 with self.assertRaises((ConflictError,ValidationError)):
                     survey.certified(fake,task,dict(opts,**change),solution)
             with self.assertRaises(ConflictError):

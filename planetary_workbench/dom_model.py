@@ -129,12 +129,16 @@ class Image:
                 or attrs.get("SOURCE_PRODUCT_ID")!=item["product"]):
             raise ValueError(item["product"]+" 的定量单位、正射标识或来源产品不一致")
         self.support=tr.aligned(item["files"]["support"],self.grid) if "support" in item["files"] else None
+        origin=item.get("source_run")
+        if origin and (attrs.get("WORKBENCH_RUN")!=origin or self.support is not None and
+                       self.support.GetMetadataItem("WORKBENCH_RUN")!=origin):
+            raise ValueError(item["product"]+" 的原正射或地形支撑与所属运行不一致，请核对来源版本")
         self.offset=0.
         self.illumination=None
         if self.options.get("sun_guided"):
             self.illumination=tr.aligned(item["files"]["illumination"],self.grid)
             if (self.illumination.GetMetadataItem("WORKBENCH_PRODUCT")!="illumination" or
-                    self.illumination.GetMetadataItem("WORKBENCH_RUN")!=self.options["parent_id"]):
+                    self.illumination.GetMetadataItem("WORKBENCH_RUN")!=(origin or self.options["parent_id"])):
                 raise ValueError("局部光照图与本次使用的正射版本不符")
 
     def light(self,win):

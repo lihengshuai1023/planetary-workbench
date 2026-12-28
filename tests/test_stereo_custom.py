@@ -37,6 +37,9 @@ class DenseTests(unittest.TestCase):
             plan=stereo_custom.freeze(self.store,opts["custom_match"])
             self.assertEqual(plan["argv"][-9:],["left.tif","right.tif","disparity.tif","--radius","48","--block","5","--uniqueness","10"])
             self.assertEqual(len(plan["sha256"]),2)
+            for params,message in (({"RADIUS":"11"},"8 的倍数"),({"BLOCK":"4"},"奇数")):
+                with self.assertRaisesRegex(ValidationError,message):
+                    stereo_custom.freeze(self.store,dict(self.raw,params=params))
             for params in ({"DISPARITY":"different.tif"},{"RADIUS":"900"},{"LEFT":"hi"},{"BLOCK":"5.6"}):
                 with self.assertRaises(ValidationError):
                     stereo_custom.freeze(self.store,dict(self.raw,params=params))

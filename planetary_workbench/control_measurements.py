@@ -133,19 +133,69 @@ def _update(network, body):
     return result
 
 
+def native_pixel(index, sample, line):
+    """Index an observation by scene and native cell, without snapping coordinates."""
+    return index, math.floor(sample + .5), math.floor(line + .5)
+
+
+def observed_pixels(track):
+    """An active edit reserves its original and its current measurement."""
+    for m in track["measures"]:
+        if m["active"]:
+            yield native_pixel(m["index"], m["sample"], m["line"])
+            if m.get("initial") is not None:
+                yield native_pixel(m["index"], *m["initial"])
+
+
+def verify_pixel_roles(records, points=()):
+    """Keep held-out pixels separate, including automatic fit points in compact nets.
+
+    Same-role subpixel measurements remain distinct. Exclude inactive tracks
+    here so an old conflict can be repaired by disabling a measurement.
+    """
+    held = {}
+
+    def check(pixel, code, role):
+        other, use = held.get(pixel, (None, None))
+        if other is not None and use != role:
+            i, x, y = pixel
+            raise ValidationError(f"第 {i+1} 景原像列 {x}、行 {y}（0 基）被 {other}（{PURPOSES[use]}）"
+                                  f"与 {code}（{PURPOSES[role]}）跨用途复用。请核对初始与当前量测，整轨留出或停用重复量测")
+
+    for code, t in records.items():
+        role = t.get("status", t.get("purpose"))
+        if role in ("tune", "check"):
+            for pixel in observed_pixels(t):
+                check(pixel, code, role)
+                held.setdefault(pixel, (code, role))
+    if not held:
+        return
+    for code, t in records.items():
+        if t.get("status", t.get("purpose")) == "fit":
+            for pixel in observed_pixels(t):
+                check(pixel, code, "fit")
+    for p in points:
+        for m in p["measures"]:
+            check(native_pixel(*m), p["id"], "fit")
+
+
 def _reserved(records):
     ref.verify_unique(records)
     occupied = {}
+    shared = {}
     for code, track in records.items():
         for m in track["measures"]:
-            for xy in (m["initial"], (m["sample"], m["line"])):
+            initial=tuple(m["initial"])
+            for xy in (initial, (m["sample"], m["line"])):
                 key = (m["index"], *xy)
                 other = occupied.setdefault(key, code)
-                # Several held pairs can reference the same observation. Do
-                # not allow that endpoint to move between held and fit sets.
-                if (other != code and not (track["purpose"] in ("check","tune")
-                        and track["purpose"]==records[other]["purpose"]
-                        and m["source"]=="csv" and track["origin"]==records[other]["origin"])):
+                # Only a shared original CSV observation in the same holdout
+                # may be reused. Its source becomes "edited" after moving it.
+                imported=(track["purpose"] in ("check","tune") and xy==initial
+                          and (m["source"]=="csv" or m["source"]=="edited" and "reference" in track))
+                if imported and other==code:
+                    shared[key]=(track["origin"],track["purpose"])
+                if other!=code and not (imported and shared.get(key)==(track["origin"],track["purpose"])):
                     raise ValidationError(f"第 {key[0]+1} 景的这个位置已由 {occupied[key]} 使用，请核对地物")
     return occupied
 
@@ -242,7 +292,12 @@ def _diagnostics(net):
         s["warnings"].append(f"{len(weak)} 条人工参与的连接低于自动匹配点数门槛，请逐对复核")
     if cut_tracks:
         s["warnings"].append(f"{len(cut_tracks)} 个地物各自承担唯一连接，建议在其他位置增加独立同名点")
-    if direct["weak_edges"]:
+    # A two-image graph necessarily has a bridge. Keep that fact in support,
+    # but distinguish it from missing holdouts and weak point support.
+    if len(images) == 2 and direct["weak_edges"]:
+        if not guided and not s.get("reviewed", {}).get("check"):
+            s["warnings"].append("未留出终检点，不能仅凭拟合偏差判断两景的相对精度")
+    elif direct["weak_edges"]:
         s["warnings"].append(f"{len(direct['weak_edges'])} 条连接缺少绕行路径，建议补选桥接影像")
     if direct["articulations"]:
         s["warnings"].append("移除单景可能分网，重点复核第 " +
@@ -252,7 +307,7 @@ def _diagnostics(net):
     return net
 
 
-def _overlay(net, records):
+def _overlay(net, records, *, deactivating=False):
     pairs = {(p["left"],p["right"]):p for p in net["pairs"]}
     reviewed = Counter()
     for code, track in records.items():
@@ -277,12 +332,23 @@ def _overlay(net, records):
             pair["matches"].append([*active[a], *active[b], None, error, code, ""])
             pair["manual_count"] = pair.get("manual_count", 0)+1
             pair["total"] += 1
+    remaining = None
+    try:
+        verify_pixel_roles(records, net["points"])
+    except ValidationError as exc:
+        if not deactivating:
+            raise
+        # Old versions may have several conflicts. Allow only removal of
+        # active observations until every remaining conflict is resolved.
+        remaining = str(exc)
     net["pairs"] = list(pairs.values())
     net["points"].sort(key=lambda p:p["id"])
     net["overrides"] = records
     net["summary"] = graph._summarize(net["images"], net["pairs"], net["points"], net["summary"]["excluded"])
     s = net["summary"]
     s["reviewed"] = dict(reviewed)
+    if remaining:
+        s["warnings"].append("旧网仍有跨用途冲突，暂不能平差或补试。"+remaining)
     if ground:=ref.summary(records):
         s["ground"]=ground
     if reviewed["inactive"] or reviewed["split"]:
@@ -296,6 +362,10 @@ def revise(base, draft):
     track = _update(base, draft)
     code = track["track_id"]
     records = deepcopy(base.get("overrides", {}))
+    prior = records.get(code)
+    def active(t):
+        return {(m["index"],m["sample"],m["line"]) for m in t["measures"] if m["active"]}
+    deactivating = bool(prior and prior.get("status")==track["purpose"] and active(track)<active(prior))
     records[code] = track
     reserved = _reserved(records)
     net = _automatic(base, records)
@@ -305,7 +375,7 @@ def revise(base, draft):
     if any(tuple(m) in reserved for m in base["excluded_measures"]):
         raise ValidationError("该位置已被人工剔除，请回到剔除前的版本复核")
     net.update(base_version=base["version"], version=None, excluded=[], edit_track=code)
-    return _overlay(net, records)
+    return _overlay(net, records, deactivating=deactivating)
 
 
 def build(raw, limits, base, excluded, poll):

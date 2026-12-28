@@ -15,23 +15,38 @@
   };
   const fmt=v=>v==null?"—":v===0?"0":v.toLocaleString("zh-CN",{maximumSignificantDigits:4});
   const count=v=>v.toLocaleString("zh-CN");
-  const pc=p=>fmt(p*100)+"%";
+  const pc=p=>p>0&&p<.0001?"<0.01%":p<1&&p>.9999?">99.99%":fmt(p*100)+"%";
   const cells=()=>report.cells;
-  const area=(i)=>Math.min(report.width-i%report.cols*report.edge,report.edge)*
-      Math.min(report.height-Math.floor(i/report.cols)*report.edge,report.edge);
-  const name=k=>labels[k]||report.columns;
+  const area=(i,r=report)=>Math.min(r.width-i%r.cols*r.edge,r.edge)*
+      Math.min(r.height-Math.floor(i/r.cols)*r.edge,r.edge);
+  const name=k=>k==="column_delta"?report.columns:labels[k];
   const missing=row=>row.slice(0,6).reduce((a,b)=>a+b,0);
+  function validate(r){
+    const counts=["null","lrs","lis","his","hrs","other"];
+    if(![r?.width,r?.height,r?.edge].every(n=>Number.isSafeInteger(n)&&n>0)||
+        r.cols!==Math.ceil(r.width/r.edge)||r.rows!==Math.ceil(r.height/r.edge)||
+        !Array.isArray(r.cells)||r.cells.length!==r.cols*r.rows||!Array.isArray(r.fields)||
+        !counts.every((f,i)=>f===r.fields[i]))throw Error("质量图缺少必要的尺寸、字段或区块");
+    const sums=counts.map(()=>0);
+    r.cells.forEach((row,i)=>{
+      if(!Array.isArray(row)||row.length!==r.fields.length||row.some((v,j)=>j<6?
+          !Number.isSafeInteger(v)||v<0:v!==null&&!Number.isFinite(v))||missing(row)>area(i,r))
+        throw Error("质量图区块记录异常");
+      counts.forEach((_,j)=>sums[j]+=row[j]);
+    });
+    if(counts.some((f,j)=>r.special?.[f]!==sums[j]))throw Error("全景统计与逐块计数不一致，请核对原像质量记录");
+  }
   function paint(){
     const r=report, key=field.value, k=r.fields.indexOf(key);
     const values=cells().map((row,i)=>k<0?missing(row)/area(i):k<6?row[k]/area(i):row[k]==null?null:Math.abs(row[k]));
-    const sorted=values.filter(v=>v!=null).sort((a,b)=>a-b);
+    const sorted=k>=6?values.filter(v=>v!=null).sort((a,b)=>a-b):[];
     const limit=k<6?1:sorted[Math.floor(.98*sorted.length)]||sorted.at(-1)||0;
-    const unit=r.unit==="iof"?"I/F":"辐亮度";
+    const unit=({iof:"I/F",radiance:"辐亮度"})[r.unit]||"单位未记录";
     el("min").textContent=k<6?"0%":"0";
     el("max").textContent=k<6?"100%":!sorted.length?"无样本":(limit?"≥ ":"")+fmt(limit);
     el("note").textContent=(description[key]||"图上显示该类像元占区块的比例，表内列出像元数。")+
-      (key==="column_delta"?(r.sensor==="nac"?"偶数列相对相邻两列。":"仅在 512 列通道边界比较左右相邻列。"):"")+
-      (k>=6?" 按本景 "+unit+" 数值显示，色标上限取第 98 百分位。":"");
+      (key==="column_delta"?(r.sensor==="nac"?"偶数列相对相邻两列。":r.sensor==="shadowcam"?"仅在 512 列通道边界比较左右相邻列。":""):"")+
+      (k>=6?" "+unit+" · "+count(sorted.length)+" / "+count(values.length)+" 格有样本。色标上限取第 98 百分位。":"");
     const frame=el("frame"), pane=el("scroll");
     const h=Math.min(Math.max(pane.clientHeight-38,100),Math.max((pane.clientWidth-40)/2,50)*r.height/r.width)*Number(zoom.value);
     const w=h*r.width/r.height;
@@ -61,7 +76,7 @@
     const i=y*r.cols+x, row=cells()[i], base=area(i), total=r.width*r.height;
     el("position").textContent="列 "+count(x*r.edge+1)+"–"+count(Math.min((x+1)*r.edge,r.width))+
         " · 行 "+count(y*r.edge+1)+"–"+count(Math.min((y+1)*r.edge,r.height));
-    const data=[["missing",pc(missing(row)/base),pc(missing(Object.values(r.special))/total)]];
+    const data=[["missing",pc(missing(row)/base),pc(missing(r.fields.slice(0,6).map(f=>r.special[f]))/total)]];
     r.fields.forEach((f,index)=>{
       if(index<6)data.push([f,count(row[index]),count(r.special[f])]);
       else if(name(f))data.push([f,fmt(row[index]),fmt(r[f])]);
@@ -93,27 +108,40 @@
   });
   field.onchange=()=>{if(report)paint();};
   zoom.onchange=()=>{if(report){paint();center();}};
-  panel.addEventListener("close",()=>{ticket++;report=null;el("thumb").removeAttribute("src");});
+  panel.addEventListener("close",()=>{
+    if(panel.open)return;
+    ticket++;report=null;el("thumb").removeAttribute("src");
+  });
   window.addEventListener("resize",()=>{if(report&&panel.open){paint();center();}});
   async function show(url,filename,image){
+    const owner=current?.id,opened=taskTicket;
+    const same=()=>opened===taskTicket&&owner===current?.id&&
+      url.startsWith("tasks/"+owner+"/production/"+$("prod-runs").value+"/");
+    if(!owner||!same())return;
     const id=++ticket;
     report=null;el("content").hidden=true;el("status").textContent="正在核对原像质量图…";
+    el("thumb").removeAttribute("src");
     el("title").textContent="原像质量图 · "+filename;
     panel.showModal();
     try {
       const r=await api(url);
       if(id!==ticket||!panel.open)return;
-      report=r;x=Math.floor(r.cols/2);y=Math.floor(r.rows/2);zoom.value="1";
+      if(!same()){panel.close();return;}
+      validate(r);
+      report=r;x=Math.floor(r.width/(2*r.edge));y=Math.floor(r.height/(2*r.edge));zoom.value="1";
       field.replaceChildren(...["missing",...r.fields].filter(name).map(f=>new Option(name(f),f)));
-      field.value="texture";
-      el("status").textContent=(r.sensor==="nac"?"LROC NAC":"ShadowCam")+" · "+count(r.width)+" × "+count(r.height)+
+      const texture=r.fields.indexOf("texture");
+      field.value=texture>=0&&r.cells.some(row=>row[texture]!=null)?"texture":"missing";
+      el("status").textContent=(({nac:"LROC NAC",shadowcam:"ShadowCam"})[r.sensor]||"仪器未记录")+" · "+count(r.width)+" × "+count(r.height)+
         " 像元 · 每格 "+r.edge+" × "+r.edge+" 像元，边缘按实际尺寸计算";
       el("photo").hidden=!image?.src;
       if(image?.src)el("thumb").src=image.src;
       el("content").hidden=false;
       paint();el("scroll").scrollTop=0;el("scroll").scrollLeft=0;
     } catch(err){
-      if(ticket===id){report=null;el("content").hidden=true;el("status").textContent="质量图加载失败。"+err.message;}
+      if(ticket!==id||!panel.open)return;
+      if(!same()){panel.close();return;}
+      report=null;el("content").hidden=true;el("status").textContent="质量图加载失败。"+err.message;
     }
   }
   window.sensorUI={show};

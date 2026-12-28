@@ -20,7 +20,8 @@ TOOL_SPECS=(("spiceinit","相机初始化","isis"),("jigsaw","ISIS 平差","isis
 
 def small_json(path,limit=1024**2):
     if path.stat().st_size>limit:raise ValueError("文件过大")
-    value=json.loads(path.read_text())
+    # 工作台配置由 atomic_json 以 UTF-8 写出，重开时与桌面语言环境无关。
+    value=json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value,dict):raise ValueError("配置必须为对象")
     return value
 
@@ -35,7 +36,7 @@ def activation_values(prefix):
     for path in files:
         try:
             if path.stat().st_size>65536:continue
-            lines=path.read_text(errors="replace").splitlines()
+            lines=path.read_text(encoding="utf-8",errors="replace").splitlines()
             if any(re.match(r'^\s*(if|elif|else|fi|for|while|case|function)\b',line) for line in lines):continue
             for line in lines:
                 match=pattern.fullmatch(line)
@@ -81,8 +82,9 @@ def find_prefixes(tool_bins=(),profile=None):
     registry=home/".conda/environments.txt"
     try:
         if registry.is_file() and registry.stat().st_size <= 65536:
-            paths.extend(Path(line.strip()) for line in registry.read_text().splitlines()[:256]
-                         if "\x00" not in line and Path(line.strip()).is_absolute())
+            # 每行即环境路径。只移除换行，去掉尾空格会改指相邻的另一套工具。
+            paths.extend(Path(line) for line in registry.read_text(encoding="utf-8").split("\n")[:256]
+                         if "\x00" not in line and Path(line).is_absolute())
     except (OSError,UnicodeError):pass
     for name in ("spiceinit","stereo"):
         found=shutil.which(name)
@@ -126,6 +128,7 @@ def signature(report):
 
 
 def probe(data_dir,tool_bins=(),profile=None,validation=None):
+    from .data_inventory import storage_warning
     data_dir=Path(data_dir);profile=profile or {};prefixes=find_prefixes(tool_bins,profile)
     def tool_count(prefix):return sum((prefix/"bin"/name).is_file() and os.access(prefix/"bin"/name,os.X_OK) for name,_,_ in TOOL_SPECS)
     def score(prefix):
@@ -140,12 +143,12 @@ def probe(data_dir,tool_bins=(),profile=None,validation=None):
         try:
             path=selected/"isis_version.txt"
             if path.stat().st_size<=16384:
-                lines=path.read_text().splitlines();match=re.match(r"(\d+\.\d+\.\d+)",lines[0])
+                lines=path.read_text(encoding="utf-8").splitlines();match=re.match(r"(\d+\.\d+\.\d+)",lines[0])
                 if match:
                     record=records["isis"];record["version_file"]=str(path);record["release_stage"]=lines[2].split("#")[0].strip() if len(lines)>2 else None
                     if record["version"] and record["version"]!=match[1]:record["conflict"]=True
                     record["version"]=record["version"] or match[1]
-        except (OSError,IndexError):pass
+        except (OSError,IndexError,UnicodeError):pass
     tools=[]
     for name,purpose,family in TOOL_SPECS:
         found=str(selected/"bin"/name) if selected and (selected/"bin"/name).is_file() and os.access(selected/"bin"/name,os.X_OK) else None
@@ -181,7 +184,7 @@ def probe(data_dir,tool_bins=(),profile=None,validation=None):
         "tools":tools,"auxiliary":auxiliary,"base_data":base,
         "mission_data":{"kplo":{"path":str(Path(data_path)/"kplo") if data_path else None,"present":bool(data_path and (Path(data_path)/"kplo"/"kernels").is_dir()),"required":False,"coverage_status":"not_verified"}},
         "system":{"platform":platform.platform(),"architecture":platform.machine(),"python":platform.python_version(),"python_path":sys.executable,"cpu_count":os.cpu_count(),"display_configured":bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),"desktop_binding_found":importlib.util.find_spec("gi") is not None},
-        "storage":{"path":str(data_dir.resolve()),"writable":os.access(data_dir,os.W_OK),"free_bytes":disk.free,"total_bytes":disk.total,"warning":"磁盘剩余不足 10 GiB" if disk.free<10*1024**3 else None},
+        "storage":{"path":str(data_dir.resolve()),"writable":os.access(data_dir,os.W_OK),"free_bytes":disk.free,"total_bytes":disk.total,"warning":storage_warning(data_dir,disk.free)},
         "discovered_or_configured_bins":[str(p/"bin") for p in prefixes],
         "process_audit":{"status":"unknown","detail":"尚未对宿主科研队列进行审计；检测结果不代表可以占用计算资源。"},
         "notes":["版本来自包元数据和 ISIS 版本文件；仅路径和元数据存在不等于工具运行或科学依赖验证通过。","读取激活脚本中的安全字面量配置，不执行脚本，不修改全局环境。","ISISTESTDATA 是可选测试数据；ShadowCam 仪器数据使用 kplo 目录。","基础数据结构检查不代表指定观测的 SPICE 时间覆盖已齐备。"]}
@@ -190,8 +193,10 @@ def probe(data_dir,tool_bins=(),profile=None,validation=None):
     from .isis_download import data_config
     config=data_config(selected) if selected else None
     report['data_configuration']={'path':str(config) if config else None,'present':config is not None}
-    if validation and validation.get("fingerprint")==fingerprint:
-        checks={item["name"]:item for item in validation.get("tools",[])}
+    receipts=validation.get("tools") if validation and validation.get("fingerprint")==fingerprint else None
+    if isinstance(receipts,list) and all(isinstance(row,dict) and isinstance(row.get("name"),str)
+            and row.get("status") in ("passed","failed","missing","not_verified") for row in receipts):
+        checks={item["name"]:item for item in receipts}
         for tool in tools:tool["runtime_status"]=checks.get(tool["name"],{}).get("status","not_verified")
         report["validation"]=validation
     else:report["validation"]=None

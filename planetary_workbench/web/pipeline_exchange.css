@@ -35,7 +35,8 @@
 #pwf-dialog #pwf-notes{width:100%}
 #pwf-dialog .check{display:flex;align-items:center;gap:6px}
 #pwf-dialog .error{color:var(--danger)}
-#pipeline-steps{display:grid;grid-template-columns:minmax(0,1fr);max-height:clamp(146px,28vh,322px);overflow:auto;gap:4px;margin-top:8px}
+/* 为 WebKit 覆盖式滚动条留出空间，确保每一行的移除按钮可点。 */
+#pipeline-steps{padding-inline-end:20px;display:grid;grid-template-columns:minmax(0,1fr);max-height:clamp(146px,28vh,322px);overflow:auto;gap:4px;margin-top:8px}
 #pipeline-steps .pipeline-step{align-items:center;gap:7px;min-height:37px;padding-left:10px}
 #pipeline-steps [aria-pressed]{flex:1;text-align:left;justify-content:flex-start}
 #pipeline-steps [aria-pressed] strong{white-space:nowrap;flex-shrink:0;max-width:65%}

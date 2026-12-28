@@ -141,6 +141,28 @@ class CraterExtensions(unittest.TestCase):
             self.configure(directory=str(moved))
         self.assertFalse(self.report()["configured"])
 
+    def test_partial_packages_update_only_the_files_they_supply(self):
+        python = self.root / "地貌环境/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(self.bundle / "yolo/bin/python")
+        initial = self.configure(yolo_python=str(python), yolo_dir=str(self.bundle / "02_extract"),
+                                 matchcrater=str(self.bundle / "bin/MatchCrater"))
+        detector, matcher = self.root / "仅检测", self.root / "仅匹配"
+        extensions.export_directory(detector, yolo_dir=self.bundle / "02_extract")
+        extensions.export_directory(matcher, matchcrater=self.bundle / "bin/MatchCrater")
+        changed = self.configure(directory=str(detector))
+        self.assertEqual(changed["bindings"], initial["bindings"] | {"yolo_dir": str(detector / "02_extract")})
+        self.assertTrue(all(c["ready"] for c in changed["components"]))
+        result = self.configure(directory=str(matcher))
+        self.assertEqual(result["bindings"], changed["bindings"] | {"matchcrater": str(matcher / "bin/MatchCrater")})
+        self.assertTrue(all(c["ready"] for c in result["components"]))
+        self.assertEqual(self.report(), result)
+        (detector / "02_extract/utils.py").write_text("changed")
+        with self.assertRaisesRegex(ValidationError, "校验清单"):
+            self.configure(directory=str(detector))
+        self.assertEqual(self.report()["bindings"], result["bindings"])
+        self.assertFalse(self.configure(reset=True)["bindings"])
+
     def test_local_extension_routes(self):
         service = WorkbenchService(self.state)
         self.addCleanup(service.downloads.close)

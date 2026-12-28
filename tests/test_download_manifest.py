@@ -154,7 +154,7 @@ class ManifestTests(unittest.TestCase):
     def test_invalid_file_ids_target_and_cross_task_access_are_rejected(self):
         catalog=self.catalog();self.select(catalog,['M013049982SE.cub'])
         with self.assertRaises(ValidationError):self.client.select(self.task['id'],self.search['id'],{'catalog_id':catalog['id'],'file_ids':['forged-url'],'include_labels':False,'expected_revision':1})
-        for target in ('relative/path','/tmp/../other','/tmp/new\nline'):
+        for target in ('relative/path','/tmp/../other','/tmp/new\nline','/','/.','//data','/'+'影'*1400):
             with self.assertRaises(ValidationError):self.create(target)
         other=self.service.store.create_task({'name':'other'})
         with self.assertRaises(KeyError):self.client.cart(other['id'],self.search['id'])

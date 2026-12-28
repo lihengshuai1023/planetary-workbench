@@ -19,12 +19,14 @@
       await until(()=>c("chosen").children.length===3&&!c("import").disabled,"原像带入");
       c("import-box").open=true;
       const files=new DataTransfer();files.items.add(new File([f.csv],"ties.csv",{type:"text/csv"}));
-      c("import-file").files=files.files;c("import").click();
+      c("import-file").files=files.files;c("import-file").dispatchEvent(new Event("change",{bubbles:true}));c("import").click();
     }else window.controlUI.showVersion({run_id:f.run,version:f.version});
     await until(()=>!c("review").hidden&&!c("bundle").disabled&&c("summary").textContent.includes("终检"),"控制网未导入",800);
     if(f.survey){
       const m=k=>$("cme-"+k);
       await until(()=>!c("edits").disabled,"地控量测不可用");
+      if(!c("records").open)c("record-label").click();
+      check(c("records").open&&!c("records").hidden,"地控量测记录不可见");
       change(c("edit-search"),"k0000");change(c("edits"),"k0000");
       await until(()=>m("dialog").open,"单景三维地控无法打开");
       check(m("kind").value==="xyz"&&m("connection").textContent.includes("单景三维"),"地控角色");
@@ -39,7 +41,32 @@
       m("close").click();await until(()=>!m("dialog").open,"关闭编辑");
     }
     c("bundle").click();await until(()=>j("dialog").open,"平差界面");
+    if(f.changed){
+      const control=c("summary").querySelector(".cn-source-review");
+      check(control&&c("bundle").textContent.includes("记录"),"旧控制网未提示来源变化");
+      await until(()=>j("history").options.length,"读取历史相机版本");
+      if(j("history").value!==f.solution)change(j("history"),f.solution);
+      const notice=()=>j("detail").querySelector(".cn-source-review");
+      await until(notice,"平差记录没有指出变化的原片");
+      notice().querySelector("summary").click();
+      check(f.changed.every(file=>notice().innerText.includes(file)&&control.textContent.includes(file)),"来源不完整");
+      check(!j("next")&&j("preview").disabled&&j("start").disabled,"已失效来源仍可直接带入或解算");
+      check(j("dialog").scrollWidth<=j("dialog").clientWidth+1,"来源信息横向溢出");
+      await capture("joint-stale");j("close").click();control.open=true;
+      await capture("network-stale");state.changed=f.changed.length;state.ok=true;return;
+    }
+    if(f.survey){
+      check(j("model-note").textContent.includes("协方差")&&j("control-note").textContent.includes("单景三维"),"未说明外部地控和量测权重");
+      change(j("solver"),"jigsaw");
+      check(!j("model-warning").hidden&&j("model-note").textContent.includes("统一加权"),"误示 Jigsaw 可用拟合地控");
+      change(j("solver"),"height");
+      change(j("apply"),"unconstrained");
+      check(j("control-note").textContent.includes("仅用多景同名点")&&!j("model-warning").hidden,"未说明无约束对照限制");
+      change(j("apply"),"constrained");
+      check(j("model-warning").hidden,"切回有约束解未清除旧提示");
+    }
     if(f.csv){
+      await until(()=>!j("preview").disabled,"等候平差记录可用");
       j("preview").click();
       await until(()=>j("hint").textContent.includes("各景形状面不同"),"缺少地形冲突提示");
       change(j("surface"),"0");change(j("anchors"),"1");j("preview").click();
@@ -84,7 +111,7 @@
         for(const box of j("next").querySelectorAll('input[type="checkbox"]'))box.click();
         change(j("target"),"multi");j("use").click();
         await until(()=>!j("dialog").open&&a("add")&&!a("batch").hidden,"多像对入口");
-        check(p("crop-mode").disabled&&p("bundle").disabled&&!p("bundle").checked&&p("trial-line").hidden,"多对须跳过已改正相机");
+        check(p("crop-mode").disabled&&p("bundle").disabled&&!p("bundle").checked&&!p("trial-line").hidden,"多像对需锁定已改正相机并允许小窗试匹配");
         change(a("left"),f.ids[1]);change(a("right"),f.ids[2]);a("add").click();
         change(a("left"),f.ids[2]);
         check([...a("right").options].find(o=>o.value===f.ids[1]).disabled,"重复组对未拦截");
@@ -204,6 +231,29 @@
             const h=key=>$("hc-"+key);
             document.querySelector(".hc-open").click();
             await until(()=>h("dialog").open&&!h("fields").disabled,"没有检验设置");
+            check(h("queue").hidden&&h("start").hidden&&!h("check").hidden,"应先检查方案");
+            const select=(key,v)=>{h(key).value=v;h(key).dispatchEvent(new Event("change",{bubbles:true}));};
+            select("kind","external");h("survey").open=true;
+            await until(()=>!h("freeze").hidden,"请先导入点表");
+            check(h("check").hidden&&h("options").hidden,"导入时混入旧点表");
+            const sample=bytes=>{
+              const files=new DataTransfer();
+              files.items.add(new File([bytes],"检核.csv",{type:"text/csv"}));
+              h("file").files=files.files;h("file").dispatchEvent(new Event("change",{bubbles:true}));
+            };
+            sample(new Uint8Array([0xff,0x81]));
+            h("frame").click();h("independent").click();h("freeze").click();
+            check(h("message").textContent.includes("资料版本"),"缺少来源不应直接冻结为独立点");
+            change(h("source"),"模拟");change(h("version"),"v1");
+            check(!h("independent").checked,"填写来源后要重新核实独立性");
+            h("freeze").click();
+            await until(()=>!h("fields").disabled,"读取无效编码");
+            check(h("message").textContent.includes("UTF-8"),"应解释如何另存点表 "+h("message").textContent);
+            h("independent").click();sample("invalid");
+            check(!h("frame").checked&&!h("independent").checked&&!h("source").value&&!h("version").value,
+              "替换点表不得沿用上一份来源或声明");
+            await capture("inspection-import");
+            h("clear").click();select("kind","laser");
             change(h("data"),f.collection);
             check(!h("check").disabled&&h("role").value==="tune","应先调参验证");
             change(h("role"),"check");
@@ -213,12 +263,14 @@
             h("check").click();
             await until(()=>!h("start").disabled||h("message").classList.contains("error"),"检查超时");
             check(!h("start").disabled,h("message").textContent);
+            check(h("check").hidden&&!h("queue").hidden&&!h("start").hidden,"预检通过显示启动选择");
             check(h("dialog").scrollWidth<=h("dialog").clientWidth+1,"检验横向溢出");
-            change(h("alert"),"20");check(h("start").disabled,"修改警戒值后需重新检查");
+            change(h("alert"),"20");check(h("start").disabled&&h("start").hidden&&!h("check").hidden,"修改警戒值后需重新检查");
             h("close").click();change(p("runs"),f.inspection);
             await until(()=>document.querySelector(".hc-report"),"缺少检验结果");
             const report=document.querySelector(".hc-report");
-            check(report.textContent.includes("独立绝对精度待核验")&&!report.querySelector("[data-register]"),"未核验精度或不应登记");
+            check(report.textContent.includes("全域绝对精度待核验")&&report.textContent.includes("点覆盖率不代表面积覆盖率")&&
+              !report.querySelector("[data-register]"),"缺少精度与覆盖范围限制，或错误允许登记");
             report.querySelector("details").open=true;
             report.scrollIntoView({block:"start"});
             await capture("inspection-report");
@@ -241,7 +293,9 @@
           const n=download.length;btn.click();await until(()=>download.length>n,"报告导出失败");
         }
       }finally{HTMLAnchorElement.prototype.click=original;}
-      j("detail").querySelector("button").click();
+      const reuse=[...j("detail").querySelectorAll("button")].find(b=>b.textContent==="沿用参数");
+      check(reuse?.getClientRects().length&&!reuse.disabled,"缺少沿用参数入口");
+      reuse.click();
       await until(()=>j("solver").value==="height"&&(f.survey?j("controls").value==="external"&&j("collection").disabled:j("collection").value),"沿用仅高程参数");
       check(!j("frame").checked&&!j("vertical").hidden,"需重新核对框架");
       await capture("height-inputs");

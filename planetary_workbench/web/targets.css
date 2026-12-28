@@ -19,5 +19,8 @@
 #tg-report{border:1px solid var(--line);border-radius:var(--radius);padding:10px 14px;margin:10px auto}
 #tg-report p{margin:5px 0;overflow-wrap:anywhere}
 #tg-report .tg-miss{color:var(--caution)}
+#tg-report .tg-inspection{align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding:5px 0}
+#tg-report .tg-inspection p{flex:1 1 28rem;min-width:0;font-variant-numeric:tabular-nums}
+#tg-report .tg-inspection p>span{display:block}
 #smart-form input[readonly]{background:var(--tone);color:var(--dim)}
 @media(max-width:460px){.tg-grid{grid-template-columns:1fr}#targets-form>footer{flex-wrap:wrap}}

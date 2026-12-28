@@ -1,6 +1,5 @@
 """独立任务进程，冻结来源、监督科学工具和发布控制网。"""
 import hashlib
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +14,7 @@ from .control_network import (MAX_PREVIEW, _stale, checked_bytes, load_data, net
 from .data_inventory import record_use
 from .dependencies import child_environment
 from .domain import ValidationError
-from .production import digest, document, locked
+from .production import digest, document, locked, worker_locks
 from .production_inputs import check_source
 from .store import now
 
@@ -45,7 +44,10 @@ def _match(run, plan, state, work, restart_sources=()):
     if "csv" in plan or "guided" in plan:
         request.update(preview_only=True,edges=[])
     if plan.get("resume_from") and "guided" not in plan:
-        parent=_run(run.parents[2],state["task_id"],plan["resume_from"])
+        retry=schedule.get("sift_retry")
+        parent=_run(run.parents[2],state["task_id"],retry["parent"] if retry else plan["resume_from"])
+        if retry:
+            request["edges"]=retry["pairs"]
         cache=parent/"cache"
         if cache.is_dir() and not cache.is_symlink():
             request["resume"]=str(parent.resolve()/"cache")
@@ -142,8 +144,21 @@ def execute(run, sha):
                 previews.append(hashlib.sha256(data).hexdigest())
                 path.rename(publish / path.name)
             raw['identity'] = 'scene_feature'
+            network=None
+            if plan["schedule"].get("sift_retry"):
+                from .control_sift_retry import merge
+                network=merge(run,plan,raw,lambda:_poll(run))
+            if state["failed_pairs"] and "guided" not in plan and "csv" not in plan:
+                from .control_sift_retry import _features
+                # A missing checkpoint blocks future inheritance, not publication
+                # of the original job's already validated successful matches.
+                try:
+                    raw["feature_table"]=_features(run,len(images))
+                except (OSError,ValidationError):
+                    raw["feature_table"]=None
             raw_sha = write_network(publish / "matches.json", raw)
-            network = network_data(state, raw, plan["filters"], poll=lambda: _poll(run))
+            if network is None:
+                network=network_data(state,raw,plan["filters"],poll=lambda:_poll(run))
             if _stale(images):
                 raise ValidationError("匹配过程中影像或伴随文件已变化，未发布控制网")
             with locked(run / "control.lock", wait=True):
@@ -153,9 +168,10 @@ def execute(run, sha):
                 state.update(status="succeeded", finished_at=now(), completed=state["total"],
                              message=f"已构建 {n} 个同名点" if n else "匹配完成，未保留同名点，请复核筛选条件",
                              previews=previews, raw_sha256=raw_sha)
-                state["resumable"]=bool(state["failed_pairs"])
+                state["resumable"]=bool(state["failed_pairs"]) and raw.get("feature_table",True) is not None
                 if state["failed_pairs"]:
-                    state["message"]+=f" · {len(state['failed_pairs'])} 对失败，可仅重试失败项"
+                    help_text="可仅重试失败项" if state["resumable"] else "特征断点不全，已保留其他量测"
+                    state["message"]+=f" · {len(state['failed_pairs'])} 对失败，{help_text}"
                 # Retire a finished cache before save_version publishes success.
                 # Keep the original cache usable if the commit itself fails.
                 cache, retired = run / "cache", work / "finished-cache"
@@ -180,8 +196,7 @@ def execute(run, sha):
 
 
 if __name__ == "__main__":
-    # slot.lock 和 worker.lock 由启动进程取得，在本进程退出时一并释放。
     run_dir, token, slot_fd, worker_fd = sys.argv[1:]
-    for fd in (slot_fd, worker_fd):
-        os.fstat(int(fd))
-    execute(Path(run_dir), token)
+    run = Path(run_dir)
+    with worker_locks(run, run.parents[1] / "slot.lock", (slot_fd, worker_fd)):
+        execute(run, token)

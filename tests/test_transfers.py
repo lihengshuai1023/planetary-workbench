@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import ssl
 import tempfile
 import time
 import unittest
@@ -121,6 +122,116 @@ class TransferFixture(unittest.TestCase):
 
 
 class TransferTests(TransferFixture):
+    def test_confirmed_board_handoff_is_pinned_to_completed_batch(self):
+        from planetary_workbench.workflow_board import board
+        from planetary_workbench.workflow_path import register
+        self.plan(labels=True)
+        job=self.run_transfer(lambda url,**kw:Body(url,xml_for() if url.endswith(".xml") else RAW))
+        self.assertEqual(job["status"],"completed",job["error"])
+        plan=dict(version=1,revision=1,search_id=self.sid,manifest_id=self.manifest["id"],stale=False,
+                  options=dict(mode="single"),input_ids=[],items=[dict(scene="A",local={"available":False})],
+                  pending=["A"])
+        def saved(*args,refresh=False,manifest_id=None,**kw):
+            if refresh:
+                self.assertEqual(manifest_id,self.manifest["id"])
+                refs=self.service.catalog.references(self.tid)
+                self.assertEqual(len(refs),1)
+                self.assertFalse(refs[0]["selected"])
+                return dict(plan,input_ids=[refs[0]["id"]],pending=[])
+            return plan
+        with patch("planetary_workbench.selection_apply.saved",side_effect=saved), \
+                patch.object(download_manifest,"request",side_effect=AssertionError("禁止联网")):
+            current=board(self.service,self.tid,{})
+            h=current["path"]["handoff"]
+            self.assertFalse(h["pending"])
+            self.assertEqual(h["id"],job["id"])
+            self.assertIsNone(board(self.service,self.tid,dict(route="dem"))["path"]["handoff"])
+            plan["version"]=2
+            with self.assertRaises(ConflictError):
+                register(self.service,self.tid,dict(key=h["key"]))
+            self.assertFalse(self.service.catalog.references(self.tid))
+            plan["version"]=1
+            result=register(self.service,self.tid,dict(key=h["key"]))
+            self.assertEqual((result["linked"],result["remaining"]),(1,0))
+
+    def test_large_resume_headers_without_large_payload(self):
+        # Only exercise the range protocol. No sparse file or 5 GiB allocation.
+        offset=5*1024**3+17
+        total=offset+6
+        file=dict(url="https://archive.invalid/fixture",filename=RAW_NAME,size_bytes=total)
+        state=dict(etag=ETAG,total_bytes=total,resolved_url=file["url"])
+        worker=transfer_worker.Transfer(None,{},[])
+        with patch.object(download_manifest,"request",return_value=Body(file["url"],b"sample",offset=offset)) as request:
+            with worker.remote(file,state,offset) as response:
+                self.assertEqual(request.call_args.kwargs["headers"]["Range"],f"bytes={offset}-")
+                start,info=archive_files.response_info(response,file,offset,state)
+                self.assertEqual((start,info["total_bytes"]),(offset,total))
+                response.headers["Content-Range"]=f"bytes 17-{total-1}/{total}"
+                with self.assertRaises(ValidationError):
+                    archive_files.response_info(response,file,offset,state)
+
+    def test_slow_chunks_and_disconnect_resume_exactly(self):
+        self.plan()
+        calls=[]
+        class Slow(Body):
+            def read1(self, n):
+                if self.tell()>=173*3 and len(calls)==1:
+                    raise ConnectionResetError("slow fixture")
+                return self.read(min(173,n))
+        def response(url, headers, **kwargs):
+            calls.append(headers)
+            offset=0 if len(calls)==1 else 519
+            return Slow(url,RAW[offset:],offset=offset)
+        with patch.object(transfer_worker.time,"sleep"):
+            job=self.run_transfer(response)
+        self.assertEqual(job["status"],"completed",job["error"])
+        self.assertEqual(len(calls),2)
+        self.assertEqual(calls[1]["Range"],"bytes=519-")
+        self.assertEqual(calls[1]["If-Range"],ETAG)
+        self.assertEqual(self.output.read_bytes(),RAW)
+
+    def test_short_read_and_wrapped_tls_eof_resume_validated_prefix(self):
+        self.plan()
+        attempts = []
+        def reply(url, headers, **kwargs):
+            attempts.append(headers)
+            if len(attempts)==1:
+                return Body(url, RAW[:312], len(RAW))
+            self.assertEqual(headers["Range"], "bytes=312-")
+            self.assertEqual(headers["If-Range"], ETAG)
+            if len(attempts)==2:
+                raise urllib.error.URLError(ssl.SSLEOFError("UNEXPECTED_EOF_WHILE_READING"))
+            return Body(url, RAW[312:], offset=312)
+
+        with patch.object(transfer_worker.time,"sleep") as wait:
+            done = self.run_transfer(reply)
+        self.assertEqual(wait.call_count,15)
+        self.assertEqual(done["status"],"completed",done["error"])
+        self.assertEqual(done["files"][0]["connection_retries"],2)
+        self.assertEqual(self.output.read_bytes(),RAW)
+
+    def test_eof_retries_bounded_cancellable_and_no_retry_bad_certificate(self):
+        self.plan()
+        eof = ssl.SSLEOFError("UNEXPECTED_EOF_WHILE_READING")
+        with patch.object(transfer_worker.time,"sleep"):
+            failed = self.run_transfer(eof)
+        self.assertEqual(self.http.call_count,3)
+        self.assertIn("加密连接提前断开",failed["error"])
+        cert = urllib.error.URLError(ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED"))
+        self.assertFalse(download_manifest.transient_error(cert))
+        self.assertIn("安全证书",transfer_worker.error_message(cert))
+        self.assertIn("空间",transfer_worker.error_message(OSError(transfer_worker.errno.ENOSPC,"test")))
+        self.assertEqual(self.run_transfer(cert,failed,"retry")["status"],"failed")
+        self.assertEqual(self.http.call_count,1)
+        def pause(_):
+            if wait.call_count == 1:
+                self.manager.action(self.tid,failed["id"],"pause")
+        with patch.object(transfer_worker.time,"sleep",side_effect=pause) as wait:
+            paused=self.run_transfer(lambda url,**kw:Body(url,RAW[:30],len(RAW)),failed,"retry")
+        self.assertEqual(paused["status"],"paused",paused["error"])
+        self.assertEqual(paused["downloaded_bytes"],30)
+        self.assertEqual(self.http.call_count,1)
+
     def test_register_complete_image_before_failed_sibling_and_retry(self):
         other="M013049982SC.cub"
         self.plan((RAW_NAME,other),labels=True)
@@ -138,6 +249,9 @@ class TransferTests(TransferFixture):
         self.assertEqual(self.http.call_count,1)
         result=self.manager.import_images(self.tid,job["id"],self.service.catalog)
         self.assertEqual((result["linked"],result["skipped_groups"]),(1,0))
+        self.assertEqual(result["already_linked"],1)
+        registered = [f["registration"] for f in self.manager.get(self.tid,job["id"])["files"] if "registration" in f]
+        self.assertEqual(registered,["linked","linked"])
         self.assertEqual(len(self.service.catalog.list(self.tid)),2)
 
     def test_registration_checks_selected_label_again(self):
@@ -145,6 +259,7 @@ class TransferTests(TransferFixture):
         job=self.run_transfer(lambda url,**kw:Body(url,xml_for() if url.endswith(".xml") else RAW))
         self.assertEqual(job["status"],"completed")
         self.output.with_suffix(".xml").write_bytes(b"changed")
+        self.assertIn("changed",[f.get("registration") for f in self.manager.get(self.tid,job["id"])["files"]])
         with self.assertRaisesRegex(ValidationError,"xml.*变化"):
             self.manager.import_images(self.tid,job["id"],self.service.catalog)
         self.assertFalse(self.service.catalog.list(self.tid))
@@ -281,7 +396,10 @@ class TransferTests(TransferFixture):
             lambda url, **k: Body(url, b"corrupt previous object", len(RAW), etag='W/"weak"')
         )
         fresh = self.run_transfer(lambda url, **k: Body(url, RAW[:222], len(RAW)), partial)
-        self.assertNotIn("Range", self.http.call_args.kwargs["headers"])
+        self.assertNotIn("Range", self.http.call_args_list[0].kwargs["headers"])
+        # 首次从零开始收到强 ETag，之后的自动重试只能复用新的前缀。
+        self.assertEqual(self.http.call_args.kwargs["headers"]["Range"],"bytes=222-")
+        self.assertEqual(self.http.call_args.kwargs["headers"]["If-Range"],ETAG)
         complete = self.run_transfer(lambda url, **k: Body(url, RAW, etag='"new-version"'), fresh)
         self.assertIn("Range", self.http.call_args.kwargs["headers"])
         self.assertEqual(complete["files"][0]["resumed_bytes"], 0)

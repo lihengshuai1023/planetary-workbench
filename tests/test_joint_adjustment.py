@@ -49,6 +49,20 @@ class OriginalImageTable(unittest.TestCase):
         with self.assertRaises(ValidationError):self.parse(text.replace("H2,A,2,2,check","H2,A,2,2,tune").replace("4,6,check","4,6,tune"))
 
 
+class SurfaceChoices(unittest.TestCase):
+    def test_records_participating_indices_without_local_paths(self):
+        a=dict(label="/a/tile.cub",name="tile.cub",kind="radius_cube")
+        b=dict(label="/b/tile.cub",name="tile.cub",kind="radius_cube")
+        ellipsoid=dict(label="Null",name="相机椭球",kind="ellipsoid")
+        issue=joint.SurfaceChoiceError([0,2,3,4],[a,b,a,ellipsoid])
+        self.assertIsInstance(issue, ValidationError)
+        self.assertEqual(issue.sources,[
+            dict(ids=[0,3],name="tile.cub",kind="radius_cube"),
+            dict(ids=[2],name="tile.cub",kind="radius_cube"),
+            dict(ids=[4],name="相机椭球",kind="ellipsoid")])
+        self.assertNotIn("/",str(issue.sources))
+
+
 class JointSolver(unittest.TestCase):
     def setUp(self):
         self.cameras=[dict(sensor=n) for n in ["nac","nac","shadowcam","shadowcam"]]
@@ -77,6 +91,51 @@ class JointSolver(unittest.TestCase):
         self.assertAlmostEqual(result["offsets"][2][1],3.)
         with self.assertRaises(ValidationError):diag.translation([(1,2,(1.,2.))],[0,1,2],0,1.)
 
+    def test_failed_native_check_links_only_to_required_measure(self):
+        from planetary_workbench.joint_worker import read_rays
+        from unittest.mock import Mock
+        tracks={k:self.tracks[k] for k in ("00","check")}
+        runtime=Mock()
+        runtime.query.return_value=[None,None]
+        def load(required):
+            return read_rays(runtime,{0:"camera"},tracks,required,.25,"before",lambda message:None)
+        self.assertEqual(load(set()),{})
+        with self.assertRaises(model.MeasurementProblem) as problem:
+            load({("00",0)})
+        self.assertEqual(problem.exception.review,dict(scenes=[0],measures=[dict(track="00",index=0,peer=1)]))
+
+    def test_lost_support_after_rejection_points_to_failed_scene(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            log='Group = "Iteration2: Final"\nCamera pointing updated\nRejected_Measures = 1'
+            ids=["00","01","02"]
+            group=dict(ids=[0,1],tracks={k:[0,1] for k in ids})
+            observations={k:dict(sl={0:(2.,3.),1:(4.,5.)},edges=[(0,1)]) for k in ids}
+            with (folder/"solve__residuals.csv").open("w",newline="") as f:
+                w=csv.writer(f)
+                f.write("\n\n\n")
+                for k in group["tracks"]:
+                    for i in (0,1):
+                        w.writerow([k,"",str(i),"","",3+i*2,4+i*2,0.,0.,0.]+(["*"] if k=="00" and i==1 else []))
+            with self.assertRaises(model.MeasurementProblem) as problem:
+                model.validate_solution(folder,group,observations,["0","1"],log,{k:k for k in ids})
+            self.assertEqual(problem.exception.review["measures"],[dict(track="00",index=1,peer=0)])
+
+    def test_fit_does_not_hide_moving_camera_behind_anchor(self):
+        rows=[dict(index=i,dx=x,dy=y,rejected=reject) for i,x,y,reject in (
+              (2,0,0,False),(2,0,0,False),(4,3,4,False),(4,-3,-4,False),
+              (4,90,90,True),(6,99,99,True))]
+        result=diag.fit_statistics(rows)
+        self.assertEqual(result["fit_residuals_px"],diag.stats([(0,0),(0,0),(3,4),(-3,-4)]))
+        by_scene=result["fit_by_scene_px"]
+        self.assertEqual(set(by_scene),{"2","4"})
+        self.assertEqual(by_scene["2"]["rmse"],0)
+        self.assertEqual(by_scene["4"]["n"],2)
+        self.assertEqual(by_scene["4"]["rmse"],5)
+        self.assertEqual(by_scene["4"]["p95"],5)
+        self.assertEqual(diag.fit_statistics(rows[-2:]),
+                         dict(fit_residuals_px={"n":0},fit_by_scene_px={}))
+
     def test_common_support(self):
         def source(n,omit=False,duplicate=False):
             table=io.StringIO()
@@ -93,6 +152,175 @@ class JointSolver(unittest.TestCase):
         for q in [a,dict(b,surface={"sha256":"other"}),dict(b,version="bad")]:
             with self.assertRaises(ValidationError):diag.compare(a,q,[])
         with self.assertRaises(ValidationError):diag.compare(a,b,[source(1),source(1,duplicate=True)])
+        self.assertNotIn("sensitivity",rows[0])
+        tune=source(1).replace(b"check",b"tune")
+        self.assertEqual(diag.compare(a,b,[tune,tune])[0]["sensitivity"]["no_sample"],["A","B"])
+
+    def test_tune_sensitivity_drops_whole_track_and_weights_landmarks_equally(self):
+        rows=[("a","AB",(6.,0.),(0.,0.)),("a","BC",(6.,0.),(0.,0.)),("b","CD",(0.,0.),(5.,0.))]
+        info=diag.sensitivity(rows)
+        self.assertAlmostEqual(info["first"],math.sqrt(18))
+        self.assertAlmostEqual(info["second"],math.sqrt(12.5))
+        self.assertEqual(info["reversed"],["A","B"])
+        self.assertEqual(info["no_sample"],["C"])
+        self.assertEqual(info["without"][0],dict(scene="A",first=0,second=5,delta=5,tracks=1))
+        self.assertIsNone(diag.sensitivity([]))
+
+
+class FitGeometry(unittest.TestCase):
+    def setUp(self):
+        self.plan=dict(options=model.options({},2),region=None,cameras=[
+            dict(product_id=k,sensor="nac") for k in ("A","B")])
+        self.tracks={}
+        self.group=dict(ids=[0,1],tracks={},anchor=0)
+        self.before,self.after,self.rows={},{},[]
+
+    @staticmethod
+    def ray(pixel,i,height,gap,base=10000.):
+        # Construct a skew pair with a known common perpendicular at (0,0,R+h).
+        # Both camera centres stay fixed. The returned shape hits lie on z=R.
+        sign=2*i-1
+        x=gap/(2*base)
+        dx,dy=sign*gap*x/2,sign*gap*math.sqrt(1-x*x)/2
+        scale=50000/(50000-height)
+        return [*pixel,sign*base+(dx-sign*base)*scale,dy*scale,diag.RADIUS,
+                sign*base,0,diag.RADIUS+50000,100.,0.,90.,.01]
+
+    def add(self,key,old=(0.,8.),new=(240.,.15),purpose="fit",submit=True):
+        sl={i:(len(self.tracks)+i*.5,3.+i) for i in (0,1)}
+        self.tracks[key]=dict(purpose=purpose,edges=[(0,1)],sl=sl)
+        if submit:
+            self.group["tracks"][key]=[0,1]
+        for i,pixel in sl.items():
+            self.before[key,i]=self.ray(pixel,i,*old)
+            self.after[key,i]=self.ray(pixel,i,*new)
+            if submit:
+                self.rows.append(dict(id=key,index=i,sample=pixel[0],line=pixel[1],dx=0.,dy=0.,rejected=False))
+
+    def geometry(self):
+        return diag.fit_geometry(self.plan,self.tracks,[self.group],self.before,self.after,self.rows)
+
+    def test_common_direct_points_and_solution_record(self):
+        self.add("a",(0.,9.),(240.,.1))
+        self.add("b",(100.,8.),(90.,.2))
+        self.add("c",(200.,7.),(480.,.3))
+        self.add("rejected",new=(-400.,10.))
+        self.rows[-1]["rejected"]=True
+        for purpose in ("tune","check"):
+            self.add(purpose,new=(-700. if purpose=="tune" else 130.,10.),purpose=purpose,submit=False)
+        groups,_=model.partition(self.tracks,self.plan["cameras"],self.plan["options"])
+        projection,project=diag.projection(list(self.before.values()))
+        base=diag.baseline(groups[0],self.tracks,{k:project(v) for k,v in self.before.items()},1.)
+        with TemporaryDirectory() as tmp:
+            result=diag.evaluate(Path(tmp),self.plan,self.tracks,groups,self.before,self.after,self.rows,
+                                 projection,project,[base])
+            self.assertEqual({p.name for p in Path(tmp).iterdir()},{"rays.csv","residuals.csv","measurements.csv"})
+        self.assertEqual(result["absolute_accuracy"],"not_evaluated")
+        self.assertEqual(result["fit_residuals_px"]["n"],7)
+        g=result["fit_geometry"]
+        self.assertEqual((g["products"],g["n"],g["total"],g["rejected"]),(["A","B"],3,4,1))
+        self.assertAlmostEqual(g["before_gap_median_m"],8.)
+        self.assertAlmostEqual(g["after_gap_median_m"],.2)
+        # Per-point median, not difference of medians (140 m).
+        self.assertAlmostEqual(g["height_change_median_m"],240.)
+        self.assertAlmostEqual(g["abs_height_change_median_m"],240.)
+        tune=result["tune_geometry"]
+        self.assertEqual((tune["products"],tune["n"],tune["total"],tune["rejected"]),(["A","B"],1,1,0))
+        self.assertAlmostEqual(tune["before_gap_median_m"],8.)
+        self.assertAlmostEqual(tune["after_gap_median_m"],10.)
+        self.assertAlmostEqual(tune["height_change_median_m"],-700.)
+
+    def test_unused_tune_only_with_consistent_measurements(self):
+        self.add("fit")
+        self.add("submitted",purpose="tune")
+        for key in ("duplicate","missing","other","direct","indirect","no_ray"):
+            self.add(key,new=(4.,.35),purpose="tune",submit=False)
+        self.add("final",purpose="check",submit=False)
+        self.tracks["indirect"]["edges"]=[]
+        self.after["other",1][1]+=.1
+        del self.before["missing",0]
+        self.after["no_ray",0] = None
+        self.rows.extend([dict(self.rows[0],id="duplicate")]*2)
+        args=(self.plan,self.tracks,[self.group],self.before,self.after,self.rows)
+        g=diag._paired_geometry(*args,"tune")
+        self.assertEqual((g["total"],g["n"],g["unmatched"],g["rejected"]),(6,1,5,0))
+        self.assertAlmostEqual(g["height_change_median_m"],4.)
+        self.assertIsNone(diag._paired_geometry(*args,"check"))
+        self.assertEqual(self.geometry()["total"],1)
+        self.plan["options"]["height"]={}
+        self.assertIsNone(diag._paired_geometry(*args,"tune"))
+
+    def test_one_vote_per_landmark_and_opposing_height_changes(self):
+        self.add("down",new=(-80.,0.))
+        self.tracks["down"]["edges"]=[(1,0),(0,1)]
+        self.add("up",new=(80.,0.))
+        self.add("omitted",submit=False)
+        self.add("indirect")
+        self.tracks["indirect"]["edges"]=[]
+        self.rows.reverse()
+        g=self.geometry()
+        self.assertEqual((g["n"],g["total"]),(2,2))
+        self.assertAlmostEqual(g["height_change_median_m"],0.)
+        self.assertAlmostEqual(g["abs_height_change_median_m"],80.)
+
+    def test_missing_or_changed_measurement_or_ray_cannot_bias_either_stage(self):
+        self.add("kept",new=(-4.,2.))
+        self.add("absent")
+        self.rows.pop()
+        self.add("duplicate")
+        self.rows.append(self.rows[-1])
+        self.add("shift")
+        self.rows[-1]["sample"]+=.001
+        self.add("missing")
+        del self.after["missing",1]
+        self.add("wrong")
+        self.before["wrong",0][1]+=1
+        self.add("roundtrip")
+        self.after["roundtrip",0][-1]=1.
+        self.add("invalid")
+        self.before["invalid",1][4]=math.nan
+        self.add("incomplete")
+        self.after["incomplete",0][7]=None
+        g=self.geometry()
+        self.assertEqual((g["n"],g["total"],g["unmatched"]),(1,9,8))
+        self.assertAlmostEqual(g["height_change_median_m"],-4.)
+        self.assertAlmostEqual(g["after_gap_median_m"],2.)
+
+    def test_unstable_intersections_are_not_zero_change(self):
+        self.add("parallel",new=(0.,0.,.01))
+        self.add("behind",old=(60000.,0.))
+        self.add("far",new=(-26000.,0.))
+        self.add("zero")
+        row=self.after["zero",1]
+        row[5:8]=row[2:5]
+        g=self.geometry()
+        self.assertEqual((g["n"],g["degenerate"]),(0,4))
+        self.assertNotIn("height_change_median_m",g)
+        self.assertNotIn("before_gap_median_m",g)
+
+    def test_equatorial_coordinates_and_different_distances_to_each_hit(self):
+        # On the equator the height is radial along X, not the Z coordinate.
+        # The two closest points lie 4 m apart in Z and 50 m below the sphere.
+        x=diag.RADIUS-50
+        left=[1.,2.,x+50.,-10.,-2.,x+50000.,-10000.,-2.,0.,0.,0.,0.]
+        right=[3.,4.,x+120.,60.,2.,x+80000.,40000.,2.,0.,0.,0.,0.]
+        for rays in ((left,right),(right,left)):
+            height,gap=diag._ray_intersection(*rays)
+            self.assertAlmostEqual(height,-50.)
+            self.assertAlmostEqual(gap,4.)
+
+    def test_only_two_camera_jigsaw_is_supported(self):
+        self.add("a")
+        self.assertIsNone(diag.fit_geometry(self.plan,self.tracks,[self.group]*2,self.before,self.after,self.rows))
+        self.plan["cameras"].append(dict(product_id="C"))
+        self.assertIsNone(self.geometry())
+        self.plan["cameras"].pop()
+        self.plan["options"]["height"]={}
+        self.assertIsNone(self.geometry())
+        self.plan["options"]={}
+        self.assertIsNone(self.geometry())
+        self.plan.pop("options")
+        self.assertIsNone(self.geometry())
 
 
 class CameraBinding(unittest.TestCase):

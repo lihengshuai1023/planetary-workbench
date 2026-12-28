@@ -29,7 +29,59 @@
     el("all").click();check(el("chosen").children.length===4,"控制网跨页全选可用影像");
     el("clear").click();
     q("#cn-choices input").click();check(el("chosen").children.length===1,"手工选择");
-    el("selected").click();el("features").value=750;
+    el("selected").click();
+    el("links").querySelector("summary").click();
+    el("direct").value="1-3, 2-3";el("direct").dispatchEvent(new Event("input",{bubbles:true}));
+    const rows=el("choices").querySelectorAll("input");
+    rows[3].click();
+    check(el("direct").value==="1-3, 2-3","移除无关影像丢失选对");
+    rows[1].click();
+    check(el("direct").value==="1-2"&&el("link-update").textContent.includes("移除 1"),"删景后手动连接错位");
+    rows[1].click();
+    check(el("direct").value==="1-2","追加影像丢失手动连接");
+    el("selected").click();
+    check(el("direct").value==="1-3","重排影像后连接没有按 ID 对应");
+    el("mode").value="manual";el("mode").dispatchEvent(new Event("input",{bubbles:true}));
+    el("direct").value="1-1";el("direct").dispatchEvent(new Event("input",{bubbles:true}));
+    check(el("neighbors").disabled&&!el("direct").checkValidity(),"仅手动应停用邻景数，且不能选择自身");
+    el("mode").value="auto";el("mode").dispatchEvent(new Event("input",{bubbles:true}));
+    el("direct").value="";el("direct").dispatchEvent(new Event("input",{bubbles:true}));
+    // These unlocated images cannot establish a common area. A useful
+    // preview still permits a deliberate manual addition before building.
+    el("mode").value="overlap";el("mode").dispatchEvent(new Event("input",{bubbles:true}));
+    el("plan").click();
+    await until(()=>el("report").open,"无自动候选时应能检查像对");
+    check(el("report-body").textContent.includes("没有可尝试")&&el("start").disabled&&!el("plan").disabled,"空计划仍可提交");
+    await capture("control-empty");
+    click("report-body","加入");
+    check(!el("start").disabled&&el("direct").value,"手动补选后未恢复构建");
+    check(!el("report-body").textContent.includes("没有可尝试")&&el("report-body").textContent.includes("已加入 1 对"),"仍将旧空计划当成结果");
+    await capture("control-updated");
+    click("report-body","重新预览");
+    await until(()=>el("report").open&&el("report-body").textContent.includes("1 / 6 对"),"没有按新增像对重新预览");
+    check(!el("report-body").textContent.includes("修改前"),"重新预览后仍显示过期提示");
+    el("report").close();
+    el("mode").value="auto";el("mode").dispatchEvent(new Event("input",{bubbles:true}));
+    el("direct").value="";el("direct").dispatchEvent(new Event("input",{bubbles:true}));
+    el("links").open=false;
+    el("normal").querySelector("summary").click();
+    el("features").value=750;el("features").dispatchEvent(new Event("input",{bubbles:true}));
+    check(el("matching-state").textContent.includes("750"),"设置摘要未更新");
+    el("initial-min_views").value=5;
+    el("normal").open=el("initial-options").open=false;
+    check(!el("setup").checkValidity()&&el("normal").open&&el("initial-options").open,"校验失败应展开全部上级选项");
+    el("initial-min_views").value=2;
+    el("normal").open=el("initial-options").open=false;
+    // 在 WebKit 回到事件循环前，预览应已固定输入与顺序。
+    el("plan").click();
+    const remove=q("#cn-chosen button");
+    check(el("clear").disabled&&remove.disabled&&rows[0].disabled&&el("all").disabled&&el("selected").disabled,
+      "匹配预览期间仍能修改输入");
+    remove.click();rows[0].click();el("clear").click();
+    await until(()=>el("report").open,"预览匹配范围");
+    check(el("chosen").children.length===4&&el("report-body").textContent.includes("6 对"),"四景预览与输入不符");
+    el("report").close();
+    check(!rows[0].disabled&&!remove.disabled&&!el("clear").disabled,"预览完成后仍锁定构网选择");
     await capture("control-build");
     el("start").click();
     await until(()=>!el("activity").hidden||!el("review").hidden,"开始匹配");
@@ -120,9 +172,14 @@
     const c=k=>$("cme-"+k),windowReady=()=>[...document.querySelectorAll("#cme-dialog [data-field=loading]")].every(n=>n.textContent.includes("定位像元"));
     const field=(n,k)=>document.querySelectorAll("#cme-dialog [data-field="+k+"]")[n];
     const code=el("point").querySelector("strong").textContent;
+    const xCoord=()=>Number(el("point").querySelector("details p").textContent.split("　")[1].split(" / ")[0].replaceAll(",",""));
+    const zeroX=xCoord();
+    el("xy-base").click();
+    check(Math.abs(xCoord()-zeroX-1)<.001&&el("point").textContent.includes("从 1 起"),"CSV 坐标与原图相差应为一");
     click("point","原图量测");
     await until(()=>c("dialog").open&&windowReady(),"原图小窗未加载");
     const start=field(0,"sample").valueAsNumber,other=field(1,"sample").valueAsNumber;
+    check(Math.abs(start-zeroX)<.006,"切换 CSV 显示不应改变编辑器坐标");
     field(0,"canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight"}));
     check(field(0,"sample").valueAsNumber===start+.1&&field(1,"sample").valueAsNumber===other,"联动时串改了量测");
     check(hasDraft()&&c("save").disabled,"未预览时保存被允许");
@@ -135,6 +192,9 @@
     c("save").click();
     await until(()=>!c("dialog").open&&el("history").options.length===4,"另存量测版本");
     check(el("point").querySelector("strong").textContent===code,"移动失去原点编号");
+    check(!el("records").hidden,"没有原图记录入口");
+    if(!el("records").open)el("record-label").click();
+    await capture("control-reviewed");
     change("edits",code);
     await until(()=>c("dialog").open&&windowReady(),"重开人工点");
     check(field(0,"sample").valueAsNumber===start+.1,"修改未保留");
@@ -142,8 +202,10 @@
     c("review").click();await until(()=>!c("save").disabled,"终检留出预览");
     c("save").click();await until(()=>!c("dialog").open&&el("history").options.length===5,"终检留出保存");
     check(el("edits").textContent.includes("终检"),"终检点无法找回");
+    check(el("record-label").textContent.includes("留出")&&el("summary").textContent.includes("拟合点"),"留出和拟合点未区分");
     await openTask(f.other);q('[data-section="control-panel"]').click();
-    await until(()=>el("choices").textContent.includes("本地输入"),"切换空白任务");
+    await until(()=>el("add-images")?.getClientRects().length&&!el("choices").querySelector("input"),"切换空白任务");
+    check(el("selected").hidden&&el("selected").disabled&&el("find").hidden,"空任务仍有上个任务的影像操作");
     check(!el("canvases").children.length&&el("review").hidden&&el("inspect-tab").disabled,"任务间串数据");
     await openTask(f.cubes);window.controlUI.useInputs(f.cub_ids);
     await until(()=>!el("start").disabled,"读取双景 CUB");
@@ -154,6 +216,15 @@
     check(el("history").textContent.includes("取消"),"未保存停止状态");
     el("start").click();
     await until(()=>!el("review").hidden&&el("canvases").children.length===2,"停止后重新构建");
+    click("summary","质量详情");
+    const details=el("report-body").textContent;
+    check(details.includes("双景只有一条连接")&&details.includes("无需为此增加第三景")&&
+      details.includes("未留出终检点")&&!details.includes("补选桥接影像"),"双景连接和终检风险说明不清");
+    el("connectivity").click();
+    await until(()=>graph("dialog").open&&!graph("body").hidden&&graph("nodes").childElementCount===2,"双景连接图");
+    check(graph("summary").textContent.includes("无绕行路径1")&&graph("list").textContent.includes("独立检验")&&
+      !graph("list").textContent.includes("寻找绕行连接"),"双景连接图仍要求绕行或丢失单路风险");
+    graph("close").click();el("report-close").click();
     el("pair").click();
     check(!el("adjust").hidden,"双景平差入口不可见");
     el("adjust").click();

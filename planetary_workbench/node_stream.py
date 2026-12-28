@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
 import time
 
 from .domain import ValidationError
@@ -14,6 +15,10 @@ CHUNK = 1024**2
 MAX_TRANSFER = 64 * 1024**3
 MAX_FILE = 24 * 1024**3
 RESERVE = 512 * 1024**2
+
+
+class Disconnected(ValidationError):
+    """EOF before a complete frame. Never retry a submitted operation."""
 
 
 def encode(message):
@@ -56,6 +61,42 @@ def describe(path, name, poll=lambda: None):
     return dict(name=name, size=path.stat().st_size, sha256=hash_file(path, poll))
 
 
+def _source(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode),"传输源须为普通文件")
+        return os.fdopen(fd,"rb",buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def freeze(path,name,poll=lambda:None,limit=MAX_FILE,magic=None):
+    """Bind each outbound immutable byte block to the same pass as the approved hash.
+
+    No second raster copy. At the 64 GiB catalogue bound the digests take
+    2 MiB plus at most one trailing digest per file. Only explicitly opted-in
+    v4 input retries include the block proof in the transaction.
+    """
+    full=hashlib.sha256()
+    blocks=bytearray()
+    with _source(path) as f:
+        left=size=os.fstat(f.fileno()).st_size
+        require(0<size<=min(MAX_FILE,limit),"传输源为空、过大或超出已批准的总量")
+        while left:
+            poll()
+            n=min(left,CHUNK)
+            data=f.read(n)
+            require(len(data)==n,"冻结传输清单时文件被截断")
+            if left==size and magic:
+                require(data[:4] in magic,"节点仅接受有效的 TIFF 栅格")
+            full.update(data)
+            blocks.extend(hashlib.sha256(data).digest())
+            left-=n
+        require(not f.read(1),"冻结传输清单时文件发生变化")
+    return dict(name=name,size=size,sha256=full.hexdigest()),bytes(blocks)
+
+
 def check_catalog(items, expected, cap=MAX_TRANSFER):
     require(isinstance(items, list) and 0 < len(items) == len(expected) <= 2048)
     total = 0
@@ -67,6 +108,49 @@ def check_catalog(items, expected, cap=MAX_TRANSFER):
         total += entry["size"]
     require(total <= min(MAX_TRANSFER, cap), "计算节点传输体积超过预留上限，请缩小范围或改为本地运行")
     return total
+
+
+def origins(items):
+    """A transaction-local transfer plan. Every logical entry keeps its name."""
+    first = {}
+    # Keep distinct formats separate so no PNG or JSON header check can be
+    # bypassed by declaring a raster with the same content digest.
+    return [first.setdefault((v["sha256"],v["size"],Path(v.get("name","input.tif")).suffix),i)
+            for i,v in enumerate(items)]
+
+
+def wire_size(items):
+    unique=set(origins(items))
+    return len(unique),sum(items[i]["size"] for i in unique)
+
+
+def restore(folder, items, poll):
+    """Expand duplicates as verified private copies, never as shared inodes.
+
+    Both sides validate the full logical catalogue against the approved
+    operation first. No filenames or reuse decisions come from another job.
+    """
+    check_catalog(items,[i["name"] for i in items])
+    for i,source in enumerate(origins(items)):
+        if i==source:
+            continue
+        entry=items[i]
+        original=folder/items[source]["name"]
+        target=folder/entry["name"]
+        require(original.is_file() and not original.is_symlink() and original.stat().st_size==entry["size"],
+                "节点重复文件的原件已变化，未采用该次结果")
+        sha=hashlib.sha256()
+        with original.open("rb") as src,target.open("xb") as dst:
+            left=entry["size"]
+            while left:
+                poll()
+                data=src.read(min(CHUNK,left))
+                require(data,"节点恢复重复文件时原件提前结束")
+                dst.write(data)
+                sha.update(data)
+                left-=len(data)
+            require(not src.read(1) and sha.hexdigest()==entry["sha256"],
+                    "节点恢复重复文件时摘要校验失败，请核查原件和磁盘")
 
 
 class Channel:
@@ -83,7 +167,8 @@ class Channel:
         while True:
             self.poll()
             left = deadline - time.monotonic()
-            require(left > 0, "等待计算节点超时，请检查连接，恢复后重试该步骤")
+            if left<=0:
+                raise Disconnected("等待计算节点超时，请检查连接，恢复后重试该步骤")
             r, w, _ = select.select([self.reader] if reading else [],
                                     [] if reading else [self.writer], [], min(left, .25))
             if r or w:
@@ -111,7 +196,8 @@ class Channel:
                 part = os.read(self.reader, min(n-len(buf), CHUNK))
             except BlockingIOError:
                 continue
-            require(part, "节点提前断开。请检查节点设置、访问权限与网络后重试")
+            if not part:
+                raise Disconnected("节点提前断开。请检查节点设置、访问权限与网络后重试")
             buf.extend(part)
             deadline = time.monotonic() + self.timeout
         return bytes(buf)
@@ -129,26 +215,56 @@ class Channel:
             raise ValidationError("计算节点未完成。"+str(result.get("message","请核对运行环境"))[:500])
         return result
 
-    def upload(self, path, entry, progress):
+    def upload(self, path, entry, progress, blocks=None, *, start=0):
+        if blocks is None:
+            current,blocks=freeze(path,entry["name"],self.poll)
+            require(current==entry,"传输源已变化，未发送数据")
         left = entry["size"]
+        require(len(blocks)==32*((left+CHUNK-1)//CHUNK),"分段核验清单不完整")
+        require(type(start) is int and 0<=start<left and start%CHUNK==0)
+        offset=start//CHUNK*32
         sha = hashlib.sha256()
-        with path.open("rb") as f:
+        with _source(path) as f:
+            require(os.fstat(f.fileno()).st_size==left,"传输源大小发生变化，未发送数据")
+            if start:
+                # Prefix digests were just matched by both endpoints. The client
+                # re-reads the full file before accepting the node's results.
+                f.seek(start)
+                left-=start
             while left:
                 part = f.read(min(left, CHUNK))
-                require(part, "发送期间源文件被截断，请重新检查")
+                require(len(part)==min(left,CHUNK) and
+                        hashlib.sha256(part).digest()==blocks[offset:offset+32],
+                        "传输期间源文件发生变化，未发送有差异的分段")
+                offset+=32
                 self.send(part)
                 sha.update(part)
                 left -= len(part)
                 progress(len(part))
-            require(not f.read(1) and sha.hexdigest() == entry["sha256"],
+            require(not f.read(1) and (start or sha.hexdigest() == entry["sha256"]),
                     "传输期间源文件发生变化，已取消执行")
 
-    def download(self, path, entry, progress):
+    def download(self, path, entry, progress, *, blocks=None, prefix=None):
         left = entry["size"]
         sha = hashlib.sha256()
-        with path.open("xb") as f:
+        if prefix:
+            size,sha=prefix
+            require(blocks and 0<size<left and size%CHUNK==0)
+            fd=os.open(path,os.O_WRONLY|os.O_NOFOLLOW|os.O_APPEND|os.O_NONBLOCK)
+            out=os.fdopen(fd,"ab")
+        else:
+            out=path.open("xb")
+        with out as f:
+            if prefix:
+                info=os.fstat(f.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_size==size)
+                left-=size
             while left:
                 part = self.receive(min(left, CHUNK))
+                if blocks is not None:
+                    i=(entry["size"]-left)//CHUNK*32
+                    require(hashlib.sha256(part).digest()==blocks[i:i+32],
+                            "收到的栅格分段未通过校验，请重新检查传输源")
                 f.write(part)
                 sha.update(part)
                 left -= len(part)

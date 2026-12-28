@@ -62,6 +62,34 @@ class RangeTests(unittest.TestCase):
 
 @unittest.skipUnless(AVAILABLE,"需要 NumPy 和投影依赖")
 class MaskTests(unittest.TestCase):
+    def test_selected_analysis_rejects_same_count_replacement_before_read(self):
+        first, second = [i["id"] for i in self.page["items"]]
+        def mark(key, checked):
+            self.svc.searches.select(self.tid, self.sid, dict(ids=[key], selected=checked))
+        mark(first, True)
+        reviewed = self._page()
+        mark(first, False)
+        mark(second, True)
+        self.assertEqual(reviewed["selected_count"], self._page()["selected_count"])
+        with patch.object(ec, "analyze", side_effect=AssertionError("旧范围不应读取影像")) as analyze:
+            for scope in ("selected", "retry_selected"):
+                with self.assertRaisesRegex(ConflictError, "勾选范围已变化"):
+                    self.svc.effective.request(self.tid, self.sid, dict(
+                        scope=scope, expected_area_key=reviewed["area_key"],
+                        expected_selection_key=reviewed["selection_key"]))
+            analyze.assert_not_called()
+        self.assertFalse(self.svc.effective.status(self.tid, self.sid)["running"])
+
+    def test_changed_task_area_rejected_before_reading_old_preview(self):
+        page = self.svc.searches.page(self.tid, self.sid)
+        task = self.svc.store.get_task(self.tid)
+        self.svc.store.update_task(self.tid, {"revision": task["revision"], "task": {"name": task["name"]},
+                                               "region": None})
+        self.assertNotEqual(page["area_key"], self.svc.searches.page(self.tid, self.sid)["area_key"])
+        with self.assertRaisesRegex(ConflictError, "研究区已变化"):
+            self.svc.effective.request(self.tid, self.sid, dict(scope="all", expected_area_key=page["area_key"]))
+        self.assertFalse(self.svc.effective.status(self.tid, self.sid)["running"])
+
     def setUp(self):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -103,6 +131,125 @@ class MaskTests(unittest.TestCase):
 
     def apply(self,result):
         return self.svc.smart.apply(self.tid,self.sid,{"token":result["token"],"strategy":"local"})
+
+    def test_source_flag_names_bad_scene_only_for_a_small_candidate_set(self):
+        a,b,c=examples(3)
+        bad=dict(b,dqi_missing_data=True)
+        self.mask(self.a,self.whole)
+        def recommend(rows):
+            sid=search(self.svc,self.tid,rows)["id"]
+            return self.svc.smart.run(self.tid,sid,dict(mode="stereo",mask="texture"))
+        result=recommend([a,bad])
+        self.assertEqual(result["records"],1)
+        self.assertEqual(result["source_issues"],["M117027073RE 已排除，数据源提示影像数据缺失"])
+        self.assertNotIn("source_issues",recommend([a,bad,c]))
+        with self.assertRaisesRegex(ValidationError,"M117027073RE.*补选"):
+            recommend([bad,dict(a,status_corrupt="t")])
+
+    def test_partition_union_restricts_singles_pairs_and_recovery(self):
+        from planetary_workbench import partitions, effective_partitions as ep
+        ids=["R1C1","R2C2"]
+        scope=dict(grid_key=self.grid.key,tile_ids=ids,options={"mode":"grid"})
+        _,bits=ep.target_for(ep.plan_grid(self.grid,partitions.validate(scope["options"])),ids)
+        self.mask(self.a,bits)
+        self.mask(self.b,self.whole^bits)
+        full=self.recommend()
+        self.assertEqual(full["plans"][0]["count"],2)
+        cropped=self.recommend(partition_scope=scope,min_effective=99.)
+        self.assertEqual(cropped["grid"]["cells"],bits.bit_count())
+        self.assertEqual(cropped["plans"][0]["coverage"],100.)
+        self.assertEqual([s["scene"] for s in cropped["plans"][0]["items"]],[self.a])
+        self.mask(self.b,bits)
+        opts=dict(mode="stereo",filters={"min_effective":99})
+        self.assertEqual(self.recommend(**opts)["eligible"],0)
+        pair=self.recommend(partition_scope=scope,**opts)
+        self.assertFalse(pair["geometry_reused"])
+        self.assertEqual(pair["eligible"],1)
+        self.assertEqual(pair["plans"][0]["coverage"],100.)
+        with patch.object(archive,"discover",side_effect=catalog):
+            plan=self.apply(pair)
+        self.assertEqual(saved(self.svc,self.tid)["options"]["partition_scope"]["tile_ids"],ids)
+        self.assertEqual(plan["snapshot"]["grid"]["cells"],bits.bit_count())
+        for bad in [dict(scope,tile_ids=[]),dict(scope,tile_ids=["R9C1"]),dict(scope,grid_key="0"*64)]:
+            with self.assertRaises(ValidationError):
+                self.recommend(partition_scope=bad)
+
+    def test_checked_tiles_allow_partial_mask_but_not_unseen_cells(self):
+        import numpy as np
+        import zlib
+        from planetary_workbench import partitions, effective_partitions as ep
+        ids=["R1C1"]
+        scope=dict(grid_key=self.grid.key,tile_ids=ids,options={"mode":"grid"})
+        _,bits=ep.target_for(ep.plan_grid(self.grid,partitions.validate(scope["options"])),ids)
+        values=np.random.default_rng(42).standard_normal(bits.bit_count()).astype("<f4")
+        planes=dict(examined=bits,samples=zlib.compress(values.tobytes()))
+        ec.save(self.svc.searches,self.tid,self.grid,self.a,dict(status="partial"),bits,None,planes)
+        self.assertEqual(self.recommend()["eligible"],0)
+        self.assertEqual(self.recommend(partition_scope=scope)["plans"][0]["coverage"],100.)
+        self.assertEqual(self.recommend(partition_scope=dict(scope,tile_ids=["R1C1","R2C1"]))["eligible"],0)
+        self.recommend(partition_scope=scope,mask="texture")
+        self.assertEqual(self.recommend()["eligible"],0)
+        dry=self.recommend(partition_scope=scope)
+        _,_,_,frozen=self.svc.smart.verification(self.tid,self.sid,dry["token"],self.grid.key,[],2,include_scope=True)
+        self.assertEqual(frozen["tile_ids"],ids)
+
+    def test_split_smart_receipts_and_reopen_each_part(self):
+        from planetary_workbench import selection_apply as sa
+        self.assertFalse(any(item.get("has_smart_plan") for item in self.svc.searches.history(self.tid)))
+        self.mask(self.a,self.whole)
+        self.mask(self.b,self.whole)
+        with patch.object(sa,"MAX_FILES",1),patch.object(archive,"discover",side_effect=catalog):
+            plan=self.apply(self.recommend(mode="stereo"))
+        self.assertEqual((len(plan["manifest_ids"]),len(plan["groups"])),(2,1))
+        self.assertEqual([item["id"] for item in self.svc.searches.history(self.tid)
+                          if item.get("has_smart_plan")], [self.sid])
+        self.assertEqual(self.svc.downloads.cart(self.tid,self.sid)["file_count"],0)
+        history=self.svc.downloads.history(self.tid,self.sid)
+        self.assertEqual({r["part"] for r in history},{1,2})
+        for r in history:
+            self.assertEqual(r["plan"]["manifest_id"],r["id"])
+            snap=saved(self.svc,self.tid,manifest_id=r["id"])
+            self.assertEqual(snap["manifest_ids"],plan["manifest_ids"])
+        files=[self.svc.downloads.get(self.tid,self.sid,r["id"])["files"][0]["id"] for r in history]
+        self.assertEqual(len(set(files)),2)
+
+    def test_retry_only_unresolved_scene_and_preserve_first_manifest(self):
+        from planetary_workbench import selection_apply as sa
+        self.mask(self.a,self.whole)
+        self.mask(self.b,self.whole)
+        def first(row):
+            if ec.scene_id(row["id"])==self.a:
+                raise ValidationError("未列所需产品")
+            return catalog(row)
+        with patch.object(archive,"discover",side_effect=first):
+            result=self.recommend(mode="stereo")
+            plan=self.svc.smart.apply(self.tid,self.sid,dict(token=result["token"],strategy="local",isolate=True))
+        self.assertEqual([e["scene"] for e in plan["manifest_errors"]],[self.a])
+        self.assertEqual(plan["manifest_files"],1)
+        self.assertCountEqual(plan["pending"],[self.a,self.b])
+        with patch.object(archive,"discover",side_effect=catalog) as discover:
+            updates=self.svc.smart.apply(self.tid,self.sid,dict(token="retry",retry=plan["version"]))
+            self.assertEqual(discover.call_count,1)
+            self.assertEqual(ec.scene_id(discover.call_args.args[0]["id"]),self.a)
+            with self.assertRaises(ConflictError):
+                sa.retry_manifests(self.svc,self.tid,self.sid,plan["version"])
+        self.assertEqual(updates["manifest_files"],2)
+        self.assertEqual(updates["manifest_id"],plan["manifest_id"])
+        self.assertEqual(updates["manifest_errors"],[])
+        self.assertEqual(len(saved(self.svc,self.tid,version=1)["manifest_ids"]),1)
+        self.assertEqual({r["plan"]["version"] for r in self.svc.downloads.history(self.tid,self.sid)},{2})
+
+    def test_edr_index_allows_cdr_budget_selection_and_manifest(self):
+        self.mask(self.a,self.whole)
+        result=self.recommend(q=self.a+"C",variant="calibrated",budget=256*128*2)
+        choice=result["plans"][0]
+        self.assertEqual((choice["downloads"],choice["bytes"]),(1,256*128*2))
+        with patch.object(archive,"discover",side_effect=catalog):
+            plan=self.apply(result)
+        manifest=self.svc.downloads.get(self.tid,self.sid,plan["manifest_id"])
+        file,=manifest["files"]
+        self.assertEqual(file["filename"],self.a+"C.IMG")
+        self.assertEqual(file["role"],"calibrated")
 
     def test_pair_map_requires_evidence_and_current_result(self):
         query=dict(source="online",search_id=self.sid)
@@ -150,6 +297,77 @@ class MaskTests(unittest.TestCase):
         for name,bits in [("dem",self.half),("gap",self.whole ^ self.half)]:
             alpha=Image.open(io.BytesIO(base64.b64decode(layers[name]))).getchannel("A")
             self.assertEqual(alpha.width*alpha.height-alpha.histogram()[0],bits.bit_count())
+
+    def test_manual_target_roundtrip_and_legacy_default(self):
+        self.mask(self.a,self.whole)
+        self.mask(self.b,self.half)
+        pairs=self.svc.pairs.run(self.tid,dict(source="online",search_id=self.sid))
+        request=dict(token=pairs["selection_token"],indices=[0],mask="texture")
+        coverage=self.svc.pairs.coverage(self.tid,request)["areas"]["dem"]
+        self.assertTrue(0<coverage<100)
+        legacy=self.recommend(combination=request,variant="raw")
+        self.assertEqual(legacy["options"]["target"],100)
+        self.assertFalse(legacy["plans"][0]["satisfied"])
+        for value in (None,True,"50",0,-1,101,float("nan")):
+            with self.subTest(target=value),self.assertRaises(ValidationError):
+                self.recommend(combination=request,variant="raw",target=value)
+        for target,met in ((coverage+.001,False),(coverage,True),(coverage-.001,True)):
+            proposal=self.recommend(combination=request,variant="raw",target=target)
+            self.assertEqual(proposal["plans"][0]["satisfied"],met)
+        with patch.object(archive,"discover",side_effect=catalog):
+            applied=self.svc.smart.apply(self.tid,self.sid,dict(token=proposal["token"],strategy="manual"))
+        for plan in (applied,saved(self.svc,self.tid),saved(self.svc,self.tid,version=applied["version"])):
+            self.assertEqual(plan["options"]["target"],target)
+            self.assertTrue(plan["satisfied"])
+        rerun=self.recommend(**applied["options"])
+        self.assertTrue(rerun["plans"][0]["satisfied"])
+        self.assertEqual(len(rerun["plans"][0]["groups"]),1)
+
+    def test_manual_pair_plan_keeps_order_reuses_local_and_isolates_cart(self):
+        page=search(self.svc,self.tid,list(examples(4)))
+        self.sid=page["id"]
+        scenes=[ec.scene_id(i["id"]) for i in page["items"]]
+        self.local(0)
+        for s in scenes[:3]:
+            self.mask(s,self.whole)
+        result=self.svc.pairs.run(self.tid,dict(source="online",search_id=self.sid))
+        indices=[i for i,p in enumerate(result["items"]) if scenes[0] in (p["left"]["scene"],p["right"]["scene"])
+                 and scenes[3] not in (p["left"]["scene"],p["right"]["scene"])][::-1]
+        self.assertEqual(len(indices),2)
+        request=dict(token=result["selection_token"],indices=indices,mask="texture")
+        with self.assertRaises(ValidationError):
+            self.recommend(combination=dict(request,indices=[indices[0]]*2),variant="raw")
+        with patch.object(archive,"discover",side_effect=catalog) as discover:
+            for n in (0,1):
+                if n:
+                    self.svc.searches.select(self.tid,self.sid,{"ids":[page["items"][-1]["id"]],"selected":True})
+                    preview=self.svc.downloads.batch_preview(self.tid,self.sid)
+                    self.svc.downloads.batch(self.tid,self.sid,dict(variant="raw",include_labels=True,
+                        offset=0,count=1,expected_revision=0,selection_sha256=preview["selection_sha256"]))
+                before=self.svc.downloads.cart(self.tid,self.sid)
+                self.assertEqual(before["file_count"],n)
+                discover.reset_mock()
+                proposal=self.recommend(combination=request,variant="raw")
+                plan=self.svc.smart.apply(self.tid,self.sid,dict(token=proposal["token"],strategy="manual"))
+                self.assertEqual(plan["groups"],saved(self.svc,self.tid)["groups"])
+                self.assertEqual([g["scenes"] for g in plan["groups"]],
+                                 [[result["items"][i][side]["scene"] for side in ("left","right")] for i in indices])
+                self.assertEqual(len(plan["input_ids"]),1)
+                self.assertEqual(len(plan["items"]),3)
+                self.assertEqual(self._page()["selected_count"],n)
+                self.assertEqual(before,self.svc.downloads.cart(self.tid,self.sid))
+                manifest=self.svc.downloads.get(self.tid,self.sid,plan["manifest_id"])
+                self.assertTrue(manifest["manual_pairs"])
+                self.assertEqual(sorted(f["filename"] for f in manifest["files"]),sorted(s+"E.IMG" for s in scenes[1:3]))
+                self.assertEqual(discover.call_count,2)
+            discover.reset_mock()
+            self.local(1)
+            self.local(2)
+            proposal=self.recommend(combination=request,variant="raw")
+            plan=self.svc.smart.apply(self.tid,self.sid,dict(token=proposal["token"],strategy="manual"))
+            self.assertFalse(plan["manifest_id"])
+            self.assertEqual(len(plan["input_ids"]),3)
+            discover.assert_not_called()
 
     def test_disjoint_masks_geometrically_overlapping(self):
         query=dict(source="online",search_id=self.sid)
@@ -202,6 +420,214 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(self._page(order="effective_desc")["items"][0]["product_id"],self.b+"E")
         self.assertEqual(self._page(min_effective=0)["matched"],2)
         self.assertEqual(self._page(effective_status="pending")["matched"],page["total_loaded"]-2)
+
+    def verify_fixture(self,body):
+        seen=[]
+        def analyze(grid,row,*args):
+            seen.append(row["id"])
+            return dict(status="estimated",coverage=100),grid.inside,None,dict(texture=grid.inside)
+        with patch.object(self.svc,"environment",return_value={}),patch.object(ec,"analyze",side_effect=analyze):
+            job=self.svc.effective.request(self.tid,self.sid,body)
+            until=time.monotonic()+5
+            while job["running"] and time.monotonic()<until:
+                time.sleep(.02)
+                job=self.svc.effective.status(self.tid,self.sid)
+            self.assertFalse(job["running"])
+            self.assertNotIn("error",job)
+            self.assertEqual(set(job["checked"]),set(seen))
+        return seen
+
+    def test_smart_bounded_check_excludes_failures_reuses_and_scopes_selection(self):
+        page=search(self.svc,self.tid,list(examples(11)))
+        self.sid=page["id"]
+        ids=[r["id"] for r in page["items"]]
+        self.svc.searches.select(self.tid,self.sid,dict(ids=ids,selected=True))
+        for key in ids[:2]:
+            ec.save(self.svc.searches,self.tid,self.grid,ec.scene_id(key),dict(status="failed",reason="断流"))
+        initial=self.recommend(selected=True)
+        self.assertEqual(initial["plans"][0]["coverage"],0)
+        self.assertEqual(initial["verification"]["batch"],9)
+        self.assertEqual(initial["verification"]["retry"],2)
+        body=dict(scope="smart",token=initial["token"],limit=4)
+        with self.assertRaises(ValidationError):
+            self.svc.effective.request(self.tid,self.sid,dict(body,limit=50))
+        seen=self.verify_fixture(body)
+        self.assertEqual(len(set(seen)),4)
+        self.assertFalse(set(seen)&set(ids[:2]))
+        after=self.recommend(selected=True)
+        self.assertTrue(after["plans"][0]["satisfied"])
+        self.assertEqual(after["verification"]["batch"],5)
+        again=self.verify_fixture(dict(body,token=after["token"],limit=8))
+        self.assertEqual(len(again),5)
+        self.assertFalse(set(seen)&set(again))
+        self.assertTrue(self.recommend(selected=True)["verification"]["retry_only"])
+        self.svc.searches.select(self.tid,self.sid,dict(ids=ids[:1],selected=False))
+        with self.assertRaises(ConflictError):
+            self.svc.effective.request(self.tid,self.sid,body)
+
+    def test_forecast_prioritizes_gap_keeps_unlocated_unknown_and_ignores_outside(self):
+        import numpy as np
+        from shapely.geometry import box
+        candidates=list(examples(5))
+        # 第 1 景已有左半幅，第 2 景重复。第 3 景补右半幅，第 4 景在区外，第 5 景无足迹。
+        for i,extent in enumerate([(-.02,0),(-.02,0),(0,.02),(.03,.04)]):
+            candidates[i]["pgg_search"]=box(extent[0],-.02,extent[1],.02).wkb_hex
+        candidates[4].pop("pgg_search")
+        page=search(self.svc,self.tid,candidates)
+        self.sid=page["id"]
+        ids=[r["id"] for r in page["items"]]
+        left=cg.pack(self.grid.expand(self.whole) & (np.arange(self.grid.w)<self.grid.w//2))
+        self.mask(ec.scene_id(ids[0]),left)
+        preview=self.recommend()
+        v=preview["verification"]
+        self.assertEqual((v["batch"],v["unlocated"],v["outside"]),(2,1,1))
+        self.assertEqual(preview["evidence"], {"known": 1, "missing_mask": 4})
+        self.assertEqual(preview["records"], preview["evidence"]["known"] + preview["unknown"])
+        self.assertEqual(preview["unknown"], sum(v[key] for key in
+            ("count", "unlocated", "outside", "over_budget", "unscheduled")))
+        self.assertLessEqual(v["retry"], v["count"])
+        self.assertGreater(preview["plans"][0]["areas"]["unknown"],49)
+        self.assertEqual(self.verify_fixture(dict(scope="smart",token=preview["token"],limit=4)),
+                         [ids[2],ids[1]])
+
+    def test_pair_specific_and_smart_verification_use_real_intersection(self):
+        page=search(self.svc,self.tid,list(examples(6)))
+        self.sid=page["id"]
+        options=dict(mode="stereo",mask="texture",filters=dict(min_angle=1,min_effective=1))
+        pending=self.recommend(**options)
+        self.assertEqual(pending["eligible"],0)
+        self.assertEqual(pending["verification"]["count"],6)
+        seen=self.verify_fixture(dict(scope="smart",token=pending["token"],limit=2))
+        self.assertEqual(len(seen),2)
+        self.assertEqual(self.recommend(**options)["eligible"],1)
+        query=dict(source="online",search_id=self.sid)
+        result=self.svc.pairs.run(self.tid,query)
+        body=dict(scope="pairs",token=result["selection_token"],mask="texture")
+        with self.assertRaises(ValidationError):
+            self.svc.effective.request(self.tid,self.sid,dict(body,index=-1))
+        for ids in ([],["other-search"],[seen[0],seen[0]]):
+            with self.assertRaises(ValidationError):
+                self.svc.effective.request(self.tid,self.sid,dict(body,ids=ids))
+        for i,item in enumerate(result["items"]):
+            pair={item[side]["id"] for side in ("left","right")}
+            if not pair.intersection(seen):
+                self.assertEqual(set(self.verify_fixture(dict(body,index=i))),pair)
+                break
+        else:
+            self.fail("样本应包含另一组未核验的像对")
+        missing=next(r["id"] for r in page["items"] if r["id"] not in (pair|set(seen)))
+        self.assertEqual(self.verify_fixture(dict(body,ids=[missing])),[missing])
+        self.assertEqual(self._page()["selected_count"],0)
+
+    def test_pair_texture_is_intersection_not_geometry_or_individual_minimum(self):
+        for s,bits in ((self.a,self.half),(self.b,self.whole ^ self.half)):
+            ec.save(self.svc.searches,self.tid,self.grid,s,dict(status="estimated",source="离线样例"),
+                    self.whole,None,dict(texture=bits))
+        item=self.svc.pairs.run(self.tid,dict(source="online",search_id=self.sid))["items"][0]
+        self.assertEqual(item["effective"]["coverage"],100)
+        self.assertEqual(item["effective"]["texture"],0)
+        self.assertNotIn("signal",item["effective"])
+
+    def test_mixed_pair_explained_before_masks_and_recoverable_with_other_candidates(self):
+        from test_search_batches import Portal
+        first,second,third=examples(3)
+        shadow=dict(first,identifier="M013049982SE",url="/mds/shadowcam_published/978")
+        def load(nac):
+            one,two=Portal([shadow]),Portal(nac)
+            with patch.object(online_search,"fetch",side_effect=lambda url:(one if "luna_shadowcam_pds" in url else two)(url)):
+                return self.svc.searches.search(self.tid,dict(source="combined",use_region=True))
+        pair=load([second])
+        larger=load([second,third])
+        chosen=[r["id"] for r in pair["items"]]
+        self.svc.searches.select(self.tid,larger["id"],dict(ids=chosen,selected=True))
+        for known in range(3):
+            if known:
+                self.mask(ec.scene_id(chosen[known-1]),self.whole)
+            for page,selected in ((pair,False),(larger,True)):
+                self.sid=page["id"]
+                result=self.recommend(mode="stereo",mask="texture",selected=selected)
+                self.assertEqual((result["records"],result["eligible_images"],result["eligible"]),(2,known,0))
+                self.assertEqual(result["exclusion"],{"key":"different_sensors"})
+                self.assertFalse(result.get("verification",{}).get("batch"))
+        single=self.recommend(mode="single",selected=True)
+        self.assertEqual(single["eligible"],2)
+        self.assertNotIn("exclusion",single)
+        pending=self.recommend(mode="stereo",mask="texture")
+        self.assertNotIn("exclusion",pending)
+        self.assertEqual(pending["verification"]["batch"],1)
+        extra=next(r["id"] for r in larger["items"] if r["id"] not in chosen)
+        self.mask(ec.scene_id(extra),self.whole)
+        full=self.recommend(mode="stereo",mask="texture")
+        self.assertEqual((full["records"],full["eligible"]),(3,1))
+        self.assertNotIn("exclusion",full)
+        self.assertCountEqual(self.svc.searches.selection(self.tid,self.sid)["selected_ids"],chosen)
+
+    def test_pair_thresholds_explicit_empty_zero_and_previous_defaults(self):
+        first=self.recommend(mode="stereo",target=78,explicit_filters=True)
+        self.assertEqual(first["options"]["filters"],{})
+        self.assertEqual(first["options"]["target"],78)
+        filters=dict(min_angle=12,max_angle=35,min_coverage=0,min_overlap=42)
+        second=self.recommend(mode="stereo",target=81,explicit_filters=True,filters=filters)
+        self.assertEqual(second["options"]["filters"],filters)
+        self.assertEqual(second["options"]["target"],81)
+        self.assertEqual(self.recommend(mode="stereo")["options"]["filters"],
+                         dict(min_angle=10,max_angle=60,min_overlap=20,max_ratio=3))
+        with self.assertRaises(ValidationError):
+            self.recommend(mode="stereo",explicit_filters=True,filters={"max_angle":181})
+
+    def test_geometry_replay_rechecks_masks_filters_and_incomplete_cache(self):
+        opts=dict(mode="stereo",filters=dict(min_effective=50,min_angle=1))
+        first=self.recommend(**opts)
+        self.assertFalse(first["geometry_reused"])
+        self.assertEqual(first["verification"]["count"],2)
+        self.mask(self.a,self.whole)
+        self.mask(self.b,self.whole)
+        with patch.object(pairs,"_candidates",side_effect=AssertionError("不应重复计算几何")):
+            full=self.recommend(**opts)
+            self.assertTrue(full["geometry_reused"])
+            self.assertEqual(full["eligible"],1)
+            self.mask(self.a,self.half)
+            self.mask(self.b,self.whole ^ self.half)
+            empty=self.recommend(**opts)
+            self.assertEqual(empty["eligible"],0)
+            self.assertTrue(empty["geometry_reused"])
+            self.assertEqual(empty["exclusion"],dict(key="min_effective",value=0))
+            self.mask(self.a,self.whole)
+            self.mask(self.b,self.whole)
+            self.assertNotIn("exclusion",self.recommend(**opts))
+        angle=self.recommend(mode="stereo",filters=dict(min_angle=40))
+        self.assertFalse(angle["geometry_reused"])
+        self.assertEqual(angle["exclusion"]["key"],"min_angle")
+        replay=self.recommend(mode="stereo",filters=dict(min_angle=40))
+        self.assertTrue(replay["geometry_reused"])
+        self.assertEqual(replay["exclusion"],angle["exclusion"])
+        self.assertNotIn("exclusion",self.recommend(mode="single"))
+        self.svc.smart.geometry.maximum=1
+        for _ in range(2):
+            self.assertFalse(self.recommend(**opts)["geometry_reused"])
+
+    def test_forecast_skips_unaffordable_scenes_and_keeps_local(self):
+        plan=self.recommend(budget=0)
+        self.assertEqual(plan["verification"]["over_budget"],2)
+        self.assertEqual(plan["verification"]["batch"],0)
+        self.local()
+        plan=self.recommend(budget=0)
+        self.assertEqual(plan["verification"]["batch"],1)
+        self.assertEqual(self.verify_fixture(dict(scope="smart",token=plan["token"],limit=4)),
+                         [self.page["items"][0]["id"]])
+
+    def test_quality_plan_keeps_local_alternative_and_partial_repeat_progress(self):
+        self.local()
+        for scene,score in ((self.a,.05),(self.b,.95)):
+            ec.save(self.svc.searches,self.tid,self.grid,scene,
+                    dict(status="estimated",quality=score,texture=90),self.whole)
+        local,quality=self.recommend(compare="quality")["plans"]
+        self.assertEqual(local["items"][0]["scene"],self.a)
+        self.assertEqual(quality["items"][0]["scene"],self.b)
+        self.assertEqual((local["downloads"],quality["downloads"]),(0,1))
+        partial=self.recommend(repeat=3)["plans"][0]
+        self.assertEqual(partial["coverage"],0)
+        self.assertAlmostEqual(partial["progress_coverage"],200/3,places=5)
 
     def test_auto_pairs_deduplicate_full_scope_and_reuse_zero(self):
         # 50 景产生 1225 对。末景也要核验，门槛不能提前排除没有掩膜的像对。
@@ -310,6 +736,39 @@ class MaskTests(unittest.TestCase):
         self.assertFalse(self.svc.production.list(self.tid)["items"])
         self.assertEqual(self._page()["selected_count"],0)
 
+    def test_projection_guards_same_count_replacement_before_and_during_file_check(self):
+        from planetary_workbench import selection_local as local
+        other=self.svc.store.create_task({"name":"本地任务"})["id"]
+        self.local(0,other)
+        first,second=[i["id"] for i in self.page["items"]]
+        def choose(key):
+            self.svc.searches.select(self.tid,self.sid,dict(ids=[first,second],selected=False))
+            self.svc.searches.select(self.tid,self.sid,dict(ids=[key],selected=True))
+        choose(first)
+        page=self._page()
+        body=dict(ids=[],expected_selection_key=page["selection_key"],expected_area_key=page["area_key"])
+        prepare=self.svc.effective.prepare_projection
+        choose(second)
+        with patch.object(local,"reconcile") as reconcile:
+            with self.assertRaisesRegex(ConflictError,"勾选范围已变化"):
+                prepare(self.tid,self.sid,body)
+            reconcile.assert_not_called()
+        choose(first)
+        with self.assertRaisesRegex(ConflictError,"研究区已变化"):
+            prepare(self.tid,self.sid,dict(body,expected_area_key="old"))
+        original=local.reconcile
+        def swap(*args):
+            found=original(*args)
+            choose(second)
+            return found
+        with patch.object(local,"reconcile",side_effect=swap):
+            with self.assertRaisesRegex(ConflictError,"勾选范围已变化"):
+                prepare(self.tid,self.sid,body)
+        self.assertFalse(self.svc.catalog.list(self.tid))
+        choose(first)
+        self.assertEqual(len(prepare(self.tid,self.sid,body)["ids"]),1)
+        self.assertFalse(self.svc.catalog.list(self.tid)[0]["selected"])
+
     def test_cross_task_local_sufficient_and_modified_rejected(self):
         other=self.svc.store.create_task({"name":"另一任务"})["id"]
         file=self.local(1,other)
@@ -327,12 +786,105 @@ class MaskTests(unittest.TestCase):
             with self.assertRaises(ConflictError):
                 saved(self.svc,self.tid,refresh=True)
 
+    def test_only_preview_reuses_validated_bytes_and_never_stale_or_failed_digests(self):
+        from planetary_workbench import selection_local as local
+        import os
+        path=self.local()
+        self.mask(self.a,self.whole)
+        with patch.object(local,"_digest",wraps=local._digest) as digest:
+            first=self.recommend()
+            self.assertEqual(first["plans"][0]["downloads"],0)
+            self.assertEqual(digest.call_count,1)
+            self.recommend(compare="quality")
+            self.assertEqual(digest.call_count,1)
+            self.apply(first)
+            self.assertGreater(digest.call_count,1)
+            # 文件大小与修改时间相同也不得复用先前的通过结论。
+            info=path.stat()
+            changed=self.root/"replacement.IMG"
+            changed.write_bytes(path.read_bytes()[:-1]+b"x")
+            os.utime(changed,ns=(info.st_atime_ns,info.st_mtime_ns))
+            changed.replace(path)
+            for _ in range(2):
+                before=digest.call_count
+                hit=self.recommend()["plans"][0]["items"][0]["local"]
+                self.assertEqual(hit["state"],"invalid")
+                self.assertEqual(digest.call_count,before+1)
+
     def test_label_matches_but_bad_pixels_are_not_reused(self):
         self.local(damage=True)
         self.mask(self.a,self.whole)
         recommendation=self.recommend()["plans"][0]
         self.assertEqual(recommendation["downloads"],1)
         self.assertEqual(recommendation["items"][0]["local"]["state"],"invalid")
+
+    def test_legacy_product_selection_uses_the_same_scene_ids_as_page_and_plan(self):
+        from planetary_workbench.auditstate import fingerprint
+        self.sid=search(self.svc,self.tid)["id"]
+        _,doc,_=self.svc.searches._record(self.tid,self.sid)
+        ids=[item["id"] for item in doc["items"]]
+        self.assertEqual(len(ids),3)
+        with self.svc.searches.connection() as db:
+            db.execute("UPDATE searches SET selection=? WHERE id=?",(json.dumps(ids),self.sid))
+        page=self._page()
+        previous,_=self._page(_ids_only=True)
+        self.assertEqual(len(previous),2)
+        key=fingerprint(sorted(previous))
+        self.assertEqual(page["selection_key"],key)
+        for scene in previous:
+            self.mask(ec.scene_id(scene),self.whole)
+        result=self.recommend(selected=True,selection_key=key)
+        self.assertEqual(result["selection_key"],key)
+        self.assertEqual(result["records"],2)
+        self.svc.searches.mark_pair_scenes(self.tid,self.sid,ids[:1],True)
+        self.assertEqual(self._page()["selection_key"],key)
+
+    def test_replacing_one_checked_scene_expires_the_proposal_even_with_same_count(self):
+        page=search(self.svc,self.tid,list(examples(3)))
+        self.sid=page["id"]
+        a,b,c=[item["id"] for item in page["items"]]
+        for scene in (a,b,c):
+            self.mask(ec.scene_id(scene),self.whole)
+        def mark(ids,selected):
+            self.svc.searches.select(self.tid,self.sid,dict(ids=ids,selected=selected))
+        mark([a,b],True)
+        key=self._page()["selection_key"]
+        opts=dict(mode="stereo",selected=True,target=20,explicit_filters=True)
+        proposal=self.recommend(**opts,selection_key=key)
+        self.assertEqual(proposal["selection_key"],key)
+        self.assertEqual({i["id"] for i in proposal["plans"][0]["items"]},{a,b})
+        mark([a],False)
+        with patch.object(archive,"discover",side_effect=AssertionError("过期方案不得读取产品页")):
+            with self.assertRaisesRegex(ConflictError,"勾选已变化"):
+                self.apply(proposal)
+            mark([c],True)
+            self.assertEqual(self._page()["selected_count"],2)
+            with self.assertRaisesRegex(ConflictError,"勾选已变化"):
+                self.apply(proposal)
+            with self.assertRaisesRegex(ConflictError,"勾选已变化"):
+                self.recommend(**opts,selection_key=key)
+        new=self.recommend(**opts,selection_key=self._page()["selection_key"])
+        with patch.object(archive,"discover",side_effect=catalog):
+            plan=self.apply(new)
+        self.assertEqual(({i["id"] for i in plan["items"]},plan["version"]),({b,c},1))
+        self.assertEqual({i["id"] for i in self._page()["items"] if i["selected"]},{b,c})
+
+    def test_selection_changed_during_product_read_aborts_commit_including_all_scope(self):
+        for scene in (self.a,self.b):
+            self.mask(scene,self.whole)
+        ids=[i["id"] for i in self.page["items"]]
+        self.svc.searches.mark_pair_scenes(self.tid,self.sid,ids,True)
+        result=self.recommend(mode="stereo",selected=False)
+        def changed(row):
+            self.svc.searches.mark_pair_scenes(self.tid,self.sid,ids[:1],False)
+            return catalog(row)
+        with patch.object(archive,"discover",side_effect=changed):
+            with self.assertRaisesRegex(ConflictError,"勾选已变化"):
+                self.apply(result)
+        self.assertEqual([i["id"] for i in self._page()["items"] if i["selected"]],ids[1:])
+        with self.svc.searches.connection() as db:
+            for table in ("selection_history","download_manifests","smart_plans","download_carts","file_catalogs"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE task_id=?",(self.tid,)).fetchone()[0],0)
 
     def test_apply_rolls_back_both_databases(self):
         from planetary_workbench import selection_local
@@ -399,6 +951,36 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(refreshed["groups"][0]["scenes"],[self.a,self.b])
         self.assertEqual(len(refreshed["input_ids"]),2)
 
+    def test_optional_batch_settings_roundtrip_is_passive(self):
+        from planetary_workbench.smart_selection import options
+        self.local()
+        self.mask(self.a,self.whole)
+        cfg=dict(policy="refine",size=4,rounds=6)
+        with (patch.object(self.svc.effective,"request",side_effect=AssertionError("恢复时不能核验")),
+              patch.object(archive,"discover",side_effect=AssertionError("恢复时不能联网"))):
+            baseline=self.recommend(compare="quality")
+            self.apply(baseline)
+            run=self.recommend(compare="quality",batch_settings=cfg)
+            self.assertEqual(run["plans"],baseline["plans"])
+            self.apply(run)
+            self.assertNotIn("batch_settings",saved(self.svc,self.tid,version=1)["options"])
+            reopened=saved(self.svc,self.tid)["options"]
+            self.assertEqual(reopened["batch_settings"],cfg)
+            proposal=self.recommend(**reopened)
+            self.assertEqual(proposal["options"],reopened)
+            payload=dict(token=proposal["token"],strategy="local")
+            with self.assertRaises(ValidationError):
+                self.svc.smart.apply(self.tid,self.sid,dict(payload,batch_settings=dict(cfg,policy="quick")))
+            adjusted=dict(cfg,size=8,rounds=1)
+            self.svc.smart.apply(self.tid,self.sid,dict(payload,batch_settings=adjusted))
+            self.assertEqual(saved(self.svc,self.tid)["options"]["batch_settings"],adjusted)
+        quick=dict(policy="quick",size=12,rounds=1)
+        self.assertEqual(options(dict(batch_settings=quick))["batch_settings"],quick)
+        for value in (None,[],{},dict(cfg,start=True),dict(cfg,policy="auto"),dict(cfg,size=40),
+                      dict(cfg,size=4.0),dict(cfg,rounds=True),dict(cfg,rounds="3")):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                options(dict(batch_settings=value))
+
     def test_history_roundtrip_and_renamed_camera(self):
         from planetary_workbench.selection_apply import history
         image=nac(self.root/"renamed.IMG",product=self.a+"E")
@@ -419,6 +1001,18 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(saved(self.svc,self.tid)["options"]["target"],88)
         with self.assertRaises(ValidationError):
             saved(self.svc,self.tid,version=1,refresh=True)
+
+    def test_bridge_index_is_shared_only_within_this_proposal(self):
+        from planetary_workbench import selection_bridges as bridges
+        self.mask(self.a,self.half)
+        self.mask(self.b,self.whole^self.half)
+        with patch.object(bridges,"propose",wraps=bridges.propose) as engine:
+            first,second=self.recommend()["plans"]
+            self.assertEqual(first["images"],2)
+            self.assertEqual(first["bridges"],second["bridges"])
+            self.assertEqual(engine.call_count,1)
+            self.recommend(rim_m=100)
+            self.assertEqual(engine.call_count,2)
 
     def test_anchors_not_pre_filtered_or_charged_twice(self):
         from planetary_workbench.smart_selection import _allowed
@@ -462,6 +1056,20 @@ class MaskTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.apply(plan)
         self.assertFalse(self.svc.catalog.list(self.tid)[0]["selected"])
+
+    def test_budget_guidance_for_already_verified_scenes(self):
+        self.mask(self.a,self.whole)
+        self.mask(self.b,self.whole)
+        for mode in ("single","stereo"):
+            blocked=self.recommend(mode=mode,budget=0)
+            self.assertTrue(blocked["budget_blocked"])
+            self.assertTrue(blocked["eligible"])
+            self.assertEqual(blocked["plans"][0]["count"],0)
+            self.assertNotIn("budget_blocked",self.recommend(mode=mode))
+        self.local()
+        self.assertNotIn("budget_blocked",self.recommend(budget=0))
+        self.assertTrue(self.recommend(mode="stereo",budget=0)["budget_blocked"])
+        self.assertNotIn("budget_blocked",self.recommend(mode="stereo",budget=0,filters={"min_angle":65,"max_angle":80}))
 
     def test_fillable_gap_budget_lock_and_saved_layers(self):
         self.mask(self.a, self.half)
@@ -596,6 +1204,21 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(linked["backups"],doc["backups"])
         self.assertEqual(linked["groups"],doc["groups"])
         self.assertEqual(saved(self.svc,self.tid,version=doc["version"])["pending"],[scene])
+        from planetary_workbench.workflow_board import _acquisition
+        def inspect_links():
+            state = manager.get(self.tid,job["id"])["stereo_plan"]
+            self.assertEqual(_acquisition(self.svc,self.tid)["selection"]["stereo"]["pending"],state["pending"])
+            return state
+        self.assertEqual(inspect_links()["linked"],3)
+        absent=[]
+        for item in sorted(linked["items"],key=lambda i:i["scene"]!=scene):
+            path=Path(item["local"]["path"])
+            path.rename(path.with_suffix(".moved"))
+            absent.append(item["scene"])
+            state=inspect_links()
+            self.assertEqual(state["linked"],3-len(absent))
+            self.assertEqual(state["backup_missing"],[scene])
+            self.assertCountEqual(state["primary_missing"],absent[1:])
 
     def test_backup_local_must_be_rechecked_before_apply(self):
         self.sid=search(self.svc,self.tid,list(examples(4)))["id"]
@@ -719,6 +1342,40 @@ class MaskTests(unittest.TestCase):
             grid=cg.Grid(validate_region(region))
             self.assertEqual(grid.percent(grid.inside),100)
             self.assertLess(grid.scale,30)
+
+    @unittest.skipUnless(PREFIX,"需要 GDAL 科研环境")
+    def test_asp_orthos_need_consistent_headers_and_are_not_camera_or_production_inputs(self):
+        from planetary_workbench.production_grid import make_grid
+        from test_production_rasters import BUILD
+        grid=make_grid(self.svc.store.get_task(self.tid)["region"],30)
+        source="""tags=dict(INPUT_IMAGE_FILE='/archived/M117027072RE.cub', CAMERA_MODEL_TYPE='csm',
+              CAMERA_FILE='/moved/M117027072RE.json', DEM_FILE='terrain.tif')
+    if name=='right': tags['CAMERA_FILE']='other/M117027073RE.json'
+    if name=='wrong': del tags['DEM_FILE']
+    if name=='elevation': tags['WORKBENCH_PRODUCT']='dem'
+    if name=='empty': tags={}
+    ds.SetMetadata(tags)"""
+        run_gdal(self.root,PREFIX,BUILD.replace("ds.SetMetadataItem('WORKBENCH_PRODUCT',tag)",source),json.dumps(grid))
+        # The bare file has the exact product name. Only the renamed file has two matching embedded identities.
+        (self.root/"empty.tif").rename(self.root/"M117027072RE.tif")
+        for path in self.root.glob("*.tif"):
+            self.svc.catalog.import_path(self.tid,str(path))
+        local=ec.local_rasters(self.svc,self.tid,PREFIX)
+        self.assertEqual(set(local),{self.a})
+        self.assertEqual([i["name"] for i in local[self.a]],["left.tif"])
+        data=ec.analyze(self.grid,self.page["items"][0],local,PREFIX,lambda:None,True)
+        self.assertEqual(data[0]["product_kind"],"asp_ortho")
+        self.assertIn("ASP",data[0]["source"])
+        self.assertTrue(0<data[0]["coverage"]<100)
+        self.assertNotIn("/archived/",json.dumps(data[0]))
+        ec.save(self.svc.searches,self.tid,self.grid,self.a,*data)
+        for mode in ("single","stereo"):
+            with self.subTest(mode=mode):
+                result=self.recommend(mode=mode,mask="mask",target=20)
+                self.assertEqual(result["existing"],0)
+                self.assertIn(self.a,result["rejected"])
+        with self.assertRaisesRegex(ValidationError,"来源"):
+            cg.sample(self.grid,self.root/"left.tif",self.root,PREFIX,expected=self.b)
 
     @unittest.skipUnless(PREFIX,"需要 GDAL 科研环境")
     def test_registered_local_mask_and_actual_preview(self):

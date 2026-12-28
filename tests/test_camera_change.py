@@ -7,8 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from planetary_workbench import camera_change as cc
+from planetary_workbench.archive_files import attrs
 from planetary_workbench.auditstate import atomic_json, fingerprint
 from planetary_workbench.domain import ValidationError,ConflictError
+from planetary_workbench.labels import metadata_signature
 from planetary_workbench.production_plan import options
 
 
@@ -44,6 +46,7 @@ class Changes(unittest.TestCase):
         self.dom=self.record("d",self.grand,"dom_fusion")
         self.check=self.record("e",self.child,"height_check")
         self.other=self.record("f",mode="dem")
+        self.real_frozen=cc.joint.frozen
         context=patch.object(cc.joint,"frozen",return_value=self.new)
         self.frozen=context.start()
         self.addCleanup(context.stop)
@@ -63,6 +66,101 @@ class Changes(unittest.TestCase):
         return state
     def preview(self):
         return cc.preview(self.service,self.tid,self.dom["id"],self.body)
+
+    def network(self):
+        self.service.control=cc.control_network.ControlNetworks(self.service)
+        self.service.adjustments=cc.joint.JointAdjustment(self.service)
+        run=self.root/"control"/self.tid/("a"*32)
+        folder=run/"versions"/("b"*32)
+        folder.mkdir(parents=True)
+        images=[]
+        for key in self.ids:
+            file=self.root/(key+".cub")
+            file.write_bytes(b"original")
+            images.append(dict(id=key,path=str(file),attrs=attrs(file.stat()),size=file.stat().st_size,
+                               mtime_ns=file.stat().st_mtime_ns,metadata_signature=metadata_signature(file)))
+        header=dict(task_id=self.tid,run_id=run.name,version=folder.name,images=images)
+        token=cc.control_network.write_data(folder/"network.json",header)
+        atomic_json(run/"state.json",dict(task_id=self.tid,id=run.name,inputs=images,status="succeeded",
+                    created_at="2026-10-12",versions=[dict(id=folder.name,sha256=token,summary={})]))
+        return run,token
+
+    def solution(self,network,key,records=None,**changes):
+        run,token=network
+        work=run/"solutions"/(key*32)
+        rows=copy.deepcopy(records if records is not None else self.old["updated"])
+        for i,row in enumerate(rows):
+            group=work/"output"/("g"+str(row["group"]))
+            group.mkdir(parents=True,exist_ok=True)
+            file=group/f"scene-{i}.cub"
+            file.write_bytes(b"camera")
+            row.update(attrs=attrs(file.stat()),index=i)
+        info=dict(id=work.name,run_id=run.name,task_id=self.tid,version="b"*32,
+                  network_sha256=token,options=dict(mode="joint"))
+        info.update(changes)
+        result=dict(info,cameras=rows,surface={"path":None})
+        atomic_json(work/"solution.json",result)
+        state=dict(info,status="succeeded",created_at="2026-10-13",solution_sha256=fingerprint(result))
+        atomic_json(work/"state.json",state)
+        return {k:state[k] for k in cc.BINDING}
+
+    def test_damaged_history_isolated_by_job_and_network(self):
+        network=self.network()
+        run=network[0]
+        good=self.solution(network,"2")
+        self.solution(network,"3",task_id="f"*32)
+        self.solution(network,"4",options=dict(mode="joint",height=None))
+        self.solution(network,"5",version="9"*32)
+        self.solution(network,"6",options=dict(mode="future"))
+        self.solution(network,"7",options=dict(mode="joint",height=dict(motion="bad")))
+        bad=run.parent/("c"*32)
+        bad.mkdir()
+        atomic_json(bad/"state.json",dict(task_id="other",id=bad.name))
+        with self.assertRaises(ValidationError):
+            self.service.adjustments.history(self.tid,run.name,refresh=False)
+        result=cc.catalog(self.service,self.tid,self.dom["id"])
+        self.assertEqual([r["binding"] for r in result["candidates"]],[good])
+        self.assertEqual(len(result["issues"]),6)
+        self.assertEqual(result["title"],"a")
+        self.frozen.assert_not_called()
+        with patch.object(cc.joint,"frozen",self.real_frozen):
+            plan=cc.preview(self.service,self.tid,self.dom["id"],dict(self.body,binding=good,origin=self.dom["hash"]))
+        self.assertEqual(plan["impact"]["binding"],good)
+        with patch.object(cc.joint,"status",side_effect=PermissionError("blocked")),self.assertRaises(PermissionError):
+            cc.catalog(self.service,self.tid,self.dom["id"])
+
+    def test_catalog_excludes_incompatible_and_stale_before_preview(self):
+        network=self.network()
+        good=self.solution(network,"2",list(reversed(self.old["updated"])))
+        rows=self.old["updated"]
+        self.solution(network,"3",rows[:2])
+        self.solution(network,"4",[dict(rows[0],group=1),*rows[1:]])
+        self.solution(network,"5",[dict(rows[0],prior_pointing="other"),*rows[1:]])
+        stale=self.solution(network,"6")
+        (network[0]/"solutions"/stale["id"]/"output/g0/scene-0.cub").write_bytes(b"modified")
+        with patch.object(cc.control_network,"_version",wraps=cc.control_network._version) as read:
+            result=cc.catalog(self.service,self.tid,self.parent["id"])
+            self.assertEqual(read.call_count,1)
+            self.assertTrue(read.call_args.kwargs["header"])
+        self.assertEqual([r["binding"] for r in result["candidates"]],[good])
+        self.assertEqual(result["excluded"],{"coverage":1,"groups":1,"source":2})
+        (self.root/(self.ids[0]+".cub")).write_bytes(b"modified")
+        self.assertEqual(cc.catalog(self.service,self.tid,self.parent["id"])["candidates"],[])
+        self.task["region"]=None
+        with self.assertRaisesRegex(ConflictError,"研究区"):
+            cc.catalog(self.service,self.tid,self.parent["id"])
+
+    def test_changed_clicked_record_and_wrong_derived_camera_block_replay(self):
+        with self.assertRaisesRegex(ConflictError,"所选运行"):
+            cc.preview(self.service,self.tid,self.dom["id"],dict(self.body,origin=self.child["hash"]))
+        for mode,meta in (("terrain_fusion",dict(camera_solution=dict(binding=binding("3")))),
+                          ("height_check",dict(validation=dict(camera=binding("3"))))):
+            other=self.record("7" if mode=="height_check" else "8",self.parent,mode,**meta)
+            with self.assertRaisesRegex(ValidationError,"不同相机"):
+                cc.trace(self.base,other["id"])
+        wrong=self.record("9",dict(self.parent,revision=11),"terrain_fusion")
+        self.assertNotIn(wrong["id"],[r["id"] for r in cc.downstream(self.base,self.parent)["runs"]])
+
     def test_preview_exact_ancestry_shared_camera_and_backup(self):
         old=copy.deepcopy(self.old)
         p=self.preview()
@@ -100,11 +198,22 @@ class Changes(unittest.TestCase):
         self.assertIn(self.child["id"],cc.downstream(self.base,self.parent)["unreadable"])
         with self.assertRaises(ValidationError):
             cc.trace(self.base,"../outside")
+
+    def test_trace_does_not_silently_change_the_first_group(self):
+        ref={k:self.other[k] for k in ("id","hash","revision")}
+        merged=self.record("7",self.parent,"terrain_fusion",additional_parents=[ref])
+        final=self.record("8",merged,"height_check")
+        self.assertEqual([row["id"] for row in cc.downstream(self.base,self.other)["runs"]],
+                         [merged["id"],final["id"]])
+        with self.assertRaisesRegex(ValidationError,"多组"):
+            cc.trace(self.base,final["id"])
     def test_change_saved_against_original_hash_and_new_review(self):
         p=self.preview()
         o=options(dict(p["options"],camera_solution=self.new["binding"],camera_change=p["reference"]))
         with self.assertRaisesRegex(ValidationError,"重新复核"):
             cc.certify(self.root,self.task,o)
+        with self.assertRaisesRegex(ValidationError,"重新复核"):
+            cc.certify(self.root,self.task,dict(o,camera_review=p["impact"]["previous_review"]))
         o["camera_review"]="c"*64
         v=cc.certify(self.root,self.task,o)
         self.assertEqual(v["source_revision"],7)
@@ -121,6 +230,11 @@ class Changes(unittest.TestCase):
         with self.assertRaises(ConflictError):
             cc.certify(self.root,self.task,o)
     def test_invalid_camera_and_old_area(self):
+        for vector in ([1,2],[1,2,None],[1,2,float("nan")]):
+            proposed=copy.deepcopy(self.new)
+            proposed["updated"][0]["adjustment"]["translation_m"]=vector
+            with self.assertRaisesRegex(ValidationError,"平移量"):
+                cc.compare(self.old,proposed)
         for key,value in (("serial","bad"),("image_id","external"),("input_sha256","stale"),("level","edr")):
             proposed=copy.deepcopy(self.new)
             proposed["updated"][0][key]=value
@@ -133,6 +247,13 @@ class Changes(unittest.TestCase):
         self.task["region"]=None
         with self.assertRaisesRegex(ConflictError,"研究区"):
             self.preview()
+    def test_model_preserves_legacy_defaults_without_guessing_unknown_parameters(self):
+        self.assertEqual(cc.model({}),"Jigsaw")
+        self.assertEqual(cc.model({"height":{}}),"三维平移 · 有约束")
+        self.assertEqual(cc.model({"height":{"motion":"transverse","apply":"unconstrained"}}),"视线垂面平移 · 无附加约束")
+        for value in (None,[],{"apply":"unsupported"},{"motion":"unknown"}):
+            with self.assertRaises(ValidationError):
+                cc.model({"height":value})
     def test_unknown_fields_and_late_response(self):
         for k,v in (("path","/tmp"),("revision",True),("binding",dict(binding("2"),path="bad"))):
             with self.assertRaises(ValidationError):

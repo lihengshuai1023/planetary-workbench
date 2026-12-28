@@ -7,6 +7,7 @@
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const ready=x=>x?.getClientRects().length&&!x.disabled&&!x.closest("[inert]");
   function click(id){
+    if(id==="pwf-export"&&$("pipeline-actions").hidden)click("pipeline-manage");
     const b=id.startsWith("#")?q(id):$(id);
     check(ready(b),"按钮不可用 "+id);b.click();
   }
@@ -166,6 +167,7 @@
     await until(()=>ready($("aux-input"))&&$("aux-input").value==="pipeline"&&
       $("aux-hint").textContent.includes("已选 2 景"),"辅助数据仅使用本次流程输入");
     check(!$("aux-online").checked,"流程检查不可自动联网");
+    check($("aux-conditions").hidden&&q("#dc-aux [data-go]").textContent==="返回流程编辑","流程返回入口重复或去向错误");
     click("#dc-aux [data-go]");
     await until(()=>ok()&&status(0)?.includes("已复用"),"返回原流程并恢复历史状态");
     if(!replay){

@@ -37,14 +37,26 @@ def styling(layer,role):
     layer.renderer().setSymbol(symbol)
 
 
+PAIR_GROUP="DEM 与 DOM · 勾选切换"
+
+
 def write(base,config,project):
     project.clear()
     project.setTitle("月球测绘成果")
     project.setFilePathStorage(Qgis.FilePathType.Relative)
-    groups={name:project.layerTreeRoot().addGroup(name) for name in ("研究区与质检","当前成果","来源与附图")}
+    products=config.get("products",{})
+    main=PAIR_GROUP if products else "当前成果"
+    groups={name:project.layerTreeRoot().addGroup(name) for name in ("研究区与质检",main,"来源与附图")}
+    target=next((role for name,role in products.items() if config["items"][name]["primary"]),"")
     for name,info in config["items"].items():
         path=str(base/name)
-        layer=QgsRasterLayer(path,info["title"],"gdal")
+        title=info["title"]
+        if name in products:
+            label={"DEM":"数字高程 DEM","DOM":"正射影像 DOM"}[products[name]]
+            title=label+" · "+config["run"][:8]
+        elif target and name in ("quality/labels.tif","quality/bits.tif"):
+            title=target+" "+title
+        layer=QgsRasterLayer(path,title,"gdal")
         if not layer.isValid() or not layer.crs().isValid():
             raise ValueError("QGIS 无法读取月球栅格 "+name)
         if info["primary"]:
@@ -59,15 +71,25 @@ def write(base,config,project):
             renderer.setContrastEnhancement(percent)
             layer.setRenderer(renderer)
         project.addMapLayer(layer,False)
-        key="当前成果" if info["primary"] else "来源与附图"
-        groups[key].addLayer(layer).setItemVisibilityChecked(info["primary"])
+        if info["primary"]:
+            groups[main].insertLayer(0,layer).setItemVisibilityChecked(True)
+        else:
+            group=groups[main if name in products else "来源与附图"]
+            group.addLayer(layer).setItemVisibilityChecked(False)
+    if products:
+        groups[main].setIsMutuallyExclusive(True,0)
     for key in reversed(list(config["vectors"])):
-        layer=QgsVectorLayer(str(base/"quality/quality.gpkg")+"|layername="+key,VECTOR_NAMES[key],"ogr")
+        title=VECTOR_NAMES[key]
+        if target and key in ("gaps","contours"):
+            title=(target if key=="gaps" else "DEM")+" "+title
+        layer=QgsVectorLayer(str(base/"quality/quality.gpkg")+"|layername="+key,title,"ogr")
         if not layer.isValid():
             raise ValueError("QGIS 无法读取 "+VECTOR_NAMES[key])
         styling(layer,key)
         project.addMapLayer(layer,False)
-        groups["研究区与质检"].insertLayer(0,layer).setItemVisibilityChecked(key in ("aoi","gaps"))
+        # A gap in the primary product need not be a gap in its companion.
+        visible=key=="aoi" or (key=="gaps" and not products)
+        groups["研究区与质检"].insertLayer(0,layer).setItemVisibilityChecked(visible)
     meta=project.metadata()
     meta.setAuthor("Planetary Workbench")
     project.setMetadata(meta)
@@ -101,25 +123,39 @@ def write(base,config,project):
     (base/"Moon_attachments.zip").unlink(missing_ok=True)
 
 
-def sample(layer,path):
+def sample(layer,path,samples=None):
     src=gdal.OpenEx(str(path),gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
+    if not src or (layer.width(),layer.height(),layer.bandCount())!=(src.RasterXSize,src.RasterYSize,src.RasterCount):
+        raise ValueError("QGIS 图幅尺寸或波段数与 GDAL 不一致")
+    if samples is not None and len(samples)!=src.RasterCount:
+        raise ValueError("栅格抽查记录与波段数不符")
     gt=src.GetGeoTransform()
     provider=layer.dataProvider()
     count=0
     for k in range(1,src.RasterCount+1):
         b=src.GetRasterBand(k)
-        for u,v in [(1,1),(2,2),(3,3),(1,3),(3,1)]:
-            c,r=min(b.XSize-1,b.XSize*u//4),min(b.YSize-1,b.YSize*v//4)
+        positions={(b.XSize*u//4,b.YSize*v//4) for u,v in ((1,1),(2,2),(3,3),(1,3),(3,1))}
+        fallback=samples[k-1] if samples is not None else None
+        points=sorted(positions)
+        if fallback and tuple(fallback) not in positions:
+            points.append(tuple(fallback))
+        checked=0
+        for i,(c,r) in enumerate(points):
+            if i==len(positions) and checked:
+                break
             x,y=gdal.ApplyGeoTransform(gt,c+.5,r+.5)
             valid=bool(b.GetMaskBand().ReadAsArray(c,r,1,1)[0,0])
             z=float(b.ReadAsArray(c,r,1,1)[0,0])
             measured,ok=provider.sample(QgsPointXY(x,y),k)
-            if valid and math.isfinite(z):
+            if valid and math.isfinite(z) and abs(z)<1.e29 and z!=b.GetNoDataValue():
                 if not ok or z!=float(measured):
                     raise ValueError("QGIS 原值回读与 GDAL 不一致")
-                count+=1
+                checked+=1
             elif ok and math.isfinite(measured) and measured!=z:
                 raise ValueError("QGIS 缺测状态不一致")
+        if samples is not None and bool(checked)!=(fallback is not None):
+            raise ValueError("QGIS 有效像元回读与交付记录不符")
+        count+=checked
     return count
 
 
@@ -137,8 +173,9 @@ def check(base,config,project):
         if not path.is_relative_to(base):
             raise ValueError("QGIS 图层引用了交付目录以外的内容")
         if isinstance(layer,QgsRasterLayer):
-            expected.remove(str(path.relative_to(base)))
-            count+=sample(layer,path)
+            name=str(path.relative_to(base))
+            expected.remove(name)
+            count+=sample(layer,path,config["items"][name].get("samples"))
         else:
             key=layer.source().split("layername=")[-1].split("|")[0]
             vectors.remove(key)
@@ -160,6 +197,19 @@ def check(base,config,project):
         n+=1
     if expected or vectors:
         raise ValueError("QGIS 工程有图层遗漏")
+    if config.get("products"):
+        group=project.layerTreeRoot().findGroup(PAIR_GROUP)
+        nodes=group.findLayers() if group else []
+        if len(nodes)!=2 or not group.isMutuallyExclusive():
+            raise ValueError("重开工程后 DEM 与 DOM 无法切换")
+        for node in nodes:
+            path=Path(node.layer().source().split("|")[0]).resolve().relative_to(base)
+            if str(path) not in config["products"] or node.isVisible()!=config["items"][str(path)]["primary"]:
+                raise ValueError("QGIS 默认显示的成果与所选主图层不符")
+        for node in reversed(nodes):
+            node.setItemVisibilityChecked(True)
+            if [n.layerId() for n in nodes if n.isVisible()]!=[node.layerId()]:
+                raise ValueError("切换后两个主要成果仍相互遮挡")
     result=dict(version=Qgis.QGIS_VERSION,layers=len(project.mapLayers()),rendered=n,values=count)
     project.clear()
     return result

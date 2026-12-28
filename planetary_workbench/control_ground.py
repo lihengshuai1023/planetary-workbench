@@ -214,7 +214,12 @@ def plan(service,task,body,images,connections):
     # An empty sample is inconclusive. Manual nomination and positive
     # co-coverage are kept separately from measured graph connections.
     explicit["links"]=[list(v) for v in sorted({tuple(p) for p in explicit["links"]}|nominated)]
-    schedule=edges.schedule(count,explicit,{},support=evidence,sensors=sensors)
+    eligible = None
+    if explicit["mode"]=="bypass" and not opts["methods"]:
+        catalogues = source.get("catalogues", {}).get("rows", {})
+        eligible = nominated | {(a,b) for a,b in evidence if str(a) in catalogues and str(b) in catalogues}
+    schedule=edges.schedule(count,explicit,{},support=evidence,sensors=sensors,
+                            edge_limit=25000//opts["minimum"], eligible=eligible)
     if not schedule["count"]:
         raise ValidationError("未采到共同有效像素，请手动指定薄弱连接或改为优先重叠")
     support["cross"]=sum(1 for p in schedule["pairs"] if p["cross"] and p["planned"])
@@ -287,10 +292,19 @@ def _enough(fit,opts):
     return True
 
 
-def _records(raw,source,results,run_id):
+def _records(raw,source,results,run_id,*,inherited=None):
+    from . import control_inheritance
     net=dict(images=raw["images"],run_id=run_id)
-    tracks={}
-    occupied={}
+    tracks={} if inherited is None else inherited
+    occupied=cm._reserved(tracks)
+    original=set(tracks)
+    protected={code for code,t in tracks.items() if control_inheritance.protected(t)}
+    # A small subpixel shift must not revive a disabled pixel or allow
+    # a new fit track to reuse a held observation. Never snap coordinates.
+    pixels=defaultdict(set)
+    for position,code in occupied.items():
+        pixels[cm.native_pixel(*position)].add(code)
+    conflicts=[]
     for edge in raw["schedule"]["pairs"]:
         ids=edge["left"],edge["right"]
         if ids not in results:
@@ -299,6 +313,7 @@ def _records(raw,source,results,run_id):
         rejected=Counter(item["rejected"])
         accepted=[]
         local=set()
+        local_pixels={}
         for row in item["points"]:
             if None in row["native"]:
                 rejected["camera"]+=1
@@ -308,20 +323,41 @@ def _records(raw,source,results,run_id):
             # track. Never merge nearby positions, mix holdouts, or weld two
             # established tracks together on the strength of one new edge.
             existing={occupied[p] for p in endpoints if p in occupied}
+            cells={cm.native_pixel(*p) for p in endpoints}
+            if any(local_pixels.get(k,row["purpose"])!=row["purpose"] for k in cells):
+                rejected["reserved_pixel"]+=1
+                continue
             if not endpoints.isdisjoint(local):
                 rejected["duplicate"]+=1
                 continue
+            if pixels:
+                nearby={k for p in cells for k in pixels.get(p,())
+                        if k not in existing and (k in protected or tracks[k]["purpose"]!=row["purpose"])}
+                if nearby:
+                    rejected["reserved_pixel"]+=1
+                    control_inheritance.conflict(conflicts,"reserved_pixel",nearby|existing,ids,row)
+                    continue
             use=next(iter(existing),None)
             if use is not None:
                 t=tracks[use]
+                conflict=None
                 if len(existing)>1 or any(m["index"] in ids and (m["index"],*m["initial"]) not in endpoints
                                           for m in t["measures"]):
-                    rejected["track_conflict"]+=1
+                    conflict="track_conflict"
+                elif row["purpose"]!=t["purpose"]:
+                    conflict="holdout_conflict"
+                elif use in protected:
+                    conflict="reviewed"
+                elif list(ids) in t["links"]:
+                    rejected["duplicate"]+=1
                     continue
-                if row["purpose"]!=t["purpose"]:
-                    rejected["holdout_conflict"]+=1
+                if conflict:
+                    rejected[conflict]+=1
+                    if not original.isdisjoint(existing):
+                        control_inheritance.conflict(conflicts,conflict,existing,ids,row)
                     continue
             local.update(endpoints)
+            local_pixels.update(dict.fromkeys(cells,row["purpose"]))
             accepted.append((row,use))
         fit=[r for r,_ in accepted if r["purpose"]=="fit"]
         if not _enough(fit,source["options"]):
@@ -335,6 +371,12 @@ def _records(raw,source,results,run_id):
             code=use or f"G{ids[0]+1:02d}_{ids[1]+1:02d}_{i+1:04d}"
             evidence=dict(row,scenes=list(ids))
             if use is None:
+                # Densified edge ordinals can repeat an old held-out point ID.
+                # Never reassign an existing track, even with identical coords.
+                if code in tracks:
+                    code="G"+fingerprint([run_id,list(ids),i])[:20]
+                    if code in tracks:
+                        raise ValidationError("补试产生重复同名点编号，未发布该版本")
                 tracks[code]=dict(track_id=code,kind="tie",purpose=row["purpose"],locked=False,
                                  measures=[],links=[],reference=ids[0],window=row["window"],
                                  method=row["method"],origin=source["run_sha256"],evidence=evidence)
@@ -348,6 +390,7 @@ def _records(raw,source,results,run_id):
                 key=index,*value[:2]
                 if key not in occupied:
                     occupied[key]=code
+                    pixels[cm.native_pixel(*key)].add(code)
                     t["measures"].append(cm.measure(net,code,index,*value[:2],"guided"))
             counts[row["method"]]+=1
         if item.get("revisit"):
@@ -362,11 +405,15 @@ def _records(raw,source,results,run_id):
         t["measures"].sort(key=lambda m:m["index"])
         t["links"].sort()
     cm._reserved(tracks)
+    if inherited is not None:
+        raw["supplement_conflicts"]=conflicts
+        raw["schedule"]["supplement"].update(conflicts=len(conflicts),
+            additional_tracks=len(tracks)-len(original))
     raw["overrides"]=tracks
     summary=raw["schedule"]["guided"]
     occupied_cells={p:set() for p in ("fit","tune","check")}
     for track in tracks.values():
-        for ev in (track["evidence"],*track.get("edge_evidence",[])):
+        for ev in (track.get("evidence",{}),*track.get("edge_evidence",[])):
             occupied_cells[track["purpose"]].update(map(tuple,ev.get("spatial_cells") or []))
     all_cells=set().union(*occupied_cells.values())
     if len(all_cells)!=sum(map(len,occupied_cells.values())):
@@ -485,6 +532,17 @@ def solve(run,plan,work,raw,sources,poll,advance,observe=None):
     runtime.build()
     schedule=raw["schedule"]=plan["schedule"]
     pair_ids=[tuple(pair) for pair in edges.planned(schedule)]
+    for img,info in zip(raw["images"],plan["images"]):
+        img.update(info,camera_version=source["previous"])
+    supplement=schedule.get("supplement",{})
+    inherited=None
+    from . import control_inheritance
+    if supplement.get("inherit"):
+        inherited=control_inheritance.reopen(run,plan,raw["images"])
+        attempt=set(map(tuple,control_inheritance.attempts(supplement)))
+        pair_ids=[p for p in pair_ids if p in attempt]
+        if not pair_ids or len(pair_ids)!=len(attempt):
+            raise ValidationError("补试像对与确认范围不符")
     revisit={(p["left"],p["right"]) for p in schedule["pairs"] if p.get("denser")}
     if revisit and (source.get("revisit_algorithm")!=digest(REVISIT)
                     or "gradient" not in source["options"]["methods"]):
@@ -501,14 +559,14 @@ def solve(run,plan,work,raw,sources,poll,advance,observe=None):
     if hits:
         from .data_inventory import record_use
         record_use(run.parents[2],hits,plan["task_id"])
-    for img,info in zip(raw["images"],plan["images"]):
-        img.update(info,camera_version=source["previous"])
     _points(runtime,source,raw["images"],records,
             lambda i:advance(len(pair_ids)+i,f"核验第 {i+1} 景原像投影与射线"))
-    _records(raw,source,records,run.name)
+    _records(raw,source,records,run.name,inherited=inherited)
     if catalogues:
         others.extend(catalogues.get("previous",[]))
     for item in others:
         check_source(item)
     raw["reused"]=dict(images=0,pairs=reused)
-    return failed
+    # A supplementary run may have attempted none of the failed parent edges.
+    # Successful retries clear their own failure in _records, never their peers'.
+    return control_inheritance.failures(schedule)

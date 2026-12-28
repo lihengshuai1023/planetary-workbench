@@ -144,8 +144,11 @@ class FootprintAuditTests(unittest.TestCase):
         self.assertEqual(page["footprint_audit"]["recovered"],1)
         self.assertEqual(page["footprint_audit"]["remaining"],1)
         self.assertEqual(self.look.call_count,1)
-        page = self.search([row(12,suffix="RE"),row(12,suffix="RC",**STRIP),
-                            row(12,suffix="LE"),row(13,"C",suffix="SE")],source="lroc_nac")
+        # 模拟旧版返回的 E/C 混合记录，仍能从另一产品恢复同景足迹。
+        old_url = online_search.query_url
+        with patch.object(online_search, "query_url", side_effect=lambda c,*a:old_url(c|{"_legacy_mixed":True},*a)):
+            page = self.search([row(12,suffix="RE"),row(12,suffix="RC",**STRIP),
+                                row(12,suffix="LE"),row(13,"C",suffix="SE")],source="lroc_nac")
         self.assertEqual((page["total_loaded"], page["footprint_audit"]["excluded"]),(3,0))
         self.assertEqual(page["footprint_audit"]["recovered"],1)
         self.assertEqual(page["window_unknown"],2)
@@ -173,13 +176,24 @@ class FootprintAuditTests(unittest.TestCase):
                        ("local",str(path),info.st_size,info.st_mtime_ns,metadata_signature(path),
                         json.dumps(dict(label_metadata=dict(fields=fields))),"fixture"))
             db.execute("INSERT INTO task_products VALUES (?,?,0)",(self.task,"local"))
-        page = self.search([candidate])
-        self.assertEqual(page["items"][0]["footprint_audit"]["local_product_id"],"local")
-        self.assertEqual(page["footprint_audit"]["recovered"],1)
+        pages=[self.search([candidate]),self.search([candidate,row(12,**STRIP)],limit=1)]
+        for page in pages:
+            self.assertEqual(page["items"][0]["footprint_audit"]["local_product_id"],"local")
+            self.assertEqual(page["footprint_audit"]["recovered"],1)
+            checked=self.searches.verify_footprints(self.task,page["id"])
+            self.assertEqual(checked["items"][0]["footprint_audit"]["local_product_id"],"local")
         self.look.assert_not_called()
         self.look.side_effect = footprint_labels.MissingLabel("HTTP 404")
         path.write_bytes(b"changed fixture")
         self.assertEqual(self.search([candidate])["window_unknown"],1)
+        for page in pages:
+            with patch.object(online_search,"fetch",side_effect=Portal([candidate])):
+                checked=self.searches.verify_footprints(self.task,page["id"])
+            item=checked["items"][0]
+            self.assertEqual(item["footprint_audit"]["status"],"pending")
+            self.assertIsNone(item["footprint"])
+            self.assertNotIn("coverage_percent",item["region_relation"])
+            self.assertEqual(self.searches.page(self.task,page["id"]),page)
 
     def test_official_vertices_and_source_still_separate(self):
         from planetary_workbench.search_spatial import raw_outline
@@ -197,12 +211,12 @@ class FootprintAuditTests(unittest.TestCase):
         with patch.object(online_search, "fetch", side_effect=lambda url:
                           (first if "luna_shadowcam_pds" in url else second)(url)):
             page = self.searches.search(self.task,dict(source="combined",region=SOUTH))
-        self.assertEqual((page["catalog_received"],page["received"],page["total_loaded"]),(4,3,2))
-        self.assertEqual(page["source_counts"],{"shadowcam":1,"lroc_nac":2})
+        self.assertEqual((page["catalog_received"],page["received"],page["total_loaded"]),(3,2,2))
+        self.assertEqual(page["source_counts"],{"shadowcam":1,"lroc_nac":1})
         self.assertEqual(page["footprint_audit"]["checked"],3)
         self.assertEqual(page["footprint_audit"]["excluded"],1)
         new = self.searches.verify_footprints(self.task,page["id"])
-        self.assertEqual((new["total_loaded"], new["received"], new["merged_products"]),(2,3,1))
+        self.assertEqual((new["total_loaded"], new["received"], new["merged_products"]),(2,2,0))
         self.assertEqual(new["footprint_audit"]["excluded"],1)
 
     def test_stop_or_wrong_task_no_partial_snapshot(self):

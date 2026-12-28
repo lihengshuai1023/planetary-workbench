@@ -7,6 +7,43 @@ from planetary_workbench.sensor_quality import CubeQuality, SPECIAL, patch_value
 
 
 class SensorDiagnostics(unittest.TestCase):
+    def test_rejects_partial_duplicate_and_out_of_bounds_blocks(self):
+        a = np.zeros((128,128),dtype="f4")
+        valid = np.ones_like(a,bool)
+        qa = CubeQuality(128,128,"nac","iof")
+        for x,y,data,mask in [(0,0,a[:1],valid[:1]),(-128,0,a,valid),(0,128,a,valid),
+                              (0,0,a,valid.astype("uint8"))]:
+            with self.assertRaises(ValueError):
+                qa.feed(x,y,data,mask)
+        qa.feed(0,0,a,valid)
+        with self.assertRaisesRegex(ValueError,"重复"):
+            qa.feed(0,0,a,~valid)
+        self.assertEqual(qa.report()[0]["special"]["other"],0)
+
+    def test_scaled_cdr_strips_match_full_width_blocks_without_holding_a_scene(self):
+        # 只检查首尾两格，不分配整幅 9 亿像元的影像。
+        width,height = 5064,703*256+145
+        part = CubeQuality(width,height,"nac","iof")
+        full = CubeQuality(width,height,"nac","iof")
+        self.assertEqual(part.edge,256)
+        for y in (0,height//256*256):
+            h = min(height-y,256)
+            a = np.zeros((h,width),dtype="f4")
+            a[:,1::2] = 3.
+            a[-1,-1] = np.uint32(0xff7ffffe).view("f4")
+            valid = a>=0
+            for offset in range(0,h,128):
+                part.feed(0,y+offset,a[offset:offset+128],valid[offset:offset+128])
+            self.assertIsNone(part.pending)
+            full.feed(0,y,a,valid)
+        self.assertEqual(part.cells,full.cells)
+        self.assertEqual(part.counts.tolist(),[0,0,0,2,0,0])
+        part.feed(0,256,a[:128],valid[:128])
+        with self.assertRaisesRegex(ValueError,"相邻"):
+            part.feed(0,512,a[:128],valid[:128])
+        with self.assertRaisesRegex(ValueError,"不完整"):
+            part.report()
+
     def test_exact_codes_and_dark_pixels(self):
         for order in ("<", ">"):
             specials = np.arange(0xff7ffffb, 0xff800000, dtype="u4").view("f4")

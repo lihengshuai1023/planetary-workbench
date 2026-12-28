@@ -43,7 +43,7 @@ def build(req,base):
         step(total-4,total,"核对上游证据和研究区连通缺口")
         work.mkdir()
         diagnostic=rd.diagnose(dict(qa,work=dict(path=str(work),win=[0,0,g["width"],g["height"]])))
-        largest=dv.table(work,g,qa["bits"],folder,req["legend"])
+        largest=dv.table(work,g,qa["bits"],folder,req["legend"],sampled=entry["layer"]["kind"]=="height_check")
         dv.site_table(work,g,diagnostic,qa.get("context",{}),folder)
         if opts["format"]!="none":
             step(total-3,total,"回读缺口编号和问题标记")
@@ -60,6 +60,9 @@ def build(req,base):
         vectors=dv.write(folder,work,dict(qa,contour_m=opts["contour_m"]),diagnostic)
     result=dict(rasters=rasters,diagnostic=diagnostic,largest=largest,map=figure,vectors=vectors,
                 gdal=gdal.VersionInfo("RELEASE_NAME"))
+    if req.get("series"):
+        step(total-1,total,"按冻结图层重算全部版本的共同样本与贡献")
+        result["series"]=dr.rr.series(req["series"])
     (base/"proof.json").write_text(json.dumps(result,allow_nan=False,ensure_ascii=False),"utf8")
     step(total,total,"栅格与空间图层已回读")
 
