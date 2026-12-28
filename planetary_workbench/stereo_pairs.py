@@ -491,6 +491,15 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
             payload = payload.copy()
             if payload.pop("expected_area_key") != ec.area_key(doc,task):
                 raise ConflictError("研究区已变化，请重新核对检索范围再筛选像对")
+    whole = (isinstance(payload, dict) and payload.get("source") == "local"
+             and payload.get("output_scope") == "images")
+    if whole:
+        payload = payload.copy()
+        payload.pop("output_scope")
+        region = None
+        limits = payload.get("filters")
+        if isinstance(limits, dict) and (limits.get("min_coverage") or "min_effective" in limits):
+            raise ValidationError("按影像范围筛选时请清空研究区共同覆盖、共同有效门槛，或改回按研究区裁切")
     limits = _filters(payload,region)
     order=payload.get("order","score")
     status=payload.get("effective_status","all")
@@ -787,6 +796,21 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
             if side["id"] not in result["footprints"]:
                 outline = entries[positions[side["scene"]]]["footprint"]
                 result["footprints"][side["id"]] = {k:outline[k] for k in ("type","coordinates","pole") if k in outline}
+    if whole:
+        result["output_scope"] = "images"
+        # 先按整幅足迹选对，再为推荐与预览建立共同的比较范围。
+        # 真正生产时只对最终选入的像对重新定界。
+        if result["items"]:
+            from .production_extent import derive
+            ids = list(result["footprints"])
+            rows = [dict(left=p["left"]["id"], right=p["right"]["id"]) for p in result["items"]]
+            try:
+                preview, _ = derive(None, task_id, dict(mode="dem", image_ids=ids, resolution_m=5, pairs=rows),
+                                    [{"id": key} for key in ids], outlines=result["footprints"])
+                result["effective_key"] = ec.active_key(service.searches, task_id, preview)
+                result["region"] = preview
+            except ValidationError as exc:
+                result["scope_warning"] = str(exc)
     return result
 
 

@@ -214,14 +214,16 @@
     if(solution.review)opts.camera_review=solution.review.hash;
     if(solution.selectionVersion)opts.selection_version=solution.selectionVersion;
   }
-  let rendered=null;
+  let rendered=null,renderedScope=false;
   const calibration=$("prod-cal-field");
   const anchor=document.createComment("ShadowCam declaration");
   calibration.before(anchor);
   function edit(solution,invalidate,save){
     const root=el("batch");
     root.hidden=!solution;
-    if(solution===rendered)return;
+    const images=!!window.productionUI?.imageScope?.();
+    if(solution===rendered&&images===renderedScope)return;
+    renderedScope=images;
     rendered=solution;
     anchor.after(calibration);
     root.replaceChildren();
@@ -357,7 +359,15 @@
     });
     const manual=node("div",undefined,"button-row");manual.append(add);
     if(solution.local){
-      actions.append(node("strong","本地批量 DEM"),button("重新筛选像对",()=>window.analysisUI.openLocalBatch()));
+      const control=button("按组合建控制网",async()=>{
+        control.disabled=true;
+        try{await window.productionUI.controlFromBatch(solution);}
+        catch(e){if(rendered===solution)message(e.message,true);}
+        finally{control.disabled=false;}
+      });
+      control.id="prod-pair-control";
+      control.title="保留本组像对，完成联合平差后可一次提交批量 DEM 和融合";
+      actions.append(node("strong","本地批量 DEM"),control,button("重新筛选像对",()=>window.analysisUI.openLocalBatch()));
       const more=node("details");
       more.append(node("summary","手动添加主对或备用对"),choices,manual);
       root.append(actions,calibration,totals,notice,list,more,extra);
@@ -405,7 +415,7 @@
       if(solution.requireReview&&!solution.review)linked.replaceChildren(node("span","旧版复核已解除。请按新版相机重新检查覆盖和交会，再应用推荐。","warning"));
       if(solution.review){
         const r=solution.review;
-        linked.replaceChildren(node("span","已绑定复核 "+r.hash.slice(0,8)+" · "+r.spacing+" m · 预计通过 "+r.coverage.toFixed(2)+"%"+(r.satisfied?"":" · 目标未满足")),detach);
+        linked.replaceChildren(node("span","已绑定复核 "+r.hash.slice(0,8)+" · "+r.spacing+" m · "+(window.productionUI?.imageScope?.()?"原研究区":"")+"预计通过 "+r.coverage.toFixed(2)+"%"+(r.satisfied?"":" · 目标未满足")),detach);
       }
       const before=left.value;
       left.replaceChildren();role.replaceChildren();
@@ -423,7 +433,9 @@
       extra.hidden=rows.length===n;
       extra.open=!!Object.keys(solution.backupLimits||{}).length;
       if(unbound)message("像对有改动，已解除原估算的绑定。可以按当前分组处理或重新智能选片。");
-      totals.textContent=`主像对 ${n} · 备用 ${rows.length-n} · 使用 ${used(rows).size} / ${cameras.length} 景`;
+      const hint=rows.length<2?"":solution.local?"。要合成一幅 DEM，先点「按组合建控制网」。":
+        "。正式方案检查通过后，可选「批量生成并融合」一次入队。";
+      totals.textContent=`主像对 ${n} · 备用 ${rows.length-n} · 使用 ${used(rows).size} / ${cameras.length} 景`+hint;
       list.replaceChildren();
       rows.forEach((r,i)=>{
         const main=r.backup_for==null;
@@ -472,7 +484,7 @@
     const list=node("div",undefined,"pp-list");
     const valid=rows.filter(r=>r.status==="succeeded").length;
     root.replaceChildren(...summary,node("strong",`多像对 DEM · 可用 ${valid} / ${rows.length} 对`),
-      node("p","各对分别统计研究区内 DEM 有值比例。共景对可能共享误差，覆盖率不能相加。","prod-note"),list);
+      node("p","各对分别统计输出范围内 DEM 有值比例。共景对可能共享误差，覆盖率不能相加。","prod-note"),list);
     for(const p of rows){
       const row=node("div",undefined,"pp-row"),info=node("div");
       const path=p.indices.map(i=>run.snapshot.images[i].product_id).join(" ＋ ");

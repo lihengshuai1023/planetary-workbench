@@ -5,6 +5,7 @@ import statistics
 import uuid
 
 from . import compute_engine as engine,compute_resources as resources
+from .auditstate import fingerprint
 from .domain import ConflictError,ValidationError
 from .store import now
 
@@ -58,7 +59,6 @@ def order_stamp(job):
     # Progress updates must not expire a stop dialog. A replacement claim
     # can reuse the attempt count when paused before launch.
     if job.get("status") in RUNNING:
-        from .auditstate import fingerprint
         return fingerprint([job["id"],(job.get("allocation") or {}).get("ticket")])
     return job.get("updated_at")
 
@@ -85,7 +85,6 @@ def public(job):
         result["node_review"]=job["remote"].get("protocol")!=PROTOCOL
         result["node_approval"]=stamp([job["id"],job["remote"]])
     if job.get("chain") or job.get("manual_review"):
-        from .auditstate import fingerprint
         result["chain_approval"]=fingerprint([job["id"],job.get("chain"),bool(job.get("manual_review")),
                                               job.get("review_source")])
     return result
@@ -244,10 +243,26 @@ class ComputeQueue:
         resources.card_status(host,config,running)
         return dict(host=host,config=config,items=jobs,active=active,totals=totals)
 
-    def quote(self,tid,body):
-        engine.validate_keys(body,"engine payload")
+    def _preview(self,tid,body,*,reserve):
+        fused=isinstance(body,dict) and body.get("fuse_dem") is True
+        fields="engine payload"+(" resources priority" if reserve else "")
+        if fused:
+            fields+=" fuse_dem"+(" fusion_hash" if reserve else "")
+        engine.validate_keys(body,fields)
+        if fused and body["engine"]!="production":
+            raise ValidationError("只有批量 DEM 可接续地形融合")
         host=resources.capacity(self.root)
-        info=engine.preview(self.svc,tid,body["engine"],body["payload"],host)
+        info=engine.preview(self.svc,tid,body["engine"],body["payload"],host,reserve=reserve,fuse_dem=fused)
+        if not fused:
+            return info,host,None
+        fusion=info.pop("_fusion")
+        token=fingerprint([tid,info["token"],fusion])
+        if reserve and body["fusion_hash"]!=token:
+            raise ConflictError("融合设置或计算环境已变化，请重新预览批量 DEM 与融合")
+        return info,host,dict(hash=token,chain=fusion)
+
+    def quote(self,tid,body):
+        info,host,fusion=self._preview(tid,body,reserve=False)
         with self.store.connection() as db:
             cfg=settings(db,host)
             active=active_jobs(db)
@@ -256,15 +271,19 @@ class ComputeQueue:
             if estimate and active and not wait and cfg.get("adaptive"):
                 _,wait,_=resources.assessment(actual,info,host,cfg,active,estimate)
         resources.card_status(host,cfg,active)
-        return dict(info=info,host=host,config=cfg,wait=wait,available=actual,estimate=estimate)
+        result=dict(info=info,host=host,config=cfg,wait=wait,available=actual,estimate=estimate)
+        if fusion:
+            result["fusion"]=fusion
+        return result
 
     def add(self,tid,body):
-        engine.validate_keys(body,"engine payload resources priority")
-        info=engine.preview(self.svc,tid,body["engine"],body["payload"],resources.capacity(self.root),reserve=True)
+        info,_,fusion=self._preview(tid,body,reserve=True)
         with self.write() as db:
             if self.store._active_task(db,tid)["revision"]!=info["revision"]:
                 raise ConflictError("任务版本有变化，请重新检查")
-            job=create(db,tid,info,body["payload"],body["resources"],body["priority"])
+            # Never leave a plain batch behind if the requested link failed.
+            job=create(db,tid,info,body["payload"],body["resources"],body["priority"],
+                       extra=dict(chain=fusion["chain"]) if fusion else None)
         return public(job)
 
     def detail(self,tid,body):

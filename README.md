@@ -1,6 +1,6 @@
-# 行星摄影测量工作台 · Linux 开发版
+# 行星摄影测量工作台 · Linux
 
-当前主分支为 **0.25.1.dev0 开发版**。右下角可核对实际运行版本。[试用反馈修复](docs/USER_TESTING_FIXES.md)尚未包含在 v0.25.0 轻量版或完整版中。
+当前版本为 **[v0.25.1](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.25.1)**。可按研究区或影像范围出图，保留多像对组合并在联合平差后批量生成、融合 DEM。
 
 [图文操作手册及开发版增补](guide/README.md) · [v0.24.0 手册 PDF](guide/planetary-workbench-0.24.0-guide-zh.pdf) · [多源生产增补 PDF](guide/workbench-production-zh.pdf) · [已发布的轻量版和完整版](https://github.com/lihengshuai1023/planetary-workbench/releases)
 
@@ -34,12 +34,12 @@
 
 ## 下载与启动
 
-**正式版 v0.25.0**
+**正式版 v0.25.1**
 
 | 版本 | 下载大小 | 如何选择 | 完整性校验 |
 | --- | ---: | --- | --- |
-| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-lite.tar.gz) | 66.7 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
-| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-full.tar.gz) | 1.97 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.0/planetary-workbench-0.25.0-ubuntu26.04-x86_64-full.tar.gz.sha256) |
+| [轻量版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.1/planetary-workbench-0.25.1-ubuntu26.04-x86_64-lite.tar.gz) | 67.7 MB | 先检索和下载影像，需要摄影测量时再在线补齐 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.1/planetary-workbench-0.25.1-ubuntu26.04-x86_64-lite.tar.gz.sha256) |
+| [完整版](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.1/planetary-workbench-0.25.1-ubuntu26.04-x86_64-full.tar.gz) | 1.98 GB | 自带科研计算环境和月球基础数据，适合离线部署 | [SHA-256](https://github.com/lihengshuai1023/planetary-workbench/releases/download/v0.25.1/planetary-workbench-0.25.1-ubuntu26.04-x86_64-full.tar.gz.sha256) |
 
 两种版本功能相同，选择其一即可。使用 [Releases](https://github.com/lihengshuai1023/planetary-workbench/releases) 中的安装包，希望修改程序，请从下方的「参与开发」开始。GitHub 的 Code → Download ZIP 提供源码和文档，运行桌面发行版请下载上表中的安装包。
 
@@ -47,7 +47,7 @@ Ubuntu 26.04 x86_64 可使用轻量版或完整版。详见[发行版启动与�
 
 [构建与验证发行包](docs/OFFLINE_RUNTIME.md) · [界面与快捷键](docs/WORKBENCH_UI.md)
 
-正式版的安装步骤、磁盘空间建议与版本记录见 [v0.25.0 使用说明](https://github.com/lihengshuai1023/planetary-workbench/blob/v0.25.0/README.md)。
+[安装与磁盘空间要求](docs/BASIC_SETUP.md) · [上一版 v0.25.0](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.25.0)
 
 ## 从源码启动
 
@@ -381,7 +381,7 @@ PLANETARY_TEST_CAMERA_MOON=1 PLANETARY_TEST_CAMERA_SAMPLING=1 ./launch.sh --smok
 - `PLANETARY_TEST_REGION_FILE="$PWD/Export_Output_2.shp" ./launch.sh --smoke-test` 读取 SHP 配套并把本次区域外接矩形提交到 SER。仅在同意向该来源发送范围时运行。
 - `PLANETARY_TEST_TREK=1 ./launch.sh --smoke-test` 额外检查真实地图瓦片。
 
-## 开发版的使用边界
+## 使用边界
 
 - [控制网](docs/CONTROL_NETWORK.md)可用于多景联合平差。选片时的重复覆盖只说明多景看到了同一区域，成图还需检查交会角、匹配情况和地形支撑。判断精度须另备未参与求解的独立检查数据。
 - [多像对处理与跨组融合](docs/LUNAR_PRODUCTION.md)保留原运行和相机版本。跨传感器拼接后仍需复核接缝和局部配准。判读图的亮度调整不改变定量原值。

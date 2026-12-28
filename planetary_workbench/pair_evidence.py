@@ -77,7 +77,10 @@ def freeze(source,state,invalid,selected):
 
 def report(snapshot,state,invalid,rows=None):
     if snapshot.get("camera_review"):
-        return batch(snapshot,state,invalid,rows)
+        result=batch(snapshot,state,invalid,rows)
+        if snapshot.get("output_scope")=="images":
+            result["output_scope"]="images"
+        return result
     forecast=snapshot.get("selection_forecast")
     if not forecast:
         return None
@@ -98,6 +101,8 @@ def report(snapshot,state,invalid,rows=None):
                 "rematched":bool(snapshot.get("rematch")),
                 "target_changed":forecast["target_version"]!=targets.get("version")}
         repeat=forecast["settings"]["repeat"]
+    if snapshot.get("output_scope")=="images":
+        result["output_scope"]="images"
     merged=next((s["result"] for s in state["completed"] if s["id"] not in invalid and
                  s["kind"]=="dem" and s["result"].get("fusion")),None)
     if not merged:

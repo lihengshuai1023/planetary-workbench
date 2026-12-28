@@ -694,6 +694,35 @@
     return j.id.slice(0,8)+" · "+states[j.status]+" · "+referenceLabel(j.options)+" · "+
       modes[j.options.mode]+" · "+solverLabel(j.options)+" · "+new Date(j.created_at).toLocaleString("zh-CN",{hour12:false});
   }
+  function originalPairs(s,data,box){
+    if(data.dem_recipe_issue){
+      box.append(node("p","无法按原组合继续。"+data.dem_recipe_issue,"warning"));
+      return;
+    }
+    const recipe=data.dem_recipe;
+    if(!recipe||s.data.stale||data.stale)return;
+    const backups=recipe.pairs.filter(r=>r.backup_for!=null).length;
+    const count=recipe.pairs.length;
+    const liveVersion=()=>live(s)&&s.results&&s.result===data&&el("history").value===data.binding.id;
+    const use=btn("按原组合批量生成 DEM（"+count+" 对）",()=>action(s,async()=>{
+      if(!liveVersion())return;
+      const refreshed=await s.call("/"+data.binding.id);
+      if(!liveVersion())return;
+      if(refreshed.stale||refreshed.dem_recipe_issue||!refreshed.dem_recipe||
+         Object.keys(data.binding).some(k=>refreshed.binding?.[k]!==data.binding[k])||
+         JSON.stringify(refreshed.dem_recipe)!==JSON.stringify(recipe))
+        throw Error(refreshed.dem_recipe_issue||"原组合、相机或控制网版本已变化，请重新打开平差结果。");
+      const used=await window.productionUI.useDemRecipe(refreshed,liveVersion);
+      if(!live(s))return;
+      if(used)dialog.close();
+      else if(liveVersion())hint("已取消带入。原组合保留在本版控制网中。");
+    }));
+    use.id="jnt-use-recipe";use.className="primary";
+    const line=node("div",undefined,"cn-row jnt-line");
+    line.append(use,node("span",recipe.files.length+" 景 · 主对 "+(count-backups)+" · 备用 "+backups+
+      (count>1?"。带入后核对出图范围，检查方案后可选「批量生成并融合」。":"。带入后请核对出图范围，检查方案后运行。"),"muted"));
+    box.append(line);
+  }
   function downstream(s,data){
     const box=node("details"),mode=node("select"),tools=node("div",undefined,"cn-row jnt-line");
     const currentVersion=()=>live(s)&&s.results&&s.result===data&&el("history").value===data.binding.id;
@@ -977,6 +1006,7 @@
     else if(data.stale||s.data.stale)box.append(node("p",(data.stale||"来源影像需要核对")+"，仅供查看。","warning"));
     const residuals=s.review&&data.exports?.["measurements.csv"]?residualReview(s,data):null;
     fitAdvice(data,box,residuals);
+    originalPairs(s,data,box);
     if(!data.stale&&!s.data.stale)box.append(downstream(s,data));
     if(data.options?.height)heightReport(s,job,data,box);
     diagnostics(s,data,box);

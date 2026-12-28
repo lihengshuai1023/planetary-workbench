@@ -162,7 +162,8 @@ def sampling_note(doc):
     if doc["scope"]!="sampled":
         return ""
     q=doc["map"]
-    count=(f"研究区 {fmt(q['area'])} 格中有 {fmt(q['valid'])} 格取得检核值。" if
+    area="出图范围" if doc.get("coverage",{}).get("output_scope")=="images" else "研究区"
+    count=(f"{area} {fmt(q['area'])} 格中有 {fmt(q['valid'])} 格取得检核值。" if
            q.get("area") and q.get("valid") is not None else "")
     return count+"一格可有多个点，不能用检核格占比推算 DEM 完整率。"
 
@@ -201,6 +202,8 @@ def facts(doc):
                else _checked_dem(doc,info))
         limits[1:3]=[("数据用途",height_label(r,level)),extra]
     name=MODES.get(r["mode"],r["mode"])
+    if r.get("output_scope")=="images":
+        name+=" · 影像范围"
     unit=UNITS.get(a["unit"],a["unit"])
     proj=("月球南极" if "South" in g["name"] else "月球北极" if "North" in g["name"] else "月球等距圆柱")
     when=datetime.fromisoformat(doc["produced_at"]).astimezone()
@@ -290,6 +293,8 @@ def _planar_summary(p):
 
 def _selection_sections(run):
     data=run["selection_evidence"]
+    scope=("预估按原研究区，实算按影像出图范围，两者不能直接比较。"
+           if run.get("output_scope")=="images" else "")
     if "batches" in data:
         rows=[]
         for part in data["batches"]:
@@ -307,7 +312,7 @@ def _selection_sections(run):
         if data.get("rematched"):
             note+="已局部重匹配。"
         yield section("跨组预估与实际支撑 · "+run["id"][:8],
-            ["原运行","相机","采用对数","原预估口径","预估","实测像对","实测无共景"],rows,[2,1.2,.9,1.5,1,1,1.2],note)
+            ["原运行","相机","采用对数","原预估口径","预估","实测像对","实测无共景"],rows,[2,1.2,.9,1.5,1,1,1.2],scope+note)
         return
     o=data["settings"]
     n=o["repeat"]
@@ -343,13 +348,13 @@ def _selection_sections(run):
     if strict:
         note+="本次相机复核只按互不共景像对计次。"
     yield section("选片与覆盖 · "+short,["依据",f"至少 {n} 对",f"互不共景 ≥ {n} 对","范围"],
-                  rows,[1.3,1.1,1.5,1.9],note)
+                  rows,[1.3,1.1,1.5,1.9],scope+note)
     if not obs:
         rows=[[(f"主对 {p['primary']} 的备用 · " if p.get("primary") else "")+" ＋ ".join(p["scenes"]),
                pct(p["expected"]),pct(p["direct"]),pct(p["dem"])]
               for p in data["pairs"]]
         yield section("逐对实算 · "+short,["同源立体像对","预计通过","直接落点","DEM 有值"],
-                      rows,[2.8,1,1,1],"共景可能共享误差。各对覆盖不可相加，未完成或失效的像对不计实算。")
+                      rows,[2.8,1,1,1],scope+"共景可能共享误差。各对覆盖不可相加，未完成或失效的像对不计实算。")
 
 
 def site_sections(field):
@@ -800,6 +805,7 @@ def details(doc):
                     ("DEM 仅计互不共景像对。" if run["targets"].get("repeat_basis")=="disjoint" else "")+
                     ("融合 DEM 的连续缺口包含纯立体无值及支撑次数不足的格网。" if (run["targets"].get("repeat") or 1)>1 else "")+
                     ("本次仅核验指定分区。" if run["targets"].get("partition_ids") else "")+
+                    ("仅核验影像出图范围，不能据此判断原任务研究区达标。" if run.get("output_scope")=="images" else "")+
                     "精度需要独立检核。"))
     steps=[]
     for run in doc["executions"]:
@@ -878,11 +884,12 @@ def scale(doc):
 
 
 def empty_map_note(doc):
+    area="出图范围" if doc.get("coverage",{}).get("output_scope")=="images" else "研究区"
     if doc["map"].get("area")==0:
-        return "研究区内没有可统计的格网。"
+        return area+"内没有可统计的格网。"
     if doc["map"].get("valid")==0:
         return ("深灰为无检核值，浅灰为区外。未检区域的质量未知。" if doc["scope"]=="sampled" else
-                "研究区内没有有效值。深灰为缺测，浅灰为区外。")
+                area+"内没有有效值。深灰为缺测，浅灰为区外。")
     return ""
 
 
@@ -1021,6 +1028,7 @@ def html_report(folder,doc):
 def csv_report(folder,doc):
     """Declare exactly these tables for the manifest; never trust a directory listing."""
     registered=set()
+    image_runs={r["id"] for r in doc["executions"] if r.get("output_scope")=="images"}
     # Identifiers are never interpolated as formulas by spreadsheet readers.
     def table(name,rows):
         registered.add(name)
@@ -1028,7 +1036,13 @@ def csv_report(folder,doc):
             return
         with (folder/name).open("x",newline="",encoding="utf-8-sig") as f:
             writer=csv.writer(f)
-            for row in rows:
+            scoped=image_runs and name in ("coverage.csv","pair-estimates.csv","selection.csv","selection-groups.csv")
+            survey=rows[0].index("survey") if scoped and name!="coverage.csv" else None
+            for i,row in enumerate(rows):
+                if scoped:
+                    row=[*row,"output_scope" if not i else "images" if row[0] in image_runs else "task"]
+                    if survey is not None:
+                        row.append("prediction_scope" if not i else "task" if row[survey] else "")
                 writer.writerow(["'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v for v in row])
     keys="file title run id type unit bands sha256".split()
     table("layers.csv",[[*keys[:-1],"source_sha256","values_verified"],

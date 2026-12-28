@@ -139,6 +139,21 @@ class Evidence(unittest.TestCase):
             n,_=manifest(folder,doc,lambda:None)
             self.assertEqual(n,9)
 
+    def test_original_review_and_image_extent_are_identified_separately(self):
+        snap=dict(self.plan,output_scope="images")
+        data=evidence.report(snap,self.state,{})
+        self.assertEqual(data["output_scope"],"images")
+        run=dict(id="d"*32,history=[],selection_evidence=data,output_scope="images")
+        for section in delivery_present._selection_sections(run):
+            self.assertIn("不能直接比较",section["note"])
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)
+            delivery_present.csv_report(folder,dict(files=[],executions=[run]))
+            for name in ("pair-estimates.csv","selection.csv"):
+                with (folder/name).open(encoding="utf-8-sig") as f:
+                    row=next(csv.DictReader(f))
+                self.assertEqual((row["prediction_scope"],row["output_scope"]),("task","images"))
+
     def test_local_repair_denominator_not_compared(self):
         doc=dict(options=dict(repair={"job":"gap"}),groups=[dict(scenes=["a","b"])])
         with patch("planetary_workbench.selection_apply.saved",return_value=doc):

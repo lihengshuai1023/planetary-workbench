@@ -22,6 +22,39 @@ def local(**changes):
 
 
 class LocalPlans(unittest.TestCase):
+    def test_camera_only_run_pins_pairs_without_scheduling_stereo(self):
+        from test_processed_pairs import cube
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = WorkbenchService(root / "db")
+        self.addCleanup(service.downloads.close)
+        tid = service.store.create_task({"name": "相机准备"})["id"]
+        ids, stamps = [], []
+        for i, stage in enumerate(("raw", "calibrated", "camera")):
+            path = cube(root / f"{i}.cub", i, stage)
+            service.catalog.import_path(tid, str(path), imported_ids=ids)
+            stamps.append([ids[-1], path.stat().st_size, str(path.stat().st_mtime_ns)])
+        a, b, c = ids
+        links = dict(inputs=stamps, pairs=[dict(left=b, right=a, method="asp_mgm"),
+                      dict(left=b, right=c, backup_for=0, backup_below=75)], backup_limits=dict(min_direct=50))
+        params = dict(mode="camera", image_ids=ids, confirm_calibrated=True, camera_pairs=links)
+        report = dict(selected_prefix=str(root / "none"), auxiliary=[])
+        def plan(**changes):
+            opts = production_plan.options(params | changes)
+            self.assertEqual(opts, production_plan.options(opts))
+            return production_plan.make_plan(service.catalog, report, tid, opts)["snapshot"]
+        snap = plan()
+        self.assertEqual(snap["options"]["camera_pairs"], links)
+        self.assertEqual([s["kind"] for s in snap["steps"]], ["calibrate", "camera", "camera", "camera"])
+        self.assertEqual([s["index"] for s in snap["steps"] if s["kind"] == "camera"], [0, 1, 2])
+        self.assertNotIn("pairs", snap["options"])
+        for changes in (dict(mode="calibrate"), dict(image_ids=ids[::-1]),
+                        dict(camera_pairs=dict(links, pairs=links["pairs"][::-1]))):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                plan(**changes)
+        stamps[0][2] = str(int(stamps[0][2]) + 1)
+        with self.assertRaises(ValidationError):
+            plan()
+
     def test_only_explicit_local_can_skip_binding(self):
         opts=local()
         self.assertEqual(opts,production_plan.options(opts))

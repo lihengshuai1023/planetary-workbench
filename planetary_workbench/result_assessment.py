@@ -399,10 +399,17 @@ def _product(views, book, step, proof, targets):
     grade = _inspection(proof,step)
     goal = _goal(targets,sid) if basis.get("valid") is not None and not basis.get("incomplete") else None
     status, advice = _decision(kind,counts,basis,issues,goal,grade,spatial,warnings)
+    scope={}
+    if book.snap.get("output_scope")=="images":
+        scope["output_scope"]="images"
+        if counts and not counts["valid"]:
+            status="影像出图范围内没有有效值"
+            if not issues:
+                advice="定位空白区，核对有效信号、匹配和地形支撑。"
     subset = grid.get("partition_scope") or book.grids.get("output",{}).get("partition_scope")
     if spatial:
         del spatial["counts"]
-    return dict(id=sid, sha256=layer["sha256"], kind=kind, name=KIND[kind], label=layer["step_title"],
+    return dict(**scope, id=sid, sha256=layer["sha256"], kind=kind, name=KIND[kind], label=layer["step_title"],
                 status=status, advice=advice, warnings=warnings, origin=origin, spacing=grid["resolution_m"],
                 partitioned=bool(subset), counts=counts, spatial=spatial, basis=basis, findings=issues,
                 inspection=grade, goal=goal, measurements=_measurements(book,step,counts,d))

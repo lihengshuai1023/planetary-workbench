@@ -167,7 +167,7 @@
     el("start").textContent=pair&&trial()?"开始试匹配":"开始运行";
     const help={area:"按当前范围统计。大区可改选区内中心。",
       many:"至少选两种位置。坡度选窗需参考 DEM，重复范围只计一次。",
-      center:"靠近区内中心取样，按 DEM 格距取整，只统计研究区内的部分。",
+      center:"靠近区内中心取样，按 DEM 格距取整，只统计出图范围内的部分。",
       flat:"按已绑定地形粗筛平均坡度较小的窗口。",
       steep:"按已绑定地形粗筛平均坡度较大的窗口。",
       dark:"按两景球面粗投影的相对灰度，寻找共同低信号区。低信号未必是阴影。",
@@ -178,7 +178,7 @@
     el("trial-reason").textContent=mismatch||"";
     el("margin-help").textContent=el("crop-mode").value!=="auto"?"":trial()?
       "按试验位置定位，外扩仅留匹配余量。左右窗口每边最多 4096 像元。":
-      "按研究区定位，地形起伏大时可适当增加外扩量。";
+      "按出图范围定位，地形起伏大时可适当增加外扩量。";
   }
   function rangeIssue(){
     const scope=el("crop-mode").value;

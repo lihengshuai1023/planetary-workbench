@@ -13,7 +13,7 @@ SCHEMA="lunar-quality/1"
 STATS="n orbits bias median rmse mae nmad p90 p95 minimum maximum exceeded"
 RASTER=("resolution_m area_pixels valid_pixels missing_pixels coverage_percent largest_gap_pixels "
         "largest_gap_m2 min max mean source_count_histogram")
-SETTINGS=("mode resolution_m dem_resolution_m tile_size nac_spice spice_web confirm_calibrated confirm_ortho "
+SETTINGS=("mode output_scope resolution_m dem_resolution_m tile_size nac_spice spice_web confirm_calibrated confirm_ortho "
           "bundle windows auto_margin matching blend balance fallback transition halo_guard seam_tone protect_peaks seam_pairs guard_edges max_shift_px favour_texture "
           "feather_px seam_cost rules ortho_ids purpose diameter_m alert_m steep_deg step_id surface "
           "min_angle pixel_sigma position_sigma maximum_ray_error maximum_lr maximum_sigma conflict_m "
@@ -484,6 +484,11 @@ def execution(book):
             if profile := breakdown(getattr(book,"path",None), s, step):
                 history[-1]["results"]["height_orbits"] = profile
     evidence={}
+    if s.get("output_scope")=="images":
+        evidence.update(output_scope="images",
+                        task_region_sha256=fingerprint(s["task_region"]) if s.get("task_region") else None)
+        if s.get("extent_evidence"):
+            evidence["extent_evidence"]=subset(s["extent_evidence"],"kind padding_m pair_count reference_clipped")
     if s.get("additional_parents"):
         evidence["additional_parents"]=[subset(p,"id hash revision") for p in s["additional_parents"]]
         if s.get("ortho_bindings"):
@@ -596,10 +601,13 @@ def make(books,key,opts,rasters,qa,assets):
     elif focus["kind"]=="dom_fusion":
         basis="可用来源覆盖与含回退的显示完整率分列。定量原值按传感器和物理单位分开。"
     else:
-        basis="研究区按冻结网格的像元中心统计，剔除外部和内环。格网有值不保证每格有直接量测。"
+        area="出图范围" if root.snap.get("output_scope")=="images" else "研究区"
+        basis=area+"按冻结网格的像元中心统计，剔除外部和内环。格网有值不保证每格有直接量测。"
     runs=[execution(b) for b in books]
     target=next((r for r in runs[0]["evaluation"] if r["id"]==focus["step"]),{})
     limitations=[basis,"栅格值与覆盖率按各自单位报告。分辨率、交会误差和相对残差不能证明独立绝对精度。"]
+    if root.snap.get("output_scope")=="images":
+        limitations.insert(0,"覆盖率、缺口和目标核对以冻结的影像出图范围为准，不能用于判定原任务研究区达标。")
     if runs[0]["targets"].get("partition_ids"):
         limitations.append("本次仅统计选定分区，分区覆盖率和空洞不能用于判定整个研究区达标。")
     if target.get("repeat_basis")=="disjoint":
@@ -625,7 +633,7 @@ def make(books,key,opts,rasters,qa,assets):
         status=dict(run=status,coverage=target.get("coverage_ok"),spacing=target.get("spacing_ok"),
             gap=target.get("gap_ok"),absolute="not_evaluated",
             evidence=validation_info["status"] if validation_info else "not_evaluated"),
-        coverage=dict(stereo_percent=raw,eligible_percent=usable,complete_percent=complete,
+        coverage=dict(**subset(runs[0],"output_scope"),stereo_percent=raw,eligible_percent=usable,complete_percent=complete,
             largest_gap_m2=target.get("largest_gap_m2"),largest_support_gap_m2=target.get("largest_support_gap_m2"),
             target_percent=runs[0]["targets"].get("coverage"),repeat_percent=target.get("repeat_coverage"),
             repeat_basis=target.get("repeat_basis"),repeat_minimum=runs[0]["targets"].get("repeat"),

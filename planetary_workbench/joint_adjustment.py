@@ -294,8 +294,10 @@ class JointAdjustment:
         work=_work(run,solution)
         s,result=_read(work)
         problem=None
+        state=net={}
         try:
-            net,sha=_version(run,_state(run),s["version"])
+            state=_state(run)
+            net,sha=_version(run,state,s["version"])
             if sha!=s["network_sha256"] or _stale(net["images"]):
                 raise ValidationError("控制网来源已变化")
             verify_terrain(result["surface"])
@@ -308,7 +310,18 @@ class JointAdjustment:
                     corrected(work,record)
         except (OSError,KeyError,ValidationError) as exc:
             problem=str(exc)
-        return dict(result,stale=problem,binding={k:s[k] for k in ("run_id","version","id","solution_sha256")})
+        data=dict(result,stale=problem,binding={k:s[k] for k in ("run_id","version","id","solution_sha256")})
+        if "dem_recipe_sha256" in state or "dem_recipe_sha256" in net:
+            from .control_recipe import restore
+            try:
+                if problem:
+                    raise ValidationError("相机版本或来源已变化，不能按原 DEM 组合继续")
+                data["dem_recipe"]=restore(run,state,net,result)
+            except ValidationError as exc:
+                data["dem_recipe_issue"]=str(exc)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
+                data["dem_recipe_issue"]="原 DEM 组合的版本凭据不完整，请重新核对输入"
+        return data
 
     def compare(self,task,ident,solution,body):
         from .joint_diagnostics import compare

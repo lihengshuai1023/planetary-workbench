@@ -47,6 +47,8 @@ def outline(kind,plan):
         if opts.get("pairs"):
             cues.append(f"试验 {len(opts['trial_pairs'])} / {len(opts['pairs'])} 对" if "trial_pairs" in opts
                         else f"{len(opts['pairs'])} 对")
+        if opts.get("output_scope")=="images" or plan.get("output_scope")=="images":
+            cues.append("按影像范围输出")
         for k,label in (("resolution_m",""),("dem_resolution_m","地形 ")):
             if opts.get(k):
                 cues.append(f"{label}{opts[k]:g} m/像元")
@@ -120,7 +122,7 @@ def input_keys(root,plan):
     return sorted(paths)
 
 
-def preview(svc,tid,kind,payload,host,*,reserve=False):
+def preview(svc,tid,kind,payload,host,*,reserve=False,fuse_dem=False):
     task=svc.store.get_task(tid)
     from .compute_chain import choices
     from .node_contract import available
@@ -149,6 +151,19 @@ def preview(svc,tid,kind,payload,host,*,reserve=False):
         rationale="包含输入副本。命令输出量取决于实际参数，必要时请调大预留"
     if plan["task_id"]!=tid or plan["revision"]!=task["revision"]:
         raise ConflictError("任务版本已变化，请按当前版本复查")
+    if fuse_dem:
+        # Freeze the existing, editable first link only, against exactly the
+        # same verified plan used to reserve the upstream job.
+        from . import compute_chain
+        if (kind!="production" or mode!="dem" or "trial" in plan["options"]
+                or plan["options"].get("pair_mode")=="local"
+                or len(plan["options"].get("pairs", ()))<2
+                or not plan["options"].get("camera_solution")
+                or (plan.get("camera_solution") or {}).get("binding")!=plan["options"]["camera_solution"]):
+            raise ValidationError("批量融合需从同一联合平差版本带入至少两对正式 DEM 像对")
+        recipe=compute_chain.template(plan)
+        recipe["stages"]=recipe["stages"][:1]
+        fusion=compute_chain.freeze(svc,plan,recipe)
     spec=resources.suggest(kind,plan,host)
     info=dict(engine=kind,mode=mode,task_name=task["name"],revision=task["revision"],title=title,
                 steps=count,token=token,shared=shared,minimum=spec,rationale=rationale,summary=outline(kind,plan),
@@ -157,6 +172,8 @@ def preview(svc,tid,kind,payload,host,*,reserve=False):
                 follow=choices(plan) if kind=="production" else [])
     if kind=="production" and plan["options"].get("trial"):
         info["trial"]=True
+    if fuse_dem:
+        info["_fusion"]=fusion
     if reserve:
         info["_input_keys"]=input_keys(svc.store.data_dir,plan)
     return info

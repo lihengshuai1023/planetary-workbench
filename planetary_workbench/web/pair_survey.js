@@ -527,11 +527,12 @@
   function evidence(e,expanded=false){
     const box=node("div",undefined,"pr-actual");
     const observed=e.observed,o=e.settings;
+    if(e.output_scope==="images")box.append(note("选片预估按原研究区，实算按影像出图范围，两者覆盖率不可直接比较。"));
     if(e.batches){
       box.append(node("strong","跨组复核 · "+e.batches.length+" 组"),
         note(observed?"核心区并集 · 纯立体 "+pct(observed.stereo_percent)+" · 直接落点 "+pct(observed.direct_percent)+
           " · 补缺后完整率 "+pct(observed.complete_percent):"融合完成并通过核验后显示实测贡献。"),
-        note("每组以原核心区为分母，比较原组合抽样和该组在融合中保留的实际支撑。组间重叠不能相加，补缺不计立体支撑。"));
+        note((e.output_scope==="images"?"各组按影像出图范围统计实测支撑。":"每组以原核心区为分母，比较原组合抽样和该组在融合中保留的实际支撑。")+"组间重叠不能相加，补缺不计立体支撑。"));
       const more=node("details");more.open=expanded;
       more.append(node("summary","分组查看预估与实际支撑"));
       for(const row of e.batches){
@@ -539,7 +540,7 @@
         more.append(node("strong","运行 "+row.run.slice(0,8)+" · 相机 "+row.camera.slice(0,8)+" · 采用 "+row.selected.length+" 对"),
           note(f?"原组合预估 ≥ "+repeatText(f.settings)+" · "+pct(f.predicted)+(row.subset?"（本次只采用部分像对）":"")+
             (row.target_changed?" · 目标已变化":""):"本组没有可追溯的相机复核预估。"),
-          note(r?"原区 "+r.area_pixels+" 格 · ≥ "+r.repeat+" 对 "+pct(r.repeat_percent)+" · 互不共景 ≥ "+r.repeat+" 对 "+pct(r.disjoint_percent):"本组实测支撑待核验"));
+          note(r?(e.output_scope==="images"?"出图范围 ":"原区 ")+r.area_pixels+" 格 · ≥ "+r.repeat+" 对 "+pct(r.repeat_percent)+" · 互不共景 ≥ "+r.repeat+" 对 "+pct(r.disjoint_percent):"本组实测支撑待核验"));
       }
       if(e.rematched)more.append(note("本次含局部重匹配。原组合仅供追溯。"));
       box.append(more);return box;

@@ -234,7 +234,7 @@
     s.type=primary.type;
     s.primaryInspection=primaryInspection(d);
     el("export-about").textContent=[primary.title,"运行 "+s.run.id.slice(0,8),s.primaryInspection,
-      "按冻结研究区导出"].filter(Boolean).join(" · ");
+      (s.run.snapshot?.output_scope==="images"?"按冻结影像范围导出":"按冻结研究区导出")].filter(Boolean).join(" · ");
     el("format").value=d.defaults.format;
     el("groups").replaceChildren(...d.runs.map((g,i)=>group(s,g,i)));
     el("groups").classList.toggle("rv-short-groups",d.runs.reduce((n,g)=>n+g.items.length,0)<=12);

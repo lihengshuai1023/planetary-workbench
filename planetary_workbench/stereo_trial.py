@@ -297,6 +297,15 @@ def _choose(ctx, grid, zone, area=None):
     from .production import document
     from .production_tools import target_grid
     if zone=="center":
+        anchors = (getattr(ctx,"plan",{}).get("extent_evidence") or {}).get("pair_centers")
+        if anchors:
+            from pyproj import Proj
+            # production_pairs.view provides this branch's ordered pair, even for a retry subset.
+            key = [image["id"] for image in ctx.plan["images"]]
+            point = next((row["lonlat"] for row in anchors if row["ids"] == key), None)
+            if not point:
+                raise ValidationError("本像对在出图范围内没有可定位的共同试窗，请核对足迹与参考地形")
+            return {"point":list(Proj(grid["proj"])(*point,errcheck=True))}
         return {"point":(area or _TrialArea(grid)).center.copy()}
     res = max(grid["resolution_m"], math.ceil(max(grid["width"],grid["height"])*grid["resolution_m"]/640))
     scout = resample(grid,res)

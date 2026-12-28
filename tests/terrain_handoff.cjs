@@ -89,7 +89,7 @@ function plan(options){
 let weights=()=>[],extras=()=>[],check=plan,start=()=>({id:"9".repeat(32),task_id:current.id,revision:current.revision});
 global.api=async(path,method,body)=>{
   if(path.endsWith("/weight-sources"))return weights();
-  if(path.endsWith("/group-sources"))return extras();
+  if(path.endsWith("/group-sources"))return extras(path);
   if(path.endsWith("/plan"))return check(body);
   assert.ok(path.endsWith("/production")&&method==="POST");
   started.push(body);return start();
@@ -105,6 +105,60 @@ function open(run=batch()){
 const submit=()=>tf("form").onsubmit({preventDefault(){}});
 const boxes=()=>tf("list").querySelectorAll("input");
 const locked=()=>tf("start").disabled&&tf("queue").disabled;
+async function adjustedPairs(){
+  const a=batch("5"),solution=a.snapshot.camera_solution;
+  solution.binding={id:"sample-camera",version:"v3",run_id:"sample-network",solution_sha256:"camera-hash"};
+  solution.network_sha256="network-hash";
+  a.status="partial";
+  a.snapshot.options={mode:"dem"};
+  a.pair_results.push(
+    {...a.pair_results[1],number:4,id:"4".repeat(16),primary:1,status:"standby"},
+    {...a.pair_results[0],number:5,id:"5".repeat(16),status:"invalid"},
+    {...a.pair_results[1],number:6,id:"6".repeat(16),status:"pending"});
+  ui.actions(a,true);
+  assert.ok(tf("open").disabled,"活动运行不能直接开始融合");
+  open(a);
+  assert.match(tf("actions").textContent,/融合为一幅 DEM.*本次可用 2 对.*失败或失效 2 对.*未完成 1 对.*备用未启用 1 对/);
+  assert.match(tf("title").textContent,/运行 55555555.*相机 sample-c/);
+  assert.match(tf("list").textContent,/待重试.*备用未启用.*成果失效.*待处理/);
+  assert.deepEqual(boxes().map(b=>[b.checked,b.disabled]),[[true,false],[true,false],
+    [false,true],[false,true],[false,true],[false,true]]);
+  assert.ok(locked()&&!tf("check").disabled);
+  const preview=options=>{
+    const result=plan(options);
+    result.snapshot.camera_solution=structuredClone(solution);
+    return result;
+  };
+  for(const change of [
+    s=>s.groups[1].id=a.pair_results[3].id,
+    s=>delete s.camera_solution,
+    s=>s.camera_solution.binding.solution_sha256="other",
+    s=>s.camera_solution.binding.version="v1",
+    s=>s.camera_solution.network_sha256="other"
+  ]){
+    check=options=>{const result=preview(options);change(result.snapshot);return result;};
+    await submit();
+    assert.ok(locked(),"同名相机、同数像对或失效版本不可冒用");
+  }
+  check=preview;
+  await submit();
+  assert.match(tf("message").textContent,/2 对 → 1 幅 DEM/);
+  assert.match(tf("checks").textContent,/本组未纳入.*备用未启用/);
+  assert.ok(!locked());
+  tf("queue").click();
+  const opts=queued.pop().body.options;
+  assert.deepEqual([opts.mode,opts.parent_id,opts.pair_ids,opts.additional_runs],["terrain_fusion",a.id,[p,q],undefined]);
+  assert.equal(started.length,0);
+  ui.close();
+  a.pair_results=a.pair_results.slice(2);
+  ui.actions(a,false);assert.ok(tf("open").disabled);
+  a.snapshot.options.pair_mode="local";
+  ui.actions(a,false);
+  assert.ok(!tf("actions").children.includes(tf("open")),"未统一平差的独立 DEM 不可直接融合");
+  a.snapshot.options={mode:"dem",trial:{zone:"center"}};
+  ui.actions(a,false);assert.ok(tf("actions").hidden,"试匹配结果无融合入口");
+  check=plan;
+}
 async function referenceAndActions(){
   open();
   assert.ok(tf("use").disabled&&tf("fill").disabled,"尚未绑定地形，不应让用户先勾选再被拒绝");
@@ -253,6 +307,20 @@ async function otherSources(){
   assert.ok(tf("weight-group").hidden&&locked()&&!tf("weighting").value);
   ui.close();open(single);assert.ok(!tf("sources").children.length);
   ui.close();
+  const imageRun=batch("7");
+  imageRun.snapshot.output_scope="images";
+  imageRun.selection_evidence={pairs:[{id:p,expected:50}]};
+  let url;
+  extras=path=>{url=path;return [extra];};
+  open(imageRun);tf("extra").open=true;await tf("extra").ontoggle();
+  assert.equal(url,"tasks/task/production/"+imageRun.id+"/group-sources");
+  assert.match(tf("sources").textContent,/相同影像范围/);
+  assert.match(tf("estimate").textContent,/不能直接比较/);
+  assert.match(tf("title").textContent,/影像范围/);
+  await submit();assert.ok(locked(),"影像范围不能沿用未注明范围的旧回执");
+  check=options=>{const data=plan(options);data.snapshot.output_scope="images";return data;};
+  await submit();assert.ok(!locked(),tf("message").textContent);check=plan;
+  ui.close();extras=()=>[];
   const entry={id:"b".repeat(32),created:"2026-01-02",options:{
     pair_ids:[p,q],align:"vertical",local_review:false,min_angle:10,use_lola:true,fill_lola:false,
     position_sigma:0,pixel_sigma:.5,min_points:0,interpolate_m:0,max_bias_m:10,cell_pixels:16,edge_pixels:6,conflict_m:15},
@@ -435,5 +503,5 @@ async function originalNetwork(){
   const back=handoff.review.back();taskTicket++;late.resolve(run);await back;
   link.click();assert.equal(opened.length,0);assert.equal(target.focused,false);
 }
-(async()=>{await referenceAndActions();await editAndReturn();await expired();await otherSources();await groupWeights();await retry();reviewAction();coverageReport();await originalNetwork();})()
+(async()=>{await adjustedPairs();await referenceAndActions();await editAndReturn();await expired();await otherSources();await groupWeights();await retry();reviewAction();coverageReport();await originalNetwork();})()
   .catch(error=>{console.error(error);process.exitCode=1;});

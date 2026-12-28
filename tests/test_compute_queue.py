@@ -264,6 +264,54 @@ class QueueControls(unittest.TestCase):
         self.ensure=dispatcher.start()
         self.addCleanup(dispatcher.stop)
 
+    def test_batch_dem_quote_and_fusion_share_a_single_held_order(self):
+        from planetary_workbench import compute_chain as chain
+        ref=dict(id="camera",version="v1",run_id="network",solution_sha256="digest")
+        opts=dict(mode="dem",pairs=[dict(left="a",right="b"),dict(left="b",right="c")],
+                  camera_solution=ref,matching="asp_mgm",output_scope="images",resolution_m=5)
+        snap=dict(task_id=self.tid,revision=self.task["revision"],options=opts,title="两对 DEM",
+                  images=[dict(id=k,size=4096) for k in "abc"],steps=[dict(kind="stereo"),dict(kind="dem")],
+                  grids=dict(output=dict(width=80,height=96,resolution_m=5)),
+                  camera_solution=dict(binding=ref),budget=dict(estimated_bytes=1024**3))
+        body=dict(engine="production",payload=dict(options=opts,hash="dem"),fuse_dem=True)
+        plan=dict(snapshot=snap,hash="dem",runnable=True)
+        self.enterContext(patch.object(self.q.svc.production,"plan",return_value=plan))
+        env=self.enterContext(patch.object(chain,"stamp",return_value="runtime-1"))
+        def quote():
+            return self.q.request(self.tid,"quote",body)
+        q=quote()
+        route=q["fusion"]["chain"]
+        self.assertEqual(route["initial_modes"],[chain.DEM])
+        self.assertEqual(route["output_shape"],[80,96])
+        self.assertEqual(route["stages"][0]["settings"]["min_points"],1)
+        self.assertIn("按影像范围输出",q["info"]["summary"])
+        self.assertNotIn("_fusion",q["info"])
+        for change in [dict(camera_solution=None),dict(pair_mode="local"),dict(pairs=opts["pairs"][:1]),dict(trial={})]:
+            with self.subTest(change=change),patch.dict(snap,options=opts|change),self.assertRaises(ValidationError):
+                quote()
+        with patch.dict(snap,camera_solution=dict(binding=ref|dict(version="v2"))),self.assertRaises(ValidationError):
+            quote()
+        adding=body|dict(priority=1,resources=q["info"]["minimum"])
+        with self.assertRaises(ValidationError):
+            self.q.add(self.tid,adding)
+        adding["fusion_hash"]=q["fusion"]["hash"]
+        env.return_value="runtime-2"
+        with self.assertRaises(ConflictError):
+            self.q.add(self.tid,adding)
+        self.assertEqual(self.q.status(self.tid)["items"],[])
+        env.return_value="runtime-1"
+        job=self.q.request(self.tid,"add",adding)
+        self.assertEqual(job["status"],"held")
+        self.assertEqual(job["chain"],route)
+        self.assertEqual(self.q.detail(self.tid,{"id":job["id"]})["settings"],dict(options=opts))
+        self.assertEqual(len(self.q.status(self.tid)["items"]),1)
+        with self.assertRaises(ConflictError):
+            self.q.add(self.tid,adding)
+        with self.assertRaises(ConflictError):
+            cq.approved(job,None)
+        cq.approved(job,None,job["chain_approval"])
+        self.ensure.assert_not_called()
+
     def test_finished_trial_without_hits_requires_different_settings(self):
         info=dict(engine="production",token="tested",steps=4,trial=True,minimum=SPEC,revision=self.task["revision"])
         with self.q.write() as db:

@@ -207,7 +207,7 @@
     return axis+"精度未检验";
   }
   function coverage(p,detail){
-    const n=p.counts,b=p.basis,scope=p.partitioned?"所选分块":"研究区";
+    const n=p.counts,b=p.basis,scope=p.output_scope==="images"?"影像出图范围":p.partitioned?"所选分块":"研究区";
     if(!n)return scope+"覆盖未知";
     const rate=v=>pct(v,n.area);
     let summary=scope+"有值 "+rate(n.valid);
@@ -220,7 +220,7 @@
       summary="可用影像 "+rate(b.valid)+" · 显示有值 "+rate(n.valid);
       detail.append(node("p","低质量回退 "+fmt(b.fallback)+" 格，仅供判读。需要量测时请查看分源正射原值。"));
     }
-    if(p.partitioned&&b.type!=="raster")summary="所选分块 · "+summary;
+    if((p.partitioned||p.output_scope==="images")&&b.type!=="raster")summary=scope+" · "+summary;
     const g=p.spatial;
     detail.prepend(node("p",p.label+" · 格距 "+fmt(p.spacing,4)+" m · "+scope+"内 "+fmt(n.area)+" 格，有值 "+
       fmt(n.valid)+" 格，缺测 "+fmt(n.missing)+" 格。"));

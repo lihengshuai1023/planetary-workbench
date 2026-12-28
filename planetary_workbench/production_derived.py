@@ -19,6 +19,23 @@ DISPLAY="dom_fusion"
 MODES=(TERRAIN,HEIGHT,ORTHO,DISPLAY)
 
 
+def matches_region(snapshot,task):
+    """Check the saved task boundary, not the grid generated from camera footprints."""
+    if snapshot.get("output_scope")=="images":
+        return (bool(snapshot.get("region")) and "task_region" in snapshot
+                and snapshot["task_region"]==task.get("region"))
+    return ("output_scope" not in snapshot and "task_region" not in snapshot
+            and snapshot.get("options",{}).get("output_scope")!="images"
+            and snapshot.get("region")==task.get("region"))
+
+
+def same_extent(a,b):
+    """An image footprint must not be silently merged with a task boundary."""
+    return (a.get("region")==b.get("region") and a.get("output_scope")==b.get("output_scope")
+            and (a.get("output_scope")!="images" or "task_region" in a and "task_region" in b)
+            and a.get("task_region")==b.get("task_region"))
+
+
 def processor(mode):
     from . import height_check, terrain_fusion, final_ortho, dom_fusion
     return {HEIGHT:height_check,TERRAIN:terrain_fusion,ORTHO:final_ortho,DISPLAY:dom_fusion}[mode]
@@ -163,9 +180,17 @@ def plan(catalog,report,task_id,raw):
     if not report.get("selected_prefix"):
         raise ValidationError("请在基础配置选择科研环境")
     path,state,source,invalid=parent(root,task_id,opts["parent_id"],opts["mode"])
-    if source.get("region")!=task.get("region"):
+    if not matches_region(source,task):
         raise ValidationError("当前研究区与上游成果不同。请恢复原研究区，或按现范围重新处理")
+    scope={}
+    if source.get("output_scope")=="images":
+        # Keep the exact footprint from the authenticated parent even if only
+        # some pairs survived. Children must never shrink the denominator.
+        scope=dict(output_scope="images",task_region=source["task_region"])
+        task=dict(task,region=source["region"])
     extra=processor(opts["mode"]).prepare(catalog,task,report,opts,path,state,source,invalid)
+    if scope:
+        extra["warnings"].insert(0,"沿用上游影像出图范围。覆盖率和缺口仅针对该范围，不能据此判断原任务研究区达标。")
     if opts["mode"]==TERRAIN and source.get("camera_review") and "additional_runs" not in opts:
         from .pair_evidence import freeze
         extra["selection_forecast"]=freeze(source,state,invalid,extra["groups"])
@@ -177,7 +202,7 @@ def plan(catalog,report,task_id,raw):
         production_rework.prepare(root,task,opts,extra,prefix=report["selected_prefix"])
     minimum=extra.pop("estimate")+RESERVE
     snapshot=dict(schema=1,version=PRODUCTION_VERSION,task_id=task_id,task_name=task["name"],
-                  revision=task["revision"],region=task["region"],options=opts,**extra)
+                  revision=task["revision"],region=task["region"],options=opts,**scope,**extra)
     snapshot["steps"]=steps(snapshot)
     blockers=[]
     snapshot["environment"]=_environment(report,snapshot["steps"],snapshot["images"],opts["mode"],

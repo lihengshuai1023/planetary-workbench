@@ -163,17 +163,48 @@
       (info.auto_gpu?"自动分配时显卡不可用可改用 CPU，手动指定显卡时等待该卡释放。":"")+
       "\n调整前参考 · "+forecast(estimate);
   }
-  async function add(kind,payload,onView){
+  function fusionPreview(fusion,info,payload){
+    const c=fusion?.chain,p=c?.stages?.[0]?.settings,o=payload.options;
+    if(!/^[a-f0-9]{64}$/.test(fusion?.hash)||info.token!==payload.hash||
+        !o.camera_solution?.id||o.mode!=="dem"||o.trial||!Array.isArray(o.pairs)||o.pairs.length<2||
+        c?.stages?.length!==1||c.stages[0].mode!=="terrain_fusion"||c.pause_before?.length||
+        !Array.isArray(c.output_shape)||c.output_shape.length!==2||!c.output_shape.every(n=>Number.isInteger(n)&&n>0)||
+        !Number.isFinite(c.estimated_mib)||!Number.isFinite(p?.conflict_m)||p.min_points!==1)
+      throw Error("未能确认本次批量 DEM 与融合设置。请重新检查方案。");
+    const standby=o.pairs.filter(row=>row.backup_for!=null).length;
+    return "主对 "+(o.pairs.length-standby)+" · 备用 "+standby+" · 联合平差 "+o.camera_solution.id.slice(0,8)+
+      (o.output_scope==="images"?" · 按影像范围输出":" · 按研究区输出")+
+      (o.resolution_m?" · "+o.resolution_m+" m/像元":"")+" · "+c.output_shape.join(" × ")+" 像元\n"+
+      "各对 DEM 单独保留，完成后自动融合。跳过未启用的备用对，分支失败时暂停接续。\n"+
+      "每格至少 1 个筛后落点"+(p.min_angle?" · 交会角 ≥ "+p.min_angle+"°":"")+
+      (p.maximum_sigma!=null?" · 模型高程标准差 ≤ "+p.maximum_sigma+" m":"")+
+      " · 冲突阈值 "+p.conflict_m+" m · 不补洞\n"+
+      "下方为批量重建预留，融合另预计 "+amounts(c.estimated_mib)+"。启动前可在队列调整接续设置。";
+  }
+  async function add(kind,payload,onView,fused=false){
     const id=current.id;
     const body=JSON.parse(JSON.stringify({engine:kind,payload}));
-    const stamp=modal("加入计算队列","正在检查版本、输入和资源…","",null);
+    if(fused)body.fuse_dem=true;
+    const title=fused?"批量 DEM → 融合为一幅":"加入计算队列";
+    const stamp=modal(title,"正在检查版本、输入和资源…","",null);
     try{
-      const {info,wait,available,host,estimate}=await request("quote",body,id);
+      const {info,wait,available,host,estimate,fusion}=await request("quote",body,id);
       if(stamp!==epoch||id!==current?.id)return;
-      modal("加入计算队列",`${info.title} · ${info.steps} 步\n${info.summary||""}\n${info.task_name} · 版本 ${info.revision} · 加入后等待你确认启动。`,
-        "加入待运行项",async()=>{
-          const added=await request("add",{...body,resources:spec(),priority:value("priority")},id);
+      const description=fused?fusionPreview(fusion,info,body.payload):info.title+" · "+info.steps+" 步\n"+(info.summary||"");
+      modal(title,`${description}\n${info.task_name} · 版本 ${info.revision} · 加入后等待你确认启动。`,
+        fused?"批量与融合一起入队":"加入待运行项",async()=>{
+          const extra=fused?{fusion_hash:fusion.hash}:{};
+          const added=await request("add",{...body,...extra,resources:spec(),priority:value("priority")},id);
           if(current?.id!==id||epoch!==stamp+1)return;
+          if(fused){
+            const confirmed=added?.id&&added.task_id===id&&added.status==="held"&&added.info?.token===body.payload.hash&&
+              added.chain_approval&&JSON.stringify(added.chain)===JSON.stringify(fusion.chain);
+            dismiss();el("filter").value="all";window.workbenchView.show("compute-panel");
+            if(confirmed)locate=added.id;
+            status(confirmed?"批量 DEM 与融合已入队。核对接续设置后，请启动这一项。":
+              "未能确认批量 DEM 的融合设置，请先核对队列记录。",!confirmed);
+            return;
+          }
           modal("已加入计算队列",info.title+" 已保存，尚未运行。你可以继续添加任务，也可以到队列统一启动。","查看此队列项",async()=>{
             dismiss();onView?.();el("filter").value="all";window.workbenchView.show("compute-panel");
             locate=added.id;
@@ -653,5 +684,5 @@
       if(owner===task&&stamp===epoch)message(error.message,true);
     }
   }
-  window.computeUI={open,close,add,reset,showOrder};
+  window.computeUI={open,close,add,addFused:payload=>add("production",payload,null,true),reset,showOrder};
 })();

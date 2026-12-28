@@ -27,6 +27,7 @@
     if(source==="local-selected"&&!all)return counts?.selected??catalogPage?.selected??0;
     return counts?.all??catalogPage?.total??0;
   }
+  const fullLocal=()=>!current?.region||!!window.productionUI?.imageScope?.();
   const tooFew=()=>candidateCount()<2;
   const url=()=>`tasks/${task}/analysis/`;
   function message(text="",error=false){
@@ -108,8 +109,7 @@
     el("how").textContent=empty?(expand?"可切换到全部影像，也可以保留当前范围，返回补选。":
       "选择覆盖同一区域、观测角度不同的影像。已有 IMG 或 CUB 文件可以直接导入。"):online?
       "筛选后可预览单对 DEM，也可点「加入组合」查看多对联合覆盖。":
-      current.region?"筛选后可推荐互补组合，或一次加入列表中的像对，再带入批量 DEM。单对可点「用于立体处理」。":
-      "单对可点「用于立体处理」。要预估覆盖或批量组对，请先保存研究区。";
+      "可一次加入表内像对，或推荐互补组合。逐对出图可直接带入批量 DEM，合成一幅请按组合建控制网。";
     el("review").disabled=busy||tooFew();
     el("smart").disabled=busy||!onlineSession;
     el("online-actions").hidden=el("pairs").hidden||el("source").value!=="online"||(!count&&!showing);
@@ -159,7 +159,7 @@
     }
     el("scope").textContent=note+(fromProcessing()?"筛选不更改目录勾选或处理输入。":"")+
       (!online?"状态数量按目录估算，同景多版本筛选后只取一份。":"")+
-      ((online&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
+      (!online&&fullLocal()?"按整幅足迹筛选，预估以表内像对重叠范围为准，出图按最终组合。":(online&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
     selectionControls();
   }
   function showSelection(show){
@@ -519,7 +519,7 @@
   const combination=new Set();
   let demMap=null,demTicket=0,displayed=[],joint=false,combinedInfo=null;
   let localNotice="";
-  const localReady=()=>results?.source==="local"&&!!results.region&&!!results.items.length;
+  const localReady=()=>results?.source==="local"&&!!results.items.length;
   const localPairKey=i=>{
     const {left,right}=results.items[i];
     return JSON.stringify([left.id,right.id].sort());
@@ -530,14 +530,21 @@
   })).size;
   function localControls(){
     const local=localReady();
-    for(const name of ["local-add","local-recommend","local-send","local-note"])el(name).hidden=!local;
+    for(const name of ["local-add","local-recommend","local-send","local-control","local-note"])el(name).hidden=!local;
     el("combination-title").textContent=local?"批量 DEM":"手动组合";
     if(!local)return;
     const n=combination.size,scenes=localSceneCount(),shown=results.items.length;
-    el("local-send").hidden=!n;
+    el("local-control").hidden=el("local-send").hidden=!n;
+    const ready=[...combination].every(i=>[results.items[i].left,results.items[i].right].every(s=>s.input_stage==="camera"));
+    for(const name of ["local-control","preview-control"]){
+      el(name).disabled=busy||!n||scenes>64;
+      el(name).textContent=ready?"按组合建控制网":"先准备相机再构网";
+      el(name).title="保留 "+n+" 对、"+scenes+" 景。构网并联合平差后，可按原组合生成 DEM，再融合成一幅。";
+    }
     el("local-add").textContent="加入表内 "+shown+" 对";
     el("local-add").disabled=busy||n===shown;
-    el("local-recommend").disabled=busy;
+    el("local-recommend").hidden=!results.region;
+    el("local-recommend").disabled=busy||!results.region;
     el("local-recommend").classList.toggle("primary",!n);
     for(const name of ["local-send","preview-send"]){
       el(name).disabled=busy||!n||scenes>64;
@@ -545,9 +552,9 @@
     }
     const limit=results.matched>shown?"仅对当前排序前 "+shown+" 对推荐或批量加入，其余 "+(results.matched-shown)+" 对未纳入。":"";
     el("local-note").classList.toggle("warning",scenes>64||!!limit);
-    el("local-note").textContent=limit+localNotice+(scenes>64?
+    el("local-note").textContent=limit+(results.scope_warning?"暂不能预估覆盖。"+results.scope_warning+"。":"")+localNotice+(scenes>64?
       "组合超过 64 景，请移出部分像对或用推荐组合。":
-      n?"带入后请检查方案，不会自动运行。":"可推荐互补覆盖，也可手动加入像对。推荐只用于初筛。");
+      n?"要融合成一幅，请先构网并联合平差。直接带入批量 DEM 可逐对独立出图。":results.region?"可推荐互补覆盖，也可手动加入像对。推荐只用于初筛。":"可手动添加或加入表内像对。");
   }
   function closeDem(){
     demTicket++;
@@ -555,7 +562,7 @@
     displayed=[];
     el("dem-pane").hidden=true;
     el("combo-actions").hidden=true;
-    el("preview-send").hidden=true;
+    el("preview-control").hidden=el("preview-send").hidden=true;
     el("dem-visual").hidden=true;
     el("list").querySelector(".an-current")?.classList.remove("an-current");
   }
@@ -563,7 +570,8 @@
     el("dem-tools").hidden=!combination.size&&!localReady();
     localControls();
     el("combined").textContent="查看组合（"+combination.size+" 对）";
-    el("combined").hidden=el("reset-pairs").hidden=!combination.size;
+    el("reset-pairs").hidden=!combination.size;
+    el("combined").hidden=!combination.size||!results?.region;
     for(const name of ["combined","reset-pairs","complete"])el(name).disabled=busy||!combination.size;
     for(const [i,row] of Array.from(el("list").rows).entries()){
       const control=row.querySelector(".an-combine");
@@ -602,7 +610,7 @@
     check();
     if(!localReady())return;
     const data=results,mask=el("quality").value;
-    el("local-note").textContent="正在比较 "+data.items.length+" 对在研究区内可补充的覆盖范围…";
+    el("local-note").textContent="正在比较 "+data.items.length+" 对可补充的覆盖范围…";
     const rec=await api(url()+"pairs/coverage","POST",{
       token:data.selection_token,indices:[...data.items.keys()],mask,recommend:true
     });
@@ -624,7 +632,7 @@
     syncCombination();
     previewDem(next,true);
   });
-  el("local-send").onclick=el("preview-send").onclick=()=>action(async live=>{
+  const sendCombination=control=>action(async live=>{
     check();
     if(!localReady()||!combination.size||localSceneCount()>64)return;
     const data=results,guard=()=>live()&&results===data&&!dirty&&!saving;
@@ -632,8 +640,10 @@
       const {left,right}=data.items[i];
       return {left,right};
     });
-    if(await window.productionUI.useLocalPairs(pairs,guard)&&live())leavePicker();
+    if(await window.productionUI.useLocalPairs(pairs,guard,control)&&live())leavePicker();
   });
+  el("local-send").onclick=el("preview-send").onclick=()=>sendCombination(false);
+  el("local-control").onclick=el("preview-control").onclick=()=>sendCombination(true);
   const pairKey=p=>[p.left.scene,p.right.scene].join("+");
   // 同一目录 ID 对应的文件发生变化后，重排不能把新文件自动放回旧组合。
   const pairIds=p=>JSON.stringify([p.left,p.right].map(side=>[
@@ -755,15 +765,16 @@
   }
   async function previewDem(indices,combined){
     closeFootprints();
+    if(!results?.region)return;
     const ticket=demTicket,data=results;
     if(combined)combinedInfo=null;
     displayed=indices;joint=combined;
     dialog.classList.add("with-footprints");
     el("dem-pane").hidden=false;
-    el("preview-send").hidden=!combined||!localReady();
+    el("preview-control").hidden=el("preview-send").hidden=!combined||!localReady();
     el("dem-title").textContent=combined?"联合预估 · "+indices.length+" 对":"单对预估 · 第 "+(indices[0]+1)+" 对";
     if(!combined)el("list").rows[indices[0]]?.classList.add("an-current");
-    el("dem-status").textContent="正在计算研究区内的共同覆盖…";
+    el("dem-status").textContent="正在计算共同覆盖…";
     try{
       const mask=el("quality").value;
       const info=await api(url()+"pairs/coverage","POST",{token:data.selection_token,indices,mask});
@@ -777,7 +788,7 @@
       }
       const label=el("quality").selectedOptions[0].textContent;
       const valid=combined?null:data.items[indices[0]].effective?.coverage;
-      el("dem-status").textContent="几何交集覆盖 "+percent(a.geometry)+
+      el("dem-status").textContent=(data.output_scope==="images"?"以表内像对重叠范围为准 · ":"")+"几何交集覆盖 "+percent(a.geometry)+
         (Number.isFinite(valid)?" · 共同有效 "+percent(valid):"")+" · 按"+label+"预估";
       el("dem-visual").hidden=false;
       demMap=window.effectiveUI.makeMap(el("dem-map"),el("dem-layers"),info,[],["dem","redundant","unknown","gap"]);
@@ -873,7 +884,7 @@
     const known=Number.isFinite(item.effective?.coverage);
     cell.replaceChildren();
     if(!data.verification_states){
-      cell.textContent="未设研究区";
+      cell.textContent=data.output_scope==="images"?"整幅未核验":"未设研究区";
       return;
     }
     if(known){
@@ -1123,10 +1134,13 @@
       const controls=node("td");
       if(data.region){
         const one=node("button","预览 DEM","an-single");
-        const add=node("button","加入组合","an-combine");
         one.onclick=()=>previewDem([index],false);
+        controls.append(one);
+      }
+      if(data.region||data.source==="local"){
+        const add=node("button","加入组合","an-combine");
         add.onclick=()=>togglePair(index);
-        controls.append(one,add);
+        controls.append(add);
       }
       const extra=node("details","","an-more");
       extra.append(node("summary","更多"));
@@ -1185,6 +1199,7 @@
     for(const input of el("filter").querySelectorAll("[name]"))if(input.value)filters[input.name]=input.valueAsNumber;
     const kind=el("source").value,online=kind==="online";
     return {source:online?"online":"local",search_id:openedSearch,selected:online?el("selected").checked:kind==="local-selected",filters,
+      ...(!online&&fullLocal()?{output_scope:"images"}:{}),
       ...(online&&openedArea?{expected_area_key:openedArea}:{}),
       ...(online&&el("selected").checked&&shownSelection?{selection_key:shownSelection}:{}),
       ...(kind==="local-selected"&&(inputs||localCounts)?.selectedIds?{selected_ids:(inputs||localCounts).selectedIds}:{}),
@@ -1260,7 +1275,7 @@
   }
   function autoControls(){
     const online=el("source").value==="online";
-    el("auto").hidden=(!results&&tooFew())||(online?!(onlinePage?.region_snapshot||current?.region):!current?.region);
+    el("auto").hidden=(!results&&tooFew())||(online?!(onlinePage?.region_snapshot||current?.region):!current?.region&&!results?.items?.length);
     el("goal-label").hidden=!online;
     syncPairGoal();
     const n=sameScreen()?results?.pending_counts?.[el("quality").value]:null;

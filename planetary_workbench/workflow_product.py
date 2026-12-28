@@ -94,7 +94,7 @@ def _previous(jobs,tid,snap):
         original=production.snapshot_for(path,state)
         if (state["hash"]!=link["hash"] or state["status"]!="succeeded" or
                 ("revision" in link and state["revision"]!=link["revision"]) or
-                original["options"]["mode"]!=snap["options"]["mode"] or original.get("region")!=snap.get("region")):
+                original["options"]["mode"]!=snap["options"]["mode"] or not production_derived.same_extent(original,snap)):
             raise ValidationError("原返工依据已变化，请重新核对原始成果")
         out.append(dict(kind=kind,id=rid))
         snap=original
@@ -129,7 +129,7 @@ def _product(jobs,task,targets,rid,*,full=False):
     run=jobs._run(task["id"],rid)
     state=production.document(run/"state.json")
     snap=production.snapshot_for(run,state)
-    if (state["revision"]!=task["revision"] or snap.get("region")!=task.get("region")
+    if (state["revision"]!=task["revision"] or not production_derived.matches_region(snap,task)
             or snap.get("targets")!=(targets if targets.get("settings") else None)):
         raise ValidationError("当前任务、研究区或验收目标与成果不一致，保留为历史版本")
     opts=snap["options"]
@@ -167,9 +167,12 @@ def _product(jobs,task,targets,rid,*,full=False):
     if opts["mode"]=="stereo_dom" and not any(s["kind"]=="dem" and not s["result"].get("candidate") for s in done):
         raise ValidationError("组合成果缺少正式 DEM，请先核对立体生产步骤")
     versions=_previous(jobs,task["id"],snap)
+    title=state.get("title") or snap.get("title") or rid[:8]
+    if snap.get("output_scope")=="images":
+        title+=" · 影像范围"
     return dict(id=rid,revision=state["revision"],hash=state["hash"],attempt=state.get("attempt"),
                 targets=targets["version"] if targets.get("settings") else None,
-                title=state.get("title") or snap.get("title") or rid[:8],mode=opts["mode"],
+                title=title,mode=opts["mode"],
                 sources=_lineage(jobs,task["id"],snap),previous=versions,outputs=products,
                 signature=fingerprint(done))
 

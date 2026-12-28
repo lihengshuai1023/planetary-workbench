@@ -21,7 +21,7 @@ def settings(raw,opts):
             raise ValidationError("本地组片不能同时绑定联合平差、控制网或已保存的相机复核与选片版本")
         if not 2<=len(ids)<=MAX_LOCAL_SCENES:
             raise ValidationError(f"本地组片请选择 2–{MAX_LOCAL_SCENES} 景不同影像")
-        if not opts.get("auto_margin"):
+        if not opts.get("auto_margin") and opts.get("output_scope") != "images":
             raise ValidationError("本地组片需启用研究区自动裁窗")
         opts["pair_mode"]="local"
     elif opts["mode"] not in ("dem","stereo_dom") or not opts.get("camera_solution"):
@@ -29,7 +29,7 @@ def settings(raw,opts):
     if opts["mode"]!="dem":
         raise ValidationError("请先按多像对生成 DEM")
     if opts.get("windows") or "batch_size" in raw:
-        raise ValidationError("多像对生产请用研究区自动裁窗。手工裁窗需先选择单对")
+        raise ValidationError("多像对请按影像范围出图或启用研究区自动裁窗。手工裁窗需先选择单对")
     if not isinstance(rows,list) or not 1<=len(rows)<=MAX_PAIRS:
         raise ValidationError(f"请选择 1–{MAX_PAIRS} 个同源像对")
     if "trial" in opts:
@@ -55,7 +55,7 @@ def settings(raw,opts):
                 or any(type(v) not in (float,int) or not 0<=v<=BACKUP_LIMITS[k] for k,v in limits.items())):
             raise ValidationError("请核对备用对的缺口、直接落点覆盖、交会误差或左右差门槛")
         opts["backup_limits"]=dict(limits)
-    if not opts.get("auto_margin") and ("map_spacing_m" not in opts or any(
+    if opts.get("output_scope") != "images" and not opts.get("auto_margin") and ("map_spacing_m" not in opts or any(
             not (k or opts["matching"]).startswith("map_") for k in opts.get("pair_methods",[]))):
         raise ValidationError("多像对需启用研究区自动裁窗，或使用参考地形预投影")
     result=[]
@@ -89,6 +89,21 @@ def settings(raw,opts):
         if type(version) is not int or not 0<version<2**53:
             raise ValidationError("请重新导入已保存的组片版本")
         opts["selection_version"]=version
+
+
+def camera_pairs(value, ids):
+    """Preserve intended stereo branches through camera preparation, without running stereo."""
+    from .control_recipe import validate_pairs
+    if (not isinstance(value, dict) or value.keys() - {"pairs", "backup_limits", "inputs"}
+            or not isinstance(value.get("pairs"), list) or len(value["pairs"]) > MAX_PAIRS
+            or not isinstance(value.get("inputs"), list) or len(value["inputs"]) != len(ids)
+            or any(not isinstance(v, list) or len(v) != 3 or v[0] != key
+                   or type(v[1]) is not int or v[1] < 1 or not isinstance(v[2], str)
+                   or not 1 <= len(v[2]) <= 24 or not v[2].removeprefix("-").isdigit()
+                   for v, key in zip(value["inputs"], ids))):
+        raise ValidationError("相机准备所用的像对或输入记录不完整，请重新带入组合")
+    links = validate_pairs({k:v for k,v in value.items() if k != "inputs"}, ids)
+    return dict(links, inputs=value["inputs"])
 
 
 def membership(images,options):

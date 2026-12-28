@@ -126,4 +126,6 @@ class Recipes(unittest.TestCase):
             now=dict(self.now,options=self.now["options"]|delta)
             self.assertFalse(recipes.previous(self.root,self.tid,now)["items"])
         self.assertIsNone(recipes.previous(self.root,self.tid,self.source))
+        now=dict(self.now,region={"coordinates":[2,3]},output_scope="images",task_region=None)
+        self.assertFalse(recipes.previous(self.root,self.tid,now)["items"])
 

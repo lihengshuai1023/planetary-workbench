@@ -98,6 +98,17 @@ def options(raw):
     if mode in STEREO and len(ids) != 2 and "pairs" not in raw:
         raise ValidationError("立体处理需要两次不同观测的影像，依次为左片、右片")
     result = {"mode": mode, "image_ids": ids}
+    if "output_scope" in raw:
+        if raw["output_scope"] != "images" or mode in ("calibrate", "camera"):
+            raise ValidationError("仅成图步骤支持按影像范围输出")
+        if "partition_scope" in raw:
+            raise ValidationError("按影像范围出图时不能同时按研究区选块裁切")
+        result["output_scope"] = "images"
+    if "camera_pairs" in raw:
+        from .production_pairs import camera_pairs
+        if mode != "camera" or "camera_solution" in raw:
+            raise ValidationError("仅原组合的相机初始化可以保留待构网像对")
+        result["camera_pairs"] = camera_pairs(raw["camera_pairs"], ids)
     if "pairs" not in raw and (len(ids) > MAX_SCENES or "batch_size" in raw):
         size = raw.get("batch_size", MAX_SCENES)
         if mode in STEREO or type(size) is not int or not 1 <= size <= MAX_SCENES:
@@ -316,7 +327,7 @@ def mosaic_overlap(header, grid):
         return None
 
 
-def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None, mosaic_pixels=None):
+def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None, mosaic_pixels=None, headers=None):
     images = []
     dem_id = (task.get("reference_dem") or {}).get("product_id")
     for key in opts["image_ids"]:
@@ -334,6 +345,8 @@ def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None, mos
         try:
             if opts["mode"] == "mosaic":
                 header = probe_raster(path, prefix)
+                if headers is not None:
+                    headers[key] = header
                 if header.get("workbench_product") not in ("", None, "ortho", "mosaic"):
                     raise ValidationError("不能将球体投影、地形、误差或计数图当作正射影像")
                 review = assess_header({**header, "workbench_product": ""})
@@ -527,11 +540,30 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
     if not prefix:
         raise ValidationError("请先在「基础配置」中定位含 GDAL 的 ISIS / ASP 科研环境")
     grids = {}
+    image_scope = opts.get("output_scope") == "images"
+    region = task.get("region")
+    from .stereo_trial import check_trial_grid, needs_reference
+    reference_needed = mode in ("ortho", "dom") or needs_reference(opts)
+    config = task.get("reference_dem") if reference_needed else None
+    dem = _get_product(catalog, task_id, config["product_id"]) if config else None
+    solution = None
+    mosaic_pixels = []
+    if image_scope:
+        from .production_extent import derive
+        from .production_footprints import sample_missing
+        if opts.get("camera_solution"):
+            from .joint_adjustment import frozen
+            solution = frozen(catalog.store.data_dir, task_id, opts["camera_solution"], opts["image_ids"])
+        headers = {}
+        images = _images(task, catalog, opts, prefix, solution, headers=headers, mosaic_pixels=mosaic_pixels)
+        reference_header = dem["metadata"].get("raster_metadata") if dem else None
+        region, evidence = derive(catalog, task_id, opts, images, headers=headers, reference_header=reference_header,
+                                  fallback=lambda missing: sample_missing(report, images, missing))
     if "resolution_m" in opts:
-        grids["output"] = make_grid(task["region"], opts["resolution_m"], kind="dem" if mode == "dem" else "image",
+        grids["output"] = make_grid(region, opts["resolution_m"], kind="dem" if mode == "dem" else "image",
                                     tile_size=opts.get("tile_size"),partition_scope=opts.get("partition_scope"))
     if "dem_resolution_m" in opts:
-        grids["dem"] = make_grid(task["region"], opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"),
+        grids["dem"] = make_grid(region, opts["dem_resolution_m"], kind="dem", tile_size=opts.get("tile_size"),
                                  partition_scope=opts.get("partition_scope"))
     if "tile_size" in opts and mode in ("ortho","dom","stereo_dom"):
         # 地形外扩可能把最后一行、列分到新块。检查方案时就排除超限布局。
@@ -539,33 +571,33 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
     terrain = None
     # 范围提示不影响生产参数，不把它写进已冻结的算法输入和断点摘要。
     extent_warnings = []
-    from .stereo_trial import check_trial_grid, needs_reference
     if "trial" in opts:
         warning = check_trial_grid(grids.get("dem",grids["output"]),opts["trial"])
         if warning:
             extent_warnings.append(warning)
-    if mode in ("ortho", "dom") or needs_reference(opts):
-        config = task.get("reference_dem")
-        dem = _get_product(catalog, task_id, config["product_id"]) if config else None
-        review = reference_status(task, dem)
+    if reference_needed:
+        review = reference_status(dict(task, region=region), dem)
         if not review.get("preparation_ready"):
             raise ValidationError("请先在任务中绑定和检查参考 DEM。" + "，".join(review["blockers"]))
         terrain = reference(dem)
         terrain["height_reference"] = config["height_reference"]
-    solution=None
-    if opts.get("camera_solution"):
-        from .joint_adjustment import frozen
-        solution=frozen(catalog.store.data_dir,task_id,opts["camera_solution"],opts["image_ids"])
-    # Preflight timing is advisory. Leave frozen ortho records, their space
-    # estimate and the hashes used for pause/resume unchanged.
-    mosaic_pixels=[]
-    images = _images(task, catalog, opts, prefix, solution, grid=grids.get("output"),mosaic_pixels=mosaic_pixels)
+    if not image_scope:
+        if opts.get("camera_solution"):
+            from .joint_adjustment import frozen
+            solution=frozen(catalog.store.data_dir,task_id,opts["camera_solution"],opts["image_ids"])
+        images = _images(task, catalog, opts, prefix, solution, grid=grids.get("output"),mosaic_pixels=mosaic_pixels)
+    if "camera_pairs" in opts:
+        from .production_pairs import identify
+        recipe = opts["camera_pairs"]
+        if recipe["inputs"] != [[i["id"], i["size"], str(i["attrs"][3])] for i in images]:
+            raise ValidationError("组对后输入版本已变化，请重新筛选影像")
+        identify(dict(pair_mode="local", pairs=recipe["pairs"]), images)
     if mode in ("ortho", "dom") and not opts.get("partition_scope"):
         from .dem_coverage import interpolation_warning
         edge = interpolation_warning(review["coverage"], dem["metadata"]["raster_metadata"])
         if edge:
             extent_warnings.append(edge)
-    if mode == "mosaic":
+    if mode == "mosaic" and not image_scope:
         overlap = [(i["name"],i.pop("extent_overlap",None)) for i in images]
         outside = [name for name,status in overlap if status is False]
         if len(outside) == len(images):
@@ -600,6 +632,18 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         process_notes.append(len(warnings))
         warnings.append(text)
 
+    if "camera_pairs" in opts:
+        process_note(f"本次只准备相机，保留 {len(opts['camera_pairs']['pairs'])} 对。完成后可在「运行与成果」按原组合转入控制网。")
+    if image_scope:
+        basis = "各像对重叠区的并集" if mode in STEREO else "输入影像范围的并集"
+        warnings.append(f"本次按{basis}估算出图范围，不按任务研究区裁切。覆盖与缺口均按本次范围计算。"
+                        "实际有值范围取决于有效信号、匹配和地形支撑，缺测处保留 NoData。")
+        if "selection_version" in opts or "camera_review" in opts:
+            warnings.append("选片和相机复核预估仅对应原研究区，不能与本次影像范围的覆盖率直接比较。")
+        if solution:
+            warnings.append("范围估算可能使用平差前的影像足迹，生产使用所选改正相机。请核对边缘覆盖。")
+        if evidence.get("reference_clipped"):
+            warnings.append("参考 DEM 只覆盖部分影像范围，本次保留有参考地形支撑的相交区域。")
     if opts.get("partition_scope"):
         ids=opts["partition_scope"]["tile_ids"]
         warnings.append(f"仅按选定的 {len(ids)} 个核心块与研究区的交集成图。覆盖和缺口只代表所选范围。")
@@ -659,11 +703,13 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
             )
         if opts.get("auto_margin"):
             process_note(
-                f"按相机反算研究区，左右片各向外扩 {opts['auto_margin']} 像元。高差较大时可增大外扩量。"
+                ("按相机反算本次出图范围，" if image_scope else "按相机反算研究区，")
+                + f"左右片各向外扩 {opts['auto_margin']} 像元。高差较大时可增大外扩量。"
                 + ("预留原片工作副本和每边最多 4096 像元的小窗" if "trial" in opts else "磁盘按全幅估算")
             )
         elif not opts.get("windows") and not pair:
-            warnings.append("立体匹配将读取两景全幅，最后按研究区生成 DEM。大景可先指定左右匹配窗口")
+            warnings.append("立体匹配按每对左右全幅读取，按影像重叠范围生成 DEM。请核对磁盘占用。" if image_scope else
+                            "立体匹配将读取两景全幅，最后按研究区生成 DEM。大景可先指定左右匹配窗口")
     if mode in MOSAIC and "trial" not in opts:
         warnings.append("按有效像元镶嵌，不自动进行跨景辐射平衡或人工接缝编辑")
     if opts.get("spice_web"):
@@ -735,7 +781,8 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         "task_id": task_id,
         "task_name": task["name"],
         "revision": task["revision"],
-        "region": task.get("region"),
+        "region": region,
+        **(dict(output_scope="images", task_region=task.get("region"), extent_evidence=evidence) if image_scope else {}),
         "options": opts,
         "title": f"多像对试匹配 · {len(opts['trial_pairs'])} 对" if "trial_pairs" in opts else f"多像对重建 · {len(opts['pairs'])} 对" if "pairs" in opts else "立体试匹配" if "trial" in opts else MODES[mode],
         "images": images,
@@ -775,7 +822,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         from .pair_survey import certified
         review=certified(catalog,task,opts,solution)
         snapshot["camera_review"]=review
-        if not review["satisfied"]:
+        if not review["satisfied"] and not image_scope:
             warnings.append("平差后抽样预计满足所选条件的区域仅为 %.2f%%，尚未达到覆盖次数、范围或缺口目标。可先补选像对" % review["coverage"])
     if "custom_match" in opts:
         from .stereo_custom import freeze as freeze_matcher

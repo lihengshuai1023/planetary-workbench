@@ -30,6 +30,9 @@ const route={transport:"ssh",alias:"lab",identity:"test",retry_scope:"approved",
   label:"融合",files:1,volume:8000,signature:"abc",protocol:10};
 const runtime={python:"p",gdal:"g",proj:"s",numpy:"n",scipy:"r"};
 const recipe={stages:[{mode:"dom_fusion",settings:{}}],output_shape:[1,2],estimated_mib:2};
+const fusion={hash:"f".repeat(64),chain:{stages:[{mode:"terrain_fusion",settings:{
+  min_points:1,conflict_m:15,min_angle:12,maximum_sigma:8}}],output_shape:[40,50],estimated_mib:120}};
+let quoted=fusion,submitted;
 const config={parallel:2,cpu:4,ram_mib:4096,ram_keep_mib:4096,disk_keep_mib:4096};
 const job=id=>({id:"job-"+id,task_id:id,status:id==="node"?"held":"running",attempts:4,engine:"production",order_stamp:"stamp-"+id,
   info:{title:id,token:"token",summary:"test",steps:5,node:"融合",revision:1,follow:["dom_fusion"]},
@@ -44,6 +47,10 @@ Object.assign(global,{
   async api(url,method,data){
     const [,id,,op]=url.split("/");
     calls.push({op,id,data});
+    if(op==="quote")return {info:{title:"两对 DEM",revision:1,task_name:"test",steps:3,token:"dem",
+      minimum:{cpu:1,ram_mib:1024,scratch_mib:1024,gpu:false}},host:{},fusion:quoted};
+    if(op==="add")return submitted||{id:"queued",task_id:id,status:"held",info:{token:"dem"},
+      chain:fusion.chain,chain_approval:"checked"};
     if(!op)return {items:id==="empty"?[]:[job(id)],active:[],totals:{},config,host:{available_mib:9999,free_mib:9999}};
     if(op==="update")return pause[id].promise;
     if(op==="node_check")return check.promise;
@@ -177,5 +184,40 @@ const expire=()=>{
   assert.deepEqual(calls.filter(c=>c.op==="node_clear").at(-1).data,{id:"job-legacy",order_stamp:"stamp-legacy"});
   for(const c of calls.filter(c=>["node_check","node_set","update"].includes(c.op)))
     assert.equal(c.data.order_stamp,"stamp-"+c.id);
-  console.log("Queue task isolation, per-node consent, pending confirmations and timeout recovery passed");
+  const screens=[];
+  global.workbenchView={show:id=>screens.push(id),queueAttention(){}};
+  const pair={hash:"dem",options:{mode:"dem",camera_solution:{id:"same-camera"},output_scope:"images",resolution_m:5,
+    pairs:[{left:"a",right:"b"},{left:"c",right:"b",backup_for:0}]}};
+  const enqueue=()=>computeUI.addFused(pair);
+  const recorded=op=>calls.filter(c=>c.op===op);
+  const previousUpdates=updates().length;
+  quoted=undefined;
+  await enqueue();
+  assert.ok(el("cq-ok").hidden);
+  assert.match(el("cq-description").textContent,/未能确认/);
+  el("cq-back").click();quoted=fusion;
+  await enqueue();
+  assert.deepEqual(recorded("quote").at(-1).data,{engine:"production",payload:pair,fuse_dem:true});
+  assert.match(el("cq-description").textContent,/主对 1 · 备用 1.*40 × 50/);
+  assert.match(el("cq-description").textContent,/按影像范围输出 · 5 m\/像元/);
+  assert.match(el("cq-description").textContent,/自动融合.*暂停接续/);
+  assert.match(el("cq-description").textContent,/冲突阈值 15 m · 不补洞/);
+  el("cq-back").click();assert.equal(recorded("add").length,0);
+  await enqueue();await submit();
+  assert.equal(recorded("add").length,1);
+  assert.equal(recorded("add")[0].data.fusion_hash,fusion.hash);
+  assert.equal(recorded("add")[0].data.fuse_dem,true);
+  assert.deepEqual(screens,["compute-panel"]);
+  assert.match(calls.at(-1).status,/融合已入队/);
+  submitted={id:"other",task_id:"legacy",status:"held",info:{token:"dem"}};
+  await enqueue();await submit();
+  assert.match(calls.at(-1).status,/未能确认/);
+  const lateAdd=pending();submitted=lateAdd.promise;
+  await enqueue();
+  const sent=submit();
+  await open("east");
+  lateAdd.resolve({id:"late"});await sent;
+  assert.equal(screens.length,2,"迟到的入队回执不能切换新任务");
+  assert.equal(updates().length,previousUpdates,"入队不能代替确认启动");
+  console.log("Queue task isolation, pending confirmations and atomic DEM fusion preview passed");
 })().catch(e=>{console.error(e);process.exitCode=1;});

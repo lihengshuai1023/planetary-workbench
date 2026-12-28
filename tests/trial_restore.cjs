@@ -248,8 +248,78 @@ async function localBatch(){
   assert.deepEqual((await plan()).trial_pairs,[0]);
   delete ctx.window.analysisUI;
 }
+async function recipeFlow(){
+  const inputs=files.slice(0,3),calls=[];
+  for(const file of inputs)file.input_stage="camera";
+  ctx.window.controlUI={useInputs:(...args)=>calls.push(structuredClone(args))};
+  const sides=inputs.map(f=>({id:f.id,product:f.product_id,scene:f.product_id.slice(0,-1),
+    input_stage:f.input_stage,sensor:"LROC NAC",file_version:{path:f.path,size:f.size,mtime_ns:f.mtime_ns}}));
+  const pairs=[{left:sides[0],right:sides[1]},{left:sides[1],right:sides[2]}];
+  const direct=()=>ui.useLocalPairs(pairs,()=>true,true);
+  await open("from-selection");
+  assert.ok(await direct());
+  const [keys,links,ground,recipe]=calls[0];
+  assert.deepEqual(keys,ids);
+  assert.deepEqual(links,["1-2","2-3"]);assert.equal(ground,null);
+  assert.deepEqual(recipe.files,inputs.map(({id,path,size,mtime_ns})=>({id,path,size,mtime_ns})));
+  assert.deepEqual(recipe.pairs,[primary,{left:"1",right:"2"}]);
+  await ui.useLocalPairs(pairs,()=>true);
+  setMethod(1,"asp_mgm");
+  await el("pair-control").onclick();
+  assert.equal(calls[1][3].pairs[0].method,"asp_mgm");
+  const dem_recipe={...recipe,pairs:[{...primary,method:"asp_mgm"},backup],backup_limits:{min_direct:60}};
+  const adjusted={dem_recipe,binding,cameras:[{image_id:"bridge",group:0},...cameras].reverse()};
+  const use=(data=adjusted)=>ui.useDemRecipe(data,()=>true);
+  await assert.rejects(use({...adjusted,cameras:cameras.slice(0,2)}),/缺少改正相机/);
+  await assert.rejects(use({...adjusted,cameras:[...cameras.slice(0,2),{...cameras[2],group:1}]}),/不同分网/);
+  await assert.rejects(use({...adjusted,stale:true}),/相机版本不可用/);
+  files[0].mtime_ns="102";
+  await assert.rejects(use(),/已变化/);
+  files[0].mtime_ns="101";
+  accept=false;
+  assert.equal(await use(),false);
+  assert.equal((await plan()).pair_mode,"local");
+  accept=true;
+  assert.ok(await use());
+  const opts=await plan();
+  assert.deepEqual(opts.image_ids,ids);
+  assert.deepEqual(opts.pairs,[primary,backup]);
+  assert.deepEqual(opts.pair_methods,["asp_mgm",null]);
+  assert.deepEqual(opts.backup_limits,{min_direct:60});
+  assert.deepEqual(opts.camera_solution,binding);
+  assert.ok(!opts.bundle&&!opts.trial&&!opts.pair_mode);
+  assert.ok(!opts.output_scope&&opts.auto_margin&&!el("fuse").hidden);
+  await change("output-scope","images");
+  assert.ok(el("fuse").hidden&&ui.imageScope());
+  const all=await plan();
+  assert.deepEqual(all.pairs,opts.pairs);
+  assert.equal(all.output_scope,"images");
+  assert.ok(!all.auto_margin&&!all.windows&&!el("fuse").disabled&&!el("fuse").hidden);
+  let fused;
+  ctx.window.computeUI={addFused:checked=>{fused=checked;}};
+  el("fuse").onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(fused.options.pairs)),all.pairs);
+  assert.equal(fused.options.output_scope,"images");
+  await change("output-scope","task");
+  assert.deepEqual(await plan(),opts);
+  files[1].input_stage="calibrated";
+  await open("camera-first");
+  accept=false;
+  assert.equal(await direct(),false);
+  accept=true;
+  assert.ok(await direct());
+  const prep=await plan();
+  assert.equal(prep.mode,"camera");
+  assert.deepEqual(prep.camera_pairs,{inputs:inputs.map(f=>[f.id,f.size,f.mtime_ns]),pairs:recipe.pairs});
+  assert.ok(!prep.pairs&&!prep.camera_solution&&!prep.spice_web);
+  await change("mode","calibrate");
+  assert.ok(!(await plan()).camera_pairs);
+  for(const file of inputs)delete file.input_stage;
+  delete ctx.window.controlUI;
+}
 (async()=>{
   await localBatch();
+  await recipeFlow();
   await catalogPair();
   // A partial or sole single-window result must not displace a formal per-pair choice.
   for(const status of ["paused","failed-method","only","tied"]){

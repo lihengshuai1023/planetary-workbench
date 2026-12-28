@@ -66,6 +66,8 @@ def previous(root, tid, snap):
     original, prior = change.load(base, info["source"])
     if original["hash"] != info["hash"] or prior["camera_solution"]["binding"] != info["previous"]:
         raise ValidationError("原批次方案或相机引用发生变化")
+    if not derived.same_extent(snap,prior):
+        return dict(result, note="出图范围已改变，请按新方案设置后续步骤。")
     for k in ("mode","image_ids","pairs","resolution_m","dem_resolution_m"):
         if snap["options"].get(k) != prior["options"].get(k):
             return dict(result, note="底片、像对分组或格距已改变，请按新方案设置后续步骤。")
@@ -91,7 +93,7 @@ def previous(root, tid, snap):
             if (current["status"] != "succeeded" or current["hash"] != item["hash"]
                     or any(ref[k] != state[k] for k in ("id","revision","hash"))
                     or child["options"]["parent_id"] != state["id"] or binding != info["previous"]
-                    or child["region"] != prior["region"]):
+                    or not derived.same_extent(child,prior)):
                 raise ValidationError("原运行已变化")
             settings = stage(parent, state, child)
             if settings is None:

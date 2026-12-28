@@ -182,6 +182,9 @@ def save_version(run, state, network):
     versions = directory(run, "versions", True)
     version = uuid.uuid4().hex
     network.update(version=version, created_at=now())
+    if "dem_recipe_sha256" in state:
+        # Bind the ordered DEM pairs into the version hash used by joint adjustment.
+        network["dem_recipe_sha256"] = state["dem_recipe_sha256"]
     with tempfile.TemporaryDirectory(dir=versions) as temp:
         sha = write_network(Path(temp) / "network.json", network)
         Path(temp).rename(versions / version)
@@ -429,7 +432,8 @@ def _input(task, ref):
     elif str(metadata.get("target") or "").upper() not in ("", "MOON", "LUNA", "月球"):
         reason = "元数据声明的目标非月球"
     return dict(id=ref["id"], path=str(path), name=path.name, product=str(metadata.get("product_id") or path.stem),
-                source_ids=_sources(ref), eligible=not reason, reason=reason, size=ref["size"], selected=bool(ref["selected"]))
+                source_ids=_sources(ref), eligible=not reason, reason=reason, size=ref["size"],
+                mtime_ns=str(ref["mtime_ns"]), selected=bool(ref["selected"]))
 
 
 class ControlNetworks:
@@ -479,7 +483,7 @@ class ControlNetworks:
 
     def _plan(self, task_id, body, *, csv_text=None):
         task = self.store.get_task(task_id)
-        if not isinstance(body, dict) or set(body) - {"ids", "options", "filters", "connections", "reviewed","guided"}:
+        if not isinstance(body, dict) or set(body) - {"ids", "options", "filters", "connections", "reviewed","guided","dem_recipe"}:
             raise ValidationError("无效的控制网构建参数")
         ids = body.get("ids")
         if (not isinstance(ids, list) or not 2 <= len(ids) <= graph.MAX_IMAGES
@@ -506,6 +510,10 @@ class ControlNetworks:
             image.update(product=info["product"], mtime_ns=ref["mtime_ns"], metadata_signature=ref["metadata_signature"])
             images.append(image)
             refs.append(ref)
+        recipe = None
+        if "dem_recipe" in body:
+            from .control_recipe import for_network
+            recipe = for_network(body["dem_recipe"], images)
         prefix = self.service.environment().get("selected_prefix")
         if not prefix or not (Path(prefix) / "bin/python").is_file():
             raise ValidationError("请在「基础配置」中选择包含 OpenCV、GDAL 和 NumPy 的科研环境")
@@ -521,6 +529,8 @@ class ControlNetworks:
             schedule=edges.schedule(len(ids),connections,*edges.evidence(self.service,task,refs,prefix))
         plan = dict(images=images, revision=task["revision"], task_id=task_id, options=opts, filters=limits,
                     prefix=prefix,schedule=schedule)
+        if recipe:
+            plan["dem_recipe"] = recipe
         ancestry = [{r["id"], *_sources(r)} for r in refs]
         related = [(i+1,j+1) for i in range(len(refs)) for j in range(i+1,len(refs)) if ancestry[i] & ancestry[j]]
         if related:
@@ -635,9 +645,10 @@ class ControlNetworks:
         return self._launch(task_id,self._plan(task_id,body))
 
     def start_import(self, task_id, body):
-        if not isinstance(body,dict) or set(body)!={"ids","csv"} or not isinstance(body["csv"],str):
+        if (not isinstance(body,dict) or set(body)-{"dem_recipe"}!={"ids","csv"}
+                or not isinstance(body["csv"],str)):
             raise ValidationError("请选择原始影像及其量测 CSV")
-        plan=self._plan(task_id,{"ids":body["ids"]},csv_text=body["csv"])
+        plan=self._plan(task_id,{k:v for k,v in body.items() if k!="csv"},csv_text=body["csv"])
         plan["csv"]=body["csv"]
         return self._launch(task_id,plan)
 
@@ -663,6 +674,9 @@ class ControlNetworks:
                              planned=schedule["count"], resume_from=plan.get("resume_from"), resumable=True,
                              message="正在准备控制网", versions=[], plan_sha256=sha,
                              inputs=[{k: img[k] for k in PUBLIC_INPUT} for img in plan["images"]])
+                if "dem_recipe" in plan:
+                    state.update(dem_pair_count=len(plan["dem_recipe"]["pairs"]),
+                                 dem_recipe_sha256=fingerprint(plan["dem_recipe"]))
                 if "guided" in plan:
                     from .control_inheritance import attempts
                     sub = schedule.get("supplement",{})

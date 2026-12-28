@@ -17,6 +17,9 @@
   let task,epoch=0,jobSeq=0,historySeq=0,timer,watchId,handOff,prefix;
   let planReview=null,chosenOrder=[],maxEdges=null,pageTicket=0,searchDelay;
   let runs=[],inputs=[],files=new Map(),chosen=new Set(),page=0,busy=false;
+  // The dense stereo recipe follows file IDs. Control links use editable positions
+  // and may include bridges or other pairs that are never DEM inputs.
+  let demRecipe=null;
   let historyReady=false,readingVersion=false;
   let catalogPending=false,catalogFocus=false,choiceAvailable=false,matchAvailable=false;
   let network=null,baseId=null,pairIndex=0,dual=false,focus=null,excluded=new Set();
@@ -114,11 +117,17 @@
     if(!images.every(camera)||network.summary.ground?.fit||!(p.kept>=30&&p.kept<=6000))return null;
     return {ids:images.map(i=>i.id),sole,label:(p.left+1)+" ＋ "+(p.right+1)};
   }
-  function reviewHint(route){
+  function reviewHint(route,demCount){
     if(excluded.size)return "已标记剔除 "+excluded.size+" 个点。另存后重新计算连通性。";
     if(!network.version)return "这是筛选预览。另存为新版本后可导出或平差，原版本保留。";
     if(network.stale)return "来源已变化。可查看历史记录，若使用替换影像请重新构网。";
     if(!network.summary.kept)return "暂无保留匹配。请看质量详情中的剔除原因，或手工新增同名点。";
+    if(demCount&&network.images.every(camera)){
+      const saved="已保留原 DEM 组合 "+demCount+" 对。";
+      return saved+(network.summary.connected?
+        "点「联合平差」"+(network.summary.ground?.fit?"核对地控约束，":"，")+"解算后按原组合批量生成 DEM。":
+        "请在联合平差前核对分网，原组合的相机须在同一解算组。");
+    }
     if(route)return route.sole?"双景平差会带入影像处理，核对定标和相机后再运行。":
       "双景平差仅带入第 "+route.label+" 景。联合平差使用整个控制网。";
     if(!network.images.every(camera))return "本版可查看或导出。相机平差需用未投影、带相机表的 CUB 构网。";
@@ -130,7 +139,9 @@
   function buttons(){
     window.jointUI.showOffer(task,offerHint);
     const running=runs.find(active);
-    const blocked=busy||!prefix||chosen.size<2||chosen.size>64;
+    const issue=recipeIssue();
+    const blocked=busy||!prefix||chosen.size<2||chosen.size>64||!!issue;
+    if(!busy&&issue)el("build-note").textContent=issue;
     el("template").disabled=busy||chosen.size<2||chosen.size>64;
     el("template").textContent=chosen.size>=2?"下载量测模板 · "+chosen.size+" 景":"选满 2 景后可下载量测模板";
     el("import").disabled=blocked||!!running;
@@ -172,13 +183,14 @@
     el("pair").disabled=!network.pairs.length;
     el("filter-tab").hidden=network.schedule?.mode==="import"||!!network.schedule?.guided;
     const route=saved&&!network.stale&&pairRoute();
+    const demCount=runs.find(run=>run.id===network.run_id)?.dem_pair_count;
     el("adjust").hidden=!route;
     el("adjust").disabled=busy||!route;
     el("adjust").title="将本版直接量测和两景 CUB 带入影像处理，不会自动运行";
-    el("adjust").classList.toggle("primary",!!route?.sole);
-    el("bundle").classList.toggle("primary",!!saved&&!route?.sole&&!network.stale&&
+    el("adjust").classList.toggle("primary",!!route?.sole&&!demCount);
+    el("bundle").classList.toggle("primary",!!saved&&(!route?.sole||!!demCount)&&!network.stale&&
       !!network.summary.kept&&network.images.every(camera));
-    el("note").textContent=reviewHint(route);
+    el("note").textContent=reviewHint(route,demCount);
   }
   function setBusy(value){
     busy=value;buttons();
@@ -188,6 +200,7 @@
     const add=el("add-images");
     if(add)add.disabled=value;
     for(const button of el("chosen").querySelectorAll("button"))button.disabled=value;
+    for(const button of el("guide").querySelectorAll("button"))button.disabled=value;
     el("all").disabled=value||!matchAvailable;
     el("conditions").disabled=value||!choiceAvailable;
     el("clear").disabled=value||!chosen.size;
@@ -328,14 +341,72 @@
     finally{if(live(ticket))setBusy(false);}
   }
 
+  function recipeIssue(requireChosen=true){
+    if(!demRecipe)return "";
+    const {files:refs,pairs}=demRecipe;
+    const invalid="原 DEM 组合不完整，请重新带入或解除组合。";
+    if(!Array.isArray(refs)||refs.length<2||refs.length>64||!Array.isArray(pairs)||!pairs.length||pairs.length>128)
+      return invalid;
+    const ids=new Set(refs.map(f=>f?.id));
+    if(ids.size!==refs.length||pairs.some(p=>!p||!ids.has(p.left)||!ids.has(p.right)||p.left===p.right))return invalid;
+    for(const file of refs){
+      const current=files.get(file?.id);
+      if(!current?.eligible||current.path!==file.path||current.size!==file.size||
+        typeof file.mtime_ns!=="string"||file.mtime_ns!==current.mtime_ns)
+        return "原 DEM 组合的影像已变化或不可用，请重新带入或解除组合。";
+    }
+    const missing=refs.filter(f=>!chosen.has(f.id));
+    if(requireChosen&&missing.length)return "原 DEM 组合还缺 "+missing.length+" 景，请补回或解除组合。";
+    if([...chosen].some(id=>!files.has(id)||!camera(files.get(id))))
+      return "联合平差需使用已初始化的原幅 CUB。请移除其他格式的影像或解除组合。";
+    return "";
+  }
+  function recipeBody(){
+    const issue=recipeIssue();
+    if(issue)throw Error(issue);
+    return demRecipe?{dem_recipe:demRecipe}:{};
+  }
+  function recipeLinks(){
+    const positions=new Map([...chosen].map((id,i)=>[id,i+1]));
+    return demRecipe.pairs.map(p=>positions.get(p.left)+"-"+positions.get(p.right));
+  }
+  function showRecipe(){
+    const guide=el("guide"),issue=recipeIssue(),recipe=demRecipe;
+    guide.replaceChildren();
+    if(!recipe){
+      guide.textContent=!inputs.length?"从重叠影像中找出同一地物的位置，保留原始影像。":
+        !chosen.size?"勾选 2–64 景有重叠的影像。这里的选择不改变本地勾选。":
+        chosen.size===1?"再选 1 景有重叠的影像。":"";
+      return;
+    }
+    const spares=!issue&&recipe.pairs.filter(p=>p.backup_for!=null).length;
+    const details=issue||("已带入原 DEM 组合 "+recipe.pairs.length+" 对"+(spares?"（含备用 "+spares+" 对）":"")+
+      " · "+recipe.files.length+" 景。新增连接只用于构网。构网后点「联合平差」，沿用原组合批量生成 DEM。");
+    const release=btn("解除组合",()=>{
+      if(busy||demRecipe!==recipe||!confirm("解除本次构网的 DEM 组合？保留已选影像与构网连接，已保存的运行不受影响。"))return;
+      demRecipe=null;planReview=null;showChosen();
+      message("已解除原 DEM 组合，构网选择和连接保留。");
+    });
+    release.id="cn-dem-release";release.disabled=busy;
+    guide.append(node("span",details,issue?"warning":"")," ");
+    if(issue&&!recipeIssue(false)){
+      const restore=btn("补回组合影像",()=>{
+        if(busy||demRecipe!==recipe||recipeIssue(false))return;
+        const restored=available([...chosen,...recipe.files.map(file=>file.id)]);
+        if(restored.size>64)return message("补回后超过 64 景，请先移除多余的构网影像。",true);
+        chosen=restored;showChosen();
+        if(!recipeIssue())receiveLinks(recipeLinks(),true);
+      });
+      restore.id="cn-dem-restore";restore.disabled=busy;guide.append(restore," ");
+    }
+    guide.append(release);
+  }
   function showChosen(){
     craterForm.sync(busy||!guided());
     updateOrder();planning();
     for(const i of el("choices").querySelectorAll("input"))i.checked=chosen.has(i.value);
     el("ready").textContent=chosen.size?"已选 "+chosen.size+" / 64 景":"自动匹配";
-    el("guide").textContent=!inputs.length?"从重叠影像中找出同一地物的位置，保留原始影像。":
-      !chosen.size?"勾选 2–64 景有重叠的影像。这里的选择不改变本地勾选。":
-      chosen.size===1?"再选 1 景有重叠的影像。":"";
+    showRecipe();
     el("clear").hidden=!chosen.size;
     el("chosen").replaceChildren();
     for(const id of chosen){
@@ -514,7 +585,7 @@
       if(!valid())return;
       status("已登记 "+ids.length+" 景正射图。请在命令库预览后运行。");
       window.commandsUI.detectOrthos(ids,{task:ctx.task,ids:ctx.ids,run:ctx.run,version:ctx.version,
-        allIds:ctx.allIds,saved:ctx.saved,matchFile:el("ground-file").files[0],direct:el("direct").value,
+        allIds:ctx.allIds,saved:ctx.saved,matchFile:el("ground-file").files[0],direct:el("direct").value,demRecipe,
         mode:el("mode").value,neighbors:el("neighbors").value});
     }
   });
@@ -644,10 +715,10 @@
       const run=ground.run,ids=[...chosen];
       const hints=file?new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer()):"";
       const detections=await craterForm.read();
-      return {ids,connections,guided:{run,hints,options:opts,detections,parallel:Number(el("ground-parallel").value)}};
+      return {ids,connections,...recipeBody(),guided:{run,hints,options:opts,detections,parallel:Number(el("ground-parallel").value)}};
     }
     return {ids:[...chosen],options:{features:el("features").valueAsNumber,model:el("model").value,
-      tolerance:el("tolerance").valueAsNumber},filters:filters("initial"),connections};
+      tolerance:el("tolerance").valueAsNumber},filters:filters("initial"),connections,...recipeBody()};
   }
   function startWatch(run){
     dropNetwork();watchId=run.id;tab(false);listRuns([run,...runs.filter(r=>r.id!==run.id)],run.id);
@@ -657,6 +728,16 @@
     const why={import:"导入量测",unknown:"足迹待核验",texture:"共同纹理",overlap:"足迹相交",disjoint:"无共区",not_requested:"手动范围外",manual:"指定像对",all:"全部组合"};
     const source=networkData?networkData.images:[...chosen].map(k=>files.get(k));
     const seen=new Map((networkData?.pairs||[]).map(p=>[p.left+"-"+p.right,p]));
+    const stereo=new Map();
+    if(!networkData&&demRecipe){
+      const order=new Map(source.map((f,i)=>[f.id,i]));
+      demRecipe.pairs.forEach(({left,right,backup_for},i)=>{
+        stereo.set(linkKey(order.get(left),order.get(right)),(backup_for==null?"主对 ":"备用 ")+(i+1));
+      });
+      const planned=s.pairs.filter(p=>p.planned&&stereo.has(linkKey(p.left,p.right))).length;
+      box.append(node("p",`原 DEM 组合 ${stereo.size} 对，本次计划直接匹配其中 ${planned} 对。其他连接只用于构网。`,
+        planned<stereo.size?"warning":"muted"));
+    }
     if(s.guided){
       const g=s.guided;
       why.texture=g.support?"拟合区有共同纹理":"正射共同有值";why.unknown="采样待核验";
@@ -742,7 +823,8 @@
       const body=rows.slice(offset*50,offset*50+50).map(p=>{
         const a=p.left,b=p.right,actual=seen.get(a+"-"+b),code=(a+1)+"-"+(b+1);
         const status=p.failure?"失败 · "+p.failure:actual?(actual.failed?"失败":actual.kept?"保留 "+actual.kept:"未保留"):p.planned?(networkData&&s.guided?"未成边":"待尝试"):"未尝试";
-        const group=node("span",code+(p.bypass?" · 绕行":""));
+        const original=stereo.get(linkKey(a,b));
+        const group=node("span",code+(p.bypass?" · 绕行":"")+(original?" · DEM "+original:""));
         if(!networkData&&!p.planned){
           const included=listed.has(linkKey(a,b));
           const add=btn(included?"已加入":"加入",()=>{
@@ -903,7 +985,7 @@
       catch{throw Error("文件读取失败，请确认保存为 UTF-8 CSV。");}
       if(!valid())return;
       message("正在核对原像、点号和留出分组…");
-      const run=await request("/import",{ids,csv});
+      const run=await request("/import",{ids,csv,...recipeBody()});
       if(valid()){el("import-file").value="";showChosen();message();startWatch(run);}
     },"import");
   };
@@ -921,7 +1003,8 @@
     const history=el("history"),previous=history.value;
     history.replaceChildren();
     for(const run of records){
-      const base=stamp(run.created_at)+" · "+run.inputs.length+" 景"+(run.imported?" · 导入":run.guided?" · 地形辅助":"");
+      const base=stamp(run.created_at)+" · "+run.inputs.length+" 景"+(run.imported?" · 导入":run.guided?" · 地形辅助":"")+
+        (run.dem_pair_count?" · 原 DEM 组合 "+run.dem_pair_count+" 对":"");
       if(!run.versions.length)history.append(option(base+" · "+stages[run.status],run.id));
       run.versions.forEach((v,i)=>{
         const label=v.id.slice(0,8)+" · "+fmt(v.summary.points," 点")+" · 筛选 "+(run.versions.length-i);
@@ -988,6 +1071,7 @@
       dropNetwork();tab(false);
       const notes=[active(run)?"":run.message];
       if(!keepDraft){
+        demRecipe=null;
         const same=!!ground&&run.guided===ground.run;
         if(run.guided&&!same)notes.push("地形辅助需从原正射重新带入。");
         else if(guided()&&!same)notes.push("已切回直接构网。");
@@ -1995,8 +2079,11 @@
     const back=handOff?.ground?.resume,runId=handOff?.runId;
     // Returning from local selection with the same images is a merge. The
     // draft positions are remapped by image id in updateOrder before merging.
-    const returning=!changed&&links?.length&&!ground&&!handOff.ground;
+    const incoming=handOff?.recipe||back?.demRecipe;
+    const returning=!changed&&(links?.length||incoming)&&!ground&&!handOff.ground;
     const reuse=returning&&requested.length===chosen.size&&requested.every(id=>chosen.has(id));
+    if(changed||handOff&&!reuse)demRecipe=null;
+    if(incoming)demRecipe=incoming;
     const previous=!changed&&!handOff?el("history").value:null;
     const building=previous!==null&&!el("build").hidden;
     ground=handOff?.ground?{run:handOff.ground.run,version:handOff.ground.version,ids:back?.allIds||requested}:!handOff&&!changed?ground:null;
@@ -2015,11 +2102,12 @@
       }
     }
     if(requested)el("find").value="";
+    if(incoming)el("import-file").value="";
     resetLayout();el("layout").open=false;
     if(previous===null){el("ground-file").value="";el("ground-file").onchange?.();}
     planReview=null;
     setBusy(true);tab(false);message("正在读取任务影像和控制网记录…");
-    el("choices").replaceChildren();el("chosen").replaceChildren();el("history").replaceChildren();
+    el("choices").replaceChildren();el("chosen").replaceChildren();el("history").replaceChildren();el("guide").replaceChildren();
     try{
       const data=await request();if(!live(owner))return;
       prefix=data.prefix;maxEdges=data.max_edges;inputs=data.inputs;files=new Map(inputs.map(f=>[f.id,f]));
@@ -2038,10 +2126,14 @@
           else if(version.adjustment)showAdjustment(version.adjustment);
         }
       }else if(requested){
-        if(chosen.size!==requested.length)message("有影像无法用于构网，未带入推荐像对。请检查本地输入。",true);
-        else if(links?.length){
+        if(recipeIssue())message(recipeIssue(),true);
+        else if(chosen.size!==requested.length)message("有影像无法用于构网，未带入推荐像对。请检查本地输入。",true);
+        else if(incoming||links?.length){
           if(!reuse)el("strategy").open=false;
-          receiveLinks(links,true);
+          const suggested=incoming?[...recipeLinks(),...links]:links;
+          // Keep the editable list ready if the user later leaves "all".
+          if(incoming&&el("mode").value==="all")appendLinks(readLinks(suggested.join(", ")));
+          receiveLinks(suggested,true);
         }
         else message(`已带入 ${chosen.size} 景本地影像。请核对匹配设置后构建控制网。`);
       }else if(el("history").value){
@@ -2079,7 +2171,9 @@
     // 用户可取消离开尚未保存的版本，取消后不应在下一次刷新时再带入。
     try{window.workbenchView.show("control-panel");}finally{handOff=null;}
   }
-  function useInputs(ids,links=[],ground=null){transfer({ids,links,ground});}
+  function useInputs(ids,links=[],ground=null,recipe=null){
+    transfer({ids:[...ids],links:[...links],ground,recipe:recipe&&JSON.parse(JSON.stringify(recipe))});
+  }
   function catalogAdded(id){
     if(id!==task||!live(epoch))return;
     catalogPending=busy;

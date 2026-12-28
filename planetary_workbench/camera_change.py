@@ -11,7 +11,7 @@ from . import control_network, joint_adjustment as joint
 from .auditstate import fingerprint
 from .domain import ValidationError,ConflictError
 from .production import directory,document,snapshot_for
-from .production_derived import MODES,PARENTS
+from .production_derived import MODES,PARENTS,matches_region
 
 RUN=re.compile("[0-9a-f]{32}")
 HASH=re.compile("[0-9a-f]{64}")
@@ -196,7 +196,7 @@ def catalog(service,tid,rid):
     task=service.store.get_task(tid)
     base=folder(service.store.data_dir,tid)
     state,snap=trace(base,rid)
-    if task["id"]!=tid or task.get("region")!=snap.get("region"):
+    if task["id"]!=tid or not matches_region(snap,task):
         raise ConflictError("当前任务或研究区已不同，请按当前研究区重新复核相机和像对")
     old=snap["camera_solution"]["binding"]
     candidates=[]
@@ -290,7 +290,7 @@ def resolve(root,task,state,snap,binding):
         raise ValidationError("请从列表选择有效版本")
     if state["task_id"]!=task["id"] or snap["task_id"]!=task["id"]:
         raise ConflictError("生产记录与任务不符，请重新打开相机预演")
-    if task.get("region")!=snap.get("region"):
+    if not matches_region(snap,task):
         raise ConflictError("研究区与本次运行已不同。请从控制网按当前研究区重新复核相机和像对")
     o=snap["options"]
     try:
@@ -326,7 +326,7 @@ def preview(service,tid,rid,body):
     # approval switches are deliberately excluded.
     fields=("mode","image_ids","pairs","resolution_m","dem_resolution_m","tile_size","matching",
             "auto_margin","map_spacing_m","custom_match","batch_size","blend","trace_m","sun_m","target_version",
-            "pair_methods","backup_limits","partition_scope")
+            "pair_methods","backup_limits","partition_scope","output_scope")
     draft={k:o[k] for k in fields if k in o}
     images=[{k:r[k] for k in ("image_id","product_id","sensor","group")} for r in new["updated"]]
     review=snap.get("camera_review",{})

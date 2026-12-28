@@ -98,4 +98,34 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(useCalls.length,2);
   session.result=result;accepted=true;use.click();await tick();
   assert(closedSolution);
+
+  // Return via the saved combination. Re-read the active solution before
+  // handing off, including when multiple solutions exist for the same network.
+  vm.runInContext(extract("control_bundle","originalPairs"),ctx);
+  const box=node("div"),recipeCalls=[];
+  result.dem_recipe={files:[{id:"A"},{id:"B"}],pairs:[{left:"B",right:"A"}]};
+  let updated=structuredClone(result);
+  session.call=async url=>{assert.equal(url,"/frozen");return updated;};
+  ctx.window.productionUI.useDemRecipe=async(data,valid)=>{
+    assert.ok(valid());recipeCalls.push(data);return accepted;
+  };
+  closedSolution=false;
+  ctx.originalPairs(session,{...result,stale:true},box);
+  assert.equal(box.children.length,0);
+  ctx.originalPairs(session,result,box);
+  const original=box.children[0].children[0];
+  assert.equal(original.id,"jnt-use-recipe");
+  const request=original.click();history.value="other";await request;
+  assert.equal(recipeCalls.length,0);
+  history.value=binding.id;
+  updated.dem_recipe.pairs[0]={left:"A",right:"B"};
+  await assert.rejects(original.click(),/版本已变化/);
+  updated=structuredClone(result);updated.binding.id="another";
+  await assert.rejects(original.click(),/版本已变化/);
+  assert.equal(recipeCalls.length,0);
+  updated=structuredClone(result);
+  accepted=false;await original.click();assert.ok(!closedSolution);
+  accepted=true;await original.click();assert.ok(closedSolution);
+  assert.equal(recipeCalls.length,2);
+  assert.equal(recipeCalls[1],updated);
 })().catch(e=>{console.error(e);process.exitCode=1;});

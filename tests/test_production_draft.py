@@ -68,6 +68,21 @@ class Drafts(unittest.TestCase):
         return dict(self.form, order=order, windows=[], values=self.form["values"] | {"crop-mode": "auto"},
                     bundle=True, local_batch=batch)
 
+    def test_camera_draft_keeps_only_the_exact_prepared_combination(self):
+        form = self.local_form()
+        batch = form.pop("local_batch")
+        form["values"]["mode"] = "camera"
+        form.update(trial=False, bundle=False, order=form["order"][:3])
+        links = dict(inputs=form["order"], pairs=batch["rows"], backup_limits=batch["limits"])
+        form["camera_pairs"] = links
+        drafts.save(self.store, self.task, dict(self.body, form=form))
+        self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], form)
+        for changes in (dict(order=form["order"][::-1]), dict(binding=True),
+                        dict(values=dict(form["values"], mode="dem")),
+                        dict(camera_pairs=dict(links, pairs=links["pairs"][:1]))):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, dict(self.body, version=1, form=form | changes))
+
     def test_local_pairs_keep_unused_inputs_main_backup_and_incomplete_picks(self):
         form = self.local_form()
         drafts.save(self.store, self.task, dict(self.body, form=form))
@@ -123,6 +138,14 @@ class Drafts(unittest.TestCase):
         for change in (dict(tile_ids=["/tmp/file"]),dict(geometry={}),dict(tile_ids=[])):
             with self.assertRaises(ValidationError):
                 drafts.save(self.store,self.task,dict(self.body,version=1,form=dict(form,partition_scope=scope|change)))
+
+    def test_image_extent_is_a_choice_not_user_supplied_geometry(self):
+        form=dict(self.form,output_scope="images")
+        drafts.save(self.store,self.task,self.body|dict(form=form))
+        self.assertEqual(drafts.load(TaskStore(self.root),self.task)["form"],form)
+        for invalid in (dict(output_scope={}),dict(output_scope="both"),dict(partition_scope={})):
+            with self.assertRaises(ValidationError):
+                drafts.save(self.store,self.task,dict(self.body,version=1,form=form|invalid))
 
     def test_grid_overrides_are_optional_independent_and_bounded(self):
         for version, grid in enumerate(({"image": "7.5", "dem": "8"}, {"image": "", "dem": None})):

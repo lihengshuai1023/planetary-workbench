@@ -686,9 +686,13 @@
         <option value="mosaic">已有正射影像镶嵌 DOM</option>
        </optgroup>
       </select></label>
+      <label id="prod-scope-field" hidden>出图范围<select id="prod-output-scope" aria-describedby="prod-scope-note">
+       <option value="task">按研究区裁切</option>
+       <option value="images">按影像范围出图（不裁到研究区）</option>
+      </select><small class="prod-note" id="prod-scope-note" hidden></small></label>
       <div id="prod-local-choice" hidden>
        <button type="button" class="primary" id="prod-local-pairs">多景选对 · 批量 DEM</button>
-       <p class="prod-note">从本地勾选或全部 IMG / CUB 中推荐像对，可复用已定标和已初始化的影像。单对处理仍可直接选左右片。</p>
+       <p id="prod-local-route" class="prod-note">可一次加入多对，复用定标或相机成果。要合成一幅，请按组合建控制网，联合平差后按原组合批量生成并融合。</p>
       </div>
       <div id="prod-pair-options">
        <label class="check" id="prod-trial-line" hidden><input type="checkbox" id="prod-trial" aria-controls="prod-pilot" aria-describedby="prod-help">仅试匹配</label>
@@ -852,7 +856,7 @@
      </div>
     </div>
     <div class="prod-review">
-     <div class="prod-line"><div class="button-row"><button id="prod-plan" disabled aria-describedby="prod-source-info">检查方案</button><button id="prod-queue" hidden disabled>加入队列</button><button id="prod-start" class="primary" hidden disabled>开始运行</button></div><output id="prod-hint" role="status"></output></div>
+     <div class="prod-line"><div class="button-row"><button id="prod-plan" disabled aria-describedby="prod-source-info">检查方案</button><button id="prod-fuse" class="primary" hidden disabled>批量生成并融合…</button><button id="prod-queue" hidden disabled>加入队列</button><button id="prod-start" class="primary" hidden disabled>开始运行</button></div><output id="prod-hint" role="status"></output></div>
      <div id="prod-plan-body"></div>
     </div>
    </section>
@@ -1124,8 +1128,8 @@
       <button id="prod-ground-network" hidden>用正射图与原相机构网</button>
       <button id="prod-register-network" hidden>登记相机影像并转到控制网</button>
       <div id="prod-camera-change" class="button-row" hidden></div>
-      <section id="prod-pair-state" hidden aria-label="像对进度与重试"></section>
       <div id="tf-actions" class="button-row" hidden></div>
+      <section id="prod-pair-state" hidden aria-label="像对进度与重试"></section>
       <details id="prod-step-index">
        <summary id="prod-step-summary">处理步骤</summary>
        <div id="prod-step-tools" hidden>
@@ -1886,7 +1890,8 @@
     <button id="an-local-add" hidden>加入当前列表</button>
     <button id="an-combined">查看组合</button><button id="an-reset-pairs">清空组合</button>
     <button id="an-complete" class="primary">智能补缺</button>
-    <button id="an-local-send" class="primary" hidden>带入批量 DEM</button>
+    <button id="an-local-control" class="primary" hidden>按组合建控制网</button>
+    <button id="an-local-send" hidden>带入批量 DEM</button>
     <div id="an-local-note" class="muted" role="status" hidden></div>
    </div>
    <div class="table-wrap"><table><thead><tr><th title="足迹、观测几何与光照等条件的初筛评分，未进行密集匹配">初筛评分</th><th>影像 / 观测 UTC</th><th title="重叠按较小足迹面积计算，几何覆盖按研究区面积计算">重叠 / 几何覆盖</th><th><button type="button" id="an-effective-sort">共同有效 ↕</button></th><th>交会角</th><th>分辨率比</th><th>入射角差</th><th>间隔</th><th>提示</th><th>操作</th></tr></thead><tbody id="an-list"></tbody></table></div>
@@ -1905,7 +1910,8 @@
      <p id="an-combo-difference"></p>
      <button class="primary" id="an-combo-save" aria-haspopup="dialog">按此组合保存方案并加入清单</button>
     </div>
-    <button id="an-preview-send" class="primary" hidden>带入批量 DEM</button>
+    <button id="an-preview-control" class="primary" hidden>按组合建控制网</button>
+    <button id="an-preview-send" hidden>带入批量 DEM</button>
     <div id="an-dem-status" role="status"></div>
     <div id="an-dem-visual" hidden>
      <div id="an-dem-map" class="ef-map" tabindex="0" aria-label="预计可重建区域与缺口"></div>

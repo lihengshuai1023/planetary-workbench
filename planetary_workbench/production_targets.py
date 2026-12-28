@@ -272,6 +272,8 @@ def check(snapshot, completed, invalid=()):
             results[-1].update(repeat_basis=basis,pair_coverage=coverage("pairs"),
                 observation_coverage=coverage("observations"),disjoint_coverage=coverage("disjoint"))
     result=dict(version=record["version"], results=results, settings=settings)
+    if snapshot.get("output_scope")=="images":
+        result["output_scope"]="images"
     subset=snapshot.get("grids",{}).get("output",{}).get("partition_scope")
     if subset:
         result["partition_ids"]=subset["tile_ids"]

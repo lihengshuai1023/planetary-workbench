@@ -149,6 +149,7 @@
     const seconds=timing.estimated_seconds;
     target.append(node("p",summary(s.targets)));
     const ids=s.grids?.output?.partition_scope?.tile_ids;
+    if(s.output_scope==="images")target.append(node("p","覆盖目标按影像出图范围核对，原任务研究区需另行验收。","tg-miss"));
     if(ids)target.append(node("p","仅核验所选 "+ids.length+" 个分区的范围。全研究区需另行验收。","tg-miss"));
     if(s.options.trial){
       target.append(node("p","仅比较小窗匹配结果。全区耗时、覆盖率与精度待正式生产后检查。","prod-note"));
@@ -314,6 +315,7 @@
     const box=el("report");box.replaceChildren();box.hidden=!r?.results?.length;
     if(box.hidden){inspection(box,run,r);return;}
     box.append(node("strong",summary(r)));
+    if(r.output_scope==="images")box.append(node("p","以下覆盖率和缺口仅代表影像出图范围，不能据此判断原研究区是否达标。","tg-miss"));
     if(r.partition_ids)box.append(node("p","仅报告本次 "+r.partition_ids.length+" 个分区，不能据此判断全研究区是否达标。","tg-miss"));
     const wrap=node("details");
     wrap.append(node("summary","逐景正射检查"));

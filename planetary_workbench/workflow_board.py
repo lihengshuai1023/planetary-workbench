@@ -3,7 +3,7 @@ from collections import Counter
 import re
 import sqlite3
 
-from . import production, production_pairs, production_targets, selection_apply
+from . import production, production_derived, production_pairs, production_targets, selection_apply
 from .domain import GOALS as GOAL_LABELS, ValidationError
 from .raster_metadata import reference_status
 from .workflow import plan
@@ -252,8 +252,10 @@ def _runs(service, task, route, focus, targets, warnings, refs,versions=None):
                     mode, PURPOSE.get(mode, snap.get("title", mode))), mode=mode, active=active,
                     preparation=preparation,
                     revision=state["revision"], status=state["status"], created=str(state["created_at"]),
-                    current=state["revision"] == task["revision"] and snap.get("region") == task.get("region"),
+                    current=state["revision"] == task["revision"] and production_derived.matches_region(snap,task),
                     reference=snap.get("upstream", {}).get("id"))
+                if snap.get("output_scope")=="images":
+                    entry.update(output_scope="images",title=entry["title"]+" · 影像范围")
                 if mode=="pairs" and snap.get("camera_solution") and snap.get("grids",{}).get("output"):
                     from .terrain_groups import overview
                     group=entry["group"]=overview(snap,state)
@@ -348,7 +350,7 @@ def _runs(service, task, route, focus, targets, warnings, refs,versions=None):
             rec = dict(by_id[focus], status=state["status"], hash=state["hash"],attempt=state.get("attempt"),
                        invalid=len(invalid), reason=next(iter(invalid.values()), ""),
                        completed=len(state["completed"]), total=len(snap["steps"]),
-                       targets=(snap.get("targets") or {}).get("version"), region=snap.get("region")==task.get("region"),
+                       targets=(snap.get("targets") or {}).get("version"), region=production_derived.matches_region(snap,task),
                        scene_ids=[im["id"] for im in snap.get("images", []) if im.get("id")],
                        layers=_layers(snap, state, invalid))
             rec["target_match"] = snap.get("targets") == (targets if targets.get("settings") else None)

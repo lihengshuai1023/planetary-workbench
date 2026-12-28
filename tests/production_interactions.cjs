@@ -285,6 +285,7 @@ async function open(id,revision=1){
   run.invalid_steps={"camera-02":"影像已变化"};
   await ui.load();
   assert.ok(el("register-network").hidden);
+  await testPreparedCameras();
   await testRegisterProducts();
   await testAutoRegistration();
   await testBatchProgress();
@@ -766,6 +767,47 @@ async function testSpiceRecovery(){
   ctx.confirm=previous;delete ctx.window.dataCenter;
 }
 
+async function testPreparedCameras(){
+  const saved=run,request=ctx.api,control=ctx.window.controlUI;
+  const images=["a","b","c"].map(id=>({id})),calls=[],posts=[];
+  const steps=images.map(({id},index)=>({id:"cam-"+id,label:id,kind:"camera",index}));
+  const completed=steps.map(s=>({...s,result:{raster:{width:1,height:1,valid_pixels:1,area_pixels:1}},
+    files:[{name:s.id+".cub",role:"product",size:1234,attrs:[1,2,1234,1]}]})).reverse();
+  const recipe={pairs:[{left:"c",right:"a",method:"asp_mgm"},
+    {left:"b",right:"a",backup_for:0,backup_below:80}],backup_limits:{min_direct:60}};
+  const fresh=steps.map(({id})=>({id,input_stage:"camera",source_run:saved.id,source_step:id,
+    path:saved.directory+"/"+id+"/"+id+".cub",size:1234,mtime_ns:"1"}));
+  files.push(...fresh);
+  run={...saved,completed,count:3,registered_steps:["cam-b"],invalid_steps:{},
+    snapshot:{...saved.snapshot,steps,images,options:{mode:"camera",camera_pairs:recipe}}};
+  ctx.api=async(path,...args)=>{
+    if(path.endsWith("/register"))posts.push(path.split("/").at(-2));
+    assert.ok(!path.endsWith("/analysis/smart-plan"));
+    return request(path,...args);
+  };
+  ctx.window.controlUI={useInputs:(...args)=>calls.push(structuredClone(args))};
+  try{
+    const button=el("register-network");
+    await ui.load();
+    assert.match(button.textContent,/按原组合.*2 对/);
+    await button.click();
+    assert.deepEqual(posts,["cam-c","cam-a"]);
+    assert.equal(calls.length,1,el("message").textContent);
+    const [ids,links,ground,received]=calls[0];
+    assert.deepEqual(ids,["cam-a","cam-b","cam-c"]);
+    assert.deepEqual(links,["3-1","2-1"]);
+    assert.equal(ground,null);
+    assert.deepEqual(received.pairs,[{left:"cam-c",right:"cam-a",method:"asp_mgm"},
+      {left:"cam-b",right:"cam-a",backup_for:0,backup_below:80}]);
+    assert.deepEqual(received.backup_limits,recipe.backup_limits);
+    fresh[1].mtime_ns="2";
+    await button.click();
+    assert.equal(calls.length,1);
+    assert.match(el("message").textContent,/已变化/);
+  }finally{
+    run=saved;ctx.api=request;ctx.window.controlUI=control;files.splice(-3);
+  }
+}
 async function testRegisterProducts(){
   const saved=run,request=ctx.api,load=ctx.loadCatalog;
   const item=(id,kind="calibrate",result={})=>({id,kind,label:id,

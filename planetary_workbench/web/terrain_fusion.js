@@ -46,6 +46,17 @@
   const live=()=>!!owner&&dialog.open&&current?.id===source.task_id&&current.revision===owner.revision&&
     current.reference_dem?.product_id===owner.reference&&identity(source)===owner.key;
   const changed="任务版本、参考地形或上游成果已变化，请关闭并重新打开融合。";
+  const reason={standby:"备用未启用",failed:"失败，待重试",invalid:"成果失效",pending:"待处理",running:"处理中"};
+  function branches(run){
+    const rows=run.pair_results;
+    const available=rows.filter(p=>p.status==="succeeded").length;
+    const standby=rows.filter(p=>p.status==="standby").length;
+    const other=rows.length-available-standby;
+    const failed=rows.filter(p=>p.status==="failed"||p.status==="invalid").length;
+    const note=[failed?"失败或失效 "+failed+" 对":"",other>failed?"未完成 "+(other-failed)+" 对":"",
+      standby?"备用未启用 "+standby+" 对":""].filter(Boolean).join("，");
+    return {available,other,note};
+  }
   const selected=()=>[...el("list").querySelectorAll("input:checked")].map(i=>i.value);
   function extraRuns(){
     const entries=[];
@@ -61,7 +72,8 @@
     const run=source,seq=++sourceTicket,out=el("sources");
     out.textContent="正在读取本任务的组片记录…";
     try{
-      const available=await api(apiPath()+"/group-sources");
+      const images=run.snapshot.output_scope==="images";
+      const available=await api(apiPath()+(images?"/"+run.id:"")+"/group-sources");
       if(seq!==sourceTicket||source!==run||!live())return;
       out.replaceChildren();
       const ref=run.snapshot;
@@ -72,9 +84,10 @@
         const why=item.active?"请等待运行结束或暂停":!item.counts.succeeded?"暂无已完成像对":
           ref.grids.output.resolution_m!==item.spacing?"格距不同":"";
         block.dataset.run=item.id;block.dataset.hash=item.hash;
-        const area=item.blocks.length?item.blocks.length+" 块":"整区";
+        const area=images?"相同影像范围":item.blocks.length?item.blocks.length+" 块":"整区";
+        const currentId=ref.camera_solution?.binding?.id;
         const heading=node("summary",stamp(item.created)+" · "+item.id.slice(0,8)+" · "+item.spacing+" m · "+area+
-          " · 相机 "+version+" · "+(why||"可选 "+item.counts.succeeded+" 对"));
+          " · 相机 "+version+(currentId&&currentId!==item.solution?"（不同版本）":"")+" · "+(why||"可选 "+item.counts.succeeded+" 对"));
         block.append(heading);
         if(item.blocks.length)block.append(node("p","范围 "+item.blocks.join("、"),"prod-note"));
         if(!why){
@@ -92,7 +105,7 @@
         }
         out.append(block);
       }
-      if(!out.children.length)out.append(node("p","当前研究区没有其他多像对运行。","prod-note"));
+      if(!out.children.length)out.append(node("p",images?"没有其他出图范围相同的多像对运行。":"当前研究区没有其他多像对运行。","prod-note"));
     }catch(e){
       if(source===run&&seq===sourceTicket&&live())out.textContent="读取失败，收起后可重试。"+e.message;
     }
@@ -113,8 +126,9 @@
     el("checks").replaceChildren();
     const extra=extraRuns(),n=extra.reduce((sum,b)=>sum+b.pair_ids.length,0);
     updateWeightScope(extra);
-    el("count").textContent=`本组已选 ${selected().length} 对`+(n?" · 另选 "+extra.length+" 组 "+n+" 对":"");
-    el("check").disabled=!selected().length||!live();
+    const {available,note}=branches(source),count=selected().length;
+    el("count").textContent=`本组已选 ${count} / ${available} 对`+(n?" · 另选 "+extra.length+" 组 "+n+" 对":"");
+    el("check").disabled=!count||!live();
     el("fill").disabled=!el("use").checked;
     if(el("fill").disabled)el("fill").checked=false;
     const fill=el("fill").checked?"LOLA 补缺":el("use").checked?"LOLA 参考":"";
@@ -125,7 +139,9 @@
       (el("point-fusion").checked?" · 逐点联合":"")+
       (el("align").value==="vertical"?" · 允许校正高程":el("align").value==="xyz"?" · 允许三轴平移":"")+(el("review").checked?"":" · 未启用突变降权");
     if(!live())message(changed,true);
-    else message(selected().length?"只处理勾选的像对。检查通过后可加入队列或直接开始。":"请在本组勾选至少一对可用像对。");
+    else if(!count)message("请在本组勾选至少一对可用像对。");
+    else message((n?"已追加其他运行，请核对相机版本。":"仅用本次运行。")+
+      (note?note+"，未纳入。":"")+"检查方案后可开始或加入队列。");
   }
   let baselines=[],fetchId=0,draft=null,lookupError="",weightScope="",weightLoading=false,queried=false;
   const samePairs=(a,b)=>a.length===b.length&&a.every(id=>b.includes(id));
@@ -246,6 +262,10 @@
     if(current?.id!==run.task_id||starting)return;
     if(source)close();
     source=run;form.reset();
+    const solution=run.snapshot.camera_solution?.binding?.id;
+    const imageScope=run.snapshot.output_scope==="images";
+    el("title").textContent="DEM 质检与融合 · 运行 "+run.id.slice(0,8)+(solution?" · 相机 "+solution.slice(0,8):"")+
+      (imageScope?" · 影像范围":"");
     owner={key:identity(run),revision:current.revision,reference:current.reference_dem?.product_id,
       targets:window.targetsUI.saved()?.version};
     el("use").disabled=!owner.reference;
@@ -271,6 +291,10 @@
       if(available.length)entry.append(node("span","可沿用平差后复核的"+fieldsUsed.join("、")+"。其余条件保持本页设置。"),apply);
       if(assumptions.some(([id,v])=>v!=null&&!available.some(([k])=>k===id)))
         entry.append(node("p","部分参数超出此处范围，请单独核对。","prod-gap"));
+      if(imageScope){
+        entry.hidden=false;
+        entry.append(node("p","预估按原研究区，DEM 实算按影像出图范围，覆盖率不能直接比较。","prod-note"));
+      }
     }
     const estimates=new Map((forecast?.pairs||[]).map(i=>[i.id,i]));
     el("list").replaceChildren();
@@ -279,8 +303,9 @@
       b.type="checkbox";b.value=p.id;b.disabled=p.status!=="succeeded";b.checked=!b.disabled;
       const desc=p.indices.map(i=>run.snapshot.images[i].product_id).join(" ＋ ");
       const estimate=estimates.get(p.id);
-      const prefix=estimate?"预估 "+num(estimate.expected)+"% · ":"";
-      row.append(b,node("span",`第 ${p.number} 对 · ${desc}`),node("span",prefix+(b.disabled?"不可用":"DEM "+num(p.coverage)+"%"),"muted"));
+      const prefix=estimate?(imageScope?"原区预估 ":"预估 ")+num(estimate.expected)+"% · ":"";
+      row.append(b,node("span",`第 ${p.number} 对${p.primary?"（备用）":""} · ${desc}`),
+        node("span",prefix+(b.disabled?reason[p.status]||"不可用":"DEM "+num(p.coverage)+"%"),"muted"));
       el("list").append(row);
     }
     el("conditions").onclick=()=>window.imagePicker.checklist({title:"按条件选择融合像对",unit:"对",changed:reset,
@@ -297,7 +322,7 @@
     dialog.showModal();dialog.scrollTop=0;
     initWeights(run);
     reset();
-    if(restored&&selected().length)message("已恢复本组勾选和手填条件。跨组、调权及 LOLA 需重新选择，请检查方案。");
+    if(restored&&selected().length)message("已恢复本组勾选和手填条件。可点「全选可用」纳入本次全部成功像对。跨组、调权及 LOLA 需重新选择。");
   }
   function read(){
     if(!live())throw Error(changed);
@@ -369,7 +394,7 @@
   function matches(plan,options){
     const s=plan.snapshot,o=s.options;
     if(!/^[a-f0-9]{64}$/.test(plan.hash)||s.task_id!==source.task_id||s.revision!==owner.revision||
-       s.upstream?.id!==source.id||s.upstream.hash!==source.hash||!o)return false;
+       s.upstream?.id!==source.id||s.upstream.hash!==source.hash||!o||s.output_scope!==source.snapshot.output_scope)return false;
     if(Object.keys(o).length!==Object.keys(options).length||!Object.keys(options).every(k=>k==="additional_runs"||
        (k==="pair_ids"?o[k]?.join()===options[k].join():o[k]===options[k])))return false;
     // 单对重试可沿用原方案摘要，仍需核对本次实际使用的上游成果。
@@ -378,6 +403,16 @@
       if(!s.upstream.files?.length||s.upstream.files.some(f=>!f.sha256||files.get(f.id)!==f.sha256))return false;
     }
     const extra=options.additional_runs||[],added=o.additional_runs||[];
+    // 处理页只默认带入一个联合解。对照实际冻结的相机和组片，不能只核对数量。
+    const original=source.snapshot.camera_solution;
+    if(!extra.length){
+      if(!s.groups?.every((g,i)=>g.id===options.pair_ids[i]))return false;
+      if(original?.binding?.solution_sha256){
+        const actual=s.camera_solution;
+        if(!actual?.binding||actual.network_sha256!==original.network_sha256||
+           ["id","solution_sha256","run_id","version"].some(k=>original.binding[k]!==actual.binding[k]))return false;
+      }
+    }
     if(extra.length&&options.weight_base){
       const weight=s.weight_source;
       if(weight?.source?.id!==options.weight_base||weight.tune?.source?.id!==options.tune_run||
@@ -403,11 +438,13 @@
       confirmOptions(options);
       const s=plan.snapshot;
       if(!matches(plan,options))throw Error("检查回执与任务、上游运行或融合条件不符，请刷新后重新检查。");
+      const {note,other}=branches(source);
+      if(note)el("checks").append(node("p","本组未纳入 · "+note+(other?"。可先返回原运行补算，或仅融合当前选择。":"。"),other?"warning":"prod-note"));
       for(const warning of s.warnings)el("checks").append(node("p",warning,
         s.laser_preflight?.compatible===false&&warning===s.laser_preflight.message?"error":""));
       if(!plan.runnable)throw Error(plan.blockers.join("。"));
       const goal=s.targets?(options.target_version?" · 指标 v":" · 沿用上游指标 v")+s.targets.version:"";
-      message(`${s.groups.length} 对 · 相机采样 ${num(s.cell_pixels*s.grids.output.resolution_m)} m · 预计占用 ${num(s.budget.estimated_bytes/1024**3)} GiB`+goal);
+      message(`${s.groups.length} 对 → 1 幅 DEM · 相机采样 ${num(s.cell_pixels*s.grids.output.resolution_m)} m · 预计占用 ${num(s.budget.estimated_bytes/1024**3)} GiB`+goal);
       reviewed({options,hash:plan.hash});
       el("checks").scrollIntoView({block:"nearest"});
     }catch(error){if(seq===token)message(error.message,true);}
@@ -450,12 +487,19 @@
     if(owner&&(busy||owner.key!==identity(run)||!live()))close();
     root.replaceChildren();
     if(run.pair_results?.length&&!run.snapshot.options?.trial&&run.snapshot.options?.pair_mode==="local"){
-      root.append(node("span","本地各对 DEM 可分别查看。要融合，需在控制网中联合平差，再从同版相机组对重建。","muted"));
+      const handoff=$("prod-register-network");
+      const next=handoff&&!handoff.hidden?"点上方「按原组合转入控制网」，完成联合平差后按原组合重建。":
+        "请先在批量 DEM 草稿中按组合建控制网，用联合平差相机重建。";
+      root.append(node("span","本次各对独立生成。要融合成一幅 DEM，"+next,"muted"));
     }else if(run.pair_results?.length&&!run.snapshot.options?.trial){
-      const show=btn("DEM 质检与融合","tf-open",()=>open(run));
+      const {available,note,other}=branches(run);
+      const show=btn(available>1?"融合为一幅 DEM":"DEM 质检与融合","tf-open",()=>open(run));
       show.className="primary";
-      show.disabled=busy||!run.pair_results.some(p=>p.status==="succeeded");
-      root.append(show,node("span",busy?"运行结束或暂停后，可选择已完成的像对。":"可追加其他组，按传感器分别融合并核查高差。","muted"));
+      show.disabled=busy||!available;
+      const status=busy?"运行结束或暂停后，可融合已完成的像对。":
+        !available?"本次暂无可用 DEM。请先查看下方各对状态。":
+        "本次可用 "+available+" 对"+(note?"，"+note:"")+"。默认仅用本次成功像对，检查方案后再运行。";
+      root.append(show,node("span",status,other&&!busy?"warning":"muted"));
     }
     if(run.snapshot.upstream){
       const rid=run.snapshot.upstream.id;
@@ -610,7 +654,7 @@
     }
     const extra=node("details");
     extra.append(node("summary","覆盖次数、配准诊断与来源"));
-    extra.append(node("p","按研究区面积计算。同一格内，A+B 和 B+C 共用观测 B，合格时算 2 对，要求互不共景时只算 1 对。补缺不增加像对次数。"),
+    extra.append(node("p","按本次出图范围计算。同一格内，A+B 和 B+C 共用观测 B，合格时算 2 对，要求互不共景时只算 1 对。补缺不增加像对次数。"),
       node("p",`多对共用观测 ${num(f.risks.shared)} 格 · 纯立体冲突留空 ${num(f.conflicts)} 格`));
     if(!f.fill.interpolation&&!f.fill.lola)extra.append(node("p",fills.join(" · ")));
     if(Object.keys(f.by_sensor).length===1)
@@ -642,7 +686,7 @@
         if(fit.same_z)extra.append(node("small","同样的高程改正、保持原水平位置时 MAE "+num(fit.same_z.mae,4)+" m","muted"));
       }
     }
-    extra.append(node("p","各项均按研究区内格网统计，配准比较仅反映相对一致性。检测到共享影像时已限制权重，互不共景仍可能有共同系统误差。"));
+    extra.append(node("p","各项均按本次出图范围内的格网统计，配准比较仅反映相对一致性。检测到共享影像时已限制权重，互不共景仍可能有共同系统误差。"));
     body.append(extra);
   }
   window.terrainFusionUI={actions,report,close};

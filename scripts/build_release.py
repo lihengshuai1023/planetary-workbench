@@ -199,7 +199,7 @@ def documentation(folder):
     intro = (ROOT/"docs/BASIC_SETUP.md").read_text().replace("](", "](docs/")
     release = "https://github.com/lihengshuai1023/planetary-workbench"
     guide = (f"[图文操作手册]({release}/tree/v{__version__}/guide) · "
-             f"[下载 PDF]({release}/releases/download/v{__version__}/planetary-workbench-{__version__}-guide-zh.pdf)")
+             f"[既有手册 PDF · v0.24.0]({release}/blob/v{__version__}/guide/planetary-workbench-0.24.0-guide-zh.pdf)")
     if ".dev" in __version__:
         guide = "开发版 · 参阅随附的 docs 目录，正式版手册可能与当前界面有差异。"
     write(folder/"开始使用.md", intro.replace("## 启动", f"v{__version__} · {guide}\n\n## 启动", 1))

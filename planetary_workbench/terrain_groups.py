@@ -150,8 +150,9 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     for r in opts["additional_runs"]:
         branch=derived.parent(root,tid,r["id"])
         _,other,snap,_=branch
-        if other["hash"]!=r["hash"] or snap.get("region")!=task.get("region"):
-            raise ValidationError("追加的运行或研究区已变更，请刷新后重新选择")
+        if (other["hash"]!=r["hash"] or snap.get("region")!=task.get("region")
+                or not derived.same_extent(source,snap)):
+            raise ValidationError("追加的运行已变更或出图范围不一致，请刷新后选择同一范围的像对")
         if source.get("targets")!=snap.get("targets") and "target_version" not in opts:
             raise ValidationError("组间目标版本不同，请在融合时明确选用当前生产目标")
         sub=dict(local,parent_id=r["id"],pair_ids=r["pair_ids"])
@@ -276,9 +277,15 @@ def overview(snap,state,*,details=False):
     return summary
 
 
-def catalog(service,tid):
+def catalog(service,tid,rid=None):
     from . import production
     task=service.store.get_task(tid)
+    source=None
+    if rid is not None:
+        run=service.production._run(tid,rid)
+        source=production.snapshot_for(run,production.document(run/"state.json"))
+        if not derived.matches_region(source,task):
+            raise ValidationError("任务研究区已变化，请核对原运行的出图范围")
     root=service.store.data_dir/"production"/tid
     if not root.exists():
         return []
@@ -290,7 +297,8 @@ def catalog(service,tid):
             state=production.document(path/"state.json")
             snap=production.snapshot_for(path,state)
             if (snap["options"].get("pairs") and snap.get("camera_solution") and "trial" not in snap["options"]
-                    and snap.get("region")==task.get("region")):
+                    and derived.matches_region(snap,task)
+                    and (derived.same_extent(source,snap) if source is not None else "output_scope" not in snap)):
                 rows.append(overview(snap,state,details=True))
         except (ValueError,OSError,TypeError,KeyError,IndexError,AttributeError):
             continue  # Unreadable runs remain visible in the production history's issue list.

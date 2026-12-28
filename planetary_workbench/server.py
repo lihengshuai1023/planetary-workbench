@@ -586,6 +586,9 @@ class Handler(BaseHTTPRequestHandler):
             elif len(parts)==6 and parts[5]=='group-sources' and self.command=='GET':
                 from . import terrain_groups
                 result=terrain_groups.catalog(service,task_id)
+            elif len(parts)==7 and parts[6]=='group-sources' and self.command=='GET':
+                from . import terrain_groups
+                result=terrain_groups.catalog(service,task_id,parts[5])
             elif len(parts)==6 and parts[5]=='tiling' and self.command=='POST':
                 from .production_grid import recommend_tiles
                 result=recommend_tiles(service,task_id,self.read_json(128*1024))

@@ -477,6 +477,8 @@
     }
     if(route==="catalog"&&isBlank(d))
       return result("选择影像来源","按区域查找时先划定范围。已有影像编号可直接检索，已有文件可从本地导入。","划定研究区",editRegion);
+    if(!d.has_region&&d.catalog_count&&["dem","stereo_dom","mosaic","dom","reference"].includes(route))
+      return result("选择出图范围","用已有影像制图，可在「影像处理」选择「按影像范围出图」。若需按指定区域裁切，请先保存研究区。","前往影像处理",()=>go("production-panel"));
     if(!d.has_region&&route!=="catalog")
       return result("先划定研究区","区域制图需要保存范围，才能按区域检索、选片和核对覆盖。已有影像可直接从本地输入开始。","划定研究区",editRegion);
     if(route==="mosaic"&&!d.catalog_count)return result("导入已有正射影像","选择单波段月球正射 GeoTIFF，无需重新准备相机和地形。","导入本地影像",importLocal);

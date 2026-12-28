@@ -253,7 +253,7 @@ class Overview:
                 raise ValidationError("该正射与上游地形、相机或版本不符，请核对来源")
         self.ancestors = _ancestry(self.terrain,self.read)
         self.queue = _queued(production.store,tid,self.issues)
-        self.current = self.task["region"]==self.terrain.snap["region"]
+        self.current = derived.matches_region(self.terrain.snap,self.task)
 
     def read(self, ident):
         if ident not in self.records:

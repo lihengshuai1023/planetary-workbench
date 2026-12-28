@@ -187,6 +187,19 @@ class Changes(unittest.TestCase):
         data=cc.preview(self.service,self.tid,original["id"],request)
         self.assertEqual((data["options"]["sun_m"],data["options"]["trace_m"]),(240.,120.))
 
+    def test_image_extent_preserved_but_task_boundary_still_checked(self):
+        saved=self.task["region"]
+        self.task["region"]=dict(coordinates=[3,4])
+        old=self.record("7",opts=dict(mode="ortho",image_ids=self.ids,camera_solution=self.old["binding"],
+                        output_scope="images",resolution_m=2.),camera_solution=self.old,
+                        images=[dict(id=i) for i in self.ids],task_region=saved,output_scope="images")
+        request=dict(self.body,source=old["id"],hash=old["hash"])
+        with self.assertRaises(ConflictError):
+            cc.preview(self.service,self.tid,old["id"],request)
+        self.task["region"]=saved
+        data=cc.preview(self.service,self.tid,old["id"],request)
+        self.assertEqual(data["options"]["output_scope"],"images")
+
     def test_no_cross_task_or_invented_children(self):
         self.assertEqual(cc.trace(self.base,self.check["id"])[0],self.parent)
         self.assertEqual({item["id"] for item in cc.downstream(self.base,self.parent)["runs"]},
