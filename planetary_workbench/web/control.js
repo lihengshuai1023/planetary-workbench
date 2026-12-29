@@ -794,7 +794,9 @@
     }else{
     box.append(node("p",`计划尝试 ${s.count} / ${s.total} 对 · 足迹待核验 ${s.unlocated.length} 景 · 预期 ${s.possible.count} 个连接组 · 每对最多保留 ${s.max_matches} 条候选`));
     const priority=s.pairs.some(p=>p.reason==="manual")?"手动指定或选片带入的像对优先列入计划。":"";
-    box.append(node("p",priority+"轮廓重叠以较小足迹为分母。纹理仅统计研究区内的共同采样格，外围连接仍可保留。实际连通性取决于量测。","muted"));
+    const texture=!networkData&&!current.region?"未划研究区，可直接按影像构网和联合平差。":
+      "有研究区时，纹理仅统计区内共同采样格，外围连接仍可保留。";
+    box.append(node("p",priority+"轮廓重叠以较小足迹为分母。"+texture+"实际连通性取决于量测。","muted"));
     }
     if(s.bypass){
       const {before:a,after:b,added,capacity}=s.bypass;
@@ -2169,10 +2171,14 @@
   function transfer(next){
     handOff=next;
     // 用户可取消离开尚未保存的版本，取消后不应在下一次刷新时再带入。
-    try{window.workbenchView.show("control-panel");}finally{handOff=null;}
+    try{
+      window.workbenchView.show("control-panel");
+      // open() consumes the handoff synchronously, before reading the catalog.
+      return handOff!==next;
+    }finally{handOff=null;}
   }
   function useInputs(ids,links=[],ground=null,recipe=null){
-    transfer({ids:[...ids],links:[...links],ground,recipe:recipe&&JSON.parse(JSON.stringify(recipe))});
+    return transfer({ids:[...ids],links:[...links],ground,recipe:recipe&&JSON.parse(JSON.stringify(recipe))});
   }
   function catalogAdded(id){
     if(id!==task||!live(epoch))return;

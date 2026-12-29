@@ -365,7 +365,7 @@
     resetReadings();
     const root=el("readout"),[top,...rest]=response.values;
     root.replaceChildren(node("h3",s.comparing&&s.second?"A 版原值与来源":"原值与来源"));
-    root.append(node("p",response.inside?infoText(top):"研究区外","rv-value"),
+    root.append(node("p",response.inside?infoText(top):"出图范围外","rv-value"),
       node("p",`行 ${response.row} · 列 ${response.column}（零基）`),
       node("p",`经度 ${fmt(response.lon,6)}° · 纬度 ${fmt(response.lat,6)}°`,"muted"),
       node("p",`X ${fmt(response.x)} · Y ${fmt(response.y)} m`,"muted"));
@@ -575,7 +575,7 @@
     if(!data.pairs?.length)return;
     const u=unit(s.layer.unit);
     result.append(node("h4","每版相对 A 的变化"),node("p",
-      "按 A 研究区 "+fmt(data.anchor_area)+" 个格心逐版比较，排除内环。B 范围外或重采样支撑不全时列作不可评估。"+
+      "按 A 的出图范围 "+fmt(data.anchor_area)+" 个格心逐版比较，排除内环。B 范围外或重采样支撑不全时列作不可评估。"+
       (s.layer.type==="count"?"计数为零仍是有效数值。":"")+"各版样本可能不同。","muted"));
     for(const [i,t] of data.pairs.entries()){
       const b=peers[i],block=node("details");
@@ -687,7 +687,7 @@
           "可在本步骤的质检交付中选择该对照组。":"本图层对照组已清除。";
         else{
           hint.textContent=(data.calculated?(op==="read"?"已恢复 ":"已按当前版本重算 ")+new Date(data.calculated).toLocaleString("zh-CN")+" 的统计。":"")+
-            "研究区交集 "+fmt(data.area)+" 格 · 全部有值 "+fmt(data.common)+" 格。"+
+            "出图范围交集 "+fmt(data.area)+" 格 · 全部有值 "+fmt(data.common)+" 格。"+
             (data.common?"全组 B − A 使用同一批格，差值不代表独立精度。":"全组没有共同样本，仍可逐版检查。");
           if(data.common)for(const [i,t] of data.results.entries()){
             const p=peers[i];
@@ -819,7 +819,7 @@
       regions:result.regions,region_bounds:"A: [col0,row0,col1,row1), zero based",
       statistics:common?{bias,rmse,mae,min:result.min,max:result.max,higher:result.higher,lower:result.lower,
         greatest_absolute_difference_on_a:result.peak}:null,
-      note:"在两研究区交集内按 A 格心统计。差值仅使用共同有值格，不能据此判定独立精度。"};
+      note:"在两版出图范围的交集内按 A 格心统计。差值仅使用共同有值格，不能据此判定独立精度。"};
     const save=node("button","导出差分统计 JSON");
     save.type="button";
     save.onclick=()=>download(JSON.stringify(data,null,2),"lunar-difference.json","application/json");
@@ -931,11 +931,11 @@
         const [x0,y0,x1,y1]=p.book.grids[p.layer.grid].extent;
         const point=p.cross?response.peer_point:[response.x,response.y];
         if(point&&point[0]>=x0&&point[0]<x1&&point[1]<=y1&&point[1]>y0){
-          if(response.in_common_area===false)response.peerProblem="A 格心落在 B 研究区外或孔洞内";
+          if(response.in_common_area===false)response.peerProblem="A 格心落在 B 出图范围外或孔洞内";
           else{
             const other=await call(s,"probe",{...base(p.book,p.layer),point},p.book);
             if(s.second!==p)return;
-            if(!other.inside)response.peerProblem="B 对应原格中心在研究区外";
+            if(!other.inside)response.peerProblem="B 对应原格中心在出图范围外";
             else{response.b=other.values[0];response.peerValues=other.values;}
           }
         }else response.peerProblem="此处在 B 图幅外";
@@ -1112,9 +1112,9 @@
           projected_linear:"跨投影，按 A 格心双线性采样，未做面积平均",
           projected_nearest:"跨投影，按 A 格心取最近邻，仅比较有值范围"}[result.alignment];
         box.append(node("p",`B（${fmt(result.resolution_b,4)} m）→ A（${fmt(result.resolution_a,4)} m） · ${label}`),
-          node("p","按两研究区交集内的 A 格心统计。邻域不全或有缺测时不外推，格数变化也可能来自重采样。","muted"));
+          node("p","按两版出图范围的交集内的 A 格心统计。邻域不全或有缺测时不外推，格数变化也可能来自重采样。","muted"));
       }
-      if(!result.spots)box.append(node("p",result.area?`共同 ${fmt(result.common)} · 仅 B ${fmt(result.gained)} · 仅 A ${fmt(result.lost)} · 均缺 ${fmt(result.neither)} 格`:"两研究区内没有共同格心。"));
+      if(!result.spots)box.append(node("p",result.area?`共同 ${fmt(result.common)} · 仅 B ${fmt(result.gained)} · 仅 A ${fmt(result.lost)} · 均缺 ${fmt(result.neither)} 格`:"两版出图范围内没有共同格心。"));
       if(result.spot_warning){
         notify(result.spot_warning,true);
         return;

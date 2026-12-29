@@ -66,6 +66,23 @@ class FollowTests(TransferFixture):
         follow.request(service,self.tid,dict(action="dismiss",receipt=done["receipt"]))
         self.assertIsNone(follow.current(service,self.tid))
 
+    def test_download_waiter_respects_unlinked_image_and_explicit_restore(self):
+        item=follow.request(self.service,self.tid,self.start)
+        self.status("completed")
+        catalog=self.service.catalog
+        self.manager.import_images(self.tid,self.job,catalog)
+        image=catalog.references(self.tid)[0]
+        catalog.unlink(self.tid,[image["id"]])
+        follow.advance(self.service,item)
+        result=follow.current(self.service,self.tid)
+        self.assertEqual(result["status"],"blocked",result)
+        self.assertIn("移除",result["message"])
+        self.assertFalse(catalog.references(self.tid))
+        self.manager.import_images(self.tid,self.job,catalog)
+        rows=catalog.references(self.tid)
+        self.assertEqual([r["id"] for r in rows],[image["id"]])
+        self.assertFalse(rows[0]["selected"])
+
     def test_cancel_and_old_window_do_not_claim_new_request(self):
         with self.assertRaises(ValidationError):
             follow.request(self.service,self.tid,dict(self.start,confirm=1))
@@ -153,7 +170,8 @@ class FollowTests(TransferFixture):
         data=dict(revision=1,path=dict(handoff=hand),lineage=[dict(hash="snapshot",attempt=1)])
         state=dict(hash="snapshot",status="succeeded",attempt=1,invalid_steps={},
                    completed=[dict(id=k,kind="camera") for k in ("l","r")])
-        def cancel(tid,rid,step):
+        def cancel(tid,rid,step,*,preserve_removals):
+            self.assertTrue(preserve_removals)
             self.assertEqual((tid,rid,step),(self.tid,hand["id"],"l"))
             result=follow.request(self.service,tid,dict(action="cancel",receipt=item["receipt"]))
             self.assertEqual(result["status"],"stopping")

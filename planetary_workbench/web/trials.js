@@ -184,7 +184,7 @@
     const scope=el("crop-mode").value;
     if(scope==="full")return "试匹配不使用两景全幅。";
     if(scope==="manual"&&el("zone").value!=="area")
-      return "此位置需自动定位。要沿用手动窗口，请选「整个研究区」。";
+      return "此位置需自动定位。要沿用手动窗口，请选「整个出图范围」。";
     return "";
   }
   function problem(){

@@ -38,8 +38,15 @@ def inspect(path):
             bands.append({'index':index,'type':gdal.GetDataTypeName(band.DataType),'unit':band.GetUnitType()[:128],
                           'nodata':nodata,'scale':band.GetScale(),'offset':band.GetOffset()})
         height_reference=(dataset.GetMetadataItem('HEIGHT_REFERENCE') or '')[:128]
+        role = (dataset.GetMetadataItem('WORKBENCH_ROLE') or '')[:80]
+        # 早期诊断图只在波段上标记用途。不能靠文件名猜测。
+        if not role and dataset.RasterCount == 1 and dataset.GetMetadataItem('LUNAR_RADIUS_M') == '1737400':
+            label = dataset.GetRasterBand(1).GetDescription()
+            if label in ('issue_bits', 'gap_id'):
+                role = label
         return {'driver':dataset.GetDriver().ShortName,'width':dataset.RasterXSize,'height':dataset.RasterYSize,
                 **({'height_reference':height_reference} if height_reference else {}),
+                **({'workbench_role':role} if role else {}),
                 'workbench_product':(dataset.GetMetadataItem('WORKBENCH_PRODUCT') or '')[:40],
                 'workbench_unit':(dataset.GetMetadataItem('PIXEL_VALUES') or '')[:40],
                 'band_count':dataset.RasterCount,'bands':bands,'geotransform':list(transform) if transform else None,

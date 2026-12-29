@@ -67,6 +67,8 @@
     return entries;
   }
   let sourceTicket=0;
+  const candidates=new Map();
+  const pairName=p=>"第 "+p.number+" 对"+(p.primary?"（第 "+p.primary+" 对的备用）":"");
   el("extra").ontoggle=async()=>{
     if(!live()||!el("extra").open||el("sources").childElementCount)return;
     const run=source,seq=++sourceTicket,out=el("sources");
@@ -76,6 +78,7 @@
       const available=await api(apiPath()+(images?"/"+run.id:"")+"/group-sources");
       if(seq!==sourceTicket||source!==run||!live())return;
       out.replaceChildren();
+      candidates.clear();
       const ref=run.snapshot;
       for(const item of available){
         if(item.id===run.id)continue;
@@ -91,6 +94,7 @@
         block.append(heading);
         if(item.blocks.length)block.append(node("p","范围 "+item.blocks.join("、"),"prod-note"));
         if(!why){
+          candidates.set(item.id,item);
           const toggle=(value)=>{
             for(const box of block.querySelectorAll("input"))box.checked=value;
             reset();
@@ -99,7 +103,7 @@
           for(const p of item.pairs.filter(p=>p.status==="succeeded")){
             const row=node("label",undefined,"check"),box=node("input");
             box.type="checkbox";box.value=p.id;box.dataset.sensor=p.sensor;
-            row.append(box,node("span",p.name+" · "+num(p.coverage)+"%"));
+            row.append(box,node("span",pairName(p)+" · "+p.name+" · "+num(p.coverage)+"%"));
             block.append(row);
           }
         }
@@ -271,7 +275,7 @@
     el("use").disabled=!owner.reference;
     el("reference-label").textContent=owner.reference?"使用已绑定的 LOLA DEM 作为共同参考（检查时核验来源）":
       "使用 LOLA 参考地形前，请先在「影像处理」绑定 LOLA DEM。";
-    sourceTicket++;el("sources").replaceChildren();
+    sourceTicket++;candidates.clear();el("sources").replaceChildren();
     el("fields").disabled=false;
     for(const detail of form.querySelectorAll("details"))detail.open=false;
     const forecast=run.selection_evidence;
@@ -291,10 +295,12 @@
       if(available.length)entry.append(node("span","可沿用平差后复核的"+fieldsUsed.join("、")+"。其余条件保持本页设置。"),apply);
       if(assumptions.some(([id,v])=>v!=null&&!available.some(([k])=>k===id)))
         entry.append(node("p","部分参数超出此处范围，请单独核对。","prod-gap"));
-      if(imageScope){
-        entry.hidden=false;
-        entry.append(node("p","预估按原研究区，DEM 实算按影像出图范围，覆盖率不能直接比较。","prod-note"));
-      }
+    }
+    if(imageScope){
+      entry.hidden=false;
+      const text=forecast?(run.snapshot.task_region?"预估按原研究区":"选片预估仅供参考")+
+        "，DEM 实算按影像出图范围，覆盖率不能直接比较。":"沿用本次影像出图范围，按勾选像对的实际支撑融合。";
+      entry.append(node("p",text,"prod-note"));
     }
     const estimates=new Map((forecast?.pairs||[]).map(i=>[i.id,i]));
     el("list").replaceChildren();
@@ -303,8 +309,8 @@
       b.type="checkbox";b.value=p.id;b.disabled=p.status!=="succeeded";b.checked=!b.disabled;
       const desc=p.indices.map(i=>run.snapshot.images[i].product_id).join(" ＋ ");
       const estimate=estimates.get(p.id);
-      const prefix=estimate?(imageScope?"原区预估 ":"预估 ")+num(estimate.expected)+"% · ":"";
-      row.append(b,node("span",`第 ${p.number} 对${p.primary?"（备用）":""} · ${desc}`),
+      const prefix=estimate?(imageScope&&run.snapshot.task_region?"原区预估 ":"预估 ")+num(estimate.expected)+"% · ":"";
+      row.append(b,node("span",pairName(p)+" · "+desc),
         node("span",prefix+(b.disabled?reason[p.status]||"不可用":"DEM "+num(p.coverage)+"%"),"muted"));
       el("list").append(row);
     }
@@ -391,10 +397,42 @@
   function confirmOptions(options){
     if(JSON.stringify(read())!==JSON.stringify(options))throw Error("设置或生产指标已变化，请重新检查。");
   }
+  function sameCamera(original,actual){
+    return actual?.binding&&actual.network_sha256===original.network_sha256&&
+      ["id","solution_sha256","run_id","version"].every(k=>original.binding[k]===actual.binding[k]);
+  }
+  function sameGroups(snapshot,options){
+    // 跨组时相同的像对编号可出现在不同分区。按原运行、原像对、相机及两份报告逐对核对。
+    const links=snapshot.additional_parents||[],sol=snapshot.camera_solution;
+    if(links.length!==options.additional_runs.length||!sol)return false;
+    let index=0;
+    for(const [i,group] of [options,...options.additional_runs].entries()){
+      const rid=i?group.id:source.id,entry=i?candidates.get(rid):null;
+      const camera=i?entry?.solution:source.snapshot.camera_solution?.binding?.id;
+      const link=i?links[i-1]:snapshot.upstream;
+      if(!camera||link?.id!==rid||i&&(entry?.hash!==group.hash||link.hash!==group.hash))return false;
+      const component=sol.components?sol.components.find(c=>c.binding?.id===camera):sol;
+      const original=i?entry:source.snapshot.camera_solution;
+      if(component?.binding?.id!==camera||!original.binding||!sameCamera(original,component))return false;
+      for(const id of group.pair_ids){
+        const pair=(i?entry.pairs:source.pair_results).find(p=>p.id===id);
+        const actual=snapshot.groups[index++];
+        if(pair?.status!=="succeeded"||actual?.source_run!==rid||actual.source_pair!==id||
+           actual.source_number!==pair.number||actual.sensor!==pair.sensor||actual.camera_id!==camera)return false;
+        if(i){
+          const reports=Object.entries(pair.reports||{});
+          if(reports.length!==2||reports.some(([key,hash])=>!hash||link.reports?.[key]!==hash))return false;
+        }
+      }
+    }
+    return true;
+  }
   function matches(plan,options){
     const s=plan.snapshot,o=s.options;
     if(!/^[a-f0-9]{64}$/.test(plan.hash)||s.task_id!==source.task_id||s.revision!==owner.revision||
-       s.upstream?.id!==source.id||s.upstream.hash!==source.hash||!o||s.output_scope!==source.snapshot.output_scope)return false;
+       s.upstream?.id!==source.id||s.upstream.hash!==source.hash||s.upstream.revision!==source.revision||
+       !Array.isArray(plan.blockers)||plan.runnable!==(plan.blockers.length===0)||
+       !o||!window.derivedTools.sameExtent(source.snapshot,s,!!options.additional_runs))return false;
     if(Object.keys(o).length!==Object.keys(options).length||!Object.keys(options).every(k=>k==="additional_runs"||
        (k==="pair_ids"?o[k]?.join()===options[k].join():o[k]===options[k])))return false;
     // 单对重试可沿用原方案摘要，仍需核对本次实际使用的上游成果。
@@ -407,12 +445,9 @@
     const original=source.snapshot.camera_solution;
     if(!extra.length){
       if(!s.groups?.every((g,i)=>g.id===options.pair_ids[i]))return false;
-      if(original?.binding?.solution_sha256){
-        const actual=s.camera_solution;
-        if(!actual?.binding||actual.network_sha256!==original.network_sha256||
-           ["id","solution_sha256","run_id","version"].some(k=>original.binding[k]!==actual.binding[k]))return false;
-      }
+      if(original?.binding?.solution_sha256&&!sameCamera(original,s.camera_solution))return false;
     }
+    if(extra.length&&!sameGroups(s,options))return false;
     if(extra.length&&options.weight_base){
       const weight=s.weight_source;
       if(weight?.source?.id!==options.weight_base||weight.tune?.source?.id!==options.tune_run||
@@ -468,7 +503,9 @@
       message("正在启动后台处理…");
       const started=await api(apiPath(),"POST",checked);
       if(seq!==token)return;
-      if(!live()||!started.id||started.task_id!==source.task_id||started.revision!==owner.revision)
+      if(!live()||!/^[a-f0-9]{32}$/.test(started?.id)||started.id===source.id||
+         checked.options.additional_runs?.some(r=>r.id===started.id)||started.hash!==checked.hash||
+         started.status!=="queued"||started.task_id!==source.task_id||started.revision!==owner.revision)
         throw Error("启动回执与当前版本不符，请回原任务的运行记录核实后再操作。");
       close();await window.productionUI.showRun(started.id);
     }catch(error){

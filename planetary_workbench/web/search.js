@@ -41,9 +41,18 @@ function nextDirection(key){
   if(current)return current==='asc'?'desc':'asc';
   return ['coverage','effective','scene_rate','selected','observed','relation'].includes(key)?'desc':'asc';
 }
+function onlineScopeSupport(page=onlinePage){
+  // 几何覆盖依据检索快照。有效区还可使用后来保存的研究区。
+  const without=page?.criteria?.use_region===false&&!page.region_snapshot&&!page.spatial_review?.study_area_m2;
+  return {geometry:!without,analysis:!without||!!page?.effective_key};
+}
 function sortControls(){
-  const unavailable=key=>key==='coverage'&&!onlinePage?.spatial_review?.study_area_m2;
-  for(const option of $('online-order').children)option.disabled=unavailable(option.dataset.column);
+  const support=onlineScopeSupport();
+  const unavailable=key=>key==='coverage'&&!onlinePage?.spatial_review?.study_area_m2||
+    key==='relation'&&!support.geometry||!support.analysis&&['effective','scene_rate'].includes(key);
+  for(const option of $('online-order').children){
+    option.disabled=unavailable(option.dataset.column)||!support.analysis&&['dom','dem'].includes(option.value);
+  }
   for(const button of resultHeaders){
     const key=button.dataset.sort;
     button.disabled=onlineBusy||!onlineSession||unavailable(key);
@@ -411,10 +420,11 @@ function onlineControls(){
   $('online-search-panel').classList.toggle('no-candidates',!loaded);
   window.workbenchView?.resultsLayout?.(!onlineSession&&!onlinePage);
   const conflict=loaded&&!viewing&&onlineThresholdConflict(onlinePage.filters);
-  $('online-empty-note').textContent=conflict?conflict.message:viewing?'当前门槛已无未知项':
+  const orphan=loaded&&!viewing&&missingOnlineAreaFilter();
+  $('online-empty-note').textContent=orphan?'当前没有研究区，原有覆盖条件无法核对':conflict?conflict.message:viewing?'当前门槛已无未知项':
     loaded&&unknown?'没有确认达标的影像，另有 '+unknown+' 景指标未知':loaded?'没有符合筛选条件的影像':
     onlinePage?'本次检索没有找到影像，可调整编号、日期或范围':'请先检索影像或打开历史检索';
-  $('online-empty-action').textContent=conflict?(conflict.field==='min_scene_rate'?'清空整景下限':'清空研究区有效下限'):
+  $('online-empty-action').textContent=orphan?'仅清除区域条件':conflict?(conflict.field==='min_scene_rate'?'清空整景下限':'清空研究区有效下限'):
     viewing||unknown?toggle.textContent:loaded?'清除筛选':onlinePage?'调整检索条件':'填写检索条件';
   $('online-empty-action').disabled=onlineBusy;
   sortControls();
@@ -433,7 +443,7 @@ function updateSearchScope(){
     mode==='custom'?'只改变检索范围。西界大于东界时跨 ±180°。有研究区时仍按原区计算覆盖率。':
     !rim.validity.valid?'外扩距离请输入 0–100000 米之间的有效数值。':
     Number(rim.value)>0?'研究区外接矩形向外扩展 '+Number(rim.value)/1000+' 公里。触及极点时检索全部经度，覆盖率仍按原研究区计算。':
-    '按研究区外接矩形检索。外扩只影响检索范围。';
+    '按研究区外接矩形检索。DEM、DOM 的出图范围在影像处理中单独选择。';
 }
 function updateDirectoryHint(){
   const mode=$('online-directory').value;
@@ -465,7 +475,7 @@ function fillOnlineCriteria(c={}){
   updateDirectoryHint();
   $('online-rim').value=c.rim_m??'';
   $('online-source').value=c.source||'shadowcam';$('online-text').value=c.text||'';
-  $('online-region').value=c.query_bounds?'custom':(c.use_region??(current.region!==null))?'study':'free';
+  $('online-region').value=c.query_bounds?'custom':(c.use_region??!!current.region)?'study':'free';
   for(const key of searchBoxKeys)$('online-'+key).value=c.query_bounds?.[key]??'';
   updateSearchScope();
   $('online-region').dataset.automatic=String(c.use_region===undefined);
@@ -1029,6 +1039,12 @@ $('online-clear-all').addEventListener('click',()=>{
   }
   return markOnlineMatches({},'remove',false,{expected_selection_key:page.selection_key}).catch(fail);
 });
+function missingOnlineAreaFilter(page=onlinePage){
+  if(!page?.filters)return false;
+  const {geometry,analysis}=onlineScopeSupport(page),f=page.filters;
+  return !geometry&&(f.min_coverage!=null||['intersects','touches','disjoint'].includes(f.relation))||
+    !analysis&&(f.min_effective!=null||f.min_scene_rate!=null||(f.effective_status||'all')!=='all');
+}
 function onlineThresholdConflict(values={}){
   const status=values.effective_status;
   if(status==="scene_unknown"&&values.min_scene_rate!=null)
@@ -1050,18 +1066,21 @@ async function filterOnlineOnly(values){
 }
 function openOnlineConditions(after){
   const picker=window.imagePicker,session=onlineSession,base=onlineBase();
-  const choices=id=>Object.fromEntries([...$(id).options].map(o=>[o.value,o.textContent]));
-  const [sensor,...ranges]=picker.common;
-  const fields=[['q','影像 ID 或产品 ID','search'],sensor,['relation','轮廓关系',choices('online-relation')],
-    ...ranges,...resultThresholds.map(([key,,label])=>[key,label+' %','number',100]),
-    ['effective_status','有效区分析状态',choices('online-effective-status')],
+  const choices=id=>Object.fromEntries([...$(id).options].filter(o=>!o.hidden).map(o=>[o.value,o.textContent]));
+  const [sensor,...ranges]=picker.common,support=onlineScopeSupport(),initial=appliedMatchValues();
+  // 旧检索若带有限制，须允许用户看见并撤下，不能经由隐藏控件悄悄放宽。
+  const limits=resultThresholds.filter(([key])=>initial[key]!=null||(key==='min_coverage'?support.geometry:support.analysis));
+  const hasAnalysis=support.analysis||initial.effective_status&&initial.effective_status!=='all';
+  const fields=[['q','影像 ID 或产品 ID','search'],sensor,['relation',support.geometry?'轮廓关系':'足迹状态',choices('online-relation')],
+    ...ranges,...limits.map(([key,,label])=>[key,label+' %','number',100]),
+    ...(hasAnalysis?[['effective_status','有效区分析状态',choices('online-effective-status')]]:[]),
     ...onlineAngleFields(picker)];
   try{
     const total=onlinePage.total_loaded;
-    picker.open({title:after?'按条件选择检索影像':'筛选与勾选影像',fields,initial:appliedMatchValues(),selected:onlinePage.selected_count,
+    picker.open({title:after?'按条件选择检索影像':'筛选与勾选影像',fields,initial,selected:onlinePage.selected_count,
       selectionKey:onlinePage.selection_key,valid:()=>session===onlineSession&&!onlineBusy,filterOnly:after?null:filterOnlineOnly,
       validate:onlineThresholdConflict,
-      more:{label:'覆盖、分析状态和观测角度',names:['effective_status',...resultThresholds.map(([key])=>key),...onlineAngleFields(picker).map(([key])=>key)]},
+      more:!limits.length&&!hasAnalysis?null:{label:'覆盖、分析状态和观测角度',names:['effective_status',...limits.map(([key])=>key),...onlineAngleFields(picker).map(([key])=>key)]},
       note:after?' 范围为已加载的 '+total+' 景，勾选后同步筛选列表。':
         '在全部 '+total+' 景中匹配所有条件。留空不限。「只筛选列表」保留原勾选，批量勾选会同时筛选列表。',
       preview:values=>api(base+'/selection','POST',{operation:'count',filters:onlineMatchFilters(values),include_keys:true}),
@@ -1256,6 +1275,19 @@ $('sq-threshold-unknown').addEventListener('click',toggleThresholdUnknown);
 $('online-unknown-return').addEventListener('click',toggleThresholdUnknown);
 $('online-empty-action').addEventListener('click',()=>{
   const conflict=!onlinePage?.unknownReturn&&onlineThresholdConflict(onlinePage?.filters);
+  if(!onlineBusy&&!onlinePage?.unknownReturn&&missingOnlineAreaFilter()){
+    const {geometry,analysis}=onlineScopeSupport();
+    if(!geometry){
+      $('online-coverage').value='';
+      if(['intersects','touches','disjoint'].includes($('online-relation').value))$('online-relation').value='all';
+    }
+    if(!analysis){
+      $('online-effective').value=$('online-scene-rate').value='';
+      $('online-effective-status').value='all';
+    }
+    refreshResultFilters();
+    return;
+  }
   if(conflict&&!onlineBusy){
     $(resultThresholds.find(([key])=>key===conflict.field)[1]).value='';
     refreshResultFilters();

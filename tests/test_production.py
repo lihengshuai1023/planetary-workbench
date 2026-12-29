@@ -95,6 +95,12 @@ def wait_for(job, tid, rid, *, terminal=True, timeout=12):
     while time.monotonic() < until:
         state = job.detail(tid, rid)
         if terminal and state["status"] not in ACTIVE:
+            # 这些临时库随后就会清理。计算与成果加入各有一个进程，等后者释放库后再读终态。
+            if state.get("auto_register"):
+                with locked(job.store.data_dir / "workflow-follow.lock", grace=10):
+                    state = job.detail(tid, rid)
+                    if state["auto_register"]["active"]:
+                        raise AssertionError("登记进程已退出，但本次结果仍未确认")
             return state
         if not terminal and "shadowcam2isis" in (state.get("activity") or ""):
             return state

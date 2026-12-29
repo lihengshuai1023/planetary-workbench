@@ -21,7 +21,7 @@ from .domain import ValidationError,ConflictError
 from .auditstate import fingerprint
 from .online_search import DATASETS, canonical_selection, image_size_estimates, safe_source_url, scene_key, scene_rows, needs_repair
 from .store import now
-from . import search_index, download_network
+from . import callisto_catalog, callisto_http, search_index, download_network
 
 PAGE_LIMIT=4*1024**2
 BATCH_SIZE = 5
@@ -45,7 +45,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
         page=self.canonical_url and newurl==self.canonical_url and req.get_method()=='GET'
         asset=(req is not None and req.get_method() in ('HEAD','GET') and req.full_url==self.asset_url
-               and lroc_archive_redirect(self.asset_url,newurl))
+               and archive_redirect(self.asset_url,newurl))
         if (page or asset) and not self.followed:
             self.followed=True
             redirected=super().redirect_request(req,fp,code,msg,headers,newurl)
@@ -62,14 +62,21 @@ def lroc_archive_url(original):
     return 'https://pds.mcp.nasa.gov/data/store/img/lunar_reconnaissance_orbiter/pds4/lroc/'+match[1].lower()+'/'+match[2]
 
 
-def lroc_archive_redirect(original,newurl):
+def archive_redirect(original,newurl):
+    if original == callisto_catalog.USGS:
+        return newurl == callisto_catalog.USGS_OBJECT
     expected=lroc_archive_url(original)
     return expected is not None and newurl==expected
 
 
 def request(url,method='GET',timeout=15,canonical_url=None,asset_url=None,headers=None):
+    headers={'User-Agent':'LunarWorkbench file-planning',**(headers or {})}
+    if method=='GET' and asset_url==url:
+        response=callisto_http.open_if_available(url,headers,timeout)
+        if response is not None:
+            return response
     opener=urllib.request.build_opener(NoRedirect(canonical_url,asset_url), *download_network.handlers())
-    return opener.open(urllib.request.Request(url,method=method,headers={'User-Agent':'LunarWorkbench file-planning',**(headers or {})}),timeout=timeout)
+    return opener.open(urllib.request.Request(url,method=method,headers=headers),timeout=timeout)
 
 
 def safe_asset(url,product):

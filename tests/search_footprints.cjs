@@ -22,6 +22,12 @@ const scope=vm.createContext({
   onlineSession:"first",onlineBase:()=>"/"+scope.onlineSession
 });
 $("workspace").dataset.view="online-search-panel";
+const search=fs.readFileSync("planetary_workbench/web/search.js","utf8");
+vm.runInContext(search.slice(search.indexOf("function onlineScopeSupport("),search.indexOf("function sortControls(")),scope);
+const free={criteria:{use_region:false}};
+assert.deepEqual({...scope.onlineScopeSupport(free)},{geometry:false,analysis:false});
+assert.deepEqual({...scope.onlineScopeSupport({...free,effective_key:"active"})},{geometry:false,analysis:true});
+assert.deepEqual({...scope.onlineScopeSupport({...free,region_snapshot:{}})},{geometry:true,analysis:true});
 vm.runInContext(fs.readFileSync("planetary_workbench/web/search_workspace.js","utf8"),scope);
 const workspace=scope.window.searchWorkspace;
 const flush=()=>new Promise(done=>setImmediate(done));

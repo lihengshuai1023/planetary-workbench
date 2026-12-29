@@ -23,6 +23,7 @@
   // A single-line path field removes line breaks before its input handler
   // runs. Joining two names could resolve to a different existing file.
   const pathFields=new Set([
+    "ca-target","ca-path",
     "catalog-path","download-target","transfer-target","location-path","rv-output",
     "dem-path","dem-directory","lx-path","lx-nrb","lx-index","aux-root","aux-file","aux-relative",
     "environment-prefix","environment-data","ext-directory","ext-yolo-python","ext-yolo-dir","ext-matchcrater",

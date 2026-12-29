@@ -40,7 +40,7 @@ def build(req,base):
     work=base/"diagnostic"
     g=entry["grid"]
     if opts["diagnose"]:
-        step(total-4,total,"核对上游证据和研究区连通缺口")
+        step(total-4,total,"核对上游证据和出图范围内的连通缺口")
         work.mkdir()
         diagnostic=rd.diagnose(dict(qa,work=dict(path=str(work),win=[0,0,g["width"],g["height"]])))
         largest=dv.table(work,g,qa["bits"],folder,req["legend"],sampled=entry["layer"]["kind"]=="height_check")

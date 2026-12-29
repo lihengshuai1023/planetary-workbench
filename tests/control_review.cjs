@@ -74,6 +74,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   const history={value:binding.id},useCalls=[];
   let accepted=false,closedSolution=false,notice="";
   Object.assign(ctx,{
+    current:{id:"task",region:{}},
     el:key=>key==="history"?history:null,action:(_s,fn)=>fn(),
     hint:text=>{notice=text;},dialog:{close(){closedSolution=true;}},
     api:async()=>({version:6}),
@@ -83,8 +84,15 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   });
   const result={binding,cameras:["A","B"].map((image_id,index)=>({index,group:0,sensor:"nac",image_id,product_id:image_id}))};
   const session={...state,tid:"task",results:true,result};
-  const [,tools,,table]=ctx.downstream(session,result).children;
+  const [,tools,instructions,table]=ctx.downstream(session,result).children;
   const target=tools.children[0],use=find(tools,"带入影像处理"),bulk=find(tools,"按已保存组片批量生产 DEM");
+  assert.ok(!bulk.hidden);
+  ctx.current.region=null;
+  assert.equal(find(ctx.downstream(session,result).children[1],"按已保存组片批量生产 DEM").hidden,true);
+  target.value="multi";target.onchange();
+  assert.match(instructions.textContent,/按影像范围出图/);
+  ctx.current.region={};target.onchange();
+  assert.match(instructions.textContent,/智能选片/);
   target.value="dem";find(tools,"全选").click();use.click();await tick();
   assert.match(notice,/取消带入/);assert(!closedSolution);
   assert(table.rows.every(row=>row[0].checked));
@@ -103,6 +111,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   // handing off, including when multiple solutions exist for the same network.
   vm.runInContext(extract("control_bundle","originalPairs"),ctx);
   const box=node("div"),recipeCalls=[];
+  ctx.current.region=null;
   result.dem_recipe={files:[{id:"A"},{id:"B"}],pairs:[{left:"B",right:"A"}]};
   let updated=structuredClone(result);
   session.call=async url=>{assert.equal(url,"/frozen");return updated;};
@@ -114,6 +123,12 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(box.children.length,0);
   ctx.originalPairs(session,result,box);
   const original=box.children[0].children[0];
+  assert.match(box.children[0].children[1].textContent,/按影像范围出图/);
+  const scoped=node("div");
+  ctx.window.productionUI.partitionScope=()=>({id:"R2C2"});
+  ctx.originalPairs(session,result,scoped);
+  assert.match(scoped.children[0].children[1].textContent,/已选分区/);
+  delete ctx.window.productionUI.partitionScope;
   assert.equal(original.id,"jnt-use-recipe");
   const request=original.click();history.value="other";await request;
   assert.equal(recipeCalls.length,0);

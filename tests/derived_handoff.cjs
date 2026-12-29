@@ -157,6 +157,19 @@ async function receipts(){
   }));
   const check=()=>dt("form").onsubmit(event);
   const preview=async()=>{plan=ready(options);await check();approval(true);};
+  const imageScope={region:{west:-12,east:22},task_region:null,output_scope:"images"};
+  open({...origin,snapshot:imageScope});
+  plan=ready(options);Object.assign(plan.snapshot,imageScope);await check();approval(true);
+  derivedTools.reset();
+  for(const change of [s=>delete s.task_region,s=>s.region={west:1,east:2},s=>s.task_region=imageScope.region,
+    s=>delete s.output_scope,s=>s.grids.output.partition_scope={tile_ids:["R1C1"]}]){
+    plan=ready(options);Object.assign(plan.snapshot,imageScope);change(plan.snapshot);
+    await check();approval(false);
+  }
+  const partition_scope={tile_ids:["R1C1"]};
+  open({...origin,snapshot:{grids:{output:{partition_scope}}}});
+  plan=ready(options);await check();approval(false);
+  plan.snapshot.grids.output.partition_scope=partition_scope;await check();approval(true);
   open();approval(false);
   for(const corrupt of [
     p=>delete p.hash,p=>delete p.runnable,p=>delete p.blockers,p=>p.blockers.push("未核验"),
@@ -221,6 +234,8 @@ async function receipts(){
       upstream:{...upstream,files:[stage]},additional_parents:[{...upstream,id:secondary,files:[stage]}],
       steps:[{kind:"dom_fusion",id:"display"}]});
     if(refresh)plan.snapshot.refresh={source:{id:options.refresh.id,hash}};
+    Object.assign(plan.snapshot,imageScope);await check();approval(false);
+    open({...(refresh?groupRun:primary),snapshot:imageScope});
     await check();approval(true);
     send={...start,id:refresh?options.refresh.id:secondary};await dt("start").click();approval(false);
     assert.deepEqual(opened,[start.id],"关联更新和跨组来源本身不是新运行");

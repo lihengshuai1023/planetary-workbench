@@ -11,7 +11,7 @@ from .domain import ValidationError
 from .network_adjustment import check_pair, network_reference
 from .production_grid import TILE_SIZES, interpolation_grid, make_grid, pixel_size
 from .production_inputs import check_source, describe_camera, reference, shadow_kernels
-from .raster_metadata import assess_header, probe_raster, reference_status
+from .raster_metadata import assess_header, non_ortho, probe_raster, reference_status
 
 MODES = {
     "calibrate": "辐射定标与 CDR 转换",
@@ -104,6 +104,14 @@ def options(raw):
         if "partition_scope" in raw:
             raise ValidationError("按影像范围出图时不能同时按研究区选块裁切")
         result["output_scope"] = "images"
+    if "camera_return" in raw:
+        # 仅用于已完成相机的界面交接，不提交或自动启动第二个任务。
+        target = raw["camera_return"]
+        if (mode != "camera" or "camera_pairs" in raw or "camera_solution" in raw
+                or target not in ("dem", "stereo_dom", "dom", "ortho", "geometry")
+                or target in STEREO and len(ids) != 2):
+            raise ValidationError("相机准备完成后的成图目标与输入不一致")
+        result["camera_return"] = target
     if "camera_pairs" in raw:
         from .production_pairs import camera_pairs
         if mode != "camera" or "camera_solution" in raw:
@@ -347,9 +355,9 @@ def _images(task, catalog, opts, prefix, camera_solution=None, *, grid=None, mos
                 header = probe_raster(path, prefix)
                 if headers is not None:
                     headers[key] = header
-                if header.get("workbench_product") not in ("", None, "ortho", "mosaic"):
+                if non_ortho(header):
                     raise ValidationError("不能将球体投影、地形、误差或计数图当作正射影像")
-                review = assess_header({**header, "workbench_product": ""})
+                review = assess_header(header, terrain=False)
                 if not review["candidate"]:
                     raise ValidationError("请提供单波段米制投影或经纬度的月球正射 GeoTIFF")
                 if mosaic_pixels is not None:
@@ -578,6 +586,12 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
     if reference_needed:
         review = reference_status(dict(task, region=region), dem)
         if not review.get("preparation_ready"):
+            if review.get("metadata_ready"):
+                if not image_scope and review["coverage"]["status"] == "boundary_samples_outside":
+                    raise ValidationError("研究区超出已绑定的参考 DEM。请换用覆盖整个研究区的地形，或改为按影像范围出图。")
+                scope = "影像出图范围" if image_scope else "研究区"
+                raise ValidationError(f"已绑定的参考 DEM 无法确认覆盖{scope}。请核对地形边界及坐标系。"
+                                      + "，".join(review["blockers"]).replace("研究区", scope))
             raise ValidationError("请先在任务中绑定和检查参考 DEM。" + "，".join(review["blockers"]))
         terrain = reference(dem)
         terrain["height_reference"] = config["height_reference"]
@@ -636,7 +650,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
         process_note(f"本次只准备相机，保留 {len(opts['camera_pairs']['pairs'])} 对。完成后可在「运行与成果」按原组合转入控制网。")
     if image_scope:
         basis = "各像对重叠区的并集" if mode in STEREO else "输入影像范围的并集"
-        warnings.append(f"本次按{basis}估算出图范围，不按任务研究区裁切。覆盖与缺口均按本次范围计算。"
+        process_note(f"本次按{basis}估算出图范围，不按任务研究区裁切。覆盖与缺口均按本次范围计算。"
                         "实际有值范围取决于有效信号、匹配和地形支撑，缺测处保留 NoData。")
         if "selection_version" in opts or "camera_review" in opts:
             warnings.append("选片和相机复核预估仅对应原研究区，不能与本次影像范围的覆盖率直接比较。")
@@ -711,7 +725,7 @@ def make_plan(catalog, report, task_id, raw, *, frozen_network=None, legacy_alig
             warnings.append("立体匹配按每对左右全幅读取，按影像重叠范围生成 DEM。请核对磁盘占用。" if image_scope else
                             "立体匹配将读取两景全幅，最后按研究区生成 DEM。大景可先指定左右匹配窗口")
     if mode in MOSAIC and "trial" not in opts:
-        warnings.append("按有效像元镶嵌，不自动进行跨景辐射平衡或人工接缝编辑")
+        process_note("按有效像元镶嵌，不自动进行跨景辐射平衡或人工接缝编辑")
     if opts.get("spice_web"):
         pending = [i for i in active if not i["attached_camera"]]
         if pending:

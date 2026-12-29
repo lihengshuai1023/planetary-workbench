@@ -9,6 +9,7 @@ from .domain import GOALS, ValidationError
 from .store import TaskStore
 from .catalog import Catalog
 from .basemap import BasemapManager
+from .callisto import Callisto
 from .workflow import plan
 from .jobs import JobManager
 from .dependencies import DependencyManager
@@ -20,6 +21,7 @@ from .local_files import LocalFiles
 from .lola_download import LolaDownloads
 from .laser import Laser
 from .production import Production
+from .production_registration import register_started
 from .compute_queue import ComputeQueue
 from .result_view import ResultView
 from .data_inventory import DataInventory
@@ -41,6 +43,7 @@ ADVANCED_PANELS = frozenset({"prod-tune", "cn-ground-more", "cn-initial-options"
 class WorkbenchService:
     def __init__(self, data_dir, tool_bins=()):
         self.store = TaskStore(data_dir)
+        self.callisto = Callisto(self.store.data_dir)
         self.tool_bins = tuple(tool_bins)
         self.searches=OnlineSearch(self.store)
         self.catalog = Catalog(self.store,self.searches)
@@ -51,7 +54,8 @@ class WorkbenchService:
         self.downloads=DownloadPlanning(self.searches)
         self.transfers=TransferManager(self.downloads)
         self.local_files=LocalFiles(self.downloads, self.catalog)
-        self.production=Production(self.catalog,self.dependencies)
+        self.production=Production(self.catalog, self.dependencies,
+                                   on_started=lambda run, state: register_started(self, run, state))
         self.results=ResultView(self.production)
         self.inventory = DataInventory(self.store, self.dependencies)
         self.cleanup = DataCleanup(self.inventory)
@@ -108,6 +112,7 @@ class WorkbenchService:
         return {"version": __version__, "goals": GOALS,
                 "features": {"persistent_tasks": True, "environment_probe": True,
                              "basic_setup": True, "crater_extensions": True, "lola_dem":True,"lola_points":True,
+                             "callisto_catalog": True,
                              "moon_rectangle": True, "basemap":any(item["available"] for item in self.basemaps.catalog()), "execution": True,
                              "compute_queue":True, "lunar_production": True, "full_workflow_execution": False,
                              "pds4_labels":True, "polar_polygons":True, "continuous_longitudes":True,

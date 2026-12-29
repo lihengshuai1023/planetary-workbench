@@ -147,6 +147,33 @@ class Drafts(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 drafts.save(self.store,self.task,dict(self.body,version=1,form=form|invalid))
 
+    def test_explicit_study_crop_survives_even_if_first_saved_in_camera_mode(self):
+        # 仅在草稿中记录这一选择，不改变已有生产快照协议。
+        form = dict(self.form, output_scope="task", windows=[], trial=False, bundle=False,
+                    values=dict(self.form["values"], mode="camera"))
+        drafts.save(self.store, self.task, self.body | dict(form=form))
+        self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"]["output_scope"], "task")
+
+    def test_safe_return_to_stereo_after_camera_preparation(self):
+        from planetary_workbench.production_plan import options
+        form = self.local_form()
+        form.pop("local_batch")
+        form.update(order=form["order"][:2], trial=False, bundle=False, camera_return="stereo_dom")
+        form["values"]["mode"] = "camera"
+        drafts.save(self.store, self.task, self.body | dict(form=form))
+        self.assertEqual(drafts.load(TaskStore(self.root), self.task)["form"], form)
+        request = dict(mode="camera", image_ids=[i[0] for i in form["order"]], camera_return="stereo_dom")
+        self.assertEqual(options(request)["camera_return"], "stereo_dom")
+        for invalid, changes in (
+                (dict(camera_return="camera"), dict(camera_return="camera")),
+                (dict(camera_return="custom"), dict(camera_return="custom")),
+                (dict(image_ids=request["image_ids"][:1]), dict(order=form["order"][:1])),
+                (dict(mode="dem"), dict(values=form["values"] | dict(mode="dem")))):
+            with self.assertRaises(ValidationError):
+                options(request | invalid)
+            with self.assertRaises(ValidationError):
+                drafts.save(self.store, self.task, dict(self.body, version=1, form=form | changes))
+
     def test_grid_overrides_are_optional_independent_and_bounded(self):
         for version, grid in enumerate(({"image": "7.5", "dem": "8"}, {"image": "", "dem": None})):
             form = self.form | {"grid": grid}

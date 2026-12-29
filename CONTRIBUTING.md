@@ -49,6 +49,15 @@ for spec in tests/*.cjs; do node "$spec" || exit 1; done
 
 构建安装包请参照[构建说明](docs/OFFLINE_RUNTIME.md)，准备固定版本的原始包缓存和月球基础数据。打包脚本从项目 `.venv/lib/python3.14/site-packages` 收集 NumPy、PyProj、Shapely、PyShp 及其 wheel 元数据。仅从系统目录继承这些包时，请先将对应 wheel 安装到项目环境。
 
+### 发布支持增量更新的 Linux 版本
+
+1. 在首次签名发布前执行 `python3 -B scripts/build_release.py --init-update-key`。私钥默认写入 `~/.config/planetary-workbench-release/ed25519.pem`，请单独离线备份，后续发布沿用同一把密钥。不要提交、上传或随安装包分发私钥。也可用 `--update-key` 指定项目外的私钥路径。
+2. 在隔离的发布目录将包版本和 `pyproject.toml` 设为相同的三段正式版本号。按正常方式构建两版，推荐显式传入 `--update-key`，缺少私钥时会停止构建。未指定密钥的开发构建不提供自动安装。
+3. 在同一个 GitHub 正式发布中上传两套安装包、校验文件，以及共用的 `planetary-workbench-update.json` 和 `planetary-workbench-update.bin`。版本标签为 v 加版本号。每次使用空输出目录，发布前核对两版内置公钥一致，并核对签名清单中的版本号。旧版本或新密钥均无法通过原安装的信任检查。
+4. 增量包只包含 `planetary_workbench/` 下的程序和资源。保持启动器、Python 运行时、任务库格式、科研环境及组件接口向后兼容。若需要不兼容变更，只发布安装包，省略两个增量附件，客户端会引导用户手动安装。
+
+离线验证可运行 `.venv/bin/python -B -m unittest discover -s tests -p 'test_software_updates.py'`，图形会话可追加 `PYTHONPATH=. .venv/bin/python -B tests/desktop_updates.py`。两者仅使用临时签名密钥。
+
 ## 提交前检查
 
 - 在 `git diff --cached` 中核对实际提交范围。排除任务库、真实影像、模型权重、外部程序、日志、缓存、私有绝对路径和账号信息。

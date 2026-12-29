@@ -7,6 +7,19 @@ import os
 from pathlib import Path
 
 
+# Only these publication links can leave the local Callisto workspace.
+_CALLISTO_SOURCES = frozenset({
+    "https://doi.org/10.6084/m9.figshare.25199435",
+    "https://ntrs.nasa.gov/citations/20240015919",
+    "https://fdp.astrogeology.usgs.gov/fdp/jupiter/",
+    "https://www.hou.usra.edu/meetings/lpsc2026/pdf/1720.pdf",
+    "https://meetingorganizer.copernicus.org/EPSC-DPS2025/EPSC-DPS2025-1093.html",
+    "https://iopscience.iop.org/article/10.3847/PSJ/ad61dd",
+    "https://doi.org/10.17189/4sq6-x165",
+    "https://planetarydata.jpl.nasa.gov/img/data/go-j_jsa-ssi-2-redr-v1.0/go_0023/index/",
+})
+
+
 _EXPORT_NAMES = frozenset({
     "moon-region.json", "moon-region.zip", "online-search.csv", "task-catalog.csv",
     "download-manifest.json", "download-manifest.csv", "download-report.json",
@@ -49,6 +62,10 @@ def run_desktop(server, smoke_test=False):
         raise DesktopUnavailable("无法连接 Linux 桌面显示，请在图形会话启动；无显示环境可使用 --headless。")
 
     window = Gtk.Window(title="行星摄影测量工作台")
+    # Headless Broadway can report -1 DPI. WebKit then computes a negative
+    # devicePixelRatio and a zero-size map. Keep valid desktop scaling intact.
+    if window.get_display().__gtype__.name == "GdkBroadwayDisplay" and window.get_screen().get_resolution() <= 0:
+        Gtk.Settings.get_default().set_property("gtk-xft-dpi", 96 * 1024)
     window.set_default_size(1320, 900)
     window.set_size_request(850, 650)
     if smoke_test:
@@ -197,7 +214,8 @@ def run_desktop(server, smoke_test=False):
             action=decision.get_navigation_action();uri=action.get_request().get_uri()
             if not uri.startswith((server.origin + "/", "blob:"+server.origin+"/")):
                 decision.ignore()
-                if action.is_user_gesture() and safe_source_url(uri):
+                if action.is_user_gesture() and (uri in _CALLISTO_SOURCES or safe_source_url(uri)
+                        or uri == "https://github.com/lihengshuai1023/planetary-workbench/releases/latest"):
                     Gtk.show_uri_on_window(window,uri,0)
                 return True
         return False
@@ -229,6 +247,7 @@ def run_desktop(server, smoke_test=False):
     def choose_directory(_manager, message):
         target = message.get_js_value().to_string()
         file_titles = {
+            'ca-path':'选择木卫四文件',
             'aux-file':'选择辅助文件', 'catalog-file':'选择影像或 PDS4 标签',
             'lx-path':'选择光斑表 CSV 或 PGDA 点云 XYZI', 'lx-nrb':'选择 NAIF 升交点轨号表 NRB',
             'lx-index':'选择 PDS 产品索引 rdrindex.tab',
@@ -239,7 +258,7 @@ def run_desktop(server, smoke_test=False):
             'ext-yolo-python':'选择检测环境中的 Python 解释器', 'ext-matchcrater':'选择 MatchCrater 可执行文件',
         }
         if (closing or target not in ('rv-output', 'location-path', 'transfer-target', 'catalog-path', 'download-target', 'dem-directory',
-                                      'environment-prefix', 'environment-data', 'ext-directory', 'ext-yolo-dir',
+                                      'ca-target', 'environment-prefix', 'environment-data', 'ext-directory', 'ext-yolo-dir',
                                       'aux-root', 'pipeline-path', 'pwf-directory', 'pwf-extract-dir',
                                       'cmd-custom-prefix', 'cmd-custom-directory', *file_titles)
                 or not (view.get_uri() or '').startswith(server.origin+'/')):
@@ -380,6 +399,9 @@ def run_desktop(server, smoke_test=False):
             const canonical=JSON.stringify(current.region);
             await until(()=>document.getElementById('map-note').dataset.state==='ready');
             if(document.getElementById('basemap-select').value==='trek')editor.imageLayer.setVisible(false);
+            if(!(innerWidth>0&&innerHeight>0&&devicePixelRatio>0)){
+              throw new Error('Invalid browser viewport: '+innerWidth+'×'+innerHeight+' @ '+devicePixelRatio);
+            }
             const basemapPixels={};
             for(const projection of ['south','north','global']) {
               const rendered=new Promise(resolve=>editor.map.once('rendercomplete',resolve));

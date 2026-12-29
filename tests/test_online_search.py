@@ -31,6 +31,20 @@ class SearchTests(unittest.TestCase):
         with patch.object(search,'fetch',return_value=(copy.deepcopy(response or FIXTURE),'test-sha')):
             return self.client.search(self.task['id'],payload or self.payload)
 
+    def test_no_region_needed_for_non_spatial_queries(self):
+        for field in (dict(text="M013049982"),dict(start_date="2023-01-03"),dict(end_date="2023-01-06"),
+                      dict(max_resolution=2.5)):
+            c = search.criteria(field, self.task)
+            self.assertFalse(c["use_region"])
+            self.assertIsNone(c["bounds"])
+            q = json.loads(urllib.parse.parse_qs(urllib.parse.urlsplit(search.query_url(c)).query)["MDS_SEARCH"][0])
+            self.assertNotIn("common-geography-pgg_search", q["query"])
+        page = self.create(payload=dict(text="M013049982"))
+        self.assertFalse(page["criteria"]["use_region"])
+        self.assertIsNone(page.get("region_snapshot"))
+        with self.assertRaises(ValidationError):
+            search.criteria(dict(text="M013049982", use_region=True), self.task)
+
     def test_fixed_source_query_and_invalid_criteria_never_become_urls(self):
         for value in ({'source':'https://evil.test'},{'source':[]},{'url':'https://evil.test'},
                       {'use_region':False},{'use_region':True},{'use_region':'yes'},

@@ -128,6 +128,21 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match($("pipeline-next").textContent,/清空命令搜索/);
   history=[{...run,engine:"pipeline",status:"failed",id:"failed",step_numbers:[1,2],step:2,completed_steps:1}];
   await editor.reuse(run);
+  // 后台产物加入可选目录时，不重置当前筛选、待确认的勾选或流程输入。
+  click("pipeline-choose");
+  const filters=$("pipeline-picker-search"),choices=()=>$("pipeline-picker-list").querySelectorAll("input");
+  choices()[1].checked=false;choices()[1].onchange();
+  filters.value=".cub";filters.oninput();
+  library=inputs(["a","b","c","new"]);
+  editor.refreshAvailable();
+  assert.equal(filters.value,".cub");
+  assert.deepEqual(choices().map(c=>c.checked),[true,false,true,false]);
+  assert.deepEqual(editor.inputIDs(),["a","b","c"]);
+  cancelInput("pipeline-choose");
+  click("pipeline-import-open");$("pipeline-path").value="/待导入";
+  library=inputs(["a","b","c"]);editor.refreshAvailable();
+  assert.equal($("pipeline-path").value,"/待导入");
+  cancelInput("pipeline-import-open");
   // 失败记录复用后，流程图取消、撤销和列表撤销都要保持部分范围和断点状态。
   await check([1]);
   click("pipeline-graph");click("pg-cancel");

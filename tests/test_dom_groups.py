@@ -90,6 +90,50 @@ class Composite(TestCase):
             with self.assertRaises(ValidationError):
                 derived.options(dict(self.raw,**change))
 
+    def test_legacy_and_image_bounds_are_distinct_even_on_identical_grids(self):
+        a,b=self.a[2],self.b[2]
+        a["region"]=b["region"]=dict(west=12,east=13,north=44,south=43)
+        self.assertEqual(groups.common(a),groups.common(b))
+        a.update(output_scope="images",task_region=None)
+        self.assertNotEqual(groups.common(a),groups.common(b))
+        b.update(output_scope="images",task_region=dict(west=12.2,east=12.8))
+        self.assertNotEqual(groups.common(a),groups.common(b))
+        b["task_region"]=None
+        self.assertEqual(groups.common(a),groups.common(b))
+        broken=dict(b)
+        del broken["task_region"]
+        with self.assertRaisesRegex(ValidationError,"影像出图范围"):
+            groups.common(broken)
+        b["grids"]["output"]["partition_scope"]=dict(tile_ids=["R1C1"])
+        with self.assertRaisesRegex(ValidationError,"分区冲突"):
+            groups.common(b)
+
+    def test_single_final_ortho_must_match_terrain_camera_and_valid_count(self):
+        self.raw=dict(mode=derived.DISPLAY,parent_id=self.a[0].name,ortho_ids=["ortho-1"])
+        result=self.a[1]["completed"][0]["result"]
+        original=result.copy()
+        for change in [dict(terrain_sha256="wrong"),dict(camera_binding=None),
+                       dict(camera_binding=dict(id="changed")),dict(raster={}),
+                       dict(raster=dict(valid_pixels=0)),dict(raster=dict(valid_pixels=-1)),
+                       dict(raster=dict(valid_pixels=2,area_pixels=1))]:
+            result.update(change)
+            with self.subTest(change=change),self.assertRaises(ValidationError):
+                self.prepare()
+            result.update(original)
+        result["raster"]["coverage_percent"]=0
+        self.assertEqual(len(self.prepare()["scenes"]),1)
+
+    def test_catalog_digest_covers_only_its_selected_ortho_report(self):
+        snap=self.b[2]
+        state=self.b[1]
+        def digest():
+            _,item=next(groups.candidates(snap,state,groups.common(snap),with_reports=True))
+            return item["report"]
+        self.assertEqual(digest(),self.prepare()["additional_parents"][0]["reports"]["ortho-1"])
+        before=digest()
+        state["completed"][0]["files"]=[dict(role="product",sha256="new")]
+        self.assertNotEqual(digest(),before)
+
     def test_extra_camera_version_changed_before_local_rework(self):
         from planetary_workbench import production_rework
         base=self.prepare()

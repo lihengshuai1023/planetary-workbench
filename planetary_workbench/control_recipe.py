@@ -94,11 +94,20 @@ def restore(run, state, net, result):
         raise ValidationError("原 DEM 组合有影像未参与本版平差或相机记录重复，请核对孤立景和连接")
     if len({c["group"] for c in cameras}) != 1:
         raise ValidationError("原 DEM 组合跨越不同解算组，请补足连接并做整网联合平差")
-    for c in cameras:
+    # A bridge may be absent or solved separately. When present, its camera
+    # must not alias a stereo scene or contradict the saved group membership.
+    membership = {}
+    for group, entry in enumerate(result["groups"]):
+        for i in entry["ids"]:
+            if type(i) is not int or not 0 <= i < len(images) or i in membership:
+                raise ValidationError("相机解中的分网记录重复或不完整，请核对平差版本")
+            membership[i] = group
+    seen = set()
+    for c in result["cameras"]:
         i, group = c["index"], c["group"]
-        if (type(i) is not int or not 0 <= i < len(images)
-                or type(group) is not int or not 0 <= group < len(result["groups"])
-                or i not in result["groups"][group]["ids"] or c["image_id"] != images[i]["id"]
+        if (type(i) is not int or type(group) is not int or membership.get(i) != group
+                or c["image_id"] in seen or c["image_id"] != images[i]["id"]
                 or not images[i]["sha256"] or c["input_sha256"] != images[i]["sha256"]):
             raise ValidationError("原 DEM 组合的相机与平差输入不符，请核对版本")
+        seen.add(c["image_id"])
     return recipe

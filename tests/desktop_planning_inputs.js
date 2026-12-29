@@ -60,9 +60,9 @@
     $("workflow-plan").click();
     await openTask(f.other);
     view.show("workflow-panel");await wait(ready,"打开另一任务");
-    check($("wf-route").value==="catalog"&&!q("[data-card=network]")&&next().textContent==="划定研究区","空任务没有先引导划定区域");
-    check(!q(".wf-path")&&q("[data-wf=search]"),"空任务不应要求先做本地审计");
-    q("[data-wf=search]").click();
+    check($("wf-route").value==="catalog"&&!q("[data-card=network]")&&next().textContent==="直接检索影像","空任务应优先支持无区检索");
+    check(!q(".wf-path")&&q("[data-wf=region]"),"空任务不应要求先做本地审计");
+    next().click();
     check(document.activeElement===$("online-text")&&!onlineSession&&!dirty,"直接检索应聚焦编号并等待提交");
     view.show("workflow-panel");await wait(ready,"直接检索返回");
     check(!q("[data-wf=resume]"),"避免显示两个检索入口");
@@ -82,7 +82,7 @@
     q("[data-wf=import]").click();
     check(!$("input-panel").hidden&&$("catalog-dialog").open,"总览直接导入");
     $("catalog-dialog").close();view.show("workflow-panel");await wait(ready,"总览重开");
-    next().click();check(!$("study-panel").hidden,"总览返回研究区");
+    q("[data-wf=region]").click();check(!$("study-panel").hidden,"总览仍可主动选择区域");
     view.show("results-panel");
     check(!$("prod-empty").hidden&&$("prod-history-tools").hidden,"空成果页仍显示空记录控件");
     view.show("compute-panel");

@@ -179,7 +179,7 @@
       "每格至少 1 个筛后落点"+(p.min_angle?" · 交会角 ≥ "+p.min_angle+"°":"")+
       (p.maximum_sigma!=null?" · 模型高程标准差 ≤ "+p.maximum_sigma+" m":"")+
       " · 冲突阈值 "+p.conflict_m+" m · 不补洞\n"+
-      "下方为批量重建预留，融合另预计 "+amounts(c.estimated_mib)+"。启动前可在队列调整接续设置。";
+      "下方为批量重建预留，融合另预计 "+amounts(c.estimated_mib)+"。如需 DOM，启动前在队列「接续设置」中选到「DOM 择优融合」。";
   }
   async function add(kind,payload,onView,fused=false){
     const id=current.id;
@@ -397,6 +397,12 @@
     };
     if((op==="start"||op==="retry")&&job.node_approval)data.node_approval=job.node_approval;
     if((op==="start"||op==="retry")&&job.chain_approval)data.chain_approval=job.chain_approval;
+    if(op==="successor"){
+      const next=last?.items.find(item=>item.id===job.successor&&item.precursor===job.id&&item.task_id===owner);
+      if(!next)return message("未找到关联的下一步，请刷新队列或核对运行记录。",true);
+      if(!visible(next))el("filter").value="all";
+      locate=next.id;render(last);return;
+    }
     if(op==="location")return destination(job);
     if(op==="chain"){
       window.computeChain.open(job,request,refresh);
@@ -420,10 +426,18 @@
       modal("调整预留与优先级",title,"保存",()=>run({priority:value("priority"),resources:spec()}),"正在保存…");
       editFields(job.info,job.resources,job.priority,last?.host,job.remote?null:job.estimate);
     }else if(op==="remove")modal("移除队列记录",title+"\n运行记录、成果和输入文件均保留。","移除记录",run,"正在移除…");
-    else if(op==="cancel")modal("取消本次作业",title+"\n已完成的步骤和原始文件将保留。","确认取消",run,"正在提交…");
-    else if(op==="start"||op==="retry"||op==="continue"){
-      const mode=op==="continue"?"核对并接续":op==="start"?(job.manual_review?"已复核，启动本步":"确认启动"):retryInfo(job).label;
-      modal(mode,title+" · "+job.info.steps+" 步"+window.computeChain.summary(job)+"\n"+(job.info.summary||"")+"\n"+summary(job.resources)+(op==="continue"?"":routeNote(job))+"\n启动前将核对输入、参数和环境版本。",mode,run,"正在提交…");
+    else if(op==="cancel"){
+      const stop=["linking","blocked"].includes(job.status);
+      modal(stop?"停止接续":"取消本次作业",title+window.computeChain.summary(job)+
+        "\n已完成的步骤和原始文件将保留。"+(job.chain?"后续步骤将停止接续。":""),stop?"确认停止接续":"确认取消",run,"正在提交…");
+    }else if(op==="continue"){
+      const review=job.chain?.pause_before?.includes(job.chain.stages[0]?.mode);
+      modal("核对并接续",title+"（已完成）"+window.computeChain.summary(job)+
+        "\n将重新核对本阶段成果、版本和可用空间。"+(review?"通过后，下一步等待你单独复核启动。":"通过后，下一步将自动排队运行。"),
+        "核对并接续",run,"正在提交…");
+    }else if(op==="start"||op==="retry"){
+      const mode=op==="start"?(job.manual_review?"已复核，启动本步":"确认启动"):retryInfo(job).label;
+      modal(mode,title+" · "+job.info.steps+" 步"+window.computeChain.summary(job)+"\n"+(job.info.summary||"")+"\n"+summary(job.resources)+routeNote(job)+"\n启动前将核对输入、参数和环境版本。",mode,run,"正在提交…");
       if(op==="retry"){
         el("detail").textContent=retryInfo(job).detail;
         if(job.completed&&job.run_id&&job.engine!=="command")savedSteps(job,epoch);
@@ -445,7 +459,7 @@
     }catch(e){if(live())message(e.message,true);}
     finally{clearTimeout(timeout);if(busy===token)busy=null;}
   }
-  function row(job){
+  function row(job,byId){
     const {info,status:s}=job;
     const wrap=node("article",undefined,"cq-row");wrap.dataset.id=job.id;
     const about=node("div"),part=node("div"),buttons=node("div",undefined,"button-row");
@@ -463,7 +477,10 @@
     if(job.node_review&&["held","paused","interrupted","partial","failed"].includes(s))
       about.append(node("p",info.node?"协议已更新，请先在「计算位置」重新检查并确认传输范围。":
         "旧记录无法核对节点范围，请在「计算位置」改回本机。","cq-caution"));
-    if(job.chain||job.precursor)about.append(node("p",(job.precursor?"承接上一步":"当前阶段")+window.computeChain.summary(job),"cq-next"));
+    if(job.chain||job.precursor){
+      const stopped=s==="cancelled"||(s==="succeeded"&&job.chain&&!job.successor);
+      about.append(node("p",stopped?"已停止接续":(job.precursor?"承接上一步":"当前阶段")+window.computeChain.summary(job),"cq-next"));
+    }
     if(group[s]==="live"){
       const progress=node("progress");progress.max=info.steps;if(job.completed)progress.value=job.completed;
       progress.setAttribute("aria-label",info.title);part.append(node("br"),progress);
@@ -491,6 +508,7 @@
     if(s==="held"&&info.follow?.length)add(job.chain?"接续设置":"接续生产","chain");
     if((info.node||job.remote)&&["held","paused","failed","partial","interrupted"].includes(s))add("计算位置","location",!!job.node_review);
     if(s==="blocked")add("核对并接续","continue");
+    if(s==="linking")add("暂停接续","pause");
     if(s==="ready")add("暂缓","hold");
     if(!job.trial_finished&&["held","ready","paused","interrupted","partial","failed"].includes(s))add("调整","edit");
     if(["starting","running"].includes(s)&&job.engine!=="command")add(job.request==="pause"?"等待暂停":"暂停","pause");
@@ -504,10 +522,14 @@
       if(!job.node_review)add(retry.label,"retry",true);
       if(job.recovery?.check_disk)add("核查任务盘","storage");
     }
-    if(job.run_id&&job.engine==="production"&&["succeeded","partial"].includes(s))add("查看成果","output",true);
+    const next=byId.get(job.successor);
+    if(next&&next.precursor===job.id&&next.task_id===job.task_id)
+      add("转到下一步 · "+(next.status==="held"&&next.manual_review?"待复核":names[next.status]||next.status),"successor");
+    if(job.run_id&&job.engine==="production"&&["succeeded","partial","blocked"].includes(s))add("查看成果","output",true);
     if(job.run_id)add("运行记录","open");
-    if(group[s]==="live"||s==="ready")add("取消","cancel");
-    else add("移除记录","remove");
+    if(s==="linking"||s==="blocked")add("停止接续","cancel");
+    else if(group[s]==="live"||s==="ready")add("取消","cancel");
+    if(group[s]!=="live"&&s!=="ready")add("移除记录","remove");
     wrap.append(about,part,buttons);
     return wrap;
   }
@@ -573,11 +595,15 @@
     el("run").disabled=!available;el("hold").disabled=!ready;
     el("hold").textContent=ready?`暂缓全部排队项（${ready}）`:"暂缓排队项";
     el("run").textContent=available?`启动全部待运行项（${available}）`:"启动待运行项";
-    el("summary").textContent=`${available} 项待启动 · ${ready} 项排队 · ${n("paused")} 项暂停`+(checks?" · "+checks+" 项待单独复核":"");
+    el("summary").textContent=`${available} 项待启动 · ${ready} 项排队 · ${n("paused")} 项暂停`+
+      (n("blocked")?" · "+n("blocked")+" 项接续待核对":"")+(checks?" · "+checks+" 项待单独复核":"");
     const rows=items.filter(visible);
     const activeEl=document.activeElement,focused=activeEl.closest(".cq-row");
     el("toolbar").hidden=!items.length;
-    if(rows.length)el("list").replaceChildren(...rows.map(row));
+    if(rows.length){
+      const byId=new Map(items.map(job=>[job.id,job]));
+      el("list").replaceChildren(...rows.map(job=>row(job,byId)));
+    }
     else if(!el("empty")||!!el("show-all")!==!!items.length)
       el("list").replaceChildren(emptyQueue(items.length));
     if(locate){

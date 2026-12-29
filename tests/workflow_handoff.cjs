@@ -71,6 +71,9 @@ async function check(changes={}){
   assert.equal(document.activeElement,document.body,"滚动页面后不应抢回焦点");
   await (await check()).click();
   assert.deepEqual(calls,[["dem",ids]]);
+  const nonOrtho=await check({route:"mosaic",selected_tiffs:3,selected_non_ortho:2});
+  assert.equal(nonOrtho.textContent,"核对本地输入");
+  assert.deepEqual(calls,[]);
   await (await check({route:"stereo_dom"})).click();
   assert.deepEqual(calls,[["camera",ids]]);
   const local={...top,mode:"pairs",preparation:false,pairs:{succeeded:2},pair_mode:"local"};

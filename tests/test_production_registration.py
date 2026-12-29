@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,7 +23,7 @@ class AutomaticRegistration(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.service = WorkbenchService(root / "任务库")
-        self.tid = self.service.store.create_task({"name": "离线三景"})["id"]
+        self.tid = self.service.store.create_task({"name": "离线三景", "goal": "stereo_dem"})["id"]
         self.jobs = self.service.production
         self.catalog = self.service.catalog
         self.ensure = self.enterContext(patch("planetary_workbench.workflow_follow.ensure"))
@@ -102,6 +103,54 @@ class AutomaticRegistration(unittest.TestCase):
         self.assertEqual(result["processed"], count, result)
         return result
 
+    def test_default_adds_each_scene_without_changing_original_selection(self):
+        self.jobs.on_started(self.run, self.state)
+        first = self.detail()["auto_register"]
+        self.assertTrue(first["active"])
+        self.ensure.assert_called_once_with(self.service)
+        self.jobs.on_started(self.run, self.state)
+        self.assertEqual(self.detail()["auto_register"]["receipt"], first["receipt"])
+        step = self.publish()
+        self.assertEqual(self.advance(1)["added"], 1)
+        self.assertEqual(self.detail()["registered_steps"], [step])
+        self.save(status="paused")
+        self.advance(1)
+        self.save(status="running", attempt=2, active_step="camera-02")
+        self.jobs.on_started(self.run, self.state)
+        self.assertNotEqual(self.detail()["auto_register"]["receipt"], first["receipt"])
+        self.publish()
+        self.save(status="succeeded")
+        self.assertEqual(self.advance(2)["added"], 1)
+        rows = self.catalog.list(self.tid)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([i["id"] for i in rows if i["selected"]], [self.source])
+
+    def test_user_pause_of_automatic_registration_survives_retries(self):
+        self.jobs.on_started(self.run, self.state)
+        self.request(False, self.detail()["auto_register"]["receipt"])
+        self.publish()
+        self.save(attempt=2)
+        self.jobs.on_started(self.run, self.state)
+        self.assertFalse(registration.pending(self.service))
+        self.assertNotIn("auto_register", self.detail())
+        self.assertFalse(self.detail()["registered_steps"])
+        self.assertTrue(self.request()["active"])
+
+    def test_automatic_entry_excludes_trial_and_cannot_be_replayed(self):
+        snapshot = json.loads((self.run / "snapshot.json").read_text())
+        for option in ("trial", "trial_pairs"):
+            sample = dict(snapshot, options=dict(snapshot["options"], **{option:{}}))
+            atomic_json(self.run / "snapshot.json", sample)
+            self.save(hash=fingerprint(sample))
+            self.jobs.on_started(self.run, self.state)
+            self.assertFalse(registration.pending(self.service))
+        atomic_json(self.run / "snapshot.json", snapshot)
+        self.save(hash=fingerprint(snapshot), attempt=2)
+        self.jobs.on_started(self.run, self.state)
+        self.assertEqual(registration.pending(self.service)[0]["attempt"], 2)
+        self.jobs.on_started(self.run, dict(self.state,attempt=1))
+        self.assertEqual(registration.pending(self.service)[0]["attempt"], 2)
+
     def test_running_backlog_new_steps_and_manual_registration(self):
         first = self.publish()
         known = self.jobs.register(self.tid, self.rid, first)["product_id"]
@@ -145,9 +194,63 @@ class AutomaticRegistration(unittest.TestCase):
         self.jobs = self.service.production
         self.assertEqual(self.advance(1)["added"], 1)
         self.assertEqual(self.detail()["registered_steps"], [])
+        self.assertEqual(self.detail()["removed_steps"], [self.state["completed"][0]["id"]])
         second = self.publish()
         self.assertEqual(self.advance(2)["added"], 2)
         self.assertEqual(self.detail()["registered_steps"], [second])
+
+    def test_workflow_waiter_does_not_reinsert_removed_result_after_reopen(self):
+        from planetary_workbench import workflow_follow as follow
+        from planetary_workbench.workflow_board import board
+        selected = [r["id"] for r in self.catalog.references(self.tid)]
+        self.catalog.mark_ids(self.tid, selected, True)
+        self.jobs.on_started(self.run, self.state)
+        first = self.publish()
+        self.request(False, self.advance(1)["receipt"])
+        saved = next(r for r in self.catalog.references(self.tid) if Path(r["path"]).is_relative_to(self.run))
+        self.assertFalse(saved["selected"])
+        hand = board(self.service, self.tid, {})["path"]["handoff"]
+        self.assertTrue(hand and hand["pending"])
+        item = follow.request(self.service, self.tid, dict(action="start", focus="auto", key=hand["key"],
+                                                           prior=None, confirm=True))
+        self.catalog.unlink(self.tid, [saved["id"]])
+        self.publish()
+        self.publish()
+        self.save(status="succeeded")
+        service = WorkbenchService(self.service.store.data_dir)
+        record = board(service, self.tid, {})
+        self.assertEqual(record["lineage"][0]["removed_cameras"], 1)
+        self.assertIsNone(record["path"]["handoff"])
+        self.assertEqual(self.detail()["removed_steps"], [first])
+        follow.advance(service, item)
+        response = follow.current(service, self.tid)
+        self.assertEqual(response["status"], "blocked", response["message"])
+        self.assertIn("移除", response["message"])
+        self.assertFalse(self.detail()["registered_steps"])
+        self.assertCountEqual([i["id"] for i in self.catalog.references(self.tid) if i["selected"]], selected)
+        self.assertEqual(self.jobs.register(self.tid, self.rid, first)["product_id"], saved["id"])
+        self.assertEqual(self.detail()["registered_steps"], [first])
+        self.assertEqual(self.detail()["removed_steps"], [])
+        self.assertNotIn("removed_cameras", board(service, self.tid, {})["lineage"][0])
+        # The removal history cannot block normal reuse after an explicit restore.
+        self.assertFalse(self.jobs.register(self.tid, self.rid, first, preserve_removals=True)["linked"])
+
+    def test_foreground_camera_handoff_rechecks_unlink_in_write_transaction(self):
+        first = self.publish()
+        self.save(status="succeeded")
+        peer = WorkbenchService(self.service.store.data_dir)
+        original = self.catalog.import_references
+
+        def unlink(*args, **kwargs):
+            pid = peer.production.register(self.tid, self.rid, first)["product_id"]
+            peer.catalog.unlink(self.tid, [pid])
+            return original(*args, **kwargs)
+
+        with patch.object(self.catalog, "import_references", side_effect=unlink):
+            with self.assertRaisesRegex(ConflictError, "移除"):
+                self.jobs.register(self.tid, self.rid, first, preserve_removals=True)
+        self.assertFalse(self.detail()["registered_steps"])
+        self.assertEqual(len(self.catalog.references(self.tid)), 3)
 
     def test_separate_registration_worker_finishes_without_ui_or_compute_slot(self):
         from planetary_workbench.compute_worker import wake

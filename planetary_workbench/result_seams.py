@@ -258,7 +258,7 @@ def compare_inputs(req):
         info=preview(dict(req,layers=layers,ortho=scene["ortho"],rule=rule,scene=index,
                           sources=len(req["inputs"]),weights=weights))
         if not info["area"]:
-            raise ValueError("绘制范围内没有研究区像元中心，请扩大范围或避开内环")
+            raise ValueError("绘制区域内没有落在出图范围内的像元中心，请扩大范围或避开内环")
         info["exclude_loss"]=info.pop("loss")
         items.append(dict(step=scene["step"],**info))
     return dict(items=items)

@@ -3,6 +3,7 @@
 (() => {
   const el = id => $("cmd-" + id);
   const active = run => ["queued","running"].includes(run.status);
+  const registering = run => run.status==="succeeded"&&run.auto_register?.active===true;
   const states = {queued:"排队中",running:"运行中",succeeded:"已完成",failed:"失败",cancelled:"已取消",interrupted:"已中断",paused:"已暂停",invalid:"无法核对"};
   const typeNames = {integer:"整数",double:"数值",float:"数值",boolean:"开关",string:"文本",cube:"影像立方体",filename:"文件名",integers:"整数组",doubles:"数值组",srs:"投影定义"};
   const engineOf = item => item.engine||(item.category==="工作台流程"?"workflow":"ISIS");
@@ -829,6 +830,7 @@
   el("restore").onclick=()=>{drawFields();message();};
 
   async function runAction(run,action,name){
+    if(name&&registering(run))return;
     const owner=generation,opened=taskTicket,origin=task,key=run.id+"/"+(name||action);
     if(importing.has(key))return;
     importing.add(key);drawHistory();message();
@@ -840,7 +842,7 @@
       message(result.message||(name?"已登记到本地输入。":"正在停止命令。"));
       if(name){
         const catalog=await request("");
-        if(live(owner)){setInputs(catalog.inputs);pipeline.refreshFiles();}
+        if(live(owner)){setInputs(catalog.inputs);pipeline.refreshAvailable();}
       }
       if(live(owner))await refreshHistory();
     }catch(error){
@@ -924,8 +926,44 @@
     return {id:run.id,name:run.name,status:"invalid",created_at:run.created_at,log:run.log,log_path:run.log_path,
       message:"运行记录不完整，无法核对成果。请查看日志。"};
   }
+  function registered(run,file){
+    return run.status==="succeeded"&&!run.directory_issue&&(!run.task_id||run.task_id===task)&&
+      file.importable&&!file.issue&&file.registered===true&&typeof file.path==="string"&&!!file.path;
+  }
+  function locateOutput(owner,run,file){
+    if(!live(owner)||!runs.includes(run)||!registered(run,file))return;
+    window.workbenchView.show("input-panel");
+    catalogConditions={};
+    $("catalog-search").value=file.path;
+    $("catalog-search-form").requestSubmit();
+  }
+  // 只刷新可选文件，不把后台产物追加到用户已经配置好的命令或流程中。
+  async function syncRegisteredInputs(){
+    if(el("browser").inert)return;
+    const added=runs.some(run=>run.outputs?.some(file=>registered(run,file)&&file.product_id&&!byId.has(file.product_id)));
+    const removed=new Set(runs.flatMap(run=>(run.outputs||[]).filter(file=>file.removed).map(file=>file.path)));
+    const changed=added||removed.size>0&&inputs.some(item=>removed.has(item.path));
+    // 从计算队列直接打开时，命令列表可能已是最新的，但本地输入页仍停留在提交前。
+    const stale=runs.some(run=>run.outputs?.some(file=>registered(run,file)))&&catalogPage?.total!==inputs.length;
+    if(!changed&&!stale)return;
+    const owner=generation,ticket=historyTicket,before=inputs;
+    const valid=()=>live(owner)&&ticket===historyTicket&&before===inputs;
+    loadCatalog({notifyProduction:false}).catch(error=>{
+      if(live(owner)&&ticket===historyTicket)message("本地输入列表刷新失败。"+error.message,true);
+    });
+    if(!changed)return;
+    try{
+      const catalog=await request("");
+      if(!valid())return;
+      setInputs(catalog.inputs);
+      pipeline.refreshAvailable();
+      if(el("picker").open&&picker)renderChoices();
+    }catch(error){
+      if(live(owner)&&ticket===historyTicket)message("命令输入列表刷新失败，请刷新后再选。"+error.message,true);
+    }
+  }
   function drawHistory(){
-    const container=el("history");
+    const container=el("history"),owner=generation;
     const expanded=new Set([...container.querySelectorAll("details[open]")].map(d=>d.dataset.key));
     const scroll=container.scrollTop,contents=[];
     if(!runs.length)contents.push(node("p","本任务尚未运行命令。可在「浏览与调参」中选择命令并预览。","muted"));
@@ -1013,6 +1051,13 @@
         const note=automatic?"。自动引导含随机步骤，重复匹配时数量可能变化。":"";
         card.append(node("p",(warning?"原运行记录 · ":"")+run.message+note,run.status==="failed"?"error":"muted"));
       }
+      if(registering(run)){
+        card.append(node("p","正在核对最终影像并登记到本地输入，原有勾选不变。","muted"));
+      }else if(run.status==="succeeded"&&run.auto_register?.message){
+        const changedLinks=!warning&&run.auto_register.added>files.filter(file=>registered(run,file)).length;
+        const extra=changedLinks?"。当前关联已变化，如需恢复请手动登记。":"";
+        card.append(node("p","运行结束时 · "+run.auto_register.message+extra,run.auto_register.failed?"warning":"muted"));
+      }
       const details=fold("命令与日志");details.dataset.key=run.id;details.open=expanded.has(run.id);
       details.append(node("pre",commandLines(run)));
       if(run.log)details.append(node("pre",run.log));
@@ -1025,9 +1070,10 @@
         if(flow&&file.step_no){
           const steps=run.recipe.steps,inline=file.batch&&run.input_names.length>1;
           const batch=inline?"第 "+file.batch+" 景 · "+run.input_names[file.batch-1]+" · ":"";
-          const final=run.requested_steps?run.requested_steps.includes(file.step_no-1):file.step_no===steps.length;
+          const final=run.requested_steps?run.requested_steps.includes(file.step_no-1):file.final_image||file.step_no===steps.length;
+          const role=run.requested_steps?"所选步骤成果":file.step_no===steps.length?"末步成果":"分支最终影像";
           title.append(node("small",batch+"第 "+file.step_no+" 步 · "+steps[file.step_no-1].name+
-            (final?(run.requested_steps?" · 所选步骤成果":" · 末步成果"):" · 中间成果"),final?"cmd-final":"muted"));
+            " · "+(final?role:"中间成果"),final?"cmd-final":"muted"));
         }
         const record=detections.find(o=>o.csv===file.name||o.png===file.name);
         if(record)title.append(node("small",record.name+" · "+record.count+" 个候选坑","muted"));
@@ -1041,8 +1087,16 @@
         if((run.engine==="custom"||flow)&&run.status==="succeeded"&&/\.csv$/i.test(file.name))
           row.append(button("查看表格",()=>showTable(run,file)));
         if(file.importable&&run.status==="succeeded"){
-          const add=button("登记到本地输入",()=>runAction(run,"register",file.name));
-          add.disabled=importing.has(run.id+"/"+file.name);row.append(add);
+          if(registered(run,file)){
+            const view=button("已登记 · 在本地输入查看",()=>locateOutput(owner,run,file));
+            view.dataset.locateInput=file.name;
+            row.append(view);
+          }else{
+            const add=button(file.removed?"已移除 · 重新登记":"登记到本地输入",()=>{
+              if(live(owner)&&runs.includes(run))return runAction(run,"register",file.name);
+            });
+            add.disabled=registering(run)||importing.has(run.id+"/"+file.name);row.append(add);
+          }
         }
         card.append(row);
       }
@@ -1067,14 +1121,15 @@
       const count=runs.filter(active).length;
       el("active").textContent=count?" · "+count:"";
       if(showHistory)drawHistory();
-      if(count)timer=setTimeout(refreshHistory,1800);
+      if(count||runs.some(registering))timer=setTimeout(refreshHistory,1800);
+      await syncRegisteredInputs();
     }catch(error){
       if(!live(owner)||historyTicket!==ticket)return;
       if(showHistory){
         message("读取运行记录失败，稍后自动重试。"+error.message,true);
         el("message").dataset.historyError="1";
       }
-      if(showHistory||runs.some(active))timer=setTimeout(refreshHistory,5000);
+      if(showHistory||runs.some(active)||runs.some(registering))timer=setTimeout(refreshHistory,5000);
     }
   }
   function tab(history){
@@ -1158,7 +1213,7 @@
           "已带入 "+detect.length+" 景同版正射图。运行完成后，点击「返回地形辅助构网」选择检测表。");
       }else filterList();
       el("list").querySelector("[aria-current=true]")?.scrollIntoView({block:"nearest"});
-      if(!showHistory)refreshHistory();else drawHistory();
+      if(!showHistory)refreshHistory();else {drawHistory();syncRegisteredInputs();}
     }catch(error){if(live(owner))report(error);}
   }
   for(const b of el("engine").children)b.onclick=()=>{

@@ -124,14 +124,14 @@ def _vector(lon,lat):
 def area_for(grid,win,step=1):
     """Rasterise the frozen AOI only over this window, holes included."""
     if "mask" not in grid:
-        raise ValueError("未找到冻结的研究区")
+        raise ValueError("未找到冻结的出图范围")
     x,y,w,h=win
     srs=osr.SpatialReference()
     srs.ImportFromWkt(grid["wkt"])
     srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     geom=ogr.CreateGeometryFromJson(json.dumps(grid["mask"]))
     if geom is None:
-        raise ValueError("无法重建原研究区范围")
+        raise ValueError("无法重建原出图范围")
     geom.AssignSpatialReference(srs)
     driver="MEM" if int(gdal.VersionInfo("VERSION_NUM"))>=3110000 else "Memory"
     data=ogr.GetDriverByName(driver).CreateDataSource("")
@@ -144,7 +144,7 @@ def area_for(grid,win,step=1):
     ds.SetProjection(grid["wkt"])
     ds.SetGeoTransform((grid["extent"][0]+x*pixel,pixel*step,0,grid["extent"][3]-y*pixel,0,-pixel*step))
     if gdal.RasterizeLayer(ds,[1],lyr,burn_values=[1])!=0:
-        raise ValueError("不能确定像元中心是否位于研究区")
+        raise ValueError("不能确定像元中心是否位于出图范围内")
     return ds.ReadAsArray()>0
 
 
@@ -363,7 +363,7 @@ def source_pair(req):
     col,row,radius=req["column"],req["row"],req["radius"]
     single=(col,row,1,1)
     if not area_for(grid,single)[0,0]:
-        raise ValueError("该位置在研究区外")
+        raise ValueError("该位置在出图范围外")
     win,dst,inside=_cutout(grid,col,row,radius)
     x0,y0=win[:2]
     side=radius*2+1

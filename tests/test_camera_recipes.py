@@ -90,7 +90,7 @@ class Recipes(unittest.TestCase):
     def test_recover_only_verified_parameters_no_paths_no_holdout_sun_optional(self):
         a,_=self.save("b",self.fusion,self.batch)
         b,_=self.save("c",self.ortho,a)
-        c,_=self.save("d",self.dom,b)
+        c,_=self.save("d",dict(self.dom,source_review=True),b)
         self.save("e",dict(mode="height_check",purpose="check"),a)
         data=recipes.previous(self.root,self.tid,self.now)
         self.assertEqual([v["id"] for v in data["items"]],[c["id"],b["id"],a["id"]])
@@ -104,6 +104,7 @@ class Recipes(unittest.TestCase):
         self.assertEqual(second["surface"],"stereo")
         self.assertEqual(second["sun_m"],0)
         self.assertTrue(last["transition"])
+        self.assertTrue(last["source_review"])
         self.assertEqual(data["omitted"],0)
 
     def test_manual_inputs_and_non_reproducible_links_exclude_descendants(self):

@@ -251,7 +251,8 @@
     type("task-filter","静海");
     key($("task-filter"),"Enter");
     await until(()=>current.name==="静海着陆区"&&$("status").textContent.includes("静海着陆区"),"切换任务失败");
-    check(!$("task-picker").open&&$("workspace").dataset.view==="study-panel","切换任务后视图错误");
+    check(!$("task-picker").open&&$("workspace").dataset.view==="online-search-panel"&&
+      $("query-panel").getClientRects().length&&!current.region&&!onlineSession,"切换无区空任务未返回检索条件");
     $("status-recent").click();
     check(!$("status-items").textContent.includes("检索测试提示"),"旧任务提示未清除");
     $("status-history").close();

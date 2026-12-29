@@ -30,9 +30,12 @@
     el("bind").disabled=waiting||!s.valid||!el("accept").checked||dirty;
     const region=current.region,bounds=region?.bounds;
     const area=bounds?`经度 ${bounds.west.toFixed(3)}° 至 ${bounds.east.toFixed(3)}° · 纬度 ${bounds.south.toFixed(3)}° 至 ${bounds.north.toFixed(3)}°`:"";
-    el("area").textContent=dirty?"请先保存任务，再按最新研究区检索或绑定。":
-      !region?"尚未设置研究区，请先绘制并保存范围。":`任务版本 ${current.revision} · ${area||"已保存研究区"}`;
-    el("area").classList.toggle("error",dirty||!region);
+    el("area").textContent=dirty?"请先保存任务，再检索或绑定参考 DEM。":
+      region?`任务版本 ${current.revision} · ${area||"已保存研究区"}`:
+      s.online?"在线查找 LOLA 地形需要研究区。也可直接导入本地 DEM。":"本地 DEM 无需画区。检查方案时核对影像和地形的交集。";
+    el("area").classList.toggle("error",dirty||s.online&&!region);
+    el("edit").textContent=region?"调整研究区":"设置研究区";
+    el("edit").hidden=!region&&!s.online&&!dirty;
   }
   async function action(s,fn){
     if(!active(s)||s.busy)return;
@@ -41,9 +44,19 @@
     catch(error){if(active(s))note(error.message,true);}
     finally{if(active(s)){s.busy=false;controls(s);}}
   }
+  // 本地绑定记录文件与高程声明。实际覆盖由检查方案按本次出图范围核实。
+  function bindingMode(s,item){
+    if(!item?.candidate||item.blockers?.length)return "";
+    const coverage=item.coverage?.status;
+    if(coverage==="boundary_samples_inside")return "covered";
+    if(s.online||!item.file_version||!item.checked_at)return "";
+    if(coverage==="not_checked"||coverage==="boundary_samples_outside"&&current.region)return "images";
+    return "";
+  }
   function candidate(s,item){
     s.candidate=item;
-    s.valid=item?.candidate&&item.coverage.status==="boundary_samples_inside";
+    s.binding=bindingMode(s,item);
+    s.valid=!!s.binding;
     el("candidate").hidden=!item;
     el("accept").checked=false;
     if(item){
@@ -60,7 +73,22 @@
       el("properties").textContent=[item.crs_name,spacing,`${item.width} × ${item.height} 像元`,item.band?.type,
         values?"像元值单位 "+values:"像元值单位未标注",
         reference&&reference!=="sphere_1737400"?"高程基准 "+reference:"",humanBytes(item.size)].filter(Boolean).join(" · ");
-      el("coverage").textContent=item.blockers?.length?item.blockers.join("。"):item.coverage.detail;
+      const byImage=s.binding==="images";
+      el("coverage").textContent=byImage?(current.region?
+        item.coverage.detail+"。仍可绑定，按影像出图只取与地形重叠的范围。按研究区裁切需先核实完整覆盖。":
+        "文件检查通过。按影像出图只取与地形重叠的范围，空值和实际高程仍需核验。"):
+        item.blockers?.length?item.blockers.join("。"):item.coverage.detail;
+      el("coverage").classList.toggle("prod-warning",byImage&&!!current.region);
+      if(!s.online&&item.recheck_role){
+        const again=node("button","重新检查这份 DEM","link");
+        again.type="button";
+        again.onclick=()=>{
+          if(!active(s)||s.candidate!==item||s.busy)return;
+          el("path").value=item.path;
+          return action(s,()=>inspectLocal(s));
+        };
+        el("coverage").append(" ",again);
+      }
       if(s.valid&&item.edge_warning)el("coverage").append(node("br"),node("span",item.edge_warning,"prod-warning"));
       if(s.valid&&!s.online&&item.buffer){
         const button=node("button","导入并检查带缓冲的 DEM","link");
@@ -81,18 +109,20 @@
   }
   function localHistory(s,list,choice){
     const select=el("history");
-    select.replaceChildren(new Option("选择已检查的栅格",""));
+    const listed=choice&&list.some(item=>item.id===choice.id);
+    const hints=window.catalogFolderHints?.(list);
+    select.replaceChildren(new Option(choice&&!listed?"改选已检查的 DEM":"选择已检查的栅格",""));
     for(const item of list){
       const file=name(item.path),folder=item.path.slice(0,-file.length);
       const label=file.length>36?file.slice(0,17)+"…"+file.slice(-16):file;
       const run=folder.match(/\/production\/[^/]+\/([a-f0-9]{32})\/results\/dem\/$/);
-      const origin=run?"运行 "+run[1].slice(0,8):folder;
+      const origin=run?"运行 "+run[1].slice(0,8):hints?.get(item.path)||folder;
       const option=new Option((item.bound?"已绑定 · ":"")+label+" · "+origin,item.id);
       option.title=item.path;
       select.add(option);
     }
-    select.value=choice?.id||"";
-    select.title=choice?.path||"";
+    select.value=listed?choice.id:"";
+    select.title=listed?choice.path:"";
     el("history-label").hidden=!list.length;
     select.onchange=()=>{
       if(!active(s))return;
@@ -180,7 +210,7 @@
     }
   }
   async function inspectLocal(s,source=null){
-    candidate(s,null);note("正在检查单波段、月球坐标系与研究区覆盖…");
+    candidate(s,null);note(current.region?"正在检查单波段、月球坐标系与研究区覆盖…":"正在检查单波段、月球坐标系与文件版本…");
     const body=source?{path:source.path,buffer_token:source.buffer.token}:{path:el("path").value};
     const item=await api(url(s,"/import"),"POST",body);
     if(current?.id===s.task&&taskTicket===s.ticket)await loadCatalog();
@@ -319,7 +349,7 @@
         if(!active(s))return;
         const item=items.find(x=>x.id===selected.id);
         if(dirty||current.revision!==revision||s.candidate!==selected||!item?.candidate||
-            !sameCheck(item,selected)||item.coverage.status!=="boundary_samples_inside"){
+            !sameCheck(item,selected)||bindingMode(s,item)!==s.binding||item.coverage.status!==selected.coverage.status){
           candidate(s,null);throw Error("地形或检查记录已更改，请重新导入并检查。");
         }
         const previous=referenceDemDraft,owner=current;

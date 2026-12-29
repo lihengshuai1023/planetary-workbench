@@ -89,16 +89,19 @@
     return (o.successor?"下游作业":"队列")+" · "+o.title+" · "+(queueLabels[o.status]||"待核对")+
       (o.remaining.length&&o.status!=="succeeded"?" · 后续 "+o.remaining.join(" → "):"");
   }
-  const registering=(data,run)=>data.follow?.active&&data.follow.kind==="camera"&&data.follow.source_id===run.id;
+  const adding=(data,id)=>data.lineage?.some(r=>r.id===id&&r.auto_register?.active);
+  const registering=(data,run)=>adding(data,run.id)||
+    data.follow?.active&&data.follow.kind==="camera"&&data.follow.source_id===run.id;
   async function useCameras(run,guided){
     const data=currentData,epoch=taskEpoch();
     if(submitting())return;
     if(changesPending())throw Error("任务有变动，请保存后刷新。");
-    if(!confirm("核对并登记运行 "+run.id.slice(0,8)+" 的 "+run.camera_inputs.total+" 景相机影像，带入"+
+    if(!confirm("核对运行 "+run.id.slice(0,8)+" 的 "+run.camera_inputs.total+" 景相机影像，带入"+
       (guided?"正射辅助构网":"控制网")+"？已有文件复用，匹配和平差需另行确认。"))return;
     const fresh=await api("tasks/"+task+"/workflow-board","POST",{route,focus});
     if(!live()||currentData!==data||taskEpoch()!==epoch||submitting())return;
     const latest=fresh.lineage.find(r=>r.id===run.id);
+    if(latest?.removed_cameras)throw Error("有相机影像已移除。请在原运行中定位已移除项，按需恢复。");
     if(registering(fresh,run)||fresh.follow?.receipt!==data.follow?.receipt)
       throw Error("后台接续已变化，请刷新检查登记进度。");
     if(changesPending()||fresh.task_id!==task||fresh.revision!==data.revision||!latest?.current||
@@ -169,7 +172,7 @@
       if(s.horizontal_m!=null)pieces.push("目标平面 RMSE "+fmt(s.horizontal_m)+" m");
       if(s.budget!=null)pieces.push("下载预算 "+humanBytes(s.budget));
     }else pieces.push("可设置格距、覆盖、精度和下载预算。");
-    add(card("研究区与目标",d.has_region?"区域已保存":"没有研究区",pieces.join(" · "),d.has_region?"read":"warn","region"),
+    add(card("研究区与目标",d.has_region?"已保存 · 用于选片":"区域可选",pieces.join(" · "),"read","region"),
       button("编辑区域",editRegion));
     const a=d.acquisition,p=a?.selection;
     const batches=downloadProgress(a);
@@ -225,10 +228,12 @@
     }
     if(route==="catalog"||route==="mosaic")return out;
     const ref=d.reference_dem,needs=["reference","dom"].includes(route);
-    add(card("参考 DEM",ref?.preparation_ready?"前置检查通过":ref?.configured?"待复核":needs?"待指定":"可选",
-      ref?.preparation_ready?"头部、高程声明和边界采样已核对，实际空洞仍需检查。":ref?.configured?
-      ref.blockers.join("。"):needs?"本地导入与在线检索均可绑定任务地形。":"可用于预投影、共同形状面或外部对照。",
-      ref?.preparation_ready?"read":needs?"warn":"","reference"),
+    const bound=ref?.metadata_ready||ref?.preparation_ready;
+    add(card("参考 DEM",ref?.preparation_ready?"研究区边界已核对":bound?"已绑定":ref?.configured?"待复核":needs?"待指定":"可选",
+      ref?.preparation_ready?"已核对头部、高程声明和研究区边界采样，出图范围和实际空洞仍需检查。":bound?
+      (d.has_region?"研究区覆盖未通过。按影像出图可继续，检查方案时核对交集。":"按影像出图无需画区，检查方案时核对地形覆盖。"):ref?.configured?
+      ref.blockers.join("。"):needs?"可直接导入本地地形，或按研究区查找 LOLA 地形。":"可用于预投影、共同形状面或外部对照。",
+      bound?"read":needs?"warn":"","reference"),
       button("本地 DEM",()=>$("prod-local-dem").click()),button("检索 LOLA",()=>$("prod-lola").click()));
     const h=d.historical_camera_sampling;
     add(card("相机与辅助数据","历史采样",
@@ -356,10 +361,12 @@
       }
       if(run.retargeted_inputs?.length)row.copy.append(node("p","按当前目标重新评估融合 DEM。沿用原目标的上游批次 · "+
         run.retargeted_inputs.map(id=>id.slice(0,8)).join("、")));
-      if(run.camera_inputs&&run.current&&run.target_match&&!registering(d,run)){
+      if(run.removed_cameras){
+        row.copy.append(node("p",run.removed_cameras+" 景相机影像已从本地输入移除，打开记录可逐项恢复。"));
+      }else if(run.camera_inputs&&run.current&&run.target_match&&!registering(d,run)){
         const c=run.camera_inputs;
-        row.copy.append(node("p","相机影像已登记 "+c.registered+"/"+c.total+" 景。进入构网前将逐景复核。"));
-        row.tools.append(button("登记并带入控制网",()=>useCameras(run,false),false,"cameras"));
+        row.copy.append(node("p","相机影像已加入本地输入 "+c.registered+"/"+c.total+" 景。进入构网前将逐景复核。"));
+        row.tools.append(button(c.registered===c.total?"带入控制网":"加入并带入控制网",()=>useCameras(run,false),false,"cameras"));
         if(c.guided)row.tools.append(button("用正射辅助构网",()=>useCameras(run,true),false,"guided"));
       }
       const show=(layers)=>{
@@ -433,11 +440,13 @@
       const label=(name,text,b)=>result(name,"用选定运行的冻结成果检查参数，确认后才能执行。",text,()=>inspect(top,b));
       if(top.preparation){
         if(net?.via_camera&&net.matches&&net.current)return networkStep();
+        if(top.removed_cameras)return result("核对已移除的相机影像",top.removed_cameras+
+          " 景已从本地输入移除。如要使用原组合，请打开记录，定位已移除项并逐景恢复。","打开记录",()=>inspect(top));
         if(registering(d,top))return result("等待后台登记","登记结束后可复核相机并带入控制网。","查看运行",()=>inspect(top));
         const c=top.camera_inputs;
         if(!c)return result("核对相机准备结果","没有找到全组可登记的相机，请核对步骤和输入记录。","查看记录",()=>inspect(top));
-        return result("从相机成果准备控制网","与当前勾选对应的 "+c.total+" 景已准备，已登记 "+c.registered+
-          " 景。将逐景复核并带入构网，匹配和平差需另行确认。",c.guided?"用正射辅助构网":"登记并带入控制网",()=>useCameras(top,c.guided));
+        return result("从相机成果准备控制网","与当前勾选对应的 "+c.total+" 景已准备，已加入本地输入 "+c.registered+
+          " 景。将逐景复核并带入构网，匹配和平差需另行确认。",c.guided?"用正射辅助构网":c.registered===c.total?"带入控制网":"加入并带入控制网",()=>useCameras(top,c.guided));
       }
       if(top.mode==="pairs"&&top.pairs?.succeeded&&top.pair_mode==="local")
         return result("逐对复核 DEM","本地像对独立重建。若要融合，请先在控制网联合平差，再按同一版相机组对。","查看成果",()=>inspect(top));
@@ -475,12 +484,8 @@
       }
       return result("核对已生成的文件","可从运行记录查看报告、登记成果，或回到处理页准备下一步。","查看记录",()=>inspect(top));
     }
-    if(route==="catalog"&&isBlank(d))
-      return result("选择影像来源","按区域查找时先划定范围。已有影像编号可直接检索，已有文件可从本地导入。","划定研究区",editRegion);
-    if(!d.has_region&&d.catalog_count&&["dem","stereo_dom","mosaic","dom","reference"].includes(route))
-      return result("选择出图范围","用已有影像制图，可在「影像处理」选择「按影像范围出图」。若需按指定区域裁切，请先保存研究区。","前往影像处理",()=>go("production-panel"));
-    if(!d.has_region&&route!=="catalog")
-      return result("先划定研究区","区域制图需要保存范围，才能按区域检索、选片和核对覆盖。已有影像可直接从本地输入开始。","划定研究区",editRegion);
+    if(route!=="mosaic"&&isBlank(d))
+      return result("选择影像来源","按编号、日期或分辨率检索，也可直接导入本地影像。研究区用于选片和覆盖分析，成图时另选范围。","直接检索影像",window.workbenchView.openSearchForm);
     if(route==="mosaic"&&!d.catalog_count)return result("导入已有正射影像","选择单波段月球正射 GeoTIFF，无需重新准备相机和地形。","导入本地影像",importLocal);
     const p=d.acquisition?.selection,s=p?.stereo;
     const pair=["dem","stereo_dom"].includes(route);
@@ -515,7 +520,7 @@
         return result("核对下载批次",batches.summary+"。"+guidance,"查看传输批次",window.workbenchView.inspectPending);
       }
       if(d.acquisition.manifests)return result("核对下载清单","已保存 "+d.acquisition.manifests+" 份清单。请核对区域、文件和目标目录。","下载清单",()=>go("manifest-panel"));
-      if(d.acquisition.searches)return result("继续选片","可查看历史检索，核对研究区和已勾选的影像后保存清单。","在线检索",()=>go("online-search-panel"));
+      if(d.acquisition.searches)return result("继续选片","可查看历史检索，核对检索条件和已勾选的影像后保存清单。","在线检索",()=>go("online-search-panel"));
     }
     if(!d.catalog_count)return result("准备影像","可以在线选片并保存下载清单，也可直接导入已有的本地影像。","在线检索",()=>go("online-search-panel"));
     if(route==="catalog"&&d.audit){
@@ -530,14 +535,16 @@
     }
     if(!d.selected_inputs||d.known_problem_inputs||d.label_review.non_moon||d.label_review.conflicts)
       return result("核对本地输入",d.selected_inputs?"上次检查发现文件或标签问题，请逐项复核。":"在本地输入中勾选本次要处理的影像。","选择影像",()=>go("input-panel"));
+    if(route==="mosaic"&&d.selected_non_ortho)
+      return result("核对镶嵌输入","勾选中有 "+d.selected_non_ortho+" 份地形或其他非正射图层。请只勾选用于镶嵌的正射影像或 DOM。","核对本地输入",()=>go("input-panel"));
     if(route==="mosaic"&&d.selected_tiffs!==d.selected_inputs)
       return result("核对镶嵌输入","已勾选 "+d.selected_inputs+" 项，其中 "+d.selected_tiffs+" 项是 TIFF。请只勾选已有正射影像，地形文件单独绑定。","核对本地输入",()=>go("input-panel"));
     if(route==="catalog"&&d.audit?.current&&d.audit.status==="completed")
       return result("已选文件属性审计完成","已核对 "+d.audit.count+" 项。可在本地输入导出勾选清单。内容和科学质量仍待核验。","查看清单",()=>go("input-panel"));
     if(route==="catalog")return result("核对已选文件",d.audit&&!d.audit.current?
       "配置或勾选已改变，请对本次输入重新审计。":"可批量审计文件属性。影像有效性和精度需要另外核验。","打开文件审计",()=>$("audit-open").click());
-    if(["reference","dom"].includes(route)&&!d.reference_dem?.preparation_ready)
-      return result("绑定参考地形","选择与研究区对应的地形，并核对其高程基准。","导入或检索 DEM",()=>$("prod-local-dem").click());
+    if(["reference","dom"].includes(route)&&!d.reference_dem?.preparation_ready&&!d.reference_dem?.metadata_ready)
+      return result("绑定参考地形","选择覆盖影像的地形，并核对其高程基准。","导入或检索 DEM",()=>$("prod-local-dem").click());
     if(route==="dem"&&d.selected_inputs>2&&d.selected_ids.length===d.selected_inputs)
       return networkStep()||result("用本地影像批量选对","从勾选的 "+d.selected_inputs+" 景中筛选互补像对，逐对生成 DEM。要融合地形，可先准备相机并联合平差。",
         "推荐与选择像对",()=>window.productionUI.prepareWorkflow("dem",d.selected_ids,()=>live()&&currentData===d));
@@ -560,7 +567,7 @@
   function milestones(data){
     const row=node("ol",undefined,"wf-path");
     row.setAttribute("aria-label","生产方案 · "+data.route_name);
-    const labels={done:"已完成",active:"进行中",wait:"待准备",record:"有记录",review:"待复核"};
+    const labels={done:"已完成",active:"进行中",wait:"待准备",record:"有记录",review:"待复核",optional:"可选"};
     for(const step of data.path.stages){
       const item=node("li"),run=data.lineage.find(x=>x.id===step.run);
       const text=run?button(step.name,()=>inspect(run)):node("span",step.name);
@@ -639,6 +646,7 @@
       actions.append(button("收起记录",()=>submit({action:"dismiss",receipt:f.receipt}),false,"follow-dismiss"));
     }
     if(!h||focus==="current"||data.route!==data.goal_route)return false;
+    if(h.kind==="camera"&&adding(data,h.id))return false;
     const retry=f?.status==="blocked"&&f.signature===h.key;
     if(!h.pending&&!retry)return false;
     const start=button(retry?"重新核验并登记":"退出后也登记",()=>{
@@ -676,11 +684,13 @@
         const fresh=await api("tasks/"+owner+"/workflow-board","POST",{route,focus});
         if(!valid()||!waiting)return;
         const next=fresh.path.handoff;
+        if(camera&&fresh.lineage[0]?.id===h.id&&fresh.lineage[0].removed_cameras)
+          throw Error("有相机影像已移除，已停止接续。请在原运行中核对已移除项。");
         if(fresh.follow?.active||fresh.follow?.receipt!==data.follow?.receipt)
           throw Error("后台接续已变化，请刷新检查登记进度。");
         if(fresh.task_id!==owner||!next||next.key!==h.key||changesPending()||current.revision!==fresh.revision)
           throw Error("输入、方案或运行状态已变化，已停止接续。请刷新检查原记录。");
-        if(next.pending){
+        if(next.pending||camera&&adding(fresh,h.id)){
           note((camera?"相机准备":"下载批次")+" "+tag+" 尚在进行。完成后仅接续一次，离开本页会停止等待。");
           watchTimer=setTimeout(()=>goNext().catch(failed),10000);
           return;
@@ -725,7 +735,9 @@
       waiting=true;start.textContent="停止等待";
       try{await goNext();}catch(e){failed(e);}
     },false,"follow");
-    if(h.pending)desc.append(node("p","本页等待可直接进入下一步。需要切页或关窗时，请选「退出后也登记」，之后回总览复核。","muted"));
+    if(h.pending)desc.append(node("p",camera&&adding(data,h.id)?
+      "相机成果自动加入本地输入。留在本页等待可接着带入控制网，离开后仍会自动加入。":
+      "本页等待可直接进入下一步。需要切页或关窗时，请选「退出后也登记」，之后回总览复核。","muted"));
     actions.append(start);
   }
 
@@ -833,12 +845,12 @@
     el("restore").hidden=!preview;
     el("focus-label").hidden=!data.runs.length;
     el("basis-note").textContent=(preview?"仅预览，任务类型未改变。":"切换路线仅影响此页建议。")+
-      (data.lineage.length?"依据运行 "+data.lineage[0].id.slice(0,7)+" 及其来源。":"依据已保存的研究区和当前任务输入。");
+      (data.lineage.length?"依据运行 "+data.lineage[0].id.slice(0,7)+" 及其来源。":"依据当前任务输入和设置。");
     desc.append(node("h3",(preview?"预览建议 · ":"下一步 · ")+next.name),node("p",next.why));
-    const chooseSource=blank&&route==="catalog"&&!showQueue;
-    if(chooseSource)actions.append(button("直接检索影像",window.workbenchView.openSearchForm,false,"search"));
+    const chooseSource=blank&&route!=="mosaic"&&!showQueue;
+    if(chooseSource)actions.append(button("按区域查找",editRegion,false,"region"));
     if(!data.lineage.length){
-      if(!data.has_region||!data.catalog_count){
+      if(!data.catalog_count){
         if(next.action!==importLocal)actions.append(button("导入本地影像",importLocal,false,"import"));
       }else if(route!=="catalog")actions.append(button("处理设置",()=>go("production-panel")));
     }

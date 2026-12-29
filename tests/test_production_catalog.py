@@ -57,6 +57,48 @@ class InputStages(unittest.TestCase):
                 self.assertNotIn("metadata", row)
                 self.assertFalse(row["selected"])
 
+    def test_directory_label_read_is_opt_in_and_preserves_the_original_selection(self):
+        folder = self.home / "原片"
+        folder.mkdir()
+        raw = nac(folder / "unlabelled.img")
+        self.catalog.import_path(self.task, str(folder))
+        (entry,) = self.listed().values()
+        self.assertEqual(entry["input_stage"], "unknown")
+        self.assertTrue(entry["can_read_label"])
+        self.catalog.select_all(self.task, True)
+        self.catalog.read_label(self.task, entry["id"])
+        (updated,) = self.listed().values()
+        self.assertNotIn("can_read_label", updated)
+        self.assertEqual(updated["input_stage"], "raw")
+        self.assertEqual(updated["path"], str(raw))
+        self.assertTrue(updated["selected"])
+
+    def test_nac_stage_needs_radiometry_and_complete_camera_tables(self):
+        from test_cube_import import cube
+        radiometry = "Group = Radiometry\nRadiometricType = AbsoluteRadiance\nEnd_Group\n"
+        tables = ["InstrumentPointing", "InstrumentPosition", "BodyRotation", "SunPosition"]
+        for name, extra, count, expected in (
+            ("cal", radiometry, 0, "calibrated"),
+            ("all", radiometry, 4, "camera"),
+            ("none", "", 4, "unknown"),
+            ("incomplete", radiometry, 3, "unknown"),
+            ("duplicate", radiometry * 2, 4, "unknown"),
+            ("mapped", radiometry + "Group = Mapping\nMapProjectionName = PolarStereographic\nEnd_Group\n", 4, "unknown"),
+        ):
+            with self.subTest(name=name):
+                table = "".join(f"Object = Table\nName = {t}\nEnd_Object\n" for t in tables[:count])
+                text = cube().split(b"End_Object\nObject = History")[0].decode("ascii")
+                data = text + extra + "End_Object\n" + table + "End\n"
+                path = self.home / (name + ".cub")
+                path.write_bytes(data.encode("ascii").ljust(4096, b" ") + b"pixel")
+                self.catalog.import_path(self.task, str(path))
+                with patch.object(Path, "open", side_effect=AssertionError("list must not read pixels")):
+                    item = next(v for v in self.listed().values() if v["path"] == str(path))
+                self.assertEqual(item["input_stage"], expected)
+                self.assertFalse(item.get("can_read_label"))
+                self.assertFalse(item["selected"])
+                self.assertEqual(item["source_run"], "")
+
     def test_xml_and_conflicting_metadata(self):
         for stem, level, expected in (("M013142801SE", "Raw", "raw"),
                                       ("M013142801SC", "Calibrated", "cdr")):
@@ -106,6 +148,40 @@ class InputStages(unittest.TestCase):
             row = self.listed()[key]
             self.assertEqual(row["workbench_product"], "count")
             self.assertEqual((row["input_stage"], row["source_run"]), ("unknown", ""))
+
+    def test_delivery_roles_and_mosaic_filter_use_the_same_evidence(self):
+        from planetary_workbench.raster_metadata import non_ortho
+        cases = [
+            ({"workbench_role":"product", "height_reference":"sphere_1737400"}, True),
+            ({"workbench_role":"count"}, True),
+            ({"workbench_role":"issue_bits"}, True),
+            ({"workbench_role":"gap_id"}, True),
+            ({"workbench_product":"ortho", "workbench_role":"contributors"}, True),
+            ({"workbench_role":"product"}, False),
+            ({"workbench_product":"mosaic", "workbench_role":"product"}, False),
+            ({}, False),
+        ]
+        ids = []
+        for n, (header, blocked) in enumerate(cases):
+            path = self.home / (str(n)+".TIFF")
+            path.write_bytes(b"fixture")
+            key = self.add(path)
+            ids.append(key)
+            self.assertEqual(non_ortho(header), blocked)
+            with self.store.connection() as db:
+                db.execute("UPDATE products SET metadata=json_set(metadata,'$.raster_metadata',json(?)) WHERE id=?",
+                           (json.dumps(header), key))
+        self.add(shadow(self.home / "image.cub"))
+        self.assertEqual(inputs(self.store, self.task, selected_tiffs_only=True), [])
+        self.catalog.select_all(self.task, True)
+        with patch.object(Path, "open", side_effect=AssertionError("must not read TIFF values")):
+            rows = self.listed()
+            filtered = inputs(self.store, self.task, selected_tiffs_only=True)
+        self.assertEqual(filtered, [rows[k] for k in ids])
+        for key, (_, blocked) in zip(ids, cases):
+            self.assertEqual(bool(rows[key].get("non_ortho")), blocked)
+            if blocked:
+                self.assertEqual(rows[key]["input_stage"], "unknown")
 
     def test_legacy_receipt_and_input_version(self):
         original = shadow(self.home / "source.cub")

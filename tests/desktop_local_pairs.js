@@ -26,7 +26,9 @@
       $("prod-local-route").textContent.includes("接续正射"),"多对进入立体 DEM 与 DOM 时未说明处理路径");
     mode.value="dem";mode.dispatchEvent(new Event("change",{bubbles:true}));
     const extent=$("prod-output-scope");
-    check(extent.value==="task"&&extent.getClientRects().length,"按研究区裁切应是默认选项");
+    check(extent.value==="images"&&extent.getClientRects().length,"保存了研究区也应默认按影像范围出图");
+    extent.value="task";extent.dispatchEvent(new Event("change",{bubbles:true}));
+    check(!ui.imageScope(),"明确选择裁切时应按研究区处理");
     extent.value="images";extent.dispatchEvent(new Event("change",{bubbles:true}));
     check(ui.imageScope()&&!$("prod-scope-note").hidden,"未切到整幅影像范围");
     click("prod-local-pairs");

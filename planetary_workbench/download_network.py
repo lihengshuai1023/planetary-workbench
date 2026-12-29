@@ -79,6 +79,18 @@ class _BoundHTTPS(http.client.HTTPSConnection):
         self._create_connection = _connect
 
 
+def direct_state():
+    """The current file when using the physical link, otherwise None."""
+    return _active.get()
+
+
+def bound_https(host, timeout):
+    """Use the same physical DNS and socket binding as the urllib handler."""
+    if direct_state() is None:
+        raise DirectUnavailable(_HINT)
+    return _BoundHTTPS(host, timeout=timeout)
+
+
 class _DirectHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
         return self.do_open(_BoundHTTPS, req, context=self._context)

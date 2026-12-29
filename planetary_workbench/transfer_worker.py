@@ -1,8 +1,9 @@
-"""独立月球归档下载进程。只读取已保存的计划，不接受命令或任意请求地址。"""
+"""独立归档下载进程。只读取已保存的计划，不接受命令或任意请求地址。"""
 
 import argparse
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from copy import copy
 import errno
 import fcntl
@@ -130,9 +131,13 @@ class Transfer:
             raise ValidationError("文件大小与配套 XML 的声明不符")
         stream.seek(0)
         limit = archive.MAX_LABEL if file["filename"].lower().endswith(".xml") else 4096
-        label = archive.validate_header(file["filename"], stream.read(limit))
+        callisto = file.get("target") == "Callisto"
+        label = None if callisto else archive.validate_header(file["filename"], stream.read(limit))
         sha, md5 = hash_stream(stream, info.st_size, self.poll)
         digest = sha.hexdigest()
+        if callisto:
+            from .callisto_catalog import verify_download
+            verify_download(file, stream, info.st_size, digest, md5.hexdigest())
         if state.get("alternate"):
             proof = state["alternate"]
             alternate.verify(stream, file, proof, md5.hexdigest(), info.st_size)
@@ -423,7 +428,11 @@ class Transfer:
                     # 只有完整读到响应末尾、响应摘要也通过后才保存此标记。
                     # 在回读核对期间暂停时，继续操作只需重新回读，无需下载第二份。
                     if not state.get("ready_sha256"):
-                        digest = aria_download.accelerated(self, parent, stream, file, state, part)
+                        if file.get("target") == "Callisto" and file["scene_id"] == "usgs":
+                            from . import callisto_ranges
+                            digest = callisto_ranges.accelerated(self, parent, stream, file, state)
+                        else:
+                            digest = aria_download.accelerated(self, parent, stream, file, state, part)
                         if digest is None:
                             state["download_method"] = "内置下载"
                             digest = self.fetch_with_retry(parent, stream, file, state)
@@ -567,7 +576,19 @@ def _run_file(worker, file, state):
     return None, False
 
 
+SSI_SLOTS = 6
+
+
+def _ssi(file):
+    # Only the built-in Galileo index can supply these frozen files.
+    return file.get("target") == "Callisto" and file["role"] == "raw" and not file.get("instrument")
+
+
 def _parallel_size(worker, file, state):
+    if worker.job["mode"] == "download" and _ssi(file):
+        # No HEAD round-trip just to schedule an 800 × 800 SSI segment.
+        # Reserve conservatively. fetch() checks the real length before writing.
+        return state.get("total_bytes") or 2 * 1024**2
     if (worker.job["mode"] != "download" or state.get("engine") not in ("aria2-6", download_tuning.ENGINE)
             or not aria_download.shadowcam_cub(file) or not file.get("label_id")
             or not shutil.which("aria2c")):
@@ -586,10 +607,11 @@ def _run_files(worker, files, states):
     remaining = deque(range(len(files)))
     positions = {file["id"]: i for i, file in enumerate(files)}
     live = worker.job["mode"] == "download"
+    ssi = live and any(_ssi(file) for file in files)
     tuning = None
     if live and states[0].get("engine") == download_tuning.ENGINE:
         tuning = worker.tuning = download_tuning.Tuning(worker.store, states[0]["network"])
-    capacity = max(download_tuning.PROFILES) if tuning else 2
+    capacity = SSI_SLOTS if ssi else max(download_tuning.PROFILES) if tuning else 2
     halt = False
 
     def collect(file, result):
@@ -614,7 +636,7 @@ def _run_files(worker, files, states):
                 tuning.result(not result[0])
             collect(files[index], result)
 
-    with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="shadowcam") as pool:
+    with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="ssi" if ssi else "shadowcam") as pool:
         while not halt:
             if len(pending) == capacity or any(f.done() for f in pending):
                 drain()
@@ -645,9 +667,18 @@ def _run_files(worker, files, states):
                     if not any(i == index for i, _ in pending.values()) and file["id"] not in failed:
                         remaining.popleft()
                     continue
-                disk = os.statvfs(worker.job["target_directory"])
+                if not size:
+                    drain()
+                    continue
+                if ssi:
+                    # No preceding XML labels here. The first thread may still
+                    # be opening the new destination when the next is scheduled.
+                    with archive.directory(worker.job["target_directory"], create=True) as folder:
+                        disk = os.fstatvfs(folder)
+                else:
+                    disk = os.statvfs(worker.job["target_directory"])
                 needed = 2 * (size + sum(n for _, n in pending.values())) + archive.RESERVE
-                if not size or disk.f_bavail * disk.f_frsize < needed:
+                if disk.f_bavail * disk.f_frsize < needed:
                     drain()
                     continue
             if tuning and size:
@@ -659,7 +690,7 @@ def _run_files(worker, files, states):
                 state.update(smart_connections=count, smart_slots=slots)
             remaining.popleft()
             if size:
-                pending[pool.submit(_run_file, copy(worker), file, state)] = (index, size)
+                pending[pool.submit(copy_context().run, _run_file, copy(worker), file, state)] = (index, size)
             else:
                 collect(file, _run_file(worker, file, state))
         while pending:
@@ -678,7 +709,12 @@ def _execute_attempt(store, job_id):
     try:
         job, files, states = store.frozen(job_id)
         transfer = Transfer(store, job, files)
-        failed = _run_files(transfer, files, states)
+        if files[0].get("target") == "Callisto" and job["mode"] == "download":
+            from . import callisto_http
+            with callisto_http.batch(files):
+                failed = _run_files(transfer, files, states)
+        else:
+            failed = _run_files(transfer, files, states)
         try:
             link_stereo(store, job, transfer.poll)
         except Stopped:

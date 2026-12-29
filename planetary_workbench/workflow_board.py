@@ -389,7 +389,12 @@ def _runs(service, task, route, focus, targets, warnings, refs,versions=None):
                 rec["components"]=(len({v["id"] for v in snap["ortho_bindings"]}) if snap.get("ortho_bindings") else
                                    len(snap["camera_solution"].get("components",[])))
             if rec["preparation"]:
+                from .catalog import removed_paths
                 rec["camera_inputs"] = _camera_inputs(run,snap,state,invalid,refs)
+                with service.store.connection() as db:
+                    missing = production.removed_steps(run, state, removed_paths(db, tid), kind="camera")
+                if missing:
+                    rec["removed_cameras"] = len(missing)
             if state.get("compute"):
                 try:
                     rec["order"] = _order(service,state)
@@ -442,6 +447,12 @@ def board(service, tid, body):
     if route=="mosaic":
         graph["selected_tiffs"] = sum(p["id"] in selected and p["path"].lower().endswith((".tif",".tiff"))
                                       for p in refs)
+        graph["selected_non_ortho"] = 0
+        if graph["selected_tiffs"]:
+            from .production_catalog import inputs
+            graph["selected_non_ortho"] = sum(
+                1 for item in inputs(service.store, tid, selected_tiffs_only=True)
+                if item["id"] in selected and item.get("non_ortho"))
     tools = {tool["name"]: tool for tool in environment["tools"]}
     for node in graph["nodes"]:
         if node["tool"]:
@@ -510,6 +521,8 @@ def board(service, tid, body):
             or production_targets.get(service.store, tid) != targets):
         raise ValidationError("检查期间任务或生产目标发生变化，请刷新处理规划")
     from .workflow_path import describe
+    from .production_registration import attach
+    attach(service.store, tid, [item for item in graph["lineage"] if "attempt" in item and "hash" in item])
     graph["path"]=describe(graph,refs)
     from .workflow_follow import current
     graph["follow"]=current(service,tid)

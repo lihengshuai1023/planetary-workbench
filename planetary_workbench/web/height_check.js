@@ -33,7 +33,6 @@
   }
   function populate(s,back){
     const ext=external(),choices=ext?s.surveys:s.collections;
-    e("kind").options[0].textContent="LOLA 光斑（冻结分组）";
     e("laser").hidden=e("diameter").parentNode.hidden=e("footprint").hidden=ext;
     e("survey").hidden=!ext;e("survey").open=ext&&(!choices.length||e("file").files.length>0);
     e("role").value=ext?"check":"tune";e("role").disabled=ext;
@@ -91,7 +90,7 @@
     if(compare)return message(!count?"对照组在区内没有可用光斑，请更换点集。":
       "仅比较有光斑位置的 DEM 高差，不参与拟合或独立终检。核对基准后点击「检查方案」。");
     message(!c?(external()?"请按表头填写外部检核点并冻结。":"请先获取本区激光点并冻结分组，或切换到外部检核点 CSV。"):!count?"当前用途没有留出光斑，请切换用途或点集。":
-      purpose==="check"&&!e("confirm").checked?"实际使用终检组之前，请确认已冻结成果。":"请检查研究区、基准和点集版本。");
+      purpose==="check"&&!e("confirm").checked?"实际使用终检组之前，请确认已冻结成果。":"请检查出图范围、基准和点集版本。");
   }
   function read(s){
     const data=selected(s);
@@ -107,6 +106,10 @@
   }
   async function open(run,step){
     const s=session={run,step,path:`tasks/${run.task_id}`,collections:[],surveys:[],ticket:0};
+    if(run.snapshot?.output_scope==="images"){
+      const file=step.files?.find(item=>item.role==="product");
+      s.dem={run:run.id,hash:run.hash,step:step.id,sha256:file?.sha256};
+    }
     e("form").reset();clearImport();e("data").replaceChildren();
     populate(s);
     e("fields").disabled=e("check").disabled=e("queue").disabled=e("start").disabled=true;
@@ -114,17 +117,20 @@
     e("count").textContent="";e("checks").replaceChildren();
     const res=step.result.raster.resolution_m;
     e("diameter").max=String(Math.min(200,(res||12.5)*16));
-    e("info").textContent=[run.snapshot.title,run.id?.slice(0,8),step.label,`${num(res)} m 格距`].filter(Boolean).join(" · ");
+    e("info").textContent=[run.snapshot.title,run.id?.slice(0,8),step.label,`${num(res)} m 格距`,s.dem?"按影像出图范围取点":""].filter(Boolean).join(" · ");
     dialog.showModal();dialog.scrollTop=0;
     await loadData(s);
   }
   async function loadData(s,back){
     message("读取本任务的冻结点集…");e("fields").disabled=true;
     try{
-      const history=await api(s.path+"/laser/history");
+      const history=s.dem?await api(s.path+"/laser/history","POST",{dem_scope:s.dem}):await api(s.path+"/laser/history");
+      if(s.dem&&!Object.keys(s.dem).every(k=>s.dem[k]&&s.dem[k]===history.dem_scope?.[k]))
+        throw Error("点集与本次 DEM 的出图范围无法核对，请重新打开检验。");
       if(!alive(s))return;
-      s.collections=history.collections.filter(c=>c.frozen&&!c.previous);
-      s.surveys=(history.surveys||[]).filter(c=>!c.previous);
+      const compatible=c=>s.dem?c.previous===false:!c.previous;
+      s.collections=history.collections.filter(c=>c.frozen&&compatible(c));
+      s.surveys=(history.surveys||[]).filter(compatible);
       populate(s,back);
     }catch(error){
       if(!alive(s))return;
@@ -191,8 +197,10 @@
       try{info.csv=new TextDecoder("utf-8",{fatal:true}).decode(data);}
       catch{throw Error("点表编码有误。请将 CSV 另存为 UTF-8 后重新选择。");}
       if(!alive(s))return;
+      if(s.dem)info.dem_scope=s.dem;
       const item=await api(s.path+"/laser/external","POST",info);
       if(!alive(s))return;
+      if(s.dem&&item.previous!==false)throw Error("外部检核点与 DEM 出图范围无法核对，请重新读取。");
       s.surveys=[item,...s.surveys.filter(c=>c.id!==item.id)];
       s.busy=false;clearImport();populate(s);
     }catch(err){
@@ -209,7 +217,7 @@
     // 保留当前 DEM 和直径，取消原预检和终检确认。返回只重读分组，不触发取样。
     e("role").value="tune";e("confirm").checked=false;reset();
     const ticket=s.ticket;
-    return window.laserUI.open({id:old?.id,resume(choice){
+    return window.laserUI.open({id:old?.id,dem:s.dem,region:s.run.snapshot?.region,resume(choice){
       if(!alive(s)||s.ticket!==ticket||external())return;
       return loadData(s,{choice:choice||old});
     }});
@@ -496,10 +504,10 @@
     if(mask&&[mask.centre,mask.neighbour,why.edge,main.count,main.valid].every(n=>Number.isSafeInteger(n)&&n>=0)&&
        mask.centre+mask.neighbour>0&&mask.centre+mask.neighbour<=why.edge&&why.edge<=main.count-main.valid){
       const parts=[mask.centre&&"所在格中心在区外 "+num(mask.centre)+" 点",
-        mask.neighbour&&"插值邻格超出研究区 "+num(mask.neighbour)+" 点"].filter(Boolean);
+        mask.neighbour&&"插值邻格在出图范围外 "+num(mask.neighbour)+" 点"].filter(Boolean);
       body.append(node("p","边界项中，"+parts.join("，")+"。这些点计入候选数，无法取值。","muted"));
     }else if(!mask&&(why.missing_cell||why.missing_neighbour)){
-      body.append(node("p","这份记录未区分区内缺测和边界裁切。请结合研究区边界核对。","muted"));
+      body.append(node("p","这份记录未区分区内缺测和边界裁切。请结合出图范围核对。","muted"));
     }
     let method=sampling(diameter,source);
     if(source==="matched")method=diameter?method+(r.quadrature===36?"，36 点平均":""):"中心双线性取值";
@@ -518,7 +526,7 @@
         bad[0]?"统计待核对，未判定。":issue||"暂无独立依据判定是否达标。";
       body.append(node("p",`目标高程 RMSE ${num(r.target_m)} m · ${text}`));
     }
-    if(!q&&!bad[0])body.append(node("p","请核对点位基准、研究区和 DEM 缺测位置，另选有完整邻域的检核点。"));
+    if(!q&&!bad[0])body.append(node("p","请核对点位基准、出图范围和 DEM 缺测位置，另选有完整邻域的检核点。"));
     const all=node("details");
     all.append(node("summary",(r.layers.length>1?"检验依据、分源与同点对照":"检验依据与高差统计")+(byOrbit?" · 逐轨明细":"")));
     if(byOrbit)orbitTable(all,profile);

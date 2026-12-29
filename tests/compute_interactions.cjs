@@ -5,6 +5,7 @@ const els=new Map(),calls=[],timers=new Map();
 const element=(tag,textContent="")=>({
   tag,textContent,children:[],dataset:{},classList:{toggle(){},remove(){},add(){}},
   set id(v){els.set(v,this);},setAttribute(k,v){this[k]=v;},focus(){},closest(){return null;},
+  scrollIntoView(){this.scrolled=true;},
   append(...kids){this.children.push(...kids);},prepend(...kids){this.children.unshift(...kids);},
   replaceChildren(...kids){this.children=kids;},add(k){this.children.push(k);},
   querySelector(){return this.inner||=element("div");},querySelectorAll(){return [];},
@@ -25,7 +26,7 @@ const pending=()=>{
 const action=(name,box=el("cq-list"))=>box.dataset.act===name?box:box.children.map(v=>action(name,v)).find(Boolean);
 const visible=()=>el("cq-dialog").open;
 const submit=()=>el("cq-form").onsubmit({preventDefault(){}});
-const pause={west:pending(),east:pending(),slow:pending()};
+const pause={west:pending(),east:pending(),slow:pending(),link:pending()};
 const route={transport:"ssh",alias:"lab",identity:"test",retry_scope:"approved",reuse_limit:9000,
   label:"融合",files:1,volume:8000,signature:"abc",protocol:10};
 const runtime={python:"p",gdal:"g",proj:"s",numpy:"n",scipy:"r"};
@@ -37,6 +38,7 @@ const config={parallel:2,cpu:4,ram_mib:4096,ram_keep_mib:4096,disk_keep_mib:4096
 const job=id=>({id:"job-"+id,task_id:id,status:id==="node"?"held":"running",attempts:4,engine:"production",order_stamp:"stamp-"+id,
   info:{title:id,token:"token",summary:"test",steps:5,node:"融合",revision:1,follow:["dom_fusion"]},
   created_at:"2026-12-21",completed:0,priority:1,resources:{cpu:2,ram_mib:2048,scratch_mib:2048},remote:id==="node"?route:null,
+  ...(id==="link"?{status:"linking",chain:recipe}:{}),
   ...(id==="legacy"?{status:"held",remote:{protocol:3},node_review:true,
     info:{title:id,token:"token",summary:"test",steps:5,revision:1}}:{})});
 let save=pending(),check=pending(),nodeSave=pending();
@@ -51,7 +53,13 @@ Object.assign(global,{
       minimum:{cpu:1,ram_mib:1024,scratch_mib:1024,gpu:false}},host:{},fusion:quoted};
     if(op==="add")return submitted||{id:"queued",task_id:id,status:"held",info:{token:"dem"},
       chain:fusion.chain,chain_approval:"checked"};
-    if(!op)return {items:id==="empty"?[]:[job(id)],active:[],totals:{},config,host:{available_mib:9999,free_mib:9999}};
+    if(!op){
+      const items=id==="empty"?[]:id==="linked"?[
+        {...job(id),status:"succeeded",chain:recipe,successor:"child"},
+        {...job(id),id:"child",status:"held",precursor:"job-linked",manual_review:true}
+      ]:id==="blocked"?[{...job(id),status:"blocked",chain:recipe,run_id:"completed"}]:[job(id)];
+      return {items,active:[],totals:{},config,host:{available_mib:9999,free_mib:9999}};
+    }
     if(op==="update")return pause[id].promise;
     if(op==="node_check")return check.promise;
     if(op==="node_set")return nodeSave.promise;
@@ -110,6 +118,26 @@ const expire=()=>{
   el("cq-back").click();
   pause.slow.resolve();await tick();
   assert.match(el("cq-message").textContent,/回执/);
+  await open("link");
+  assert.equal(action("pause").textContent,"暂停接续");
+  action("cancel").click();
+  assert.match(el("cq-title").textContent,/停止接续/);
+  el("cq-back").click();
+  action("pause").click();
+  assert.deepEqual(updates().at(-1).data,{id:"job-link",action:"pause",attempt:4,order_stamp:"stamp-link"});
+  pause.link.resolve();await tick();
+  await open("blocked");
+  assert.ok(action("output")&&action("cancel")&&action("continue"));
+  action("continue").click();
+  assert.match(el("cq-description").textContent,/自动排队运行/);
+  el("cq-back").click();
+  await open("linked");
+  el("cq-filter").value="done";el("cq-filter").onchange();
+  assert.match(action("successor").textContent,/待复核/);
+  action("successor").click();
+  assert.equal(el("cq-filter").value,"all");
+  assert.ok(el("cq-list").children.find(x=>x.dataset.id==="child").scrolled);
+  assert.ok(el("cq-run").disabled);
   await open("node");
   action("location").click();
   assert.equal(el("cq-node-reuse").checked,true);

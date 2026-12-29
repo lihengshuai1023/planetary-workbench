@@ -231,13 +231,19 @@
     }else click("start");
     await until(()=>visible(q("#cmd-history .cmd-tag.succeeded")),"运行两景共四步");
     check($("cmd-history").textContent.includes(fixture.title),"运行记录缺少流程名称");
+    await until(()=>document.querySelectorAll("#cmd-history [data-locate-input]").length===2&&
+      !q("#cmd-history .cmd-output button:disabled"),"两景末步成果独立完成自动登记");
     const register=Array.from(document.querySelectorAll("#cmd-history button"))
       .filter(b=>b.textContent==="登记到本地输入");
-    check(register.length===4,"中间文件或最终成果缺少登记入口");
-    check(document.querySelectorAll("#cmd-history .cmd-final").length===2,"未分别标记每景的末步成果");
+    const finals=Array.from(document.querySelectorAll("#cmd-history .cmd-final"));
+    check(finals.length===2&&finals.every(label=>label.closest(".cmd-output").querySelector("[data-locate-input]")),
+      "每景末步成果应自动登记并可在本地输入查看");
+    check(register.length===2&&register.every(b=>b.closest(".cmd-output").textContent.includes("中间成果")),
+      "只有中间文件需要手动登记");
     await capture("pipeline-history");
-    register[3].click();
-    await until(()=>$("cmd-message").textContent.includes("已登记"),"登记产物");
+    register[0].click();
+    await until(()=>$("cmd-message").textContent.includes("已登记")&&document.querySelectorAll("#cmd-history [data-locate-input]").length===3,
+      "手动登记中间成果后应直接查看");
     const reuse=Array.from(document.querySelectorAll("#cmd-history button")).find(b=>b.textContent==="复用流程");
     check(reuse&&!reuse.disabled,"运行记录缺少复用入口");
     reuse.click();
@@ -255,7 +261,8 @@
     await until(()=>ready("start"),"检查两景汇总");
     check(el("review").querySelectorAll("details").length===5,"整组步骤不应重复执行");
     click("start");
-    await until(()=>document.querySelectorAll("#cmd-history .cmd-tag.succeeded").length===2,"逐景后合并为一组执行");
+    await until(()=>document.querySelectorAll("#cmd-history .cmd-tag.succeeded").length===2&&
+      !q("#cmd-history .cmd-output button:disabled"),"逐景后合并为一组执行");
     check(document.querySelectorAll("#cmd-history .cmd-final").length===3,"整组应只产出一个末步成果");
     $("cmd-browse").click();
     const confirmOld=window.confirm;
@@ -264,7 +271,8 @@
     await until(()=>ready("import-open")&&!rows().length&&el("title").value===fixture.title,"重开已保存的模板");
     click("import-open");edit("path",fixture.folder);
     click("import-run");
-    await until(()=>document.querySelectorAll("#cmd-history .cmd-tag.succeeded").length===3,"导入后自动检查、逐景执行");
+    await until(()=>document.querySelectorAll("#cmd-history .cmd-tag.succeeded").length===3&&
+      !q("#cmd-history .cmd-output button:disabled"),"导入后自动检查、逐景执行");
     check(!hasDraft(),"自动运行不应修改已保存模板");
     $("cmd-browse").click();
     click("new");
@@ -287,6 +295,13 @@
     answer(true,()=>click("delete"));
     await until(()=>ready("new")&&el("list").children.length===1&&!hasDraft(),"删除当前模板");
     check(!ready("undo-remove")&&!el("steps").children.length&&!el("title").value,"删除模板后清除编辑状态");
+    $("cmd-runs").click();
+    await until(()=>visible(q("#cmd-history .cmd-output [data-locate-input]")),"直接查看已登记的末步图像");
+    const view=q("#cmd-history .cmd-output [data-locate-input]"),path=view.closest(".cmd-output").querySelector("span").title;
+    view.click();
+    await until(()=>!$("input-panel").hidden&&products.length===1&&products[0].path===path,
+      "按本次运行与文件定位已登记的流程影像");
+    check(!products[0].selected&&!catalogPage.selected,"直接查看不改变本地勾选");
     state.ok=true;
   }catch(error){
     state.error=[String(error),error.stack,$("cmd-message").textContent,el("input-message")?.textContent,

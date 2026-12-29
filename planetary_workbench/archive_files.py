@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from .domain import ValidationError
-from .download_manifest import safe_asset, lroc_archive_redirect
+from .download_manifest import safe_asset, archive_redirect
 
 CHUNK = 512 * 1024
 RESERVE = 32 * 1024**2
@@ -39,6 +39,9 @@ def verified_files(manifest, selected_ids=None):
     """只执行已有清单中的文件。由固定来源重新推出 URL 摘要及相对路径。"""
     if not isinstance(manifest, dict):
         raise ValidationError("不支持此下载清单")
+    if manifest.get("target") == "Callisto":
+        from .callisto_catalog import verified_files as verify_callisto
+        return verify_callisto(manifest, selected_ids)
     files = manifest.get("files")
     if (
         manifest.get("target") != "Moon"
@@ -61,6 +64,7 @@ def verified_files(manifest, selected_ids=None):
         if (
             not isinstance(file, dict)
             or not isinstance(file.get("id"), str)
+            or file.get("target", "Moon") != "Moon"
             or file.get("role") not in ("raw", "calibrated", "map_projected", "ancillary", "browse", "label")
             or type(file.get("display_only")) is not bool
         ):
@@ -207,7 +211,7 @@ def strong_etag(value):
 def response_info(response, file, offset, state, label_size=None):
     """校验响应的身份、范围和大小，收齐所有证据后才能动断点文件。"""
     resolved = response.geturl()
-    if resolved != file["url"] and not lroc_archive_redirect(file["url"], resolved):
+    if resolved != file["url"] and not archive_redirect(file["url"], resolved):
         raise ValidationError("归档重定向与所选文件不一致")
     headers = response.headers
     if headers.get("Content-Encoding", "identity").strip().lower() != "identity":

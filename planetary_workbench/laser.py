@@ -94,6 +94,34 @@ def settings(payload):
     return opts,local
 
 
+def _dem_task(store,tid,scope):
+    """Resolve the output boundary from an existing DEM, never from client geometry."""
+    from . import production_derived as derived
+    if (not isinstance(scope,dict) or set(scope)!={"run","hash","step","sha256"}
+            or not all(isinstance(v,str) for v in scope.values())
+            or not HEX.fullmatch(scope["run"]) or not SHA.fullmatch(scope["hash"])
+            or not SHA.fullmatch(scope["sha256"])
+            or not re.fullmatch(r"dem(?:-[a-f0-9]{16})?|merged",scope["step"])):
+        raise ValidationError("缺少 DEM 版本或成果标识，请从对应成果重新打开高程检验")
+    task=store.get_task(tid)
+    try:
+        path,state,snap,invalid=derived.parent(store.data_dir,tid,scope["run"],derived.HEIGHT)
+    except KeyError as exc:
+        raise ValidationError("找不到本任务的 DEM，请从原运行重新打开") from exc
+    step=next((s for s in state["completed"] if s["id"]==scope["step"] and s["kind"]=="dem"),None)
+    if (snap.get("output_scope")!="images" or state["hash"]!=scope["hash"]
+            or not derived.matches_region(snap,task) or not step or step["id"] in invalid
+            or step.get("result",{}).get("candidate")
+            or derived.registered(path,step,"product")["sha256"]!=scope["sha256"]):
+        raise ConflictError("DEM、出图范围或来源已变化，请核对原运行后重新打开高程检验")
+    return dict(task,region=snap["region"],_dem_scope=dict(scope))
+
+
+def _estimate_path(root,task):
+    # DEM 检验与任务研究区各自保留上次预估，确认前仍需核对版本和范围。
+    return root/("estimate-dem.json" if "_dem_scope" in task else "estimate.json")
+
+
 def estimate(task,payload,root,job):
     opts,local=settings(payload)
     if type(opts.get("revision"))!=int or opts["revision"]!=task["revision"]:
@@ -118,8 +146,10 @@ def estimate(task,payload,root,job):
     expected=report["download"]+orbit_bytes
     report.update(orbit_bytes=orbit_bytes,budget_ok=not budget or expected<=budget)
     snap=dict(schema=1,task=task["id"],region=fingerprint(task["region"]),options=opts,files=local,report=report)
+    if "_dem_scope" in task:
+        snap["dem_scope"]=task["_dem_scope"]
     public=_estimate_summary(snap,now())
-    atomic_json(root/"estimate.json",dict(public=public,snapshot=snap))
+    atomic_json(_estimate_path(root,task),dict(public=public,snapshot=snap))
     return public
 
 
@@ -134,9 +164,10 @@ def _estimate_summary(snap,created):
 def _snapshot(task,root,body):
     if not isinstance(body,dict) or set(body)-{"reviewed","whole"}:
         raise ValidationError("请先核对点表预估")
-    data=document(root/"estimate.json")
+    data=document(_estimate_path(root,task))
     snap=data["snapshot"]
-    if (snap["task"]!=task["id"] or body.get("reviewed")!=fingerprint(snap)
+    if (snap["task"]!=task["id"] or snap.get("dem_scope")!=task.get("_dem_scope")
+            or body.get("reviewed")!=fingerprint(snap)
             or snap["region"]!=fingerprint(task["region"]) or snap["options"]["revision"]!=task["revision"]):
         raise ConflictError("研究区或来源已更改，请重新估算")
     if not snap["report"]["budget_ok"]:
@@ -346,20 +377,25 @@ class Laser:
             for job in self.jobs.values():
                 job.stop.set()
 
-    def history(self,tid):
-        task=self.store.get_task(tid)
+    def history(self,tid,*,task=None):
+        if task is None:
+            task=self.store.get_task(tid)
         result=dict(collections=[],estimate=None,issues=[])
+        if "_dem_scope" in task:
+            result["dem_scope"]=task["_dem_scope"]
         try:
             root=self._root(tid)
         except KeyError:
             return result
-        if (root/"estimate.json").is_file():
+        estimate_file=_estimate_path(root,task)
+        if estimate_file.is_file():
             try:
-                record=document(root/"estimate.json")
+                record=document(estimate_file)
                 snap,public=record["snapshot"],record["public"]
                 if snap["task"]!=tid or public!=_estimate_summary(snap,public["created"]):
                     raise ValidationError("估算记录与本任务或已核对参数不一致")
-                if snap["region"]==fingerprint(task["region"]) and snap["options"]["revision"]==task["revision"]:
+                if (snap["region"]==fingerprint(task["region"]) and snap["options"]["revision"]==task["revision"]
+                        and snap.get("dem_scope")==task.get("_dem_scope")):
                     result["estimate"]=public
             except (KeyError,TypeError,ValueError,RecursionError):
                 result["issues"].append("上次估算记录无法核对，请重新估算")
@@ -396,8 +432,9 @@ class Laser:
         result["collections"].sort(key=lambda r:r["created"],reverse=True)
         return result
 
-    def view(self,tid,body):
-        task=self.store.get_task(tid)
+    def view(self,tid,body,*,task=None):
+        if task is None:
+            task=self.store.get_task(tid)
         if not isinstance(body,dict) or set(body)-{"collection","orbit"}:
             raise ValidationError("请指定需要查看的点集")
         root=self._root(tid)
@@ -423,15 +460,20 @@ class Laser:
         return partition(self._root(tid),body["collection"],body["reviewed"],verify)
 
     def submit(self,tid,operation,body):
+        if isinstance(body,dict) and "dem_scope" in body and operation!="stop":
+            body=dict(body)
+            task=_dem_task(self.store,tid,body.pop("dem_scope"))
+            if operation=="history" and not body:
+                return self.history(tid,task=task)
+        else:
+            task=self.store.get_task(tid)
         if operation=="external":
             from . import height_external
-            task=self.store.get_task(tid)
             return height_external.freeze(self._root(tid,True),task,body)
         if operation=="view":
-            return self.view(tid,body)
+            return self.view(tid,body,task=task)
         if operation not in ("estimate","acquire","partition","freeze","stop","find-local","reuse"):
             raise ValidationError("未知的激光点操作")
-        task=self.store.get_task(tid)
         with self.lock:
             other=self.jobs.get(tid)
             if operation=="stop":
@@ -442,6 +484,8 @@ class Laser:
             if self.closed or (other and other.status()["running"]):
                 raise ConflictError("激光点作业正在运行，请稍后再试")
             job=Job(operation,tid)
+            if "_dem_scope" in task:
+                job.update(dem_scope=task["_dem_scope"])
             if operation in ("partition","freeze") and isinstance(body,dict):
                 job.update(collection=body.get("collection"))
             try:

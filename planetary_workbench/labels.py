@@ -173,6 +173,35 @@ def read_label(path):
     return Observation(xml).label(path) if xml else read_pvl_label(path)
 
 
+_CAMERA_TABLES = {"INSTRUMENTPOINTING", "INSTRUMENTPOSITION", "BODYROTATION", "SUNPOSITION"}
+
+
+def camera_tables(entries):
+    """Names declared by ISIS, without following any pointer or reading pixels."""
+    return _CAMERA_TABLES.intersection(
+        (scalar(e["value"]) or "").upper() for e in entries
+        if e["path"] == ["TABLE"] and e["key"] == "NAME"
+    )
+
+
+def has_camera_tables(entries):
+    return camera_tables(entries) == _CAMERA_TABLES
+
+
+def _nac_hint(entries, fields):
+    # 只为列表提供标签提示。投影、外置像元、局部相机表及混杂记录均留待核对。
+    if (fields.get("pixel_type", "").upper() != "REAL" or fields.get("bands") != 1
+            or not fields.get("samples") or not fields.get("lines")
+            or any(e["key"].startswith("^") or "MAPPING" in e["path"] for e in entries)):
+        return "unknown"
+    types = [(scalar(e["value"]) or "").upper() for e in entries
+             if e["path"] == ["ISISCUBE", "RADIOMETRY"] and e["key"] == "RADIOMETRICTYPE"]
+    if len(types) != 1 or types[0] not in ("RADIANCE", "ABSOLUTERADIANCE", "IOF", "I/F"):
+        return "unknown"
+    tables = camera_tables(entries)
+    return "camera" if tables == _CAMERA_TABLES else "unknown" if tables else "calibrated"
+
+
 def _alpha_window(entries, fields):
     """AlphaCube 记录从原幅到当前网格的关系。只有完整的恒等变换能排除裁切。"""
     records = [e for e in entries if e['path'] == ['ISISCUBE', 'ALPHACUBE']]
@@ -275,6 +304,8 @@ def read_pvl_label(path, *, single_cube=False):
               'status':'parsed_unverified', 'notice':'只提取标签声明；未验证像元、解码/定标、相机、SPICE 或科学质量；未跟随任何数据指针。'}
     if isis:
         result['alpha_window'] = _alpha_window(entries, fields)
+        if fields.get("instrument", "").upper() in ("NACL", "NACR"):
+            result["nac_hint"] = _nac_hint(entries, fields)
     if result.get('alpha_window'):
         result['notice'] += 'AlphaCube 表明画幅可能经过裁切或变换，不能直接套用原始整景足迹。'
     return result

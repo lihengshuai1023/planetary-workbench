@@ -151,12 +151,19 @@ def shape_seeds(group,raw,projected,projection_info,baseline):
     return result
 
 
-def check_region(region):
+def check_region(region, *, diagnostics=None):
     if not region:
         return lambda r:"unknown"
     from .coverage_grid import Grid
+    # Area buckets only describe where the measured residuals lie. A valid
+    # narrow AOI can be too thin for the coverage grid even after a full solve.
+    try:
+        grid=Grid(region)
+    except ValidationError as exc:
+        if diagnostics is not None:
+            diagnostics["region_issue"]=str(exc)
+        return lambda r:"unknown"
     from shapely import intersects_xy
-    grid=Grid(region)
     def classify(row):
         x,y=grid.forward.transform(*row[9:11])
         return "inside" if intersects_xy(grid.area,x,y) else "outside"
@@ -339,7 +346,8 @@ def evaluate(folder,plan,tracks,groups,before,after,measurements,projection_info
     rejected={(m["id"],m["index"]) for m in measurements if m["rejected"]}
     rows=[]
     endpoints=Counter()
-    classify=check_region(plan["region"])
+    area_info={}
+    classify=check_region(plan["region"],diagnostics=area_info)
     with (folder/"residuals.csv").open("w",encoding="utf-8-sig",newline="") as f:
         writer=csv.writer(f)
         writer.writerow(["point_id","purpose","scene_a","scene_b","sensor","zone","fit_submitted","rejected",
@@ -392,7 +400,7 @@ def evaluate(folder,plan,tracks,groups,before,after,measurements,projection_info
                     if not ray:
                         missing[label]+=1
                     writer.writerow([key,t["purpose"],scenes[i]["product_id"],label,*(ray or [*xy]+[""]*10),bool(ray)])
-    result=dict(relative=summarize(rows,len(scenes)),projection=projection_info,
+    result=dict(relative=summarize(rows,len(scenes)),projection=projection_info,**area_info,
                shared_holdout_endpoints=sum(n>1 for n in endpoints.values()),missing_rays=dict(missing),
                unused_edges=sum(r["purpose"]=="unused" for r in rows),absolute_accuracy="not_evaluated",
                **fit_statistics(measurements))

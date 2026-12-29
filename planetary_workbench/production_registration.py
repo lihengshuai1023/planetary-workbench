@@ -32,15 +32,51 @@ def current(db, tid, state):
 
 def attach(store, tid, runs):
     """历史列表只取本次执行的计数，不反复读取每条失败详情或影像。"""
-    if not runs:
+    # 旧运行没有执行轮次，不能套用任一轮的自动加入回执。
+    index = {r["id"]: r for r in runs if type(r.get("attempt")) is int and r["attempt"] > 0 and r.get("hash")}
+    if not index:
         return
-    index = {r["id"]: r for r in runs}
     with store.connection() as db:
         for row in db.execute(f"""SELECT run_id, hash, attempt, receipt, status, message, added, {COUNTS}
                                   FROM production_registrations WHERE task_id=?""", (tid,)):
             item = index.get(row["run_id"])
             if item and (item["hash"], item["attempt"]) == (row["hash"], row["attempt"]):
                 item["auto_register"] = _info(row, detail=False)
+
+
+def supported(snapshot):
+    options = snapshot["options"]
+    return ("trial" not in options and "trial_pairs" not in options
+            and any(s["kind"] in production.REGISTER_KINDS for s in snapshot["steps"]))
+
+
+def _begin(db, tid, state, token):
+    db.execute("""INSERT OR REPLACE INTO production_registrations
+                  (task_id,run_id,hash,attempt,receipt,status,message) VALUES (?,?,?,?,?,'waiting',?)""",
+               (tid, state["id"], state["hash"], state["attempt"], token, WAITING))
+
+
+def register_started(service, run, state):
+    """仅在实算启动后登记本次授权。历史浏览不触发，已停止的运行续跑仍尊重用户选择。"""
+    from .workflow_follow import ensure
+    try:
+        if not supported(production.snapshot_for(run, state)):
+            return
+        tid, rid = state["task_id"], state["id"]
+        with service.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            service.store._active_task(db, tid)
+            previous = db.execute("""SELECT hash,attempt,status FROM production_registrations
+                                   WHERE task_id=? AND run_id=?""", (tid, rid)).fetchone()
+            if previous and (previous["hash"] != state["hash"] or previous["attempt"] >= state["attempt"]
+                             or previous["status"] == "cancelled"):
+                return
+            _check_state(run, dict(task_id=tid, run_id=rid, hash=state["hash"], attempt=state["attempt"]))
+            _begin(db, tid, state, secrets.token_hex(16))
+        ensure(service)
+    except Exception:
+        # 计算进程已接管运行。目录异常时仍可从成果页手动补入，绝不把启动报告成失败。
+        traceback.print_exc()
 
 
 def request(service, tid, rid, body):
@@ -55,8 +91,7 @@ def request(service, tid, rid, body):
     state = _check_state(run, expected)
     if body["enabled"]:
         snapshot = production.snapshot_for(run, state)
-        if ("trial" in snapshot["options"] or "trial_pairs" in snapshot["options"]
-                or not any(s["kind"] in production.REGISTER_KINDS for s in snapshot["steps"])):
+        if not supported(snapshot):
             raise ValidationError("本次运行没有可自动登记的主成果。")
     with service.store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -67,9 +102,7 @@ def request(service, tid, rid, body):
             raise ConflictError(CHANGED)
         token = secrets.token_hex(16)
         if body["enabled"]:
-            db.execute("""INSERT OR REPLACE INTO production_registrations
-                          (task_id,run_id,hash,attempt,receipt,status,message) VALUES (?,?,?,?,?,'waiting',?)""",
-                       (tid, rid, state["hash"], state["attempt"], token, "正在检查已有成果"))
+            _begin(db, tid, state, token)
         else:
             db.execute("""UPDATE production_registrations SET status='cancelled',receipt=?,message=?
                           WHERE task_id=? AND run_id=?""",
@@ -220,7 +253,7 @@ def _advance(service, item):
         if work or item["status"] != "waiting" or item["message"] != WAITING:
             _update(service, item, "waiting", WAITING)
     else:
-        text = "本次自动登记已结束" if state["status"] == "succeeded" else "仅登记已保存项，续跑后需重新开启。"
+        text = "本次自动登记已结束" if state["status"] == "succeeded" else "已处理本次保存项，续跑时会继续自动加入。"
         _update(service, item, "done", text)
     return False
 

@@ -89,11 +89,22 @@
     if(!a||!b||typeof a!=="object"||typeof b!=="object"||Array.isArray(a)!==Array.isArray(b))return false;
     return Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>Object.hasOwn(b,k)&&same(a[k],b[k]));
   }
+  function sameExtent(a={},b={},join=false){
+    const blocks=s=>s.grids?.output?.partition_scope;
+    if(a.output_scope!==b.output_scope||!same(a.region,b.region))return false;
+    if(a.output_scope==="images"){
+      return !!a.region&&Object.hasOwn(a,"task_region")&&Object.hasOwn(b,"task_region")&&
+        same(a.task_region,b.task_region)&&!blocks(a)&&!blocks(b);
+    }
+    // Older plans omitted both fields and used the saved task area.
+    return [a,b].every(s=>!Object.hasOwn(s,"output_scope")&&!Object.hasOwn(s,"task_region")&&
+      s.options?.output_scope!=="images")&&(join||same(blocks(a),blocks(b)));
+  }
   function matches(s,plan,options){
     const snap=plan?.snapshot,g=snap?.grids?.output;
     const positive=n=>Number.isSafeInteger(n)&&n>0;
     if(!snap||typeof plan.hash!=="string"||!/^[a-f0-9]{64}$/.test(plan.hash)||
-       snap.task_id!==s.run.task_id||snap.revision!==s.revision||!same(options,snap.options)||
+       snap.task_id!==s.run.task_id||snap.revision!==s.revision||!same(options,snap.options)||!sameExtent(s.run.snapshot,snap)||
        !Array.isArray(plan.blockers)||plan.runnable!==(plan.blockers.length===0)||
        !Array.isArray(snap.warnings)||!Array.isArray(snap.steps)||!snap.steps.length||
        snap.steps.some(step=>!step?.id||!step.kind)||
@@ -115,7 +126,7 @@
     if(!link||link.hash!==s.run.hash||link.revision!==s.run.revision)return false;
     // 上游重试可能沿用方案编号，仍需检查实际参与的文件摘要。
     const files=new Map(s.run.completed.flatMap(step=>(step.files||[]).map(f=>[step.id+"/"+f.role,f.sha256])));
-    return link.files.every(f=>files.get(f.id)===f.sha256);
+    return link.files.every(f=>files.get(f.id)===f.sha256)&&(!s.verifySources||s.verifySources(snap));
   }
   function confirmOptions(s,options){
     if(!valid(s))throw Error(changed);
@@ -207,7 +218,8 @@
       }
       present(components?.[0]);
       const label=components?"沿用各自的改正相机，逐组生成正射":"相机解 "+snapshot.camera_solution.binding.id.slice(0,10);
-      root.append(holder,node("p",label+" · 地形格距 "+num(dem.resolution_m)+" m · 同一研究区","prod-note"));
+      const area=snapshot.output_scope==="images"?"沿用影像出图范围":dem.partition_scope?"沿用所选分区":"沿用原研究区";
+      root.append(holder,node("p",label+" · 地形格距 "+num(dem.resolution_m)+" m · "+area,"prod-note"));
       const line=node("div",undefined,"prod-fields");
       const surface=field(line,"surface","地形来源",[
         ["product",`最终 DEM · ${num(r.raster.coverage_percent)}%`],
@@ -270,5 +282,5 @@
       body.append(node("p",`正射有值且局部通视 ${num(h.clear)} 格 · 已核查相机位置 ${num(h.trace.usable)}/${num(h.trace.total)} 处`));
     }
   }
-  window.derivedTools={open,button,field,list,ortho,support,reset,close:clear};
+  window.derivedTools={open,button,field,list,ortho,support,reset,close:clear,sameExtent};
 })();

@@ -42,7 +42,9 @@
 #sq-filter.empty-search #online-filter-reset,
 #sq-analysis.empty-search #effective-tools>:not(.panel-heading,#sq-results),
 #sq-analysis.empty-search #ef-conditions,
+#sq-analysis.no-area #effective-tools>:is(#sq-about,.ef-actions,.ef-source),
 #sq-analysis.empty-scope #sq-results>:not(#sq-overview){display:none}
+#sq-filter.no-analysis .sq-filter-grid label:has(#online-relation){grid-column:1/-1}
 #sq-overview .sq-recover{margin:10px 0}
 #sq-prepare{width:100%}
 #sq-scope-note,#manifest-scope-note{color:var(--caution);line-height:1.55}

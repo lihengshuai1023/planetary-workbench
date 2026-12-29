@@ -79,7 +79,7 @@ def criteria(payload,task):
     if not isinstance(source,str) or source not in (*DATASETS,'combined'):raise ValidationError('请选择 ShadowCam、LROC NAC 或双源互补')
     text=payload.get('text','')
     if not isinstance(text,str) or len(text)>120 or any(ord(c)<32 for c in text):raise ValidationError('关键词应为最多 120 字符的单行文本')
-    use_region=payload.get('use_region',True)
+    use_region=payload.get('use_region',bool(task.get('region')))
     if type(use_region) is not bool:raise ValidationError('区域选项必须为布尔值')
     rim=payload.get("rim_m",0)
     if type(rim) not in (int,float) or not 0<=rim<=100000 or rim and not use_region:
@@ -838,8 +838,9 @@ class OnlineSearch:
         from .search_ranking import PURPOSES, Ranking
         ranking=None
         if not _ids_only and isinstance(order,str) and order in PURPOSES:
-            ranking=Ranking(order,self.store,task_id,estimates)
-            document["rank_note"]=PURPOSES[order]
+            geometry=bool(document.get("region_snapshot") or (document.get("spatial_review") or {}).get("study_area_m2"))
+            ranking=Ranking(order,self.store,task_id,estimates,geometry=geometry,analysis=bool(region_key))
+            document["rank_note"]=ranking.note
         if document.get('storage') == 'scenes':
             document['current_revision'] = self.store.get_task(task_id)['revision']
             if not _ids_only:

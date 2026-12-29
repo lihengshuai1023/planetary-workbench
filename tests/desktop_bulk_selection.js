@@ -160,6 +160,16 @@
     await until(()=>matched(3),"处理可用影像");
     click("ip-apply");
     await until(()=>!$("image-picker")&&$("prod-chosen").children.length===3&&!catalogPage.selected,"处理勾选独立");
+    const order=()=>Array.from($("prod-chosen").querySelectorAll("li>span:first-child"),n=>n.textContent);
+    const original=order();
+    q("#prod-chosen li:nth-child(2) button").click();
+    const manual=order();
+    if(manual.length!==3||manual[0]===original[0])throw Error("必须先明确修改处理顺序");
+    click("prod-conditions");change("ip-operation","replace");change("ip-extension","cub");
+    await until(()=>matched(3),"按相同条件重新选择");
+    click("ip-apply");
+    await until(()=>!$("image-picker"),"确认仅选匹配项");
+    if(JSON.stringify(order())!==JSON.stringify(manual))throw Error("按条件选择不应重置原有处理顺序");
     click("prod-all");
     await until(()=>$("prod-chosen").children.length===114,"处理跨页全选");
     click("prod-clear");change("prod-mode","dem");click("prod-all");

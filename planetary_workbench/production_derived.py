@@ -111,6 +111,17 @@ def freeze_parent(path,state,records,files):
                 reports={s["id"]:fingerprint(s) for s in records})
 
 
+def require_pixels(stats, title):
+    """Coverage percentages are rounded. Only the underlying grid count is decisive."""
+    count=stats.get("valid_pixels") if isinstance(stats,dict) else None
+    area=stats.get("area_pixels") if isinstance(stats,dict) else None
+    if (type(count) is not int or count<0 or
+            area is not None and (type(area) is not int or count>area)):
+        raise ValidationError(f"{title} 的有效格数缺失或不一致，请先核对上游成果")
+    if not count:
+        raise ValidationError(f"{title} 没有有效像元，请核对成图范围与上游成果")
+
+
 def _verify_link(run,snapshot,link,full,poll):
     from .production import digest
     if link["id"]==run.name:
@@ -190,7 +201,8 @@ def plan(catalog,report,task_id,raw):
         task=dict(task,region=source["region"])
     extra=processor(opts["mode"]).prepare(catalog,task,report,opts,path,state,source,invalid)
     if scope:
-        extra["warnings"].insert(0,"沿用上游影像出图范围。覆盖率和缺口仅针对该范围，不能据此判断原任务研究区达标。")
+        caution="不能据此判断原任务研究区达标。" if scope["task_region"] else ""
+        extra["warnings"].insert(0,"沿用上游影像出图范围。覆盖率和缺口仅针对该范围。"+caution)
     if opts["mode"]==TERRAIN and source.get("camera_review") and "additional_runs" not in opts:
         from .pair_evidence import freeze
         extra["selection_forecast"]=freeze(source,state,invalid,extra["groups"])

@@ -118,7 +118,13 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     files=[]
     groups=[]
     for p in ordered:
+        if p["stereo"] not in reports:
+            raise ValidationError(f"第 {p['number']} 对缺少对应点云，请核对上游记录")
         stereo,dem=(reports[p[k]] for k in ("stereo","dem"))
+        # Early reports may omit raster statistics. A reported zero, however,
+        # cannot represent a successful DEM even when the point cloud is dense.
+        if "raster" in dem["result"]:
+            derived.require_pixels(dem["result"]["raster"],f"第 {p['number']} 对 DEM")
         if (dem["result"].get("height_reference")!="sphere_1737400" or dem["result"].get("unit")!="m"
                 or dem["parents"].get(stereo["id"])!=derived.fingerprint(stereo)):
             raise ValidationError("像对的高程基准或点云依赖不明确，请重新核验")

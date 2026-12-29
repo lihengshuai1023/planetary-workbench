@@ -76,6 +76,25 @@
     await until(()=>current?.name==="第二批"&&document.activeElement===$("online-text"),"直达空检索");
     check(!onlineSession&&!onlineBusy&&!visible($("online-table"))&&(await api("tasks")).length===2,"未确认便检索或重复新建");
     state.task=current.id;
+    check($("online-region").value==="free"&&!current.region&&!dirty,"未画区应能直接检索");
+    click("online-submit");
+    await until(()=>visible($("online-validation"))&&document.activeElement===$("online-text"),"空检索需提示任选条件");
+    check(!onlineBusy&&!onlineSession,"空白表单不应触发全库查询");
+    for(const [key,value] of [["online-start","2023-01-03"],["online-resolution","2"]]){
+      const before=onlineSession;
+      edit(key,value);click("online-submit");
+      await until(()=>!onlineBusy&&onlineSession!==before&&onlinePage?.total_loaded===1,"单条件检索 "+key);
+      check(!onlinePage.criteria.use_region&&!onlinePage.region_snapshot&&!dirty,"单条件检索带入了隐含边界");
+      click(q('[data-sq-tab="filter"]'));
+      check(!visible($("online-coverage"))&&!visible($("online-effective"))&&
+         !visible($("online-scene-rate"))&&visible($("online-conditions"))&&
+         !$("online-table").classList.contains("sq-hide-5"),"无区应优先展示可用的时间、角度和分辨率");
+      check(["dom","dem"].every(k=>{
+        const item=q('#online-order option[value="'+k+'"]');
+        return item.hidden&&item.disabled;
+      })&&!q('#online-order option[value="local"]').disabled,"仅显示本次可用的排序");
+      click(q('[data-sq-tab="query"]'));edit(key,"");
+    }
     edit("online-text","M013049982");click("online-submit");
     await until(()=>!onlineBusy&&onlinePage?.total_loaded===1,"按编号直接检索");
     const freeSession=onlineSession;
@@ -143,6 +162,13 @@
     click("search-current-region");
     await until(()=>!onlineBusy&&onlineSession!==freeSession&&onlinePage?.total_loaded===1,"按草稿范围检索");
     const session=onlineSession;
+    click(q('[data-sq-tab="filter"]'));
+    check(["dom","dem"].every(k=>{
+      const item=q('#online-order option[value="'+k+'"]');
+      return !item.hidden&&!item.disabled&&item.textContent.includes("覆盖");
+    }),"按区检索后恢复按用途排序");
+    check(visible($("online-coverage"))&&visible($("online-effective"))&&visible($("online-scene-rate")),
+      "切回按范围检索应恢复覆盖率筛选");
     check(dirty&&!current.region&&current.revision===1,"试搜必须保留未保存的范围");
     click("smart-list");
     await until(()=>$("smart-dialog").open&&visible($("sm-alternative")),"按草稿检索应可切换正射初筛");

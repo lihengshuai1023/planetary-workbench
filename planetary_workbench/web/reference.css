@@ -21,5 +21,8 @@
 #dem-dialog #dem-status:not(:empty){margin-top:14px;overflow-wrap:anywhere}
 #dem-dialog .error{color:var(--danger)}
 #dem-dialog #dem-coverage:not(.error){color:var(--success)}
+#dem-dialog #dem-coverage.prod-warning{color:var(--caution)}
+/* WebKit 的叠加滚动条有时盖在模态框前面。 */
+body:has(#dem-dialog[open]) .prod-setup>div{scrollbar-width:none}
 #dem-dialog .path-field{flex-wrap:wrap}
 #dem-dialog .path-field input{min-width:180px}

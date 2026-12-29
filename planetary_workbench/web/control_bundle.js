@@ -543,6 +543,7 @@
     support.hidden=!purpose.options.length;
     heading.append(purpose,which,scope,support);
     box.append(node("h3","相对平面差 · 米"),heading,results);
+    if(r.region_issue)box.append(node("p","研究区内外位置未核实，保留全部对应点的统计。"+r.region_issue,"warning"));
     const areaName=k=>k.split("_").map(q=>areas[q]).join(" · ");
     function draw(){
       const view=r.relative[purpose.value],m=view.groups[which.value];
@@ -719,8 +720,10 @@
     }));
     use.id="jnt-use-recipe";use.className="primary";
     const line=node("div",undefined,"cn-row jnt-line");
+    const area=window.productionUI.partitionScope?.()?"带入后核对已选分区":
+      current.region?"带入后核对出图范围":"未划研究区，按影像范围出图";
     line.append(use,node("span",recipe.files.length+" 景 · 主对 "+(count-backups)+" · 备用 "+backups+
-      (count>1?"。带入后核对出图范围，检查方案后可选「批量生成并融合」。":"。带入后请核对出图范围，检查方案后运行。"),"muted"));
+      "。"+area+(count>1?"，检查方案后可选「批量生成并融合」。":"，检查方案后运行。"),"muted"));
     box.append(line);
   }
   function downstream(s,data){
@@ -755,7 +758,10 @@
     go.className="primary";go.id="jnt-use";
     function update(){
       const n=checks.filter(i=>i.checked).length;
-      notice.textContent=mode.value==="multi"?"已选 "+n+" 景。下一步可按改正相机智能选片、手动组对或导入已有方案。仅用于控制的桥接景可不分配。":"已选 "+n+" 景，按表中顺序带入。可在影像处理调整左右片，不会自动运行。";
+      const grouping=window.productionUI.partitionScope?.()?"本次处理已选分区，带入后请核对范围并组对。":
+        current.region?"下一步可按改正相机智能选片、手动组对或导入已有方案。":
+        "未划研究区，可带入影像处理组对，按影像范围出图。";
+      notice.textContent=mode.value==="multi"?"已选 "+n+" 景。"+grouping+"仅用于控制的桥接景可不分配。":"已选 "+n+" 景，按表中顺序带入。可在影像处理调整左右片，不会自动运行。";
       go.disabled=n<(mode.value==="multi"?2:1);
     }
     mode.onchange=update;
@@ -764,7 +770,7 @@
         items:data.cameras.map((c,i)=>({box:checks[i],name:name(s,c.index)+" "+c.product_id,
           kind:c.sensor==="nac"?"NAC":"ShadowCam",state:"解算组 "+(c.group+1)}))})),
       btn("清空",()=>{checks.forEach(i=>i.checked=false);update();}),go);
-    tools.append(btn("按已保存组片批量生产 DEM",()=>action(s,async()=>{
+    const saved=btn("按已保存组片批量生产 DEM",()=>action(s,async()=>{
       if(!currentVersion())return;
       const plan=await api("tasks/"+s.tid+"/analysis/smart-plan");
       if(!currentVersion())return;
@@ -776,7 +782,9 @@
       const selected=window.pairBatchUI.oversized(plan)?data.cameras:data.cameras.filter(c=>ids.has(c.image_id));
       if(new Set(selected.map(c=>c.group)).size!==1)return hint("像对分属不同解算组，请分别处理。",true);
       await send(selected,"multi",plan.version);
-    })));
+    }));
+    saved.hidden=!current.region;
+    tools.append(saved);
     box.append(tools,notice,s.table(["选择","影像","分组","传感器"],data.cameras.map(c=>{
       const check=node("input");check.type="checkbox";check.setAttribute("aria-label",name(s,c.index));
       checks.push(check);check.onchange=update;

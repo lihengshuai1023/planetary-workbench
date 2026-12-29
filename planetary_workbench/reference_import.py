@@ -16,7 +16,7 @@ from .dem_coverage import boundary_coverage, interpolation_warning
 from .dependencies import child_environment
 from .domain import ValidationError
 from .filechecks import inspect_reference
-from .raster_metadata import assess_header, height_conflict, probe_raster
+from .raster_metadata import assess_header, height_conflict, needs_role_check, probe_raster
 from .shapefiles import dependencies, validate_crs
 
 
@@ -65,6 +65,7 @@ def _candidate(task, item, header, *, failed=False):
         "id": item["id"], "path": item["path"], "size": item["size"],
         "candidate": candidate, "blockers": blockers, "coverage": coverage,
         "edge_warning": interpolation_warning(coverage, header),
+        "recheck_role": needs_role_check(header),
         "crs_name": header["crs_name"], "geotransform": header["geotransform"],
         "pixel_unit": pixel_unit,
         "width": header["width"], "height": header["height"],

@@ -62,6 +62,11 @@
       e("find-local").click();
       await until(()=>!e("tools").inert&&!e("local-choices").hidden,"查找本地点集");
       check(e("local-info").textContent.includes("极区轨道"),"点集来源");
+      check(e("fit").textContent==="定位研究区","按任务取点时定位研究区");
+      const option=e("local-source").selectedOptions[0],name=option.textContent;
+      option.textContent=name.repeat(5);
+      check(e("tools").scrollWidth<=e("tools").clientWidth+2,"长任务名称不应使整个取点面板横向滚动");
+      option.textContent=name;
       change("buffer",3);
       check(e("local-choices").hidden,"缓冲已变，更换候选");
       e("find-local").click();

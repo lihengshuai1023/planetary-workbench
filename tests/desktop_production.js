@@ -28,7 +28,11 @@
     document.querySelector("[data-section=production-panel]").click();
     $("prod-mode").value="stereo_dom";
     $("prod-mode").dispatchEvent(new Event("change"));
-    assert(!$("prod-crop").hidden&&!$("prod-auto").hidden&&$("prod-windows").hidden,"自动窗口默认值");
+    assert($("prod-output-scope").value==="images"&&$("prod-auto").hidden&&$("prod-windows").hidden,
+      "默认按影像出图，隐藏研究区外扩参数");
+    $("prod-output-scope").value="task";
+    $("prod-output-scope").dispatchEvent(new Event("change"));
+    assert(!$("prod-crop").hidden&&!$("prod-auto").hidden&&$("prod-windows").hidden,"按研究区裁切时的自动窗口");
     $("prod-crop-mode").value="manual";
     $("prod-crop-mode").dispatchEvent(new Event("change"));
     assert(!$("prod-windows").hidden&&$("prod-auto").hidden,"无法手动调整窗口");
@@ -49,8 +53,15 @@
     $("prod-clear").click();
     assert($("prod-plan").disabled,"清空选择后禁用检查");
     document.querySelector("[data-section=input-panel]").click();
-    $("catalog-select-all").click();
-    await wait(()=>!selectionPending&&catalogPage.selected===2,"手动全选正射影像");
+    await wait(()=>!selectionPending&&products.length===3,"原任务的合格成果也应已自动加入");
+    assert(!catalogPage.selected&&products.filter(p=>p.path.endsWith("/DOM.tif")).length===1,
+      "复核不得重复加入或改变原有勾选");
+    for(const [n,file] of ["left.tif","right.tif"].entries()){
+      const at=products.findIndex(p=>p.path.endsWith("/"+file));
+      assert(at>=0,"缺少原始输入 "+file);
+      $("products").querySelectorAll("tr")[at].querySelector("input[type=checkbox]").click();
+      await wait(()=>!selectionPending&&catalogPage.selected===n+1,"手动勾选原正射影像 "+file);
+    }
     await wait(()=>!$("prod-sync").disabled&&!$("prod-sync").hidden,"目录勾选后恢复载入");
     assert(!$("catalog-unlink").disabled,"未提供移除当前任务输入的入口");
     $("catalog-process").click();
@@ -92,6 +103,11 @@
     assert(!process.open&&!inputs.open&&process.querySelectorAll(".prod-steps li").length&&
       document.querySelector(".prod-plan-summary").textContent.includes("景"),"检查结果应先显示摘要并保留技术详情");
     assert($("prod-hint").textContent.includes("运行需预留")&&inputs.textContent.includes("中间文件"),"区分预留空间和最终图件大小");
+    const byImage=$("prod-output-scope").value==="images";
+    assert(document.querySelector(".prod-plan-summary").textContent.includes(byImage?"按影像范围出图":"按研究区裁切"),
+      "方案应直接标出出图边界");
+    assert(document.querySelector(".prod-grid-overview").textContent.includes("DOM")&&
+      process.textContent.includes("按有效像元镶嵌"),"格网应标出最终产品，展开后可核对镶嵌局限");
     await snap("prod-ready");
     process.querySelector("summary").click();
     assert(process.open&&process.querySelector(".prod-command-links button").getClientRects().length,"展开后命令应可见");
@@ -107,18 +123,26 @@
     $("prod-start").click();
     await wait(()=>$("prod-runs").value!==fixture.prior&&$("prod-state").textContent.includes("运行完成"),"后台实际运行");
     assert(!$("results-panel").hidden&&$("production-panel").hidden,"启动后没有切换到运行与成果");
-    await wait(()=>document.querySelector("#prod-results img")?.naturalWidth>0,"显示经过身份验证的预览");
+    // WebKit can expose the dimensions a turn before dispatching load.
+    await wait(()=>document.querySelector("#prod-results .prod-zoom:enabled img")?.naturalWidth>0,"显示已解码且可放大的预览");
     assert($("prod-results").textContent.includes("DOM.tif"),"未生成 DOM");
     assert($("prod-results").textContent.includes("首个有效值"),"未按确认参数运行");
     document.querySelector("#prod-results .prod-zoom").click();
-    await wait(()=>$("prod-large").open,"查看大图");
+    await wait(()=>$("prod-large").open&&$("prod-large-img").naturalWidth>0,"查看大图");
+    assert($("prod-large-img").src===document.querySelector("#prod-results .prod-zoom img").src&&
+      $("prod-large-label").textContent.includes($("prod-runs").value.slice(0,8)),"大图应对应所选运行");
     $("prod-large").close();
+    await wait(()=>!$("prod-large-img").getAttribute("src"),"关闭大图释放预览");
     await snap("prod-generated");
-    document.querySelector("[data-register=mosaic]").click();
-    await wait(()=>$("prod-message").textContent.includes("已登记"),"登记成果");
-    const result=(await api("tasks/"+fixture.task+"/production/inputs")).find(i=>i.path.endsWith("/DOM.tif"));
-    assert(result&&!result.selected,"不应自动勾选成果");
+    await wait(()=>document.querySelector("[data-locate-input=mosaic]")&&!document.querySelector("[data-register=mosaic]"),
+      "新运行的完成成果自动加入本地输入");
     const run=$("prod-runs").value;
+    // Two same-named mosaics are both automatically available. Catalog sort order is not a run ID.
+    const mosaics=(await api("tasks/"+fixture.task+"/production/inputs")).filter(i=>i.path.endsWith("/DOM.tif"));
+    assert(mosaics.length===2&&new Set(mosaics.map(i=>i.source_run)).size===2&&
+      mosaics.every(i=>i.source_step==="mosaic"&&!i.selected),"同名两次成果应分别加入、保持未勾选");
+    const result=mosaics.find(i=>i.source_run===run);
+    assert(result,"缺少当前运行的独立镶嵌成果");
     await openTask(fixture.other);
     assert($("prod-detail").hidden&&!$("prod-results").children.length,"跨任务残留");
     await openTask(fixture.task);
@@ -129,6 +153,29 @@
     locate.click();
     await wait(()=>!$("input-panel").hidden&&products.length===1&&products[0].path===result.path,"按原运行定位登记成果");
     assert(!products[0].selected,"查看登记结果时自动勾选了输入");
+    const detail=document.querySelector("#products details"),confirmBefore=window.confirm;
+    detail.open=true;
+    const remove=[...detail.querySelectorAll("button")].find(b=>b.textContent==="从本任务移除");
+    let asked=false;
+    try{
+      window.confirm=message=>{asked=/移除 1 项引用/.test(message);return asked;};
+      remove.click();
+      await wait(()=>asked&&!selectionPending&&!readingCatalog&&!products.length,"只移除这次镶嵌成果的本地引用");
+    }finally{window.confirm=confirmBefore;}
+    window.workbenchView.showResults();
+    await wait(()=>document.querySelector("[data-register=mosaic]")?.textContent==="恢复到本地输入","返回成果直接提示移除状态");
+    await openTask(fixture.other);
+    await openTask(fixture.task);
+    window.workbenchView.showResults();
+    await wait(()=>document.querySelector("[data-register=mosaic]")?.textContent==="恢复到本地输入","重开提示移除状态");
+    assert($("prod-auto-registration").hidden,"个人移除不应触发后台补登");
+    const stillHere=(await api("tasks/"+fixture.task+"/production/inputs")).filter(i=>i.path.endsWith("/DOM.tif"));
+    assert(stillHere.length===1&&stillHere[0].source_run!==run,"相同文件名的其他运行不受移除影响");
+    document.querySelector("[data-register=mosaic]").click();
+    await wait(()=>document.querySelector("[data-locate-input=mosaic]")&&!readingCatalog,"手动恢复本地输入");
+    const restored=(await api("tasks/"+fixture.task+"/production/inputs")).filter(i=>i.path.endsWith("/DOM.tif"));
+    assert(restored.length===2&&restored.some(i=>i.id===result.id&&i.source_run===run&&!i.selected),
+      "原成果恢复后没有复用原标识或改变了勾选");
     assert(document.documentElement.scrollWidth<=innerWidth+1,"页面出现横向滚动");
     t.ok=true;
   }catch(e){t.error=e.message;t.stack=e.stack;}

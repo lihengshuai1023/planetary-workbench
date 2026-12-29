@@ -78,6 +78,8 @@
 .prod-review #prod-hint.error button{margin-inline-start:5px}
 #prod-plan-body>details:first-child{margin-block:8px}
 .prod-plan-summary {overflow-wrap:anywhere}
+.prod-grid-overview {display:flex;flex-wrap:wrap;gap:3px 18px;font-variant-numeric:tabular-nums}
+.prod-grid-overview span {min-width:0}
 .prod-plan-details {display:flex;align-items:start;flex-wrap:wrap;gap:0 22px}
 .prod-plan-details details {min-width:0;max-width:100%}
 .prod-plan-details details[open] {flex:1 0 100%}

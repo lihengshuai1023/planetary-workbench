@@ -465,7 +465,8 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
         const reuse=result.steps.filter(r=>r.role==="reuse").length;
         preview={snapshot,token:result.token,extra};reviewPlan(result);
         note("共 "+result.steps.length+" 次调用"+(result.skipped?.length?" · 条件跳过 "+result.skipped.length+" 次":"")+" · 输入 "+humanBytes(result.bytes)+
-          (body.steps?" · 复用 "+reuse+" 次 · 需补跑 "+extra+" 次上游":" · 全部成功后保存各步成果"));
+          (body.steps?" · 复用 "+reuse+" 次 · 需补跑 "+extra+" 次上游 · 选步运行不自动登记":
+            " · 全部成功后保存各步成果，核实的最终影像自动加入本地输入，不改变勾选"));
         if(!start||$("cmd-browser").hidden)return;
       }
       if(preview?.snapshot!==snapshot)throw Error("输入或流程已更改，请重新检查。");
@@ -593,6 +594,7 @@ window.createPipelineEditor=({request,button,option,formatArgs,getInputs,getRuns
     }
   });
   return {visible,hide,refreshFiles,close:exchange.close,
+    refreshAvailable:()=>files.refreshAvailable(getInputs()),
     inputIDs:()=>task===current?.id?files.available():[],
     history:runs=>{if(visible())scope.history(runs);},
     unsaved:()=>task===current?.id&&(modified||exchange.unsaved()),

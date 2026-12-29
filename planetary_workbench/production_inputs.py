@@ -9,7 +9,7 @@ from pathlib import Path
 from .archive_files import attrs
 from .domain import ValidationError
 from .filechecks import inspect_reference
-from .labels import parse_label, read_pvl_label, scalar
+from .labels import has_camera_tables, parse_label, read_pvl_label, scalar
 
 MAX_SOURCE_BYTES = 8 * 1024**3
 MAX_CAMERA_PIXELS = 360_000_000
@@ -78,12 +78,7 @@ def _cube(fields, entries, size, *, geometry_only=False):
     offset = _positive(entries, "STARTBYTE", core) - 1
     if fields.get("bands") != 1 or not bpp or offset + width * height * bpp > size:
         raise ValidationError("CUB 需要完整的单波段原始 ShadowCam 或 Float32 定标像元")
-    tables = {
-        scalar(e["value"]).upper()
-        for e in entries
-        if e["path"] == ["TABLE"] and e["key"] == "NAME" and scalar(e["value"])
-    }
-    return {"INSTRUMENTPOINTING", "INSTRUMENTPOSITION", "BODYROTATION", "SUNPOSITION"} <= tables
+    return has_camera_tables(entries)
 
 
 def _nac_img(entries, fields, size, product):

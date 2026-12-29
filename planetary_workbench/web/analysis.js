@@ -27,7 +27,9 @@
     if(source==="local-selected"&&!all)return counts?.selected??catalogPage?.selected??0;
     return counts?.all??catalogPage?.total??0;
   }
-  const fullLocal=()=>!current?.region||!!window.productionUI?.imageScope?.();
+  const fullLocal=()=>!window.productionUI?.partitionScope?.()&&(!current?.region||!!window.productionUI?.imageScope?.());
+  const wholePairs=()=>el("source").value!=="online"&&fullLocal();
+  const needsArea=name=>name==="min_coverage"||name==="min_effective";
   const tooFew=()=>candidateCount()<2;
   const url=()=>`tasks/${task}/analysis/`;
   function message(text="",error=false){
@@ -69,6 +71,8 @@
   }
   function contextIssue(){
     if(!sameSearch())return "任务、检索或研究区已切换，请返回后重新打开立体像对。";
+    if(el("source").value!=="online"&&!current.region&&window.productionUI?.partitionScope?.())
+      return "处理草稿仍指定了研究区分块。请恢复原研究区或在影像处理中解除选块后再筛选。";
     if(el("source").value==="online"&&el("selected").checked&&shownSelection!==onlinePage?.selection_key){
       scope();
       return "勾选已变化，已刷新候选范围。请核对后重新筛选。";
@@ -93,7 +97,13 @@
     const review=el("review"),slot=el("intro").hidden?el("repeat"):el("intro");
     if(review.parentElement!==slot)slot.append(review);
     review.hidden=el("compare").hidden=el("help").hidden=el("limits").hidden=empty;
-    el("order").parentElement.hidden=el("effective-status").parentElement.hidden=empty;
+    const whole=wholePairs();
+    el("order").parentElement.hidden=el("effective-status").parentElement.hidden=empty||whole;
+    el("effective-sort").disabled=busy||whole;
+    for(const input of numeric)if(needsArea(input.name)){
+      input.parentElement.hidden=whole;
+      input.disabled=busy||whole;
+    }
     el("empty").hidden=!empty;
     const expand=candidateCount(true)>=2;
     el("use-all").hidden=!expand;
@@ -159,7 +169,7 @@
     }
     el("scope").textContent=note+(fromProcessing()?"筛选不更改目录勾选或处理输入。":"")+
       (!online?"状态数量按目录估算，同景多版本筛选后只取一份。":"")+
-      (!online&&fullLocal()?"按整幅足迹筛选，预估以表内像对重叠范围为准，出图按最终组合。":(online&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
+      (!online&&fullLocal()?"按整幅足迹筛选，不套用研究区覆盖门槛。预估以表内像对重叠范围为准，出图按最终组合。":(online&&onlinePage?.region_snapshot)?"按本次检索的研究区快照计算。":current.region?"按已保存的研究区计算共同覆盖率。":"未保存研究区，仅比较足迹重叠，限首景附近半球。");
     selectionControls();
   }
   function showSelection(show){
@@ -242,8 +252,11 @@
   }
   function rememberLimits(){
     unsavedLimits=numeric.some(field=>!field.validity.valid);
-    if(!unsavedLimits)
-      remember("limits",Object.fromEntries(numeric.map(field=>[field.name,field.value])));
+    if(!unsavedLimits){
+      const whole=wholePairs(),previous=presets.get(prefKey())?.limits;
+      remember("limits",Object.fromEntries(numeric.map(field=>[field.name,
+        whole&&needsArea(field.name)?previous?.[field.name]??"":field.value])));
+    }
   }
   // 手动放宽到整个目录只沿用到本次勾选。等量换景后也回到勾选范围。
   let catalogEntry=false,allForSelection=null;
@@ -270,11 +283,12 @@
       presets.set(prefKey(),stored);
     }else el("selected").checked=false;
     unsavedLimits=false;
-    limits.write(draft?.limits??stored.limits??defaultLimits());
+    const whole=wholePairs(),values=draft?.limits??stored.limits??defaultLimits();
+    el("effective-status").value=whole?"all":stored.status??"all";
+    limits.write(whole?{...values,min_coverage:"",min_effective:""}:values);
     el("quality").value=draft?.quality??stored.quality??"texture";
     el("goal").value=window.targetsUI?.saved()?.settings.coverage??draft?.target??stored.target??100;
-    el("order").value=stored.order??"score";
-    el("effective-status").value=stored.status??"all";
+    el("order").value=whole?"score":stored.order??"score";
   }
   function changeLimits(values,partial=false){
     limits.write(values,partial);rememberLimits();scope();
@@ -973,7 +987,7 @@
       el(id).hidden=fromProcessing()||!data.matched_scenes;
       el(id).title="应用到上次筛选的全部 "+data.matched+" 对，包含未展示的像对";
     }
-    el("effective-sort").textContent="共同有效 "+({effective_desc:"↓",effective_asc:"↑"}[data.order]||"↕");
+    el("effective-sort").textContent=data.output_scope==="images"?"共同有效":"共同有效 "+({effective_desc:"↓",effective_asc:"↑"}[data.order]||"↕");
     const online=data.source==="online";
     el("results").hidden=false;
     el("count").textContent=`读取 ${data.read} 景 · 可用 ${data.usable} 景 · 符合 ${data.matched} 对`+

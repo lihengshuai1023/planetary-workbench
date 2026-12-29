@@ -1,6 +1,6 @@
 "use strict";
 const assert=require("node:assert/strict"),path=require("node:path"),vm=require("node:vm"),fs=require("node:fs");
-const win={window:{},$:()=>({before(){}}),document:{createComment(){}}};
+const win={window:{},$:()=>({before(){}}),document:{createComment(){return {after(){}};}}};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../planetary_workbench/web/production_pairs.js"),"utf8"),win);
 const {importGroups,read}=win.window.pairBatchUI;
 const cameras=["M11LE","M22RE","M33LE","M44RE","M11RE","M55LE","M66SE"].map((product_id,index)=>({
@@ -73,6 +73,52 @@ assert.equal(automatic(saved,derived.slice(1)).added.length,0);
 assert.equal(automatic(saved,[...derived,{...derived[0],image_id:85}]).added.length,0);
 assert.equal(automatic(saved,[{...derived[0],product_id:"M117027074RE"},...derived.slice(1)]).added.length,0);
 assert.equal(automatic(saved,[{...derived[0],group:1},...derived.slice(1)]).added.length,0);
+{
+  const bound=derived.map((c,i)=>({...c,image_id:3-i}));
+  assert.equal(automatic(saved,bound).added.length,2);
+  // A reused file ID cannot override a different observation, sensor or NAC head.
+  for(const change of [{product_id:"M117027074RE"},{sensor:"shadowcam"},{product_id:"M117027072LE"}]){
+    const wrong=[bound[0],bound[1],{...bound[2],...change}];
+    assert.equal(automatic(saved,wrong).added.length,0);
+    assert.equal(importGroups(saved,wrong,[]).added.length,0);
+  }
+  assert.equal(importGroups({...saved,pending:[scenes[1]]},bound,[]).added.length,0);
+  const cameraOnly={scene:"M117027076R",roles:["桥接"],local:{available:true,id:4}};
+  assert.equal(automatic({...saved,items:[...saved.items,cameraOnly]},bound).added.length,2);
+}
+{
+  const node=(_tag,text="")=>({text,children:[],append(...items){this.children.push(...items);},
+    querySelector(){return null;},replaceChildren(...items){this.children=items;}});
+  const root=node();
+  win.$=()=>root;win.node=node;
+  const focused={id:"retry",status:"pending",number:1,indices:[0,1],sensor:"nac"};
+  const run={completed:[],pair_results:[focused],retry_pair:"retry",snapshot:{images:derived,options:{}}};
+  win.window.pairBatchUI.results(run,false,()=>{});
+  assert.match(root.children[1].text,/继续时只重试第 1 对/);
+  run.retry_pair=null;
+  win.window.pairBatchUI.results(run,false,()=>{});
+  assert.doesNotMatch(root.children[1].text,/只重试/);
+}
+{
+  const node=(_tag,text="")=>({textContent:text,value:"",children:[],classList:{toggle(){}},
+    append(...items){for(const item of items){item.parentElement=this;this.children.push(item);}},
+    get options(){return this.children;},get lastElementChild(){return this.children.at(-1);},
+    replaceChildren(){this.children=[];},setAttribute(){},dispatchEvent(){}});
+  const root=node(),all=item=>[item,...(item.children||[]).flatMap(all)];
+  win.node=node;win.$=key=>key==="prod-pair-batch"?root:node();
+  win.current={region:null};win.Event=class{};
+  win.window.productionUI={imageScope:()=>true};
+  const solution={batch:auto.added,cameras:derived},edit=()=>win.window.pairBatchUI.edit(solution,()=>{},()=>{});
+  edit();
+  const review=()=>all(root).find(item=>item.id==="prod-pair-review");
+  assert(review().disabled);
+  assert.match(review().textContent,/需研究区/);
+  assert(all(root).some(el=>/原组合.*主对和备用对.*重叠范围/.test(el.textContent)));
+  assert(!all(root).find(item=>item.id==="prod-pair-role").disabled);
+  win.current.region={};
+  edit();
+  assert(!review().disabled);
+}
 {
   const {progress}=win.window.pairBatchUI;
   const p={layout:saved,version:4,stereo:{pending:[scenes[2]]}};

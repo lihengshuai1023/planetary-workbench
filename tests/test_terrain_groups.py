@@ -162,6 +162,9 @@ class GroupInputs(unittest.TestCase):
             self.assertIn("terrain_weighting.py",result["algorithm"])
             self.assertEqual(len(terrain_fusion.steps(result)),3)
             self.assertEqual(result["groups"][1]["indices"],[2,3])
+            details=tg.overview(second[2],dict(second[1],created_at="now",status="partial"),details=True)
+            self.assertEqual(details["pairs"][0]["reports"],result["additional_parents"][0]["reports"])
+            self.assertEqual(details["binding"],second[2]["camera_solution"]["binding"])
             tune=derived.options(dict(opts,weight_base="e"*32,tune_run="f"*32,weighting="tune",
                                       point_fusion=True,align="xyz"))
             laser=dict(collection="q",reviewed="r",source="s",sha256="h")
@@ -174,6 +177,13 @@ class GroupInputs(unittest.TestCase):
             self.assertEqual(trial["weight_source"],weight)
             self.assertEqual(trial["laser_preflight"]["reviewed"],"r")
             self.assertIn("0.2500","".join(trial["warnings"]))
+            second[1]["completed"][1]["result"]["raster"]=dict(valid_pixels=0)
+            retried=tg.overview(second[2],dict(second[1],created_at="now",status="succeeded"),details=True)
+            self.assertEqual(retried["hash"],details["hash"])
+            self.assertNotEqual(retried["pairs"][0]["reports"],details["pairs"][0]["reports"])
+            with self.assertRaisesRegex(ValidationError,"没有有效像元"):
+                terrain_fusion.prepare(data,task,{},opts,*first)
+            second[1]["completed"][1]["result"]["raster"]=dict(valid_pixels=2,coverage_percent=0)
             second[1]["completed"][1]["result"]["unit"]="km"
             with self.assertRaisesRegex(ValidationError,"高程基准"):
                 terrain_fusion.prepare(data,task,{},opts,*first)

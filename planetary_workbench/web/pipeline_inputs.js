@@ -258,9 +258,17 @@ window.createPipelineInputs=({root,request,button,changed,refreshInputs,quickRun
     toggle();renderOrder();
     if(ids.length<selected.length)notify("已合并重复输入，请核对本次文件与顺序。",true);
   }
+  function refreshAvailable(inputs){
+    // 命令执行完毕时，用户可能还在挑选下一批文件，保留过滤、待选和导入状态。
+    const previous=issue();
+    setInputs(inputs);
+    if(!picker.hidden)renderPicker();
+    if(previous!==issue()){renderOrder();changed();}
+    else update();
+  }
   reset([]);
   return {
-    reset,setQuickAllowed,ids:()=>ids.slice(),setBusy(value){locked=!!value;update();},
+    reset,refreshAvailable,setQuickAllowed,ids:()=>ids.slice(),setBusy(value){locked=!!value;update();},
     available,issue,busy:()=>importing,pending:()=>!picker.hidden||!importer.hidden||!!issue()
   };
 };

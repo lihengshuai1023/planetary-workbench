@@ -312,9 +312,9 @@ def plan_links(plan, registered):
 
 
 class TransferManager:
-    def __init__(self, planner):
+    def __init__(self, planner, *, tasks=None):
         self.planner = planner
-        self.tasks = planner.searches.store
+        self.tasks = tasks if tasks is not None else planner.searches.store
         self.store = TransferStore(self.tasks.data_dir)
         self.store.initialize()
 
@@ -665,7 +665,8 @@ class TransferManager:
                 result["errors"].append("登记后组片仍需复核 · "+str(error))
         return result
 
-    def _import_job(self, job, catalog, *, labels_only=False,poll=lambda:None,digest_cache=None):
+    def _import_job(self, job, catalog, *, labels_only=False,poll=lambda:None,digest_cache=None,
+                    preserve_removals=False):
         task_id = job["task_id"]
         # 正在传输或单项失败均允许登记其余已完成的组。标签只在本批明确选择时为必要项。
         document = self.planner.get(task_id, job["search_id"], job["manifest_id"])
@@ -721,7 +722,8 @@ class TransferManager:
                                 active_key(self.planner.searches,task_id,active.get("region"),db=db)!=plan["region_key"]):
                             raise ValidationError("核验期间任务或组片方案已更新，未关联标签。请先复核当前方案")
                     update,link=catalog.link_downloaded_label(task_id,item["local"],item["scene"],path,states[fid],
-                                                             guard=guard,poll=poll,digest_cache=digest_cache)
+                                                             guard=guard,poll=poll,digest_cache=digest_cache,
+                                                             preserve_removals=preserve_removals)
                     linked_labels+=1
                     label_updates+=update
                     label_links+=link
@@ -746,7 +748,7 @@ class TransferManager:
         if (references or linked_labels) and not remaining:
             result = dict(added=0, updated=0, unchanged=0, linked=0, errors=[], truncated=False, pds4=0, examined=0)
         else:
-            result = catalog.import_references(task_id, remaining)
+            result = catalog.import_references(task_id, remaining, preserve_removals=preserve_removals)
         result["already_linked"] = len(references)-len(remaining)
         if linked_labels:
             result["linked_labels"]=linked_labels

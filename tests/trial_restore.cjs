@@ -221,7 +221,7 @@ async function localBatch(){
   assert.deepEqual(initial.image_ids,ids);
   assert.deepEqual(initial.pairs,[primary,{left:"1",right:"2"}]);
   assert.equal(initial.pair_mode,"local");
-  assert.ok(initial.bundle&&initial.auto_margin&&!initial.camera_solution&&!initial.spice_web);
+  assert.ok(initial.bundle&&initial.output_scope==="images"&&!initial.auto_margin&&!initial.camera_solution&&!initial.spice_web);
   setMethod(2,"local_mgm");
   const pilot=await trial();
   assert.equal(run.snapshot.camera_solution,undefined);
@@ -250,6 +250,8 @@ async function localBatch(){
 }
 async function recipeFlow(){
   const inputs=files.slice(0,3),calls=[];
+  const paths=inputs.map(f=>f.path);
+  for(const f of inputs)f.path="/"+f.id+"/camera.cub";
   for(const file of inputs)file.input_stage="camera";
   ctx.window.controlUI={useInputs:(...args)=>calls.push(structuredClone(args))};
   const sides=inputs.map(f=>({id:f.id,product:f.product_id,scene:f.product_id.slice(0,-1),
@@ -257,6 +259,10 @@ async function recipeFlow(){
   const pairs=[{left:sides[0],right:sides[1]},{left:sides[1],right:sides[2]}];
   const direct=()=>ui.useLocalPairs(pairs,()=>true,true);
   await open("from-selection");
+  const handoff=ctx.window.controlUI.useInputs;
+  ctx.window.controlUI.useInputs=()=>false;
+  assert.equal(await direct(),false,"取消切页时应保留选片工作区");
+  ctx.window.controlUI.useInputs=handoff;
   assert.ok(await direct());
   const [keys,links,ground,recipe]=calls[0];
   assert.deepEqual(keys,ids);
@@ -273,6 +279,9 @@ async function recipeFlow(){
   await assert.rejects(use({...adjusted,cameras:cameras.slice(0,2)}),/缺少改正相机/);
   await assert.rejects(use({...adjusted,cameras:[...cameras.slice(0,2),{...cameras[2],group:1}]}),/不同分网/);
   await assert.rejects(use({...adjusted,stale:true}),/相机版本不可用/);
+  [files[0].path,files[1].path]=[files[1].path,files[0].path];
+  await assert.rejects(use(),/已变化/);
+  [files[0].path,files[1].path]=[files[1].path,files[0].path];
   files[0].mtime_ns="102";
   await assert.rejects(use(),/已变化/);
   files[0].mtime_ns="101";
@@ -281,6 +290,7 @@ async function recipeFlow(){
   assert.equal((await plan()).pair_mode,"local");
   accept=true;
   assert.ok(await use());
+  await change("output-scope","task");
   const opts=await plan();
   assert.deepEqual(opts.image_ids,ids);
   assert.deepEqual(opts.pairs,[primary,backup]);
@@ -302,6 +312,33 @@ async function recipeFlow(){
   assert.equal(fused.options.output_scope,"images");
   await change("output-scope","task");
   assert.deepEqual(await plan(),opts);
+  // Do not replace an explicit partition with an image extent on handoff.
+  const part={tile_ids:["R1C2"]};
+  ui.usePartition(part);
+  assert.ok(await use());
+  assert.match(el("hint").textContent,/选定分区/);
+  const clipped=await plan();
+  assert.deepEqual(clipped.partition_scope,part);
+  assert.ok(!clipped.output_scope);
+  // No saved area or online search. Both handoffs must work solely from
+  // catalogued cameras, including a manual joint solution without a recipe.
+  await open("no-area");
+  ctx.current.region=null;
+  assert.ok(await ui.useLocalPairs(pairs,()=>true));
+  const local=await plan();
+  assert.equal(local.output_scope,"images");
+  assert.ok(!local.auto_margin&&!local.partition_scope);
+  assert.ok(await ui.useSolution(ids,"multi",binding,cameras));
+  assert.ok(ui.imageScope());
+  assert.ok(await use());
+  assert.match(el("hint").textContent,/影像范围/);
+  const unbounded=await plan();
+  assert.equal(unbounded.output_scope,"images");
+  assert.deepEqual(unbounded.pairs,opts.pairs);
+  assert.deepEqual(unbounded.camera_solution,binding);
+  assert.ok(!unbounded.partition_scope&&!unbounded.auto_margin&&!el("fuse").hidden);
+  el("fuse").onclick();
+  assert.equal(fused.options.output_scope,"images");
   files[1].input_stage="calibrated";
   await open("camera-first");
   accept=false;
@@ -312,9 +349,27 @@ async function recipeFlow(){
   assert.equal(prep.mode,"camera");
   assert.deepEqual(prep.camera_pairs,{inputs:inputs.map(f=>[f.id,f.size,f.mtime_ns]),pairs:recipe.pairs});
   assert.ok(!prep.pairs&&!prep.camera_solution&&!prep.spice_web);
+  // The IDs alone do not identify a pending recipe. A second grouping of
+  // those same files must still ask before discarding the camera handoff.
+  accept=false;
+  const regrouped=[pairs[0],{left:sides[0],right:sides[2]}];
+  assert.equal(await ui.useLocalPairs(regrouped,()=>true),false);
+  assert.match(prompts.at(-1),/待构网/);
+  assert.deepEqual((await plan()).camera_pairs,prep.camera_pairs);
+  assert.equal(await use(),false);
+  assert.match(prompts.at(-1),/待构网/);
+  assert.deepEqual((await plan()).camera_pairs,prep.camera_pairs);
+  // A cancelled transfer is read-only even if an unrelated input was updated
+  // in the catalog while the old production form was out of view.
+  files[2].mtime_ns="102";
+  const smaller={...adjusted,dem_recipe:{files:recipe.files.slice(0,2),pairs:[primary]}};
+  assert.equal(await use(smaller),false);
+  files[2].mtime_ns="101";
+  assert.deepEqual((await plan()).camera_pairs,prep.camera_pairs);
+  accept=true;
   await change("mode","calibrate");
   assert.ok(!(await plan()).camera_pairs);
-  for(const file of inputs)delete file.input_stage;
+  for(const [i,file] of inputs.entries()){delete file.input_stage;file.path=paths[i];}
   delete ctx.window.controlUI;
 }
 (async()=>{
@@ -532,7 +587,9 @@ async function recipeFlow(){
   assert.equal(probe.bundle,true);
   assert.equal(probe.trial.zone,"center");assert.equal(probe.trial.width_m,256);
   assert.deepEqual(probe.trial.methods,["asp_bm"]);
-  assert.equal(probe.resolution_m,direct.resolution_m);assert.equal(probe.auto_margin,direct.auto_margin);
+  assert.equal(probe.resolution_m,direct.resolution_m);
+  assert.equal(probe.output_scope,"images");assert.equal(direct.output_scope,"images");
+  assert.equal(probe.auto_margin,1024);assert.equal(direct.auto_margin,undefined);
   assert.equal(saved.snapshot.options.trial,undefined);assert.equal(saved.snapshot.options.bundle,false);
 
   await open("geometry-local-mgm");await ui.usePair(ids.slice(0,2));
@@ -570,6 +627,7 @@ async function recipeFlow(){
   const stamp=files[0].mtime_ns;
   files[0].mtime_ns="1770000000000000001";
   await open("probe-roundtrip");await ui.usePair(ids.slice(0,2));
+  await change("output-scope","task"); // 有意核对研究区裁切与手填外扩量。
   await change("mode","stereo_dom");await change("matching","asp_mgm");await change("margin","316");
   await change("res","2.75");await change("dem-res","6");await change("blend","first");
   const source=await plan();

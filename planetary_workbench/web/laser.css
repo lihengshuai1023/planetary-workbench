@@ -14,7 +14,7 @@
 #lx-tools .check input{margin-top:2px}
 #lx-tools .path-field{margin-top:6px}
 #lx-tools .path-field input{min-width:0}
-.lx-cols{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.lx-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
 #lx-tools .primary{width:100%;margin-top:10px}
 #lx-compare{width:100%;margin-top:12px}
 #lx-regular,#lx-lock{border-top:1px solid var(--line)}
@@ -57,6 +57,8 @@
 #lx-metrics strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #lx-reuse-box{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:14px}
 #lx-local-choices{background:var(--tone);padding:4px 12px 12px;border-radius:var(--radius);margin-bottom:8px}
-#lx-local-source{max-width:100%;text-overflow:ellipsis}
+/* WebKit includes the widest option in the scroll area even when the select fits. */
+#lx-local-choices label{overflow:hidden;padding:4px;margin-inline:-4px}
+#lx-local-source{max-width:100%;text-overflow:ellipsis;display:block}
 #lx-local-info{overflow-wrap:anywhere}
 #lx-dialog #lx-reuse{margin-top:2px}

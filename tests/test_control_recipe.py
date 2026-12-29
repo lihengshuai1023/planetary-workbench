@@ -24,7 +24,7 @@ class Recipe(unittest.TestCase):
         self.task = svc.store.create_task({"name": "只用指定立体对"})["id"]
         self.control = svc.control
         self.enterContext(patch.object(svc, "environment", return_value={"selected_prefix": sys.prefix}))
-        self.enterContext(patch.object(control_network.edges, "evidence", return_value=({},)))
+        self.enterContext(patch.object(control_network.edges, "_map_outlines", return_value={}))
         self.enterContext(patch.object(control_network.subprocess, "Popen"))
         for i, name in enumerate("ABCD"):
             svc.catalog.import_path(self.task, str(cube(self.root / (name+".cub"), i, "camera")))
@@ -183,6 +183,47 @@ class Recipe(unittest.TestCase):
         blocked()
         self.assertTrue(detail()["stale"])
 
+    def test_ambiguous_group_or_bridge_cannot_offer_original_recipe(self):
+        _, result, detail = self.saved_solution()
+        bridge = next(c for c in result["cameras"] if c["image_id"] == self.ids[-1])
+        first = result["cameras"][0]
+        self.assertNotEqual(first["index"], bridge["index"])
+        # An extra disjoint group containing only the bridge does not enter the DEM.
+        result["groups"][0]["ids"].remove(bridge["index"])
+        result["groups"].append({"ids": [bridge["index"]]})
+        bridge["group"] = 1
+        with patch("planetary_workbench.joint_adjustment._camera_path"):
+            self.assertEqual(detail()["dem_recipe"], self.recipe)
+            result["groups"][1]["ids"].append(first["index"])
+            self.assertIn("dem_recipe_issue", detail())
+            result["groups"][1]["ids"].pop()
+            result["cameras"].append(dict(bridge))
+            self.assertIn("dem_recipe_issue", detail())
+            result["cameras"].pop()
+            bridge["group"] = 0
+            self.assertIn("dem_recipe_issue", detail())
+
+    def test_no_area_needed_for_priority_connections_and_joint_solve_plan(self):
+        from planetary_workbench import joint_adjustment as joint
+        self.assertIsNone(self.service.store.get_task(self.task).get("region"))
+        direct = [[2, 3], [2, 1], [1, 3]]
+        plan = self.control.preview(self.task, dict(self.body, connections=dict(mode="auto", links=direct)))
+        edges = {(p["left"], p["right"]) for p in plan["schedule"]["pairs"] if p["planned"]}
+        self.assertTrue({tuple(sorted(edge)) for edge in direct} <= edges)
+        run, result, detail = self.saved_solution()
+        tracks = {str(i): dict(purpose="fit", edges=[(0, 1), (1, 2), (2, 3)],
+                               sl={j: (float(i+j), float(i)) for j in range(4)}) for i in range(3)}
+        def camera(image):
+            return dict(describe_camera(Path(image["path"]), declared=True), shape="Ellipsoid")
+        with patch.object(joint.native, "describe_runtime", return_value={"data": str(self.root)}), \
+             patch.object(joint.native, "camera", side_effect=camera), \
+             patch.object(joint.native, "surface", return_value={"label": "Ellipsoid"}), \
+             patch.object(joint.model, "tracks", return_value=tracks):
+            solve = self.service.adjustments.plan(self.task, run.name, {"version": result["version"]})
+        self.assertIsNone(solve["region"])
+        self.assertEqual(solve["groups"][0]["ids"], [0, 1, 2, 3])
+        self.assertEqual(detail()["dem_recipe"], self.recipe)
+
     def test_saved_solution_to_batch_and_fusion_camera_inputs(self):
         from planetary_workbench import production_plan, production_derived, production_pairs
         from test_production import BOUNDS
@@ -232,6 +273,13 @@ class Recipe(unittest.TestCase):
             route = compute_chain.freeze(self.service, wide, recipe)
         self.assertEqual(route["initial_modes"], [compute_chain.DEM])
         self.assertEqual(route["output_shape"], [wide["grids"]["output"][k] for k in ("width","height")])
+        self.service.store.update_task(self.task, dict(task=dict(name="无区域组合"), revision=2, region=None))
+        with patch("planetary_workbench.camera_sampling.measure", side_effect=samples):
+            no_area = production_plan.make_plan(self.service.catalog, report, self.task, full)["snapshot"]
+        self.assertIsNone(no_area["task_region"])
+        self.assertEqual(no_area["region"], wide["region"])
+        self.assertEqual(no_area["camera_solution"], wide["camera_solution"])
+        self.assertEqual(no_area["options"]["pairs"], wide["options"]["pairs"])
 
     def test_legacy_network_has_no_inferred_stereo_pairs(self):
         _, _, detail = self.saved_solution(legacy=True)

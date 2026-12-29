@@ -67,9 +67,8 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
     if result.get("height_reference")!="sphere_1737400" or result.get("unit")!="m" or not result.get("fusion"):
         raise ValidationError("上游没有可核对的月球高程基准与融合记录")
     final = opts["surface"]=="product"
-    stats = result["raster"] if final else result["fusion"]["stereo"]
-    if not stats.get("valid_pixels"):
-        raise ValidationError("所选地形没有有效高程，请检查冲突区或补选立体像对")
+    stats = result.get("raster") if final else result["fusion"].get("stereo")
+    derived.require_pixels(stats,"最终 DEM" if final else "纯立体 DEM")
     files = [derived.registered(path,step,role) for role in
              ([opts["surface"],"fill","risks"] if final else ["stereo","risks"])]
     by_id = {v["id"]:i for i,v in enumerate(source["images"])}

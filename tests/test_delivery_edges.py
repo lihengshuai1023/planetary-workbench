@@ -100,7 +100,7 @@ class ExportTests(unittest.TestCase):
 
 NATIVE=r"""
 from unittest.mock import MagicMock
-from osgeo import ogr
+from osgeo import ogr,gdal
 import delivery_raster as dr,delivery_vectors as dv,result_diagnostics as rd
 # Mock only the PyQGIS provider. The TIFF, COG, masks and GeoPackage are read by real GDAL.
 for name in ("qgis","qgis.PyQt","qgis.PyQt.QtCore","qgis.PyQt.QtGui","qgis.core"):
@@ -147,6 +147,9 @@ for name,n,expected in (("empty",9,0),("zero",9,5),("sparse",9,1),("tiny",2,4),(
     assert layers==dict(aoi=1,gaps=int(not ok.all()),contours=0),layers
     copy=folder/"copy.tif"
     proof=dr.copy_map(src,copy,work,True)
+    tags=gdal.Open(str(copy)).GetMetadata()
+    assert tags["WORKBENCH_PRODUCT"]=="dem" and tags["WORKBENCH_ROLE"]=="product",tags
+    assert tags["PIXEL_VALUES"]=="m",tags
     assert proof["values_checked"]==n*n and proof["samples"]==[None if name=="empty" else [0,0]],proof
     assert dq.sample(Layer(ok),copy,proof["samples"])==expected,name
     if name=="sparse":

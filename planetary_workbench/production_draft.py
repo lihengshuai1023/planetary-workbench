@@ -70,8 +70,8 @@ def _valid(form):
             or form.get("follow_partition") and (not form.get("tiling") or form.get("tile") is not None)
             or type(form.get("fixed_tile", False)) is not bool
             or form.get("fixed_tile") and (not form.get("tiling") or form.get("tile") is None)
-            or "output_scope" in form and (form["output_scope"] != "images" or "partition_scope" in form)
-            or set(form) - {"follow_partition", "fixed_tile", "partition_scope", "grid", "trial_zones", "local_batch", "camera_pairs", "output_scope"} != _FLAGS | {
+            or "output_scope" in form and (form["output_scope"] not in ("images", "task") or "partition_scope" in form)
+            or set(form) - {"follow_partition", "fixed_tile", "partition_scope", "grid", "trial_zones", "local_batch", "camera_pairs", "output_scope", "camera_return"} != _FLAGS | {
         "values", "target", "tile", "methods", "order", "windows", "reference"
     }):
         return False
@@ -113,6 +113,12 @@ def _valid(form):
     if not all(isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and len(row[0]) <= 64
                and type(row[1]) is int and isinstance(row[2], str) and len(row[2]) <= 24 for row in _files(form)):
         return False
+    if "camera_return" in form:
+        target = form["camera_return"]
+        if (values["mode"] != "camera" or form["binding"] or "camera_pairs" in form or not order
+                or target not in ("dem", "stereo_dom", "dom", "ortho", "geometry")
+                or target in ("dem", "stereo_dom") and len(order) != 2):
+            return False
     if "camera_pairs" in form:
         from .production_pairs import camera_pairs
         if form["binding"] or form["windows"] or values["mode"] != "camera":

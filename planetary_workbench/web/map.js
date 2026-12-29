@@ -610,6 +610,40 @@ const MoonMap = (() => {
       if(this.mode==="edit"&&this.editView()!==this.viewKey)this.fit();
       if(changedModel&&this.mode==="edit")this.setMode("edit");
       else this.renderRegion();
+      this.onGlobeUpdate?.();
+    }
+    // Use the source coordinates, including features outside the current 2D projection.
+    globeLayers(){
+      const outlines=[],markers=[];
+      const region=this.layer.getVisible()?this.region:null;
+      const bounds=region?.kind==="rectangle"?region.bounds:null;
+      if(region&&!bounds){
+        if(region.pole){
+          const lines=polarGeometry(region,"global").getCoordinates();
+          outlines.push({geometry:{type:"MultiLineString",coordinates:lines},color:"#397af0"});
+        }else{
+          const rings=this.parts().flatMap(p=>[p.vertices,...(p.holes||[])]).filter(r=>r.length)
+            .map(r=>[...r,r[0]]);
+          outlines.push({geometry:{type:"MultiLineString",coordinates:rings},color:"#397af0"});
+        }
+      }
+      const add=(g,color)=>{
+        if(!g||!["Polygon","MultiPolygon"].includes(g.type))return;
+        const polygons=g.type==="Polygon"?[g.coordinates]:g.coordinates;
+        const coordinates=g.pole?polygons.map(p=>p.map(ring=>polarRing(ring,g.pole))):polygons;
+        outlines.push({geometry:{type:"MultiPolygon",coordinates},color});
+      };
+      if(this.catalogLayer.getVisible()){
+        for(const item of this.products||[])if(item.selected)add(item.metadata?.footprint,"#e1a93d");
+      }
+      if(this.searchLayer.getVisible()){
+        for(const item of this.searchProducts||[])add(item.metadata?.footprint,"#20c7d8");
+        for(const {scene,xy} of this.searchCenters||[]){
+          markers.push({id:scene||String(markers.length),xy,label:this.searchCenters.length<=4?scene:""});
+        }
+      }
+      if(this.previewLayer.getVisible())add(this.previewFootprint,"#ff8445");
+      return {bounds,outlines,markers};
     }
     setView(key) {
       this.draw?.abortDrawing();
@@ -746,6 +780,7 @@ const MoonMap = (() => {
     }
     setCatalog(products) {
       this.products=products;this.catalogSource.clear();
+      this.onGlobeUpdate?.();
       for(const product of products) {
         const footprint=product.metadata?.footprint;
         if(!product.selected||!footprint||!['Polygon','MultiPolygon'].includes(footprint.type))continue;
@@ -787,6 +822,7 @@ const MoonMap = (() => {
     setSearch(products,centers=[]){
       this.searchProducts=products;this.searchSource.clear();
       this.searchCenters=centers;
+      this.onGlobeUpdate?.();
       this.searchCenterExtent=ol.extent.createEmpty();
       this.searchOutlineExtent=ol.extent.createEmpty();
       const markerFor=(geometry,scene)=>{
@@ -841,6 +877,7 @@ const MoonMap = (() => {
     }
     setPreview(footprint){
       this.previewFootprint=footprint;
+      this.onGlobeUpdate?.();
       this.previewSource.clear();
       const geometry=footprint&&this.searchGeometry(footprint);
       if(geometry)this.previewSource.addFeature(new ol.Feature(geometry));

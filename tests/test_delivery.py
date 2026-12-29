@@ -400,6 +400,11 @@ class DeliveryTest(unittest.TestCase):
         self.assertTrue((folder/"mosaic-sources.csv").is_file())
         self.assertIn("普通镶嵌来源",(folder/"report.html").read_text())
         main=next(r for r in data["files"] if r["id"]==self.main["layer"])
+        from planetary_workbench.raster_metadata import assess_header, probe_raster
+        header = probe_raster(folder / main["file"], PREFIX)
+        self.assertEqual(header["workbench_product"], "mosaic")
+        self.assertEqual(header["workbench_role"], "product")
+        self.assertFalse(assess_header(header)["candidate"])
         original=run_gdal(self.root,PREFIX,READ,self.file)
         saved=run_gdal(self.root,PREFIX,READ,folder/main["file"])
         self.assertEqual(json.loads(saved)[:4],json.loads(original)[:4])

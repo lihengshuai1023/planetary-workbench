@@ -11,6 +11,8 @@
     document.querySelector("[data-section=online-search-panel]").click();
     await wait(()=>onlinePage?.id===fixture.sid);
     document.querySelector('[data-sq-tab="filter"]').click();
+    check(onlinePage.effective_key&&!$("online-effective").disabled&&!$("online-effective-status").disabled,
+      "不限区域找到的影像应能按已保存的研究区核对有效覆盖");
     $("online-order").value="product_desc";
     $("online-effective").value="0";
     $("online-effective-status").value="unknown";

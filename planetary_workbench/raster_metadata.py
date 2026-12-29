@@ -39,11 +39,31 @@ def probe_raster(path,prefix,lock_fd=None):
         return document['raster']
 
 
-def assess_header(header):
+def non_ortho(header):
+    """只排除已明确用途的图层。缺少工作台标记的外部影像仍可检查并由用户确认。"""
+    return (header.get("workbench_product") not in ("", None, "ortho", "mosaic")
+            or header.get("workbench_role") not in ("", None, "product")
+            or bool(header.get("height_reference")))
+
+
+def assess_header(header, *, terrain=True):
     checks=[]
     def add(key,ok,detail):checks.append({'id':key,'status':'passed' if ok else 'blocked','detail':detail})
-    if header.get('workbench_product'):
-        add('terrain_kind',header['workbench_product'] in ('dem','reference'),'工作台生成的非高程产品不能作为参考 DEM')
+    if terrain and (header.get('workbench_product') or header.get('workbench_role')):
+        role = header.get('workbench_role')
+        kind = header.get('workbench_product')
+        height_layer = role in (None, '', 'product', 'nac', 'shadowcam', 'stereo', 'cloud_heights', 'interpolation')
+        if kind:
+            product = {'mosaic':'DOM', 'ortho':'正射影像', 'contributors':'来源图', 'count':'计数图',
+                       'issue_bits':'诊断图', 'gap_id':'空洞编号图'}.get(kind, '该图层')
+            add('terrain_kind', height_layer and kind in ('dem', 'reference'),
+                product+'不能作为参考地形，请选择记录高程的 DEM。')
+        else:
+            # 旧交付的主图可为 DOM 或高差。要求同时有高程基准和米制单位。
+            unit = (header.get('bands') or [{}])[0].get('unit', '')
+            height = header.get('height_reference') == 'sphere_1737400' and unit == 'm'
+            add('terrain_kind', height_layer and height,
+                '旧交付图层没有可核实的地形用途，请选择带高程标记的 DEM 或从原运行重新交付')
     add('single_band',header.get('band_count')==1,'参考 DEM 需为单波段数值栅格')
     bands=header.get('bands',[]);kind=bands[0].get('type','') if bands else ''
     add('numeric_type',kind in ('Float32','Float64','Int16','Int32','Int64','UInt16','UInt32','UInt64','Byte','Int8'),'像元存储类型须为非复数数值；类型本身不证明它是高程')
@@ -65,8 +85,16 @@ def assess_header(header):
             'notice':'仅检查栅格头部；未读取像元、计算统计或校验内容。高程单位/基准须单独声明，覆盖、空值和科学质量仍待核验。'}
 
 
+def needs_role_check(header):
+    """旧版缓存没有记录交付角色。仅对未声明类型和高程基准的旧头部要求复查。"""
+    return bool(header.get("file_version") and header.get("workbench_product") == ""
+                and "workbench_role" not in header and not header.get("height_reference"))
+
+
 def height_conflict(header):
     """仅用于参考地形。空白、旧头部和未知标注仍由用户确认，不推算或改写像元值。"""
+    if needs_role_check(header):
+        return "旧记录未核对图层用途，请重新检查这份参考 DEM。"
     bands = header.get("bands") or []
     for value in (bands[0].get("unit") if bands else None, header.get("workbench_unit")):
         unit = str(value or "").strip().casefold()

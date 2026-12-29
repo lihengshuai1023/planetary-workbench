@@ -30,8 +30,9 @@ class Element{
   }
 }
 function fixture(){
-  const els=new Map(),ticks=new Map(),loads=[],window={createPipelineEditor:()=>({
+  const els=new Map(),ticks=new Map(),loads=[],window={createPipelineEditor:({getInputs})=>({
     hide(){},history(){},close(){},visible:()=>false,reset(){},unsaved:()=>false,
+    refreshAvailable(){window.available=getInputs();},
     appendHint:()=>"",canAppend:()=>true,append:(def,params)=>{window.step={def,params};}
   })};
   const node=(...args)=>new Element(...args);
@@ -39,6 +40,7 @@ function fixture(){
   const el=id=>$("cmd-"+id);
   $("workspace").dataset.view="commands-panel";
   const context=vm.createContext({$,window,node,Blob,confirm:()=>true,current:{id:"task"},taskTicket:1,
+    catalogPage:{total:0},catalogConditions:{sensor:"old"},humanBytes:n=>n+" B",
     clearTimeout:fn=>ticks.delete(fn),setTimeout:(fn,delay)=>{ticks.set(fn,delay);return fn;},
     loadCatalog:async()=>loads.push(context.current.id),api:async()=>{throw Error("unexpected request");}});
   const script=name=>fs.readFileSync("planetary_workbench/web/"+name+".js","utf8");
@@ -238,6 +240,112 @@ test("输出登记中切到本地输入仍刷新，同任务重开和切换任�
     assert.deepEqual(loads,scenario==="input"?["task"]:[]);
     assert.equal($("workspace").dataset.view,"input-panel");
   }
+});
+test("命令和流程按当前登记状态定位成果，已移除可手动登记，失效和失败项无入口",async()=>{
+  const {$,context,el,window,history,refreshHistory,loads}=fixture();
+  const file={name:"image.cub",size:1,path:"/测试目录/run/image.cub",importable:true,registered:true,product_id:"x"};
+  const run={id:"one",name:"crop",task_id:"task",status:"succeeded",outputs:[file],auto_register:{added:1,message:"已自动登记 1 项"}};
+  const flow={...run,id:"two",engine:"pipeline",recipe:{steps:[{name:"crop"}]},input_names:["a"],step_names:["crop"],
+    outputs:[{...file,step_no:1,registered:false,product_id:undefined}]};
+  const calls=[];
+  context.api=async(path,method)=>{
+    calls.push({path,method});
+    return path.endsWith("/history")?[{...run},flow,{...run,id:"bad",outputs:[{...file,issue:"已变化"}]},
+      {...run,id:"failed",status:"failed"},{...run,id:"missing",directory_issue:"无法打开"}]:
+      {inputs:[{id:"x",path:file.path,selected:false},{id:"orig",path:"/input.cub",selected:true}]};
+  };
+  history();await refreshHistory();
+  assert.deepEqual(loads,["task"]);
+  assert.deepEqual(Array.from(window.available,r=>[r.id,r.selected]),[["orig",true],["x",false]]);
+  const actions=card=>card.querySelectorAll("button").filter(b=>b.textContent.includes("本地输入"));
+  assert.deepEqual(el("history").children.map(c=>actions(c).map(b=>b.textContent)),
+    [["已登记 · 在本地输入查看"],["登记到本地输入"],[],[],[]]);
+  assert(el("history").children[1].querySelectorAll("p").some(p=>p.textContent.includes("当前关联已变化")));
+  context.catalogPage.total=2;
+  const [stale]=actions(el("history").children[0]);
+  await refreshHistory();
+  assert.equal(calls.length,3);
+  assert(calls.every(c=>!c.method));
+  const views=[];
+  window.workbenchView={show:id=>views.push(id)};
+  $("catalog-search-form").requestSubmit=()=>views.push($("catalog-search").value);
+  stale.onclick();
+  assert.equal(views.length,0,"过期按钮不可跨刷新跳转");
+  const [locate]=actions(el("history").children[0]);
+  locate.onclick();
+  assert.deepEqual(views,["input-panel",file.path]);
+  assert.equal(Object.keys(context.catalogConditions).length,0);
+  context.current.id="another";
+  locate.onclick();
+  assert.equal(views.length,2);
+});
+test("从队列打开时命令输入已更新，仅刷新滞后的本地目录页",async()=>{
+  const {context,history,refreshHistory,loads,setInputs}=fixture();
+  const out={name:"a.cub",size:1,path:"/results/a.cub",product_id:"out",importable:true,registered:true};
+  setInputs([{id:"out",path:out.path,selected:false}]);
+  const calls=[];
+  context.api=async path=>{calls.push(path);return [{id:"job",name:"crop",status:"succeeded",outputs:[out]}];};
+  history();await refreshHistory();
+  assert.deepEqual(loads,["task"]);
+  assert.deepEqual(calls,["tasks/task/commands/history"]);
+});
+test("命令已完成时独立跟踪自动登记，短暂中断后仍能核对，终态失败可手动补登",async()=>{
+  const {el,context,refreshHistory,ticks,history}=fixture();
+  const file={name:"out.cub",size:1,path:"/file/out.cub",importable:true,registered:false};
+  const run={id:"one",name:"crop",status:"succeeded",outputs:[file],auto_register:{active:true}};
+  context.api=async()=>[run];
+  history();await refreshHistory();
+  const manual=()=>el("history").querySelectorAll("button").find(b=>b.textContent==="登记到本地输入");
+  assert(manual().disabled);
+  assert.equal(el("active").textContent,"");
+  assert(!el("history").querySelectorAll("button").some(b=>b.textContent==="停止"));
+  assert.deepEqual([...ticks.values()],[1800]);
+  el("browse").onclick();
+  context.api=async()=>{throw Error("暂时不可用");};
+  await [...ticks.keys()][0]();
+  assert.deepEqual([...ticks.values()],[5000]);
+  run.auto_register={active:false,failed:1,message:"自动登记失败"};
+  context.api=async()=>[run];
+  history();await [...ticks.keys()][0]();
+  assert.equal(ticks.size,0);
+  assert(!manual().disabled);
+  assert.ok(el("history").querySelectorAll("p").some(p=>p.textContent.includes("自动登记失败")));
+});
+test("切换任务或更晚的移除记录不会被旧的自动登记目录响应覆盖",async()=>{
+  for(const scenario of ["switch","removed"]){
+    const {context,window,refreshHistory,history}=fixture(),catalog=deferred();
+    const file={name:"result.tif",path:"/results/result.tif",size:1,registered:true,importable:true,product_id:"r"};
+    const run={id:"1",name:"gdal",status:"succeeded",outputs:[file]};
+    context.api=async path=>path.endsWith("/history")?[run]:catalog.promise;
+    history();
+    const pending=refreshHistory();
+    await new Promise(done=>setImmediate(done));
+    if(scenario==="switch")window.commandsUI.resetTask();
+    else {file.registered=false;await refreshHistory();}
+    catalog.resolve({inputs:[{id:"r",path:file.path}]});
+    await pending;
+    assert.equal(window.available,undefined);
+  }
+});
+test("已移除的分支终图退出可用输入，保留原勾选，不发起登记",async()=>{
+  const {context,window,el,history,refreshHistory,setInputs}=fixture();
+  const original={id:"a",path:"/original.cub",selected:true};
+  setInputs([original,{id:"b",path:"/run/crop.cub",selected:false}]);
+  const out={name:"crop.cub",path:"/run/crop.cub",step_no:1,size:1,importable:true,
+    final_image:true,registered:false,removed:true};
+  const run={id:"job",name:"流程",status:"succeeded",engine:"pipeline",input_names:["original.cub"],
+    recipe:{steps:[{name:"crop"},{name:"reduce"}]},step_names:["裁剪","缩小"],outputs:[out]};
+  const calls=[];
+  context.api=async (path,method)=>{
+    calls.push([path,method]);
+    return path.endsWith("/history")?[run]:{inputs:[original]};
+  };
+  history();await refreshHistory();
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(([,method])=>!method));
+  assert.deepEqual(Array.from(window.available,item=>[item.id,item.selected]),[["a",true]]);
+  assert.ok(el("history").querySelectorAll("button").some(b=>b.textContent==="已移除 · 重新登记"));
+  assert.ok(el("history").querySelectorAll("small").some(b=>b.textContent.includes("分支最终影像")));
 });
 test("残缺流程和命令记录不能遮住正常记录或触发无限重试",async()=>{
   const {context,el,ticks,history,refreshHistory,catalog}=fixture();

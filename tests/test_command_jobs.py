@@ -41,7 +41,8 @@ class CommandFixture(unittest.TestCase):
         end = time.monotonic() + 20
         while time.monotonic() < end:
             state = next(item for item in self.jobs.history(self.tid) if item["id"] == run["id"])
-            if marker and marker in state["log"] or state["status"] not in ACTIVE:
+            if marker and marker in state["log"] or (state["status"] not in ACTIVE and
+                                                     not state.get("auto_register", {}).get("active")):
                 return state
             time.sleep(0.04)
         self.fail(state)
@@ -143,6 +144,12 @@ print('processing',source.name,flush=True)
         original = inventory.page(q=str(self.source), task_id=self.tid)["items"][0]
         self.assertEqual(original["use_count"], 1)
         self.assertEqual(inventory.page(stage="命令库", kind="result", task_id=self.tid)["items"][0]["path"], str(path))
+        self.assertEqual((state["auto_register"]["added"], state["auto_register"]["failed"]), (1, 0))
+        self.assertTrue(output["registered"])
+        local = self.service.catalog.detail(self.tid, output["product_id"])
+        self.assertFalse(local["selected"])
+        self.assertEqual(local["metadata"]["command_source"]["sha256"], output["sha256"])
+        self.assertNotIn("registered", document(path.parents[1] / "state.json")["outputs"][0])
         self.register(state)
         self.assertEqual(len(self.service.catalog.references(self.tid)), 2)
         other = self.service.store.create_task({"name": "其他任务"})["id"]

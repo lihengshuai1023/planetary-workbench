@@ -11,6 +11,18 @@ from .meridian_regions import polygons
 from .search_spatial import validate_outline
 
 
+class MissingFootprints(ValidationError):
+    """The UI may offer camera preparation without assuming a new area."""
+
+    def __init__(self, images):
+        names = [im.get("name") or im.get("product_id") or key for key, im in images.items()]
+        self.can_prepare = any(not im.get("attached_camera") for im in images.values())
+        advice = ("可先准备相机，完成后使用已初始化影像继续出图。" if self.can_prepare else
+                  "请核对相机表和足迹采样。")
+        super().__init__(f"{len(names)} 景缺少可核实的足迹或相机采样（{'、'.join(names[:3])}）。"
+                         + advice + "如需裁切，可在出图范围选择研究区。")
+
+
 def _local(catalog, task_id, images):
     """沿用本地组对的来源链和时间、版本校验，不按文件名匹配同景的其它版本。"""
     from .production import Production
@@ -56,10 +68,8 @@ def _cameras(catalog, task_id, images, outlines, fallback):
         for key in missing:
             if extra.get(key):
                 found[key] = extra[key], "camera_sample"
-    missing = [im.get("name") or im.get("product_id") or i for i, im in images.items() if i not in found]
-    if missing:
-        raise ValidationError(f"{len(missing)} 景缺少可核实的足迹或相机采样（{'、'.join(missing[:3])}）。"
-                              "请先初始化相机并登记成果，或改用研究区裁切")
+    if missing := {i: im for i, im in images.items() if i not in found}:
+        raise MissingFootprints(missing)
     return found
 
 

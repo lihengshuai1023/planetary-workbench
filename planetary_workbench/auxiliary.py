@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .archive_files import attrs
@@ -24,6 +24,10 @@ from .store import now
 MISSIONS = ("base", "kplo", "lro")
 MAP = ".workbench-scene-kernels.json"
 MANIFEST = ".workbench-files.json"
+
+
+class _ProductionBusy(BlockingIOError):
+    """未取得生产锁，尚未开始准备任何文件。"""
 
 
 class AuxiliaryStopped(Exception):
@@ -365,7 +369,11 @@ class Auxiliary:
     def apply(self, plan, update=lambda message: None, *, cache_only=False, poll=lambda:None, report=lambda **_:None):
         # 旧版生产作业和按景补充共用 LRO 断点文件，下载到切换期间均需互斥。
         prod = directory(self.base, "production", True)
-        with locked(prod / "production.lock"):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(locked(prod / "production.lock"))
+            except BlockingIOError as exc:
+                raise _ProductionBusy("生产环境正忙，本次未启动。请在空闲后重新确认。") from exc
             return self._apply(plan, update, cache_only=cache_only,poll=poll,report=report)
 
     def _apply(self, plan, update, *, cache_only=False,poll=lambda:None,report=lambda **_:None):
@@ -480,6 +488,7 @@ class Auxiliary:
                 if (job.get("status") != "ready" or payload != {"id": job["plan"]["id"], "confirm": True}
                         or payload.get("confirm") is not True):
                     raise ValidationError("请重新检查并确认本次补充计划")
+                job.pop("retry_apply", None)
                 job.update(status="running", message="正在复核并准备文件")
             elif action == "plan":
                 job = {"status": "running", "message": "正在核对影像及辅助文件"}
@@ -506,6 +515,11 @@ class Auxiliary:
                             try:
                                 result = self.apply(job["plan"], lambda msg: report(message=msg), cache_only=action=="cache",
                                                     poll=poll,report=report)
+                            except _ProductionBusy as exc:
+                                # 从预览到确认之间也可能有别的任务开始。保留原方案，绝不自动重发。
+                                refresh = False
+                                job.update(status="ready", message=str(exc), retry_apply=True)
+                                return
                             finally:
                                 if refresh:
                                     inventory.refresh_after_commit(result)
@@ -557,6 +571,10 @@ class Auxiliary:
                     if "run_id" in plan["options"]:
                         return {"status": "stale", "message": "原运行或影像已变化，请从影像处理页重新检查 SPICE。"}
                     return {"status": "stale", "message": "影像勾选已变化，请重新点击「检查所需文件」。"}
+                if job["status"] == "ready" and plan["files"] and (not plan["blockers"] or plan["download_count"]):
+                    from .compute_worker import production_slot_busy
+                    if production_slot_busy(self.base, shared=False):
+                        job["apply_blocked"] = "实算或清理正在占用生产环境。检查结果已保留，空闲后请再确认，不会自动启用或下载。"
                 job["plan"] = {k: plan[k] for k in ("id", "image_count", "download_count", "bytes",
                                "warnings", "blockers", "options","resumed")}
                 job["plan"].update(scenes=plan["kernels"]["scenes"], files=[

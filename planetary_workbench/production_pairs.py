@@ -310,8 +310,15 @@ def status(snapshot,state,invalid):
     """Expose only results backed by a valid pair, never infer coverage from a count."""
     reports={s["id"]:s["result"] for s in state["completed"] if s["id"] not in invalid}
     rows=[]
-    failures=state.get("branch_errors",{})
+    failures=dict(state.get("branch_errors",{}))
+    active=state.get("active_step")
+    if state.get("status") in ("failed","interrupted") and active:
+        failures.setdefault(active,state.get("error") or "上次执行中断，请核对后继续")
+    if state.get("status") not in ("running","queued"):
+        active=None
     steps={item["id"]:item for item in snapshot["steps"]}
+    stale_families={p.get("backup_for",p["id"]) for step in snapshot["steps"]
+                    if step["id"] in invalid and step["kind"]=="dem" and (p:=step.get("pair"))}
     def upstream(step,seen):
         """Describe the failing input on the affected pair, including old runs."""
         for name in step.get("dependencies",()):
@@ -331,12 +338,18 @@ def status(snapshot,state,invalid):
         error=next((d[k] for d in (invalid,failures) for k in (stereo,key) if k not in reports and d.get(k)),None)
         phase=("invalid" if stereo in invalid or key in invalid else "succeeded" if key in reports else
                "failed" if error else "standby" if key in state.get("standby",[]) else
-               "running" if state.get("active_step") in (stereo,key,"bundle-"+p["id"]) else "pending")
-        if phase in ("invalid","failed"):
-            error="。".join(upstream(step,set())) or error
+               "running" if active in (stereo,key,"bundle-"+p["id"]) else "pending")
+        if phase in ("invalid","failed","standby","pending"):
+            if cause:="。".join(upstream(step,set())):
+                error=cause
+                if phase=="pending":
+                    phase="failed"
         cloud=reports.get(stereo,{}).get("cloud")
         reason=state.get("backup_decisions",{}).get(p["id"])
         spatial=state.get("backup_spatial",{}).get(p["id"])
+        if phase=="standby" and p.get("backup_for") in stale_families:
+            spatial=reason=None
+            error="。".join(filter(None,[error,"同组 DEM 已失效，继续后重新判断是否启用备用对"]))
         forecast=backup_forecast(snapshot,p)
         rows.append(dict(p,status=phase,dem=key,stereo=stereo,message=error,coverage=stats.get("coverage_percent"),
                          **({"trigger":reason} if reason else {}),
@@ -595,14 +608,16 @@ def run(ctx):
         finally:
             ctx.branch=None
     ctx.state.pop("pending_errors",None)
-    ctx.save(checkpoint=None,retry_pair=None)
+    # Keep retry_pair on disk until Worker commits the outcome under control.lock.
+    # A stop between the last publication and that commit must not widen resume.
+    ctx.save(checkpoint=None)
     if "trial" in ctx.opts:
         return _trial_outcome(ctx,errors)
     ok=sum(s["kind"]=="dem" for s in completed.values())
     pending=sum(key.startswith("dem-") for key in standby_ids)
     label=f"已生成 {ok} 对 DEM，{pending} 对备用未启用"
     if errors:
-        return dict(status="partial" if ok else "failed",error=next(iter(errors.values())),
+        return dict(status="partial" if ok else "failed",retry_pair=None,error=next(iter(errors.values())),
                     activity=label+f"。{len(errors)} 个步骤待核对，可单独重试")
-    return dict(status="succeeded",error=None,activity=label+"。独立精度待检验")
+    return dict(status="succeeded",retry_pair=None,error=None,activity=label+"。独立精度待检验")
 

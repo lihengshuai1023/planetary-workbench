@@ -49,7 +49,7 @@ def convert(src,path,classes):
     out=None
 
 
-def validate_copy(src,path,cog,generated=None):
+def validate_copy(src,path,cog,generated=None,*,tags=None):
     ds=gdal.OpenEx(str(path),gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
     if (not ds or ds.RasterCount!=src.RasterCount or ds.RasterXSize!=src.RasterXSize
             or ds.RasterYSize!=src.RasterYSize or not spatial_match(ds.GetSpatialRef(),src.GetSpatialRef())
@@ -57,6 +57,8 @@ def validate_copy(src,path,cog,generated=None):
         raise ValueError("回读图幅、投影或网格不一致")
     if ds.GetMetadataItem("HEIGHT_REFERENCE")!=src.GetMetadataItem("HEIGHT_REFERENCE"):
         raise ValueError("回读高程基准不一致")
+    if any(ds.GetMetadataItem(key) != value for key, value in (tags or {}).items()):
+        raise ValueError("回读的交付图层用途或物理量不一致")
     if cog:
         if ds.GetMetadataItem("LAYOUT","IMAGE_STRUCTURE")!="COG":
             raise ValueError("文件未通过 COG 布局核对")
@@ -94,6 +96,21 @@ def validate_copy(src,path,cog,generated=None):
     return {"values_checked":total,"overviews":ds.GetRasterBand(1).GetOverviewCount(),"samples":samples}
 
 
+def layer_tags(layer):
+    """只写已核验的图层语义。主文件角色本身不能说明是 DOM、高差还是 DEM。"""
+    role = layer["role"]
+    kind = layer.get("kind") if role == "product" else role
+    if layer["type"] in ("elevation", "terrain"):
+        kind = "reference" if kind == "reference" else "dem"
+    if not kind or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", kind):
+        kind = "unclassified"
+    tags = {"WORKBENCH_ROLE": role, "WORKBENCH_PRODUCT": kind}
+    unit = layer.get("unit") or ""
+    if unit != "unknown" and (unit == "I/F" or re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,39}", unit)):
+        tags["PIXEL_VALUES"] = unit
+    return tags
+
+
 def copy_map(e,dest,tmp,cog):
     src=rr.dataset(e)
     g=e["grid"]
@@ -103,7 +120,9 @@ def copy_map(e,dest,tmp,cog):
     dtype=src.GetRasterBand(1).DataType
     out=tiff(path,g,src.RasterCount,dtype)
     role=e["layer"]["role"]
-    out.SetMetadataItem("WORKBENCH_ROLE",role)
+    tags = layer_tags(e["layer"])
+    for key, value in tags.items():
+        out.SetMetadataItem(key, value)
     for k in ("HEIGHT_REFERENCE","AREA_OR_POINT"):
         v=src.GetMetadataItem(k)
         if v and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}",v):
@@ -138,7 +157,7 @@ def copy_map(e,dest,tmp,cog):
         convert(clean,dest,categorical)
         clean=None
         path.unlink()
-    result=validate_copy(src,dest,cog)
+    result=validate_copy(src,dest,cog,tags=tags)
     rr._check(e)
     result.update(dtype=gdal.GetDataTypeName(dtype),unit=src.GetRasterBand(1).GetUnitType(),
         resampling=("nearest" if categorical else "average") if cog else None)
@@ -155,7 +174,11 @@ def diagnostic_map(path,work,g,key,cog):
     out=tiff(src_path,g,1,gdal.GDT_UInt32)
     b=out.GetRasterBand(1)
     b.SetNoDataValue(MISSING)
-    b.SetDescription("issue_bits" if key=="bits" else "gap_id")
+    kind = "issue_bits" if key == "bits" else "gap_id"
+    b.SetDescription(kind)
+    tags = {"WORKBENCH_ROLE": kind, "WORKBENCH_PRODUCT": kind}
+    for name, value in tags.items():
+        out.SetMetadataItem(name, value)
     for win,sl in rd.windows((0,0,width,height)):
         b.WriteArray(values(sl),*win[:2])
     out.FlushCache()
@@ -165,7 +188,7 @@ def diagnostic_map(path,work,g,key,cog):
         convert(src,path,True)
     else:
         gdal.GetDriverByName("GTiff").CreateCopy(str(path),src,options=["COMPRESS=DEFLATE","BIGTIFF=IF_SAFER","TILED=YES"]).FlushCache()
-    return validate_copy(src,path,cog,values)
+    return validate_copy(src,path,cog,values,tags=tags)
 
 
 def labelled_issues(rgb,scale,largest):

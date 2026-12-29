@@ -411,6 +411,86 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(self.called,[self.d1])
         self.assertEqual(self.ctx.state["branch_errors"][self.s2],"window outside")
 
+    def test_resume_during_targeted_retry_stays_on_that_pair(self):
+        from types import SimpleNamespace
+        from planetary_workbench.auditstate import atomic_json
+        # Keep both production.lock and worker.lock under this temporary root.
+        self.root=self.root/"runs"
+        self.root.mkdir()
+        for state in ("paused","cancelled","interrupted","failed"):
+            with self.subTest(state=state):
+                self.prepare(make())
+                ctx=self.ctx
+                ctx.plan.update(task_id=ctx.run.parent.name,revision=1)
+                digest=fingerprint(ctx.plan)
+                atomic_json(ctx.run/"snapshot.json",ctx.plan)
+                ctx.state.update(hash=digest,count=len(ctx.plan["steps"]),revision=1,attempt=2,
+                                 task_id=ctx.run.parent.name,id=ctx.run.name)
+                self.broken={self.s1,self.s2}
+                first,_=self.run_and_check("failed")
+                self.broken.clear()
+                ctx.state.update(retry_pair=first["id"],pending_errors=ctx.state["branch_errors"])
+                self.pause=self.s1
+                with self.assertRaises(Stop):
+                    pairs.run(ctx)
+                self.pause=None
+                ctx.save(status=state)
+                service=SimpleNamespace(_run=lambda *args:ctx.run,catalog=None,
+                    dependencies=SimpleNamespace(report=lambda:{}),
+                    _launch=lambda path,data,*args:ctx.state.update(data))
+                with patch.object(jobs,"make_plan",return_value=dict(hash=digest,runnable=True)):
+                    jobs.Production.control(service,"task","id","resume")
+                self.called.clear()
+                ctx.inputs=lambda:None
+                ctx.run_pipeline()
+                self.assertEqual(self.called,[self.s1,self.d1])
+                self.assertEqual(ctx.state["status"],"partial")
+                self.assertIsNone(ctx.state.get("retry_pair"))
+                self.assertEqual(ctx.state["branch_errors"][self.s2],"window outside")
+
+    def test_stop_before_final_worker_commit_retains_target(self):
+        self.broken={self.s1,self.s2}
+        first,_=self.run_and_check("failed")
+        self.broken.clear()
+        ctx=self.ctx
+        ctx.state.update(attempt=2,count=len(ctx.plan["steps"]),retry_pair=first["id"],
+                         pending_errors=ctx.state["branch_errors"])
+        ctx.inputs=lambda:None
+        def stop_at_commit(*args):
+            if (ctx.run/"control.lock").exists():
+                raise Stop("pause")
+        ctx.poll=stop_at_commit
+        ctx.run_pipeline()
+        saved=jobs.document(ctx.run/"state.json")
+        self.assertEqual(saved["status"],"paused")
+        self.assertEqual(saved["retry_pair"],first["id"])
+        self.assertEqual(saved["branch_errors"][self.s2],"window outside")
+        self.assertIn(self.d1,[r["id"] for r in saved["completed"]])
+
+    def test_terminal_worker_never_shows_a_running_pair(self):
+        ctx=self.ctx
+        ctx.state.update(active_step=self.s1,status="running")
+        self.assertEqual(pairs.status(ctx.plan,ctx.state,{})[0]["status"],"running")
+        for state in ("interrupted","failed"):
+            ctx.state.update(status=state,error="worker stopped")
+            first,other=pairs.status(ctx.plan,ctx.state,{})
+            self.assertNotEqual(first["status"],"running")
+            self.assertIn("worker stopped",first["message"])
+            self.assertEqual(other["status"],"pending")
+
+    def test_standby_distinguishes_failed_camera_and_stale_primary(self):
+        a,b=make()["pairs"]
+        self.prepare(make([a,dict(b,backup_for=0,backup_below=50)]))
+        self.broken={"camera-01"}
+        _,backup=self.run_and_check("partial")
+        self.assertEqual(backup["status"],"standby")
+        self.assertIn("window outside",backup["message"])
+        ctx=self.ctx
+        ctx.state["backup_spatial"][backup["id"]]=dict(satisfied=True)
+        _,stale=pairs.status(ctx.plan,ctx.state,{self.d1:"changed"})
+        self.assertNotIn("spatial",stale)
+        self.assertIn("失效",stale["message"])
+
     def test_camera_failure_names_the_scene_and_recovers_only_its_pair(self):
         self.broken={"camera-01"}
         first,second=self.run_and_check("partial")

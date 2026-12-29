@@ -428,7 +428,7 @@ def comparison_sections(group):
                 method+="（回退默认）"
             shares.append([label,method,*[fmt(weights[k]*100,3) if weights.get(k) is not None else NA
                                         for k in ("nac","shadowcam","nac_delta_vs_a")]])
-    note=f"研究区交集 {fmt(group['area'])} 格，所有版本共同有值 {fmt(group['common'])} 格。"
+    note=f"出图范围交集 {fmt(group['area'])} 格，所有版本共同有值 {fmt(group['common'])} 格。"
     note+=("统一按 B − A 统计，单位 "+unit+"。仅反映相对差异，无法据此判定独立精度。"
            if group["common"] else "没有共同有效格，无法计算全组同格差异。")
     if any(v["alignment"]!="native" for v in group["versions"]):
@@ -453,7 +453,7 @@ def comparison_sections(group):
                 if evidence:=row.get("sources",{}).get(side):
                     origins.append([label,name,*[fmt(evidence[k]) for k in
                                    ("unfilled","lola","interpolation","reviewed","reference","unknown")]])
-        scope=f"以 A 研究区 {fmt(group['anchor_area'])} 格为准，不含外部及内环。最后两列不可评估，不计作缺测。"
+        scope=f"以 A 的出图范围 {fmt(group['anchor_area'])} 格为准，不含外部及内环。最后两列不可评估，不计作缺测。"
         if unit=="次":
             scope+="计数图的有效零值仍为有值。"
         if any(_pair_sites(group)):

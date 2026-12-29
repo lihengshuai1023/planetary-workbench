@@ -250,7 +250,7 @@ async function open(id,revision=1){
   assert.deepEqual(statuses,["running","paused","succeeded"].map(status=>({taskId:"moon",status})));
   const register=el("results").children[0].children[0].children.at(-1);
   await register.click();
-  assert.match(el("message").textContent,/已登记.*设为参考地形.*绑定并保存/);
+  assert.match(el("message").textContent,/已加入本地输入.*设为参考地形.*绑定并保存/);
   assert.equal(register.dataset.locateInput,"dem");
   assert.equal(register.dataset.register,undefined);
   await register.click();
@@ -259,8 +259,13 @@ async function open(id,revision=1){
   assert.equal(Object.keys(ctx.catalogConditions).length,0);
   assert.ok($("catalog-search-form").submitted);
   assert.ok(el("register-network").hidden);
-  run.snapshot.images=[{},{}];
-  run.completed=["camera-01","camera-02"].map(id=>({...run.completed[0],id,kind:"camera"}));
+  run.snapshot.images=[{id:"left"},{id:"right"}];
+  run.snapshot.steps=["camera-01","camera-02"].map((id,index)=>({id,index,kind:"camera"}));
+  run.completed=run.snapshot.steps.map(step=>({...step,result:run.completed[0].result,
+    files:[{name:step.id+".cub",role:"product",size:64,attrs:[1,2,64,1]}]})).reverse();
+  const prepared=run.snapshot.steps.map(({id})=>({id,input_stage:"camera",source_run:run.id,source_step:id,
+    path:run.directory+"/"+id+"/"+id+".cub",size:64,mtime_ns:"1"}));
+  files.push(...prepared);
   $("workspace").dataset.view="results-panel";
   let transferred;
   ctx.window.controlUI={useInputs:ids=>{transferred=Array.from(ids);}};
@@ -282,6 +287,20 @@ async function open(id,revision=1){
   ctx.api=originalRequest;
   await el("register-network").click();
   assert.deepEqual(transferred,["camera-01","camera-02"]);
+  const oldRegion=ctx.current.region;
+  ctx.current.region=null;
+  ctx.api=async(path,...args)=>{
+    assert.ok(!path.endsWith("/register")&&!path.endsWith("/analysis/smart-plan"),"已加入的相机无需重复登记或按区选片");
+    return originalRequest(path,...args);
+  };
+  transferred=null;
+  await el("register-network").click();
+  assert.deepEqual(transferred,["camera-01","camera-02"],"无选区仍按原顺序带入相机");
+  transferred=null;prepared[0].mtime_ns="2";
+  await el("register-network").click();
+  assert.equal(transferred,null);
+  assert.match(el("message").textContent,/已变化/);
+  ctx.current.region=oldRegion;ctx.api=originalRequest;files.splice(-2);
   run.invalid_steps={"camera-02":"影像已变化"};
   await ui.load();
   assert.ok(el("register-network").hidden);
@@ -323,6 +342,8 @@ async function open(id,revision=1){
   files[2].selected=false;
   await testVersionTransfer(network);
   await open("limits");
+  assert.ok(ui.imageScope(),"新方案默认按影像，无需先选研究区");
+  await input("output-scope","task","change");
   const gridHelp=el("grid-help");
   const actions=()=>gridHelp.children.at(-1).children;
   for(const [stage,kind,target] of [["geometry","image","res"],["dem","dem","res"],["stereo_dom","dem","dem-res"]]){
@@ -347,6 +368,10 @@ async function open(id,revision=1){
     await el("plan").click();
     assert.ok(!el("start").disabled);
   }
+  await input("output-scope","images","change");
+  assert.equal(el("hint").textContent,"出图范围已更新，请重新检查方案。");
+  assert.ok(el("start").disabled&&el("queue").disabled);
+  await input("output-scope","task","change");
   gridIssue={kind:"dem",width:40062,height:27004,resolution_m:2,max_edge:32768,max_pixels:100000000,suggestion:null};
   await input("dem-res","2");
   await el("plan").click();
@@ -450,12 +475,24 @@ async function open(id,revision=1){
   const known=["count","dem","reference","error","terrain_visibility","geometry","mosaic","ortho"];
   for(const kind of known)files.push({id:kind,path:"/"+kind+".tif",selected:true,workbench_product:kind});
   files.push({id:"external",path:"/user/dem.tiff",selected:true,workbench_product:null});
+  files.push({id:"legacy-count",path:"/old/count.tif",selected:true,workbench_product:"",non_ortho:true});
   await mode("mosaic");
+  assert.doesNotMatch(el("hint").textContent,/文件属性已变化/);
   await $("catalog-process").click();
   assert.deepEqual(selected(),["/mosaic.tif","/ortho.tif","/user/dem.tiff"]);
-  assert.match(el("hint").textContent,/6 项不适用/);
-  assert.match(el("page-count").textContent,/排除 7 个/);
+  assert.match(el("hint").textContent,/7 项不适用/);
+  assert.match(el("page-count").textContent,/排除 8 个/);
   const app=fs.readFileSync("planetary_workbench/web/app.js","utf8");
+  const folders=vm.runInContext("("+app.match(/^function catalogFolderHints[\s\S]+?^}/m)[0]+")",ctx);
+  const names=["/tmp/import/A/layers/01/dem.tif","/tmp/import/B/layers/01/dem.tif",
+    "/layers/01/dem.tif","/only.tif","/count.tif","/tmp/other/count.tif"];
+  const hints=folders(names.map(path=>({path})));
+  assert.equal(hints.get(names[0]),"…/A/layers/01");
+  assert.equal(hints.get(names[1]),"…/B/layers/01");
+  assert.equal(hints.get(names[2]),"/layers/01");
+  assert.equal(hints.has(names[3]),false);
+  assert.equal(hints.get(names[4]),"/");
+  assert.equal(hints.get(names[5]),"…/other");
   const supports=vm.runInContext("("+app.match(/^function supportsCameraSampling[\s\S]+?^}/m)[0]+")",ctx);
   const shadow={instrument:"ShadowCam",target:"Moon"};
   assert.equal(supports({}),false);
@@ -577,7 +614,7 @@ async function testInputStages(){
   };
   $("workspace").dataset.view="results-panel";await open("stages-next");
   const proceed=el("register-next");
-  assert.ok(!proceed.hidden);assert.match(proceed.textContent,/登记并转相机初始化/);
+  assert.ok(!proceed.hidden);assert.match(proceed.textContent,/加入并转到相机初始化/);
   ctx.confirm=()=>false;await proceed.click();assert.deepEqual(actions,[]);
   ctx.confirm=()=>true;await proceed.click();
   assert.match(el("register-reasons").textContent,/试验文件已变化/);
@@ -825,6 +862,7 @@ async function testRegisterProducts(){
   ctx.loadCatalog=async()=>{loads++;};
   ctx.api=async(path,...args)=>{
     if(!path.endsWith("/register"))return request(path,...args);
+    assert.equal(args[1]?.handoff,true,"批量操作不得恢复主动移除的成果");
     const id=path.split("/").at(-2);
     calls.push(id);
     const owner=run;
@@ -858,7 +896,7 @@ async function testRegisterProducts(){
   assert.equal(action("third").dataset.locateInput,"third");
   assert.equal(action("second").dataset.register,"second");
   assert.match(el("register-reasons").textContent,/second.cub.*校验失败/);
-  assert.match(submit.textContent,/重试未登记.*1 项/);
+  assert.match(submit.textContent,/重试未加入项.*1 项/);
   assert.equal(loads,2);
   fail=false;
   await submit.click();
@@ -983,6 +1021,26 @@ async function testAutoRegistration(){
   assert.ok(!el("register-batch").disabled);
   assert.deepEqual(catalog,["auto","auto"]);
   assert.equal(posts.length,3);
+  const terminal=run.auto_register;
+  run.auto_register={...terminal,status:"cancelled",failed:0,errors:[],message:"已关闭"};
+  await ui.showRun(run.id);
+  assert.ok(el("auto-registration").hidden&&!el("register-batch").hidden&&!el("register-batch").disabled,
+    "已主动关闭的成功运行只保留按需加入，不再重复询问");
+  assert.equal(posts.length,3);
+  run.removed_steps=[steps[2].id];
+  await ui.showRun(run.id);
+  assert.ok(el("register-batch").hidden&&el("register-next").hidden&&el("register-network").hidden);
+  assert.ok(el("auto-registration").hidden&&!el("register-find").hidden);
+  assert.match(el("register-count").textContent,/2 \/ 3/);
+  assert.equal(action().textContent,"恢复到本地输入");
+  assert.equal(posts.length,3);
+  run.removed_steps=[];
+  run.registered_steps.push(steps[2].id);
+  await ui.showRun(run.id);
+  assert.ok(el("register-find").hidden&&!el("register-network").hidden);
+  assert.equal(el("register-network").textContent,"转到控制网");
+  run.registered_steps.pop();
+  run.auto_register=terminal;
   // A delayed acknowledgement for another task with the same IDs cannot enable this run.
   hold=true;
   await ui.showRun(single.id);
@@ -1239,7 +1297,8 @@ async function testReloadAndHistory(){
   ctx.sessionStorage={getItem:()=>"temp"};
   ctx.fetch=()=>new Promise(resolve=>{releasePreview=resolve;});
   el("large").showModal=()=>{el("large").open=true;};
-  second.completed[0].files.push({role:"preview",name:"fresh.png"});
+  el("large").close=()=>{el("large").open=false;el("large").onclose?.();};
+  second.completed[0].files.push({role:"preview",name:"fresh.png",sha256:"c".repeat(64)});
   second.attempt++;await ui.showRun(second.id);
   image().isConnected=true;
   assert(zoom().disabled,"不能在预览尚未返回时放大");
@@ -1248,8 +1307,11 @@ async function testReloadAndHistory(){
   assert.equal(image().src,"blob:local");
   await image().fire("load");await zoom().click();
   assert(el("large").open);assert.equal(el("large-img").src,image().src);
-  el("large").open=false;
+  assert(el("large-label").textContent.includes(second.id.slice(0,8)));
+  el("large").close();assert(!el("large-img").src);
+  await zoom().click();assert(el("large").open);
   second.attempt++;await ui.showRun(second.id);
+  assert(!el("large").open&&!el("large-img").src,"切换尝试版本时撤下旧预览");
   releasePreview({ok:false});await tick();
   assert(zoom().disabled);assert.match(image().alt,/不可用/);
   second.attempt++;await ui.showRun(second.id);

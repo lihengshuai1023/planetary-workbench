@@ -181,7 +181,7 @@
       if(grid){
         more.append(node("strong","检验格覆盖"),
           node("p",grid.area?"共同有高差 "+fmt(grid.common)+" 格 · 仅 B "+fmt(grid.gained)+
-            " 格 · 仅 A "+fmt(grid.lost)+" 格 · 两版都无检验值 "+fmt(grid.neither)+" 格":"两研究区内没有共同格心。"),
+            " 格 · 仅 A "+fmt(grid.lost)+" 格 · 两版都无检验值 "+fmt(grid.neither)+" 格":"两版出图范围内没有共同格心。"),
           node("p","一格可能有多个检核点。没有检验值可能因为没有样本或取值失败，不能直接判为 DEM 缺口。","muted"));
       }
       if(main.common){

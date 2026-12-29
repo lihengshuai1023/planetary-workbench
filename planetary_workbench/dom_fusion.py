@@ -110,10 +110,13 @@ def prepare(catalog,task,report,opts,path,state,source,invalid):
 
 
 def collect(opts,path,state,source,invalid):
+    from . import dom_groups
     by_id={s["id"]:s for s in state["completed"] if s["kind"]=="ortho" and s["id"] not in invalid}
     indices={s["id"]:s["index"] for s in source["steps"] if s["kind"]=="ortho"}
     records,files,scenes=[],[],[]
     solution=(source.get("camera_solution") or {}).get("binding")
+    final=dom_groups.common(source) if source["options"]["mode"]==derived.ORTHO else None
+    strips=set()
     for key in opts["ortho_ids"]:
         if key not in by_id or key not in indices:
             raise ValidationError("所选正射有未完成或失效项，请先核实上游运行")
@@ -123,6 +126,14 @@ def collect(opts,path,state,source,invalid):
         series=image["sensor"]+"-"+image["unit"]
         if series not in GROUPS or image["unit"]!=r["unit"] or not image.get("observation"):
             raise ValidationError("正射缺少明确的仪器、观测编号或定量单位，不能融合")
+        if final:
+            dom_groups.check_ortho(image,r,solution,final)
+            strip=(image["sensor"],image["observation"],image.get("instrument"))
+            if strip[2] and strip in strips:
+                raise ValidationError(f"{image['product_id']} 重复使用同一条带，请只保留一份正射")
+            strips.add(strip)
+        elif "raster" in r:
+            derived.require_pixels(r["raster"],image["product_id"])
         if r.get("camera_binding") and r["camera_binding"]!=solution:
             raise ValidationError("正射使用的相机解版本不一致，请先使用同一版本重新正射")
         item=dict(step=key,product=image["product_id"],observation=image["observation"],sensor=image["sensor"],

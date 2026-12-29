@@ -100,7 +100,7 @@ def template(snap):
     step=goal.get("dom_m",dem["resolution_m"])
     params={DEM:{k:terrain_fusion.DEFAULTS[k] for k in FUSION_FIELDS},
             ORTHO:dict(surface="stereo",resolution_m=step,tile_size=1024,trace_m=0,sun_m=0),
-            DOM:{**{k:dom_fusion.DEFAULTS[k] for k in DISPLAY_FIELDS},'transition':False,'halo_guard':False,'seam_tone':False,'protect_peaks':False,'seam_pairs':False,'sun_guided':False,'guard_edges':False}}
+            DOM:{**{k:dom_fusion.DEFAULTS[k] for k in DISPLAY_FIELDS},'transition':False,'halo_guard':False,'seam_tone':False,'protect_peaks':False,'seam_pairs':False,'sun_guided':False,'guard_edges':False,'source_review':False}}
     params[DEM]["min_points"]=1
     if ORTHO in modes and dem.get("tiling"):
         from .production_grid import inherited_edge
@@ -166,6 +166,8 @@ def freeze(svc,snap,recipe):
             proj["surface"]="stereo"
     else:
         output=g
+    if DOM in modes and settings[DOM].get("seam_pairs") and count<2:
+        raise ValidationError("接缝两景复核至少需要两景正射，请关闭复核或调整输入")
     if DOM in modes and settings[DOM].get("sun_guided"):
         source=settings.get(ORTHO,snap["options"])
         if not source.get("sun_m"):
@@ -318,6 +320,8 @@ def prepare_child(q,job):
     if (state["status"]!="succeeded" or snap["revision"]!=job["info"]["revision"] or
             snap["revision"]!=q.store.get_task(tid)["revision"]):
         raise ConflictError("任务或来源版本已变，请从原运行记录重新选择成果")
+    if not engine.complete_production(snap,state,job["info"]["steps"]):
+        raise ValidationError("上游步骤、失败分支或备用像对记录与方案不符，已停止接续。请核对原运行。")
     if production.invalid_steps(src,state,snap):
         raise ValidationError("上游存在失效步骤，先核对成果文件")
     if stamp(q.svc,chain["initial_modes"],trace=chain.get("trace",False))!=chain["stamp"]:
@@ -325,31 +329,52 @@ def prepare_child(q,job):
     stage,*tail=chain["stages"]
     opts=connect(snap,state,stage,chain["coverage"])
     proposal=q.svc.production.plan(tid,opts)
-    child=proposal["snapshot"]
-    parent=child["upstream"]
-    if child["revision"]!=snap["revision"]:
-        raise ConflictError("核对期间任务版本已变化，请从原运行记录重新选择成果")
-    if parent["id"]!=state["id"] or parent["hash"]!=state["hash"]:
-        raise ValidationError("接续的上游标识不一致")
-    reports={s["id"]:s for s in state["completed"]}
-    if any(key not in reports or fingerprint(reports[key])!=digest for key,digest in parent["reports"].items()):
-        raise ConflictError("核对期间上游成果已变化，请重新核对")
-    prev=snap.get("binding") or (snap.get("camera_solution") or {}).get("binding")
-    current=child.get("binding") or (child.get("camera_solution") or {}).get("binding")
-    if prev and current!=prev:
-        raise ValidationError("接续不允许更换相机改正版本")
+    _verify_child(snap,state,opts,proposal["snapshot"])
     host=res.capacity(q.root)
     payload=dict(options=opts,hash=proposal["hash"])
     info=engine.preview(q.svc,tid,"production",payload,host,reserve=True)
     # Planning may take long enough for the run to be taken over, or the
     # workbench environment to change. Do not authorize the new inputs.
     _,latest=engine._bound_state(q.svc,job,read_only=True)
-    if (latest.get("status")!="succeeded" or latest.get("completed")!=state["completed"]
+    if (any(latest.get(k)!=state.get(k) for k in ("status","revision","count","completed","standby",
+            "branch_errors","pending_errors","input_hashes","backup_decisions","backup_spatial"))
             or stamp(q.svc,chain["initial_modes"],trace=chain.get("trace",False))!=chain["stamp"]):
         raise ConflictError("核对期间上游成果或科研环境已变化，请重新核对")
     extra=dict(precursor=job["id"],root=job.get("root",job["id"]),
                chain=dict(chain,stages=tail) if tail else None)
     return info,payload,extra
+
+
+def _verify_child(snap,state,opts,child):
+    parent=child["upstream"]
+    if child["revision"]!=snap["revision"]:
+        raise ConflictError("核对期间任务版本已变化，请从原运行记录重新选择成果")
+    if (not derived.same_extent(snap,child) or
+            snap["grids"]["output"].get("partition_scope")!=child["grids"]["output"].get("partition_scope")):
+        raise ConflictError("接续的出图范围与上游不符，请核对影像范围、研究区及选定分区")
+    if (parent["id"]!=state["id"] or parent["hash"]!=state["hash"] or
+            parent.get("revision")!=state["revision"] or child["options"]!=derived.options(opts)):
+        raise ValidationError("接续的上游标识不一致")
+    # A subset of authentic reports can still silently omit a completed pair
+    # or strip. Compare the whole set, excluding unused backup branches.
+    kind=opts["mode"]
+    if kind==DEM:
+        wanted={key for s in snap["steps"] if s["kind"]=="dem" and s["pair"]["id"] in opts["pair_ids"]
+                for key in (s["id"],s["dependencies"][0])}
+        membership=[g["id"] for g in child["groups"]]==opts["pair_ids"] and len(wanted)==2*len(opts["pair_ids"])
+    elif kind==ORTHO:
+        wanted={"merged"}
+        membership=[im["id"] for im in child["images"]]==opts["image_ids"]
+    else:
+        wanted=set(opts["ortho_ids"])
+        membership=[scene["step"] for scene in child["scenes"]]==opts["ortho_ids"]
+    reports={s["id"]:fingerprint(s) for s in state["completed"] if s["id"] in wanted}
+    if not membership or set(reports)!=wanted or reports!=parent["reports"]:
+        raise ConflictError("上游像对、影像或成果记录不完整或已变化，请重新核对")
+    prev=snap.get("binding") or (snap.get("camera_solution") or {}).get("binding")
+    current=child.get("binding") or (child.get("camera_solution") or {}).get("binding")
+    if current!=prev:
+        raise ValidationError("接续不允许更换相机改正版本")
 
 
 def _current_link(db,job):

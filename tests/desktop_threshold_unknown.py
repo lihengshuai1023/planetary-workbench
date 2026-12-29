@@ -44,7 +44,13 @@ def main():
         service = WorkbenchService(Path(tmp)/"state")
         try:
             service.basemaps.save_preferences({"source":"2k","opacity":1.0,"show_grid":True})
-            tid = service.store.create_task({"name":"未知项筛选"})["id"]
+            task = service.store.create_task({"name":"未知项筛选"})
+            tid = task["id"]
+            # 区域覆盖阈值需有实际分析范围。不按区域找片，使用另存的任务边界做分析。
+            service.store.update_task(tid, {
+                "task": {"name": task["name"]}, "revision": task["revision"],
+                "bounds": {"west": -.01, "east": .01, "south": -.01, "north": .01},
+            })
             records = rows()
             records += [dict(records[0], identifier=f"M10150074{i}RE", resolution=i) for i in (1,2,3)]
             inline = search(service, tid, records)

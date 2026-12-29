@@ -28,7 +28,7 @@ function fixture(script){
   const elements=new Map(),timers=new Set(),saves=[];
   function $(id){if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id);}
   const el=k=>$((script==="laser"?"lx-":"dem-")+k);
-  const context=vm.createContext({$,window:{},Option:Element,node:(...args)=>new Element(...args),
+  const context=vm.createContext({$,window:{},Option:class extends Element{constructor(text,value){super('option',text);this.value=value;}},node:(...args)=>new Element(...args),
     current:{name:"地形",id:"first",revision:2,region:null},taskTicket:1,dirty:false,referenceDemDraft:null,
     status(){},edited(){},renderReferenceDem(){},humanBytes:String,loadCatalog:async()=>{},fail(){},
     saveTask:async()=>saves.push(context.current.id),
@@ -38,6 +38,40 @@ function fixture(script){
 }
 const dem={id:"d",path:"/old.tif",candidate:true,bound:true,checked_at:"checked",
   coverage:{status:"boundary_samples_inside",detail:"通过"}};
+test("本地 DEM 可先绑定，保留高程确认和版本复核，区域覆盖留给方案验证",async()=>{
+  for(const area of [null,{kind:"rectangle"}])for(const variant of ["ok","dirty","stale","invalid","changed"]){
+    const {context,el,$,saves}=fixture("reference");
+    context.current.region=area;
+    const coverage={status:area?"boundary_samples_outside":"not_checked",detail:"研究区边界超出参考地形"};
+    const item={...dem,coverage,file_version:"original",candidate:variant!=="invalid"};
+    let latest=item;
+    context.api=async()=>[latest];
+    context.saveTask=async()=>{
+      saves.push(context.referenceDemDraft.product_id);context.current.reference_dem=context.referenceDemDraft;
+      context.dirty=false;return true;
+    };
+    await $("prod-local-dem").onclick();
+    assert.equal(el("bind").disabled,true);
+    assert.equal(el("accept").checked,false);
+    if(variant==="invalid"){
+      assert.equal(el("confirm").hidden,true);
+      assert.deepEqual(saves,[]);
+      continue;
+    }
+    assert.equal(el("confirm").hidden,false);
+    assert.match(el("coverage").textContent,/按影像出图/);
+    if(variant==="dirty")context.dirty=true;
+    if(variant==="stale")latest={...item,file_version:"new"};
+    if(variant==="changed")latest={...item,coverage:dem.coverage};
+    el("accept").checked=true;el("accept").onchange();
+    assert.equal(el("bind").disabled,variant==="dirty");
+    el("bind").onclick();await new Promise(setImmediate);
+    assert.deepEqual(saves,variant==="ok"?["d"]:[]);
+    assert.equal(el("dialog").open,variant!=="ok");
+    assert.equal(context.current.region,area);
+    if(["changed","stale"].includes(variant))assert.equal(el("accept").checked,false);
+  }
+});
 test("DEM 绑定核对期间切任务或重开，旧结果不能写入新草稿",async()=>{
   for(const other of [false,true]){
     const {context,el,$,saves}=fixture("reference");
@@ -53,6 +87,42 @@ test("DEM 绑定核对期间切任务或重开，旧结果不能写入新草稿"
     assert.deepEqual(saves,[]);
     assert.equal(el("dialog").open,false);
   }
+});
+test("误选 DOM 时保留错误原因，历史下拉框明确提示改选且不替换当前绑定",async()=>{
+  const {context,el,$,saves}=fixture("reference");
+  const bad={...dem,id:"other",path:"/dom.tif",candidate:false,blockers:["DOM不能作为参考地形"],bound:false};
+  context.api=async(path,m)=>m==="POST"?bad:[dem];
+  await $("study-local-dem").onclick();
+  el("path").value=bad.path;el("path").oninput();
+  await el("import").onsubmit({preventDefault(){}});
+  assert.equal(el("history").value,"");
+  assert.equal(el("history").title,"");
+  assert.match(el("history").children[0].textContent,/改选已检查的 DEM/);
+  assert.match(el("coverage").textContent,/DOM/);
+  assert.equal(el("bind").disabled,true);
+  el("history").value=dem.id;el("history").onchange();
+  assert.equal(el("filename").textContent,"old.tif");
+  assert.equal(el("accept").checked,false);
+  assert.deepEqual(saves,[]);
+});
+test("旧记录可原位核对交付图层，更新后仍需确认高程声明",async()=>{
+  const {context,el,$,saves}=fixture("reference");
+  let item={...dem,candidate:false,blockers:["旧记录未核对图层用途"],recheck_role:true}, sent=[];
+  context.api=async(path,m,body)=>{
+    if(m!=="POST")return [item];
+    sent.push({...body});
+    return item={...dem,file_version:"new"};
+  };
+  await $("study-local-dem").onclick();
+  const b=el("coverage").querySelector("button");
+  assert.match(b.textContent,/重新检查这份 DEM/);
+  assert.equal(el("bind").disabled,true);
+  await b.onclick();
+  assert.deepEqual(sent,[{path:dem.path}]);
+  assert.equal(el("coverage").querySelector("button"),null);
+  assert.equal(el("accept").checked,false);
+  assert.equal(el("bind").disabled,true);
+  assert.deepEqual(saves,[]);
 });
 test("缓冲 DEM 须独立检查，重复点击、任务变更和检查结果被替换都不继承确认",async()=>{
   for(const variant of ["normal","switch","replace","dirty"]){
@@ -253,6 +323,31 @@ function laser(response){
   };
   return {...f,open:f.context.window.laserUI.open};
 }
+test("按 DEM 范围取点只恢复范围一致的点集，不能接管另一个范围的作业",async()=>{
+  const dem={run:"d".repeat(32),hash:"1".repeat(64),step:"dem",sha256:"2".repeat(64)};
+  for(const fault of ["ok","stale","job","history"]){
+    const visits=[];
+    const {open,el}=laser((op,data)=>{
+      if(op==="status")return {id:"running",operation:"estimate",running:fault==="job"};
+      assert.deepEqual({...data.dem_scope},dem);
+      if(op==="history")return {dem_scope:fault==="history"?{...dem,hash:"3".repeat(64)}:dem,
+        collections:[{...sets[0],previous:true},{...sets[0],id:"unknown"},{...sets[1],previous:false}],issues:[]};
+      visits.push(data.collection);
+      return {...view(data.collection),previous:fault==="stale"};
+    });
+    await open({resume(){},id:"new",dem,region:null});
+    if(fault==="job"||fault==="history"){
+      assert.deepEqual(visits,[]);assert.equal(el("stop").hidden,true);
+      assert.match(el("status").textContent,fault==="job"?/另一范围/:/范围与当前检验/);
+    }else{
+      assert.deepEqual(visits,["old"]);
+      if(fault==="stale")assert.match(el("status").textContent,/出图范围不符/);
+      else assert.equal(el("history").value,"old");
+      assert.equal(el("fit").textContent,"定位出图范围");
+    }
+  }
+});
+
 test("重开对话框后，继续显示分组作业的实际点集",async()=>{
   let polling=false;
   const job={id:"job",operation:"partition",collection:"old"};

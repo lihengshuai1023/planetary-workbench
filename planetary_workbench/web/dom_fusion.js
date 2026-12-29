@@ -6,7 +6,7 @@
 
   function drawRules(root,run,items,ids,initial=[]){
     const box=node("details",undefined,"df-manual"),heading=node("summary"),line=node("div",undefined,"prod-fields");
-    const scene=field(line,"view","原始正射",items.map(a=>[a.id,a.name]),ids()[0]);
+    const scene=field(line,"view","原始正射",items.map(a=>[a.id,a.run?a.name+" · "+a.run.slice(0,8):a.name]),ids()[0]);
     const mode=field(line,"rule","选区内的处理方式",[["lock","只用此景"],["exclude","排除此景"]],"lock");
     const note=node("p",undefined,"prod-note"),canvas=node("canvas");
     canvas.id="df-canvas";canvas.hidden=true;
@@ -124,14 +124,31 @@
     const indices=new Map(run.snapshot.steps.map(s=>[s.id,s.index]));
     return run.completed.filter(s=>s.kind==="ortho").map(s=>{
       const im=run.snapshot.images[indices.get(s.id)],bad=run.invalid_steps?.[s.id];
-      return {id:s.id,name:im.product_id,sensor:im.sensor,sun:s.result.terrain_support?.solar?.positions>0,disabled:!!bad||!s.result.raster.valid_pixels,
-        note:bad?"已失效":series(im.sensor+"-"+s.result.unit)+" · "+fmt(s.result.raster.coverage_percent)+"%"};
+      const n=s.result.raster?.valid_pixels;
+      const reason=bad?"已失效":n===0?"无有效格":!Number.isSafeInteger(n)||n<0?"有效格数待核对":"";
+      return {id:s.id,name:im.product_id,sensor:im.sensor,sun:s.result.terrain_support?.solar?.positions>0,disabled:!!reason,
+        note:reason||series(im.sensor+"-"+s.result.unit)+" · "+fmt(s.result.raster.coverage_percent)+"%"};
+    });
+  }
+  function sameReports(snapshot,other){
+    // A retry may replace one ortho without changing the run's plan hash.
+    const refs=snapshot.options.ortho_runs||[],links=snapshot.additional_parents||[];
+    if(refs.length!==links.length)return false;
+    return refs.every(({id,hash},index)=>{
+      const group=other.find(r=>r.id===id&&r.hash===hash),link=links[index];
+      if(!group||link?.id!==id||link.hash!==hash)return false;
+      const keys=snapshot.options.ortho_ids.filter(k=>k.startsWith(id+":")).map(k=>k.slice(id.length+1));
+      return keys.length>0&&keys.every(key=>{
+        const report=group.items.find(i=>i.step===key)?.report;
+        return !!report&&link.reports?.[key]===report;
+      });
     });
   }
   function restore(snapshot,parent,matches){
     const o=snapshot.options;
-    if(parent.id!==snapshot.upstream.id||parent.hash!==snapshot.upstream.hash)
-      throw Error("原正射版本已变化，请从需要的正射运行重新选择。");
+    if(parent.id!==snapshot.upstream.id||parent.hash!==snapshot.upstream.hash||
+       !window.derivedTools.sameExtent(parent.snapshot,snapshot))
+      throw Error("原正射版本已变化或出图范围不一致，请从需要的正射运行重新选择。");
     const available=new Set(itemsFor(parent).filter(i=>!i.disabled).map(i=>i.id));
     const other=(o.ortho_runs||[]).map(ref=>{
       const entry=matches.find(r=>r.id===ref.id&&r.hash===ref.hash);
@@ -141,6 +158,11 @@
     });
     const missing=o.ortho_ids.filter(k=>!available.has(k));
     if(missing.length)throw Error("原方案有 "+missing.length+" 景正射缺失或失效。请先复核来源，原接缝规则已保留。");
+    const currentFiles=new Map(parent.completed.flatMap(s=>(s.files||[]).map(f=>[s.id+"/"+f.role,f.sha256])));
+    const original=snapshot.upstream.files;
+    if(!original?.length||original.some(f=>!f.sha256||currentFiles.get(f.id)!==f.sha256)||
+       !sameReports(snapshot,other))
+      throw Error("原正射或支撑文件已变化，或缺少来源摘要。请从最终正射重新选择，原版接缝规则已保留。");
     const rules=[...(o.rules||[]),...(snapshot.rework?.edits||[])];
     return {other,initial:{...o,rules}};
   }
@@ -152,6 +174,7 @@
   }
   function build(run,root,initial={},other=[]){
     const all=itemsFor(run);
+    if(run.snapshot.output_scope==="images")root.append(node("p","沿用正射影像的出图范围，仅在有效区域择优融合。","prod-note"));
     const previous=initial.ortho_ids||all.filter(i=>!i.disabled).map(i=>i.id);
     if(other.length){
       root.append(node("p","已列出同一版地形、同一输出格网的最终正射。可勾选其他组，每次最多 64 景，同一条带请只选一份。","prod-note"));
@@ -245,7 +268,8 @@
     for(const control of [blend,transition,solar,halo])control.addEventListener("change",options);
     options();
     const manual=drawRules(root,run,items,ids,initial.rules);
-    return {...manual,ids,changed:()=>{manual.changed();options();},read:()=>({mode:"dom_fusion",parent_id:run.id,ortho_ids:ids(),...groups(),
+    return {...manual,ids,verifySources:snapshot=>sameReports(snapshot,other),
+      changed:()=>{manual.changed();options();},read:()=>({mode:"dom_fusion",parent_id:run.id,ortho_ids:ids(),...groups(),
       ...(qualityCheck.checked?{source_review:true}:{}),
       ...(solar.checked&&!solar.disabled?{sun_guided:true}:{}),
       ...(edge.checked&&!edge.disabled?{guard_edges:true}:{}),

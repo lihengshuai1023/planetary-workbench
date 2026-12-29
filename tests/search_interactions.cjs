@@ -240,7 +240,9 @@ async function tableScroll(){
   run('clearOnline()');
   el('online-filter-apply').click();
   assert.match(el('online-status').textContent,/尚无检索结果/);
+  assert.equal(el('online-region').value,'free','未划区的新检索应可直接按编号、日期或分辨率筛选');
   el('has-region').checked=true;
+  el('online-region').value='study';el('online-region').listeners.change();
   el('online-rim').value='100000';
   el('online-rim').listeners.input();
   assert.match(el('online-scope-hint').textContent,/100 公里/);
@@ -391,7 +393,7 @@ async function tableScroll(){
   assert.equal(run('onlineSession'),null);assert.equal(preview,null);
   for(const id of ['online-text','online-start','online-filter','online-coverage','online-effective','online-scene-rate','download-target'])assert.equal(el(id).value,'');
   assert.equal(el('online-effective-status').value,'all');
-  assert.equal(el('online-order').value,'source');assert.equal(el('online-region').value,'study');
+  assert.equal(el('online-order').value,'source');assert.equal(el('online-region').value,'free');
   assert.equal(el('online-source').value,'shadowcam');
   el('online-text').value='Second draft';
   for(let pass=0;pass<2;pass++){

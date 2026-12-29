@@ -45,6 +45,18 @@ class WorkflowBoard(unittest.TestCase):
         self.inputs = self.app.catalog.references(self.tid)
         self.ids = {p["id"] for p in self.inputs}
 
+    def test_reference_ready_for_image_plan_without_claiming_study_coverage(self):
+        from planetary_workbench.workflow_path import describe
+        for route in ("reference", "dom"):
+            data = board(self.app, self.tid, dict(route=route))
+            for region in (True, False):
+                data["has_region"] = region
+                for ready in (True, False):
+                    data["reference_dem"] = dict(configured=True, metadata_ready=ready, preparation_ready=False)
+                    stage, = [s for s in describe(data, self.inputs)["stages"] if s["name"] == "参考地形"]
+                    self.assertEqual(stage["state"], "record" if ready else "wait")
+                    self.assertEqual(stage["detail"], "已绑定，出图时核对覆盖" if ready else "")
+
     def test_view_does_not_switch_task_goal_or_select_inputs(self):
         for goal, route in GOALS.items():
             tid = self.store.create_task(dict(name="空任务", goal=goal))["id"]
@@ -92,6 +104,24 @@ class WorkflowBoard(unittest.TestCase):
         self.assertTrue(data["audit"]["current"])
         self.app.catalog.select_all(self.tid,False)
         self.assertFalse(board(self.app,self.tid,dict(route="catalog"))["audit"]["current"])
+
+    def test_mosaic_selection_excludes_known_terrain_and_auxiliary_layers(self):
+        import json
+        from planetary_workbench.archive_files import attrs
+        for i, head in enumerate(({"workbench_role":"product", "height_reference":"sphere_1737400"},
+                                  {"workbench_role":"contributors"}, {"workbench_product":"mosaic"}, {})):
+            path = self.root / ("layer-"+str(i)+".TIF")
+            path.write_bytes(b"test")
+            self.app.catalog.import_references(self.tid, {path:attrs(path.stat())})
+            with self.store.connection() as db:
+                db.execute("UPDATE products SET metadata=json_set(metadata,'$.raster_metadata',json(?)) WHERE path=?",
+                           (json.dumps(head), str(path)))
+        self.assertEqual(board(self.app, self.tid, {"route":"mosaic"})["selected_non_ortho"], 0)
+        self.app.catalog.select_all(self.tid, True)
+        result = board(self.app, self.tid, {"route":"mosaic"})
+        self.assertEqual((result["selected_inputs"], result["selected_tiffs"], result["selected_non_ortho"]),
+                         (6, 4, 2))
+        self.assertNotIn("selected_non_ortho", board(self.app, self.tid, {"route":"dom"}))
 
     def test_plan_batch_exact_and_missing_local(self):
         from planetary_workbench.archive_files import attrs

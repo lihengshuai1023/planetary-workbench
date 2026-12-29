@@ -17,8 +17,10 @@ from .dependencies import DependencySpaceError
 from .basemap import basemap_status
 from .importers import import_geojson
 from .production_grid import GridLimitError
+from .production_extent import MissingFootprints
 from .production_rematch import RematchBaselineError
 from .pair_geometry import SightRangeError
+from .updates import UpdateManager
 from .joint_adjustment import SurfaceChoiceError
 
 WEB_ROOT = Path(__file__).parent / "web"
@@ -40,6 +42,8 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('task_delete.css','text/css; charset=utf-8'),
     ('setup.js','text/javascript; charset=utf-8'),
     ('setup.css','text/css; charset=utf-8'),
+    ('updates.js','text/javascript; charset=utf-8'),
+    ('updates.css','text/css; charset=utf-8'),
     ('browser.js','text/javascript; charset=utf-8'),
     ('sensor.js','text/javascript; charset=utf-8'),
     ('sensor.css','text/css; charset=utf-8'),
@@ -119,6 +123,14 @@ STATIC.update({f"/{rel}":(rel,content_type) for rel,content_type in [
     ('control.js','text/javascript; charset=utf-8'),
     ('control.css','text/css; charset=utf-8'),
     ("map.js","text/javascript; charset=utf-8"),
+    ("globe.js","text/javascript; charset=utf-8"),
+    ("globe.css","text/css; charset=utf-8"),
+    ("planetary.js","text/javascript; charset=utf-8"),
+    ("planetary.css","text/css; charset=utf-8"),
+    ("callisto.js","text/javascript; charset=utf-8"),
+    ("callisto.css","text/css; charset=utf-8"),
+    ("assets/callisto-1440.jpg","image/jpeg"),
+    ("assets/callisto-mask.json","application/json"),
     ("vendor/ol.js","text/javascript; charset=utf-8"),
     ("vendor/proj4.js","text/javascript; charset=utf-8"),
     ("vendor/ol.css","text/css; charset=utf-8"),
@@ -131,6 +143,7 @@ class LocalServer(ThreadingHTTPServer):
 
     def __init__(self, service, port=0):
         self.service = service
+        self.updates = UpdateManager()
         self.browser_mode = False
         self._browser_pages = {}
         self.token = secrets.token_urlsafe(32)
@@ -302,11 +315,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch_api(self, path):
         service = self.server.service
+        if path == "/api/updates" and self.command == "GET":
+            self.send_payload(200, self.server.updates.status())
+            return
+        if path.startswith("/api/updates/") and self.command == "POST":
+            self.send_payload(200, self.server.updates.action(path.split("/", 3)[3], self.read_json(1024)))
+            return
         if self.command=="POST" and path=="/api/browser" and self.server.browser_mode:
             self.server.browser_heartbeat(self.read_json())
             self.send_payload(200,{})
             return
         parts = path.split("/")
+        if parts[:3] == ["", "api", "callisto"]:
+            payload = self.read_json() if self.command in ("POST", "PUT") else None
+            result = service.callisto.dispatch(self.command, parts[3:], payload)
+            self.send_payload(200, result)
+            return
         if parts[:3] == ["", "api", "tasks"] and len(parts) >= 5:
             if len(parts) == 5 and self.command == "POST" and parts[4] in ("restore-deleted", "purge-deleted"):
                 op = service.task_delete.restore if parts[4] == "restore-deleted" else service.task_delete.purge
@@ -629,8 +653,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200,jobs.preview(task_id,parts[5],parts[6]),'image/png')
                 return
             elif len(parts)==8 and parts[7]=='register' and self.command=='POST':
-                if self.read_json()!={}:raise ValidationError('只能登记本次运行的已发布成果')
-                result=jobs.register(task_id,parts[5],parts[6])
+                body=self.read_json()
+                if body!={} and not (isinstance(body,dict) and set(body)=={"handoff"} and body["handoff"] is True):
+                    raise ValidationError('只能加入本次运行的已发布成果')
+                result=jobs.register(task_id,parts[5],parts[6],preserve_removals=bool(body))
             else:raise ValidationError('不支持的实算操作')
         elif path.startswith('/api/tasks/') and path.split('/')[4:5]==['downloads']:
             parts=path.split('/')
@@ -1089,6 +1115,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload["production_busy"] = True
             if isinstance(exc, GridLimitError):
                 payload["grid_issue"] = exc.issue
+            if isinstance(exc, MissingFootprints):
+                payload["extent_issue"] = {"can_prepare": exc.can_prepare}
             if isinstance(exc, DependencySpaceError):
                 payload["space_issue"] = exc.issue
             if isinstance(exc, RematchBaselineError):

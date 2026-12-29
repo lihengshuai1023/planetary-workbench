@@ -15,6 +15,8 @@ sys.path.insert(0, str(ROOT))
 from planetary_workbench import __version__
 from planetary_workbench.basic_setup import moon_files, _valid
 from planetary_workbench.offline_runtime import load_manifest, inspect_bundle
+from scripts.release_updates import build_update, default_key, init_key
+from planetary_workbench.update_bundle import KEY
 
 NAME = "planetary-workbench-" + __version__ + "-ubuntu26.04-x86_64"
 PYTHON = "python3.14"
@@ -40,7 +42,7 @@ if [ "${compatible:-no}" != yes ]; then
   echo '此包需要 Ubuntu 26.04 x86_64（glibc 2.43 或更新版本）。' >&2
   exit 1
 fi
-exec "$root/runtime/bin/pwb-python" -B -m planetary_workbench "$@"
+exec "$root/runtime/bin/pwb-python" -B -m planetary_workbench.update_launcher "$@"
 """
 INTERPRETER = r"""#!/bin/sh
 set -eu
@@ -55,6 +57,19 @@ import os
 import sys
 os.environ.pop("LD_LIBRARY_PATH", None)
 sys.executable = os.path.join(sys.prefix, "bin", "pwb-python")
+# 所有独立后台进程也持有原安装目录的共享锁，直到进程退出。
+if sys.orig_argv[1:4] != ["-B", "-m", "planetary_workbench.update_launcher"]:
+    import fcntl
+    _pwb_session = os.open(os.path.dirname(sys.prefix), os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(_pwb_session, fcntl.LOCK_SH)
+    # 同一用户可能同时打开轻量版和完整版，两者共用任务库。
+    _pwb_data = os.environ.get("XDG_DATA_HOME", "")
+    if not os.path.isabs(_pwb_data):
+        _pwb_data = os.path.expanduser("~/.local/share")
+    _pwb_updates = os.path.join(_pwb_data, "planetary-workbench-updates")
+    if os.path.isdir(_pwb_updates):
+        _pwb_account = os.open(_pwb_updates, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(_pwb_account, fcntl.LOCK_SH)
 '''
 MENU = r"""#!/bin/sh
 set -eu
@@ -198,8 +213,7 @@ def documentation(folder):
         copy(ROOT/"docs/workflows"/doc, folder/"docs/workflows"/doc)
     intro = (ROOT/"docs/BASIC_SETUP.md").read_text().replace("](", "](docs/")
     release = "https://github.com/lihengshuai1023/planetary-workbench"
-    guide = (f"[图文操作手册]({release}/tree/v{__version__}/guide) · "
-             f"[既有手册 PDF · v0.24.0]({release}/blob/v{__version__}/guide/planetary-workbench-0.24.0-guide-zh.pdf)")
+    guide = f"[图文操作手册与 PDF]({release}/tree/v{__version__}/guide)"
     if ".dev" in __version__:
         guide = "开发版 · 参阅随附的 docs 目录，正式版手册可能与当前界面有差异。"
     write(folder/"开始使用.md", intro.replace("## 启动", f"v{__version__} · {guide}\n\n## 启动", 1))
@@ -246,17 +260,24 @@ def assets(folder, science, data, edition):
         copy(science/name,component/name)
 
 
-def release(output, science, data, editions, stage_only=False):
+def release(output, science, data, editions, stage_only=False, update_key=None):
     output.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as scratch:
         base = Path(scratch)/"base"
         desktop(base)
+        pubkey = None
         for edition in editions:
             name = NAME + "-" + edition
             print("构建", name, flush=True)
             folder = Path(scratch)/name
             shutil.copytree(base,folder)
             application(folder)
+            if update_key:
+                if pubkey is None:
+                    build_update(folder, output, __version__, update_key)
+                    pubkey = (folder/"components"/KEY).read_bytes()
+                else:
+                    (folder/"components"/KEY).write_bytes(pubkey)
             assets(folder, science, data, edition)
             if stage_only:
                 folder.rename(output/name)
@@ -285,6 +306,17 @@ if __name__=="__main__":
     parser.add_argument("--science",type=Path,default=ROOT/"dist/build-cache/science")
     parser.add_argument("--data",type=Path)
     parser.add_argument("--stage-only",action="store_true")
+    parser.add_argument("--update-key", type=Path, help="发布签名私钥，勿放入项目目录")
+    parser.add_argument("--init-update-key", action="store_true", help="首次正式发布前创建密钥并退出")
     args=parser.parse_args()
+    key = (args.update_key or default_key()).expanduser()
+    if key.resolve().is_relative_to(ROOT) or key.resolve().is_relative_to(args.output.resolve()):
+        parser.error("签名私钥须保存在项目和发布目录外")
+    if args.init_update_key:
+        init_key(key)
+        sys.exit(0)
+    if not args.update_key and (".dev" in __version__ or not key.exists()):
+        key = None
+        print("本次为普通构建，不支持自动安装更新。正式发布前请先执行 --init-update-key。")
     release(args.output.resolve(),args.science,args.data,
-            ("lite","full") if args.edition=="both" else (args.edition,),args.stage_only)
+            ("lite","full") if args.edition=="both" else (args.edition,),args.stage_only,key)

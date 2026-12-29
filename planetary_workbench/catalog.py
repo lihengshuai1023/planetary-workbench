@@ -48,6 +48,22 @@ def _single_cube(path, info):
     return label, signature
 
 
+def removed_paths(db, task_id):
+    """Only paths the user removed here and has not since added back."""
+    return {r[0] for r in db.execute("""SELECT p.path FROM catalog_removals r
+            JOIN products p ON p.id=r.product_id
+            WHERE r.task_id=? AND NOT EXISTS (
+                SELECT 1 FROM task_products tp
+                WHERE tp.task_id=r.task_id AND tp.product_id=r.product_id)""", (task_id,))}
+
+
+def _check_relink(db, task_id, product_id):
+    """在写入任务引用的同一事务内复核。已由用户重新加入的现有引用不受影响。"""
+    if db.execute("SELECT 1 FROM catalog_removals WHERE task_id=? AND product_id=?",
+                  (task_id, product_id)).fetchone():
+        raise ConflictError("影像已从本任务移除，已停止接续。如需恢复，请在原成果卡片或下载批次手动加入。")
+
+
 class Catalog:
     def __init__(self, store, searches=None):
         self.store = store
@@ -88,7 +104,7 @@ class Catalog:
         finally:
             self.lock.release()
 
-    def import_references(self, task_id, references, *, before_commit=None):
+    def import_references(self, task_id, references, *, before_commit=None, preserve_removals=False):
         """导入明确关联的影像。只接受后台冻结的路径和属性，新引用默认不勾选。"""
         self.store.get_task(task_id)
         if not references:
@@ -96,11 +112,13 @@ class Catalog:
         if not self.lock.acquire(blocking=False):
             raise ValidationError('另一个索引操作正在进行，请稍后重试')
         try:
-            return self._import(task_id, None, False, references=references, before_commit=before_commit)
+            return self._import(task_id, None, False, references=references, before_commit=before_commit,
+                                preserve_removals=preserve_removals)
         finally:
             self.lock.release()
 
-    def link_downloaded_label(self,task_id,local,scene,xml,download,*,guard=None,poll=lambda:None,digest_cache=None):
+    def link_downloaded_label(self,task_id,local,scene,xml,download,*,guard=None,poll=lambda:None,digest_cache=None,
+                              preserve_removals=False):
         """Only called for an exact pending CDR in a saved plan. No file is moved or overwritten."""
         from .archive_files import attrs
         from .production_inputs import check_source,describe_camera
@@ -154,9 +172,12 @@ class Catalog:
                     (json.dumps(metadata,ensure_ascii=False),signature,now(),local["id"]))
             linked=db.execute("INSERT OR IGNORE INTO task_products(task_id,product_id,selected) VALUES (?,?,0)",
                               (task_id,local["id"])).rowcount
+            if linked and preserve_removals:
+                _check_relink(db, task_id, local["id"])
         return int(changed),linked
 
-    def _import(self, task_id, root, recursive, references=None, *, imported_ids=None, before_commit=None):
+    def _import(self, task_id, root, recursive, references=None, *, imported_ids=None, before_commit=None,
+                preserve_removals=False):
         stats = {"added":0,"updated":0,"unchanged":0,"linked":0,"errors":[],"truncated":False,"pds4":0}
         started = time.monotonic()
         explicit = root if root and root.is_file() and root.suffix.lower()==".xml" else None
@@ -206,6 +227,7 @@ class Catalog:
                     report(directory, exc)
         count = 0
         staged = []
+        new_links = []
         with self.store.connection() as db:
             for path in paths():
                 if count >= 3000:
@@ -332,6 +354,8 @@ class Catalog:
                     cursor=db.execute("INSERT OR IGNORE INTO task_products(task_id,product_id,selected) VALUES (?,?,0)",
                                       (task_id,product_id))
                     stats["linked"] += cursor.rowcount
+                    if cursor.rowcount and preserve_removals:
+                        new_links.append(product_id)
                     if imported_ids is not None:
                         imported_ids.append(product_id)
                     if before_commit:
@@ -342,6 +366,9 @@ class Catalog:
                     report(path, "文件路径或元数据含无法保存的字符，请检查 UTF-8 编码")
                 except (OSError, ValueError) as exc:
                     report(path, exc)
+            # 放在逐项容错之外，避免将移除冲突吞成普通文件错误后仍提交引用。
+            for product_id in new_links:
+                _check_relink(db, task_id, product_id)
             if before_commit:
                 before_commit(db, staged, stats)
         if root is not None:
@@ -626,6 +653,7 @@ class Catalog:
                                             read_error=read or prior,check_incomplete=not read)
         else:
             metadata["raster_metadata"]=header|assess_header(header)|{
+                'workbench_role': header.get('workbench_role', ''),
                 'checked_at':now(),'source_python':str(Path(prefix)/'bin/python'),'file_version':version}
             metadata.pop('raster_failure',None)
         # 失败和成功必须同样校验原文件及登记版本，避免旧请求把新文件标成坏片。

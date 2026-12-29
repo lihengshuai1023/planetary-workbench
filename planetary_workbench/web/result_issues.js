@@ -42,7 +42,7 @@
       if(a.missing_conflicts)head.append(node("p","其中 "+fmt(a.missing_conflicts)+" 格缺测且存在高差冲突，请先逐对复核。","prod-gap"));
       const details=node("details");
       details.append(node("summary","证据和限制"));
-      details.append(node("p","按研究区像元中心、四邻域计算。边缘与内部孔洞分开，有值像元也可能需要复查。"));
+      details.append(node("p","按出图范围内的像元中心和四邻域计算。边缘与内部孔洞分开，有值像元也可能需要复查。"));
       details.append(node("p","逐格统计缺口外缘及内环的栅格边长。等效宽取相同投影面积 A 和周长 P 的矩形短边，不代表最窄处或实际跨度。紧凑度为 16A/P²，正方形为 1，狭长或边界曲折时偏低。触边处仅算当前范围。"));
       if(!sparse)details.append(node("p","潜在收益按已有落点、候选、冲突、可显示原值或可由内洞修复补全地形邻域的缺测格去重计数。只表示可复核的规模，不能保证恢复。未计入的格仍可能通过补测恢复。"));
       if(sparse)details.append(node("p","未取到检验值不意味着 DEM 无高程。超限格可能含多个检核点。"));
@@ -380,7 +380,7 @@
       sidebar("left",true);
       press(el("gaps"),true);box.hidden=false;
       controls();
-      const status=node("p","按研究区核对原值和上游证据…","muted");
+      const status=node("p","按出图范围核对原值和上游证据…","muted");
       box.append(status);
       notify("分析期间可继续查看地图。");
       try{

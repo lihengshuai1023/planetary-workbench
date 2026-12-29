@@ -15,16 +15,19 @@
   async function launch(name){
     el("preview").click();await until(()=>!el("start").disabled,"预览 "+name);
     check(el("argv").textContent.includes(name),"未显示真实命令");
-    if(f.queue&&name==="makecube"){
+    if(f.queue){
       el("queue").click();
       await until(()=>$("cq-val-priority"),"核对命令已加入队列");
       $("cq-ok").click();
       await until(()=>$("cq-title").textContent==="已加入计算队列","单条命令待确认");
       $("cq-ok").click();
       await until(()=>q(".cq-row [data-act=start]"),"命令待启动");
-      q(".cq-row [data-act=start]").click();$("cq-ok").click();
-      await until(()=>q(".cq-row [data-state=succeeded]"),"排队生成测试 CUB");
-      q(".cq-row [data-act=open]").click();
+      const run=q(".cq-row [data-act=start]"),row=run.closest(".cq-row"),id=row.dataset.id;
+      check(id,"队列未标明作业");
+      run.click();$("cq-ok").click();
+      const current=()=>Array.from(document.querySelectorAll(".cq-row")).find(n=>n.dataset.id===id);
+      await until(()=>current()?.querySelector("[data-state=succeeded]"),"排队执行 "+name);
+      current().querySelector("[data-act=open]").click();
     }else el("start").click();
     await until(()=>q("#cmd-history article h3")?.textContent===name,"启动 "+name);
     await until(()=>!q("#cmd-history article:first-child .running,#cmd-history article:first-child .queued"),"等待 "+name);
@@ -53,9 +56,14 @@
     input("param-TO","subset.cub");input("param-NSAMPLES","28");input("param-NLINES","32");
     if(f.snapshots){await sleep(280);state.capture="crop";await until(()=>!state.capture,"截图");}
     await launch("crop");
+    await until(()=>q('#cmd-history [data-locate-input="subset.cub"]'),"裁剪主图未自动加入");
     const runs=await api("tasks/"+current.id+"/commands/history");
     check(runs.length===2&&runs[0].outputs[0].size>0,"裁剪输出为空");
-    state.outputs=runs.map(run=>run.outputs[0].name);state.ok=true;
+    const [subset,sample]=runs.map(r=>r.outputs[0]);
+    check(subset.registered&&subset.final_image&&subset.product_id&&runs[0].auto_register?.added===1,"裁剪自动加入回执");
+    check(sample.registered&&!sample.final_image&&sample.product_id!==subset.product_id,"人工登记的测试立方体与裁剪主图应独立");
+    state.outputs=runs.map(run=>run.outputs[0].name);
+    state.automatic=runs[0].auto_register.added;state.ok=true;
   }catch(error){state.error=error.message+" / "+error.stack;}
   finally{state.done=true;}
 })();void 0;

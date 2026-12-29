@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from .domain import ValidationError
+from .raster_metadata import non_ortho
 from .production import directory, document, identify_products, snapshot_for
 
 
@@ -35,6 +36,10 @@ def _indexed_stage(item, meta):
             if meta["bits"] == (8 if level == "EDR" else 16):
                 return _ARCHIVE[level]
     if suffix == ".cub" and meta["format"] == "isis_pvl":
+        if (meta["instrument"] in ("NACL", "NACR") and meta["type"] == "REAL" and meta["bands"] == 1
+                and re.fullmatch(r"M[0-9]{9,10}" + meta["instrument"][-1] + "[EC]", product)
+                and meta.get("nac_hint") in ("camera", "calibrated")):
+            return meta["nac_hint"]
         # A calibrated ShadowCam CUB may retain its EDR identifier. Require
         # the raw bias columns and unsigned bytes, never infer from SE alone.
         if (meta["instrument"] == "SHADOWCAM" and re.fullmatch(r"M[0-9]{9}SE", product)
@@ -70,7 +75,7 @@ def _original_stages(root, task_id, groups, unlabelled):
             continue
 
 
-def inputs(store, task_id):
+def inputs(store, task_id, *, selected_tiffs_only=False):
     store.get_task(task_id)
     with store.connection() as db:
         # Exclude raw PVL, XML trees, traces and large coordinate arrays.
@@ -84,10 +89,13 @@ def inputs(store, task_id):
                    json_extract(p.metadata, '$.raster_failure.detail') AS raster_issue,
                    json_extract(p.metadata, '$.raster_metadata.workbench_product') AS workbench_product,
                    json_object(
+                       'workbench_role', json_extract(p.metadata, '$.raster_metadata.workbench_role'),
+                       'height_reference', json_extract(p.metadata, '$.raster_metadata.height_reference'),
                        'production_source', json_extract(p.metadata, '$.production_source'),
                        'conflict', json_array_length(p.metadata, '$.label_conflicts'),
                        'format', json_extract(p.metadata, '$.label_metadata.format'),
                        'attached', json_extract(p.metadata, '$.label_metadata.attached'),
+                       'nac_hint', json_extract(p.metadata, '$.label_metadata.nac_hint'),
                        'target', upper(json_extract(p.metadata, '$.label_metadata.fields.target')),
                        'level', upper(json_extract(p.metadata, '$.label_metadata.fields.level')),
                        'product', upper(json_extract(p.metadata, '$.label_metadata.fields.product_id')),
@@ -98,7 +106,9 @@ def inputs(store, task_id):
                        'type', upper(json_extract(p.metadata, '$.label_metadata.fields.pixel_type'))
                    ) AS metadata
             FROM products p JOIN task_products t ON p.id=t.product_id
-            WHERE t.task_id=? ORDER BY p.path""", (task_id,))]
+            WHERE t.task_id=? AND (NOT ? OR (t.selected=1 AND
+                (lower(p.path) LIKE '%.tif' OR lower(p.path) LIKE '%.tiff')))
+            ORDER BY p.path""", (task_id, selected_tiffs_only))]
     for item in items:
         item["metadata"] = json.loads(item["metadata"])
     identify_products(store.data_dir, task_id, items)
@@ -107,6 +117,11 @@ def inputs(store, task_id):
         meta = item.pop("metadata")
         source = meta["production_source"] or item.pop("inferred_source", None)
         item.update(input_stage="unknown", source_run="", source_step="")
+        if item["path"].lower().endswith((".tif", ".tiff")):
+            # 旧交付可能仅有图层角色和高程基准。保留原声明，候选筛选与检查方案共用判据。
+            meta["workbench_product"] = item["workbench_product"]
+            if non_ortho(meta) or (isinstance(source, dict) and source.get("role") in ("dem", "geometry")):
+                item["non_ortho"] = True
         if (meta["conflict"] or meta["target"] not in (None, "", "MOON")
                 or item["availability"] not in ("not_checked", "attributes_match") or item["raster_read_error"]):
             continue
@@ -130,10 +145,16 @@ def inputs(store, task_id):
                     and len(refs) == 1 and isinstance(refs[0], str)):
                 groups.setdefault(run, []).append((step, role, refs[0]))
         else:
-            item["input_stage"] = _indexed_stage(item, meta)
-            if item["input_stage"] == "unknown" and not meta["format"]:
+            if not item.get("non_ortho"):
+                item["input_stage"] = _indexed_stage(item, meta)
+            if (item["input_stage"] == "unknown" and Path(item["path"]).suffix.lower() in (".img", ".cub")
+                    and (not meta["format"] or meta["format"] == "isis_pvl"
+                         and meta["instrument"] in ("NACL", "NACR") and not meta.get("nac_hint"))):
                 unlabelled[item["id"]] = item
     _original_stages(store.data_dir, task_id, groups, unlabelled)
+    for item in unlabelled.values():
+        if item["input_stage"] == "unknown":
+            item["can_read_label"] = True
     for item in items:
         item["mtime_ns"] = str(item["mtime_ns"])
     return items

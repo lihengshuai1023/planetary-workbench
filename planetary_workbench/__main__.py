@@ -57,6 +57,7 @@ def main():
             service.downloads.close()
             return 0
         server = LocalServer(service, args.port)
+        server.updates.enabled = not (args.smoke_test or args.headless)
         server.start()
         try:
             if args.headless:

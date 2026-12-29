@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from planetary_workbench.dem_coverage import boundary_coverage
 from planetary_workbench.domain import ValidationError
-from planetary_workbench.production_extent import derive
+from planetary_workbench.production_extent import derive, MissingFootprints
 from planetary_workbench.production_grid import make_grid, polar_projection
 from planetary_workbench.production_inputs import describe_camera, reference
 from test_shapefiles import AVAILABLE, WKT
@@ -95,6 +95,15 @@ class ExtentGeometry(unittest.TestCase):
         data.search()
         self.assertEqual([s["source"] for s in read(calibrated)["sources"]], ["footprint"]*2)
         self.assertFalse(data.catalog.store.get_task(data.tid).get("region"))
+
+    def test_camera_action_only_for_missing_non_attached_inputs(self):
+        opts = dict(mode="dem", resolution_m=5, image_ids=["a", "b"])
+        for attached in (True, False):
+            with self.assertRaises(MissingFootprints) as raised:
+                derive(None, "", opts, [dict(id="a"), dict(id="b", attached_camera=attached)],
+                       outlines={"a": rectangle(10, 0, 11, 1)})
+            self.assertEqual(raised.exception.can_prepare, not attached)
+            self.assertIn("1 景", str(raised.exception))
 
     def test_only_sample_missing_ids_and_fail_closed(self):
         outline = rectangle(0, 0, .02, .01)

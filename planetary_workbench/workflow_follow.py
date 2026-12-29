@@ -154,6 +154,8 @@ def _cameras(service, item):
     tid, rid = item["task_id"], item["source_id"]
     data = board(service, tid, dict(focus=item["focus"]))
     hand = data["path"]["handoff"]
+    if data["lineage"] and data["lineage"][0].get("id") == rid and data["lineage"][0].get("removed_cameras"):
+        raise ConflictError("有相机影像已从本地输入移除。请在原运行中定位已移除项，按需恢复。")
     if (not hand or hand["pending"] or hand["key"] != item["signature"]
             or hand["kind"] != "camera" or hand["id"] != rid):
         raise ConflictError(CHANGED)
@@ -164,6 +166,8 @@ def _cameras(service, item):
             or state.get("attempt") != expected["attempt"] or len(steps) != item["count"]
             or len(set(steps)) != len(steps)):
         raise ConflictError(CHANGED)
+    if set(steps).intersection(state.get("removed_steps", ())):
+        raise ConflictError("有相机影像已从本地输入移除。请在原运行中定位已移除项，按需恢复。")
     ids = set()
     for i, step in enumerate(steps):
         if not _change(service, item, "registering", "registering",
@@ -171,7 +175,7 @@ def _cameras(service, item):
             raise ConflictError("已停止后台登记。")
         if service.store.get_task(tid)["revision"] != item["revision"]:
             raise ConflictError(CHANGED)
-        result = service.production.register(tid, rid, step)
+        result = service.production.register(tid, rid, step, preserve_removals=True)
         if result["errors"] or not result.get("product_id"):
             raise ValidationError("登记相机影像失败，请检查原成果。")
         ids.add(result["product_id"])

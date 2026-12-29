@@ -204,6 +204,40 @@ class AuxiliaryTests(unittest.TestCase):
             self.aux.apply(p)
         self.assertEqual(self.service.dependencies.profile()["isisdata"],str(self.data))
 
+    def test_busy_plan_keeps_its_preview_without_repeating_apply(self):
+        self.register()
+        folder = self.service.store.data_dir / "production"
+        folder.mkdir(exist_ok=True)
+        with locked(folder / "production.lock", shared=True):
+            ready = self.submit("plan", self.options)
+            self.assertEqual(ready["status"], "ready")
+            self.assertIn("占用", ready["apply_blocked"])
+            original = ready["plan"]
+            answer = dict(id=original["id"], confirm=True)
+            with patch.object(self.aux, "_apply", side_effect=AssertionError("锁定时不能实做")):
+                retry = self.submit("apply", answer)
+                self.assertEqual(retry["status"], "ready")
+                self.assertTrue(retry["retry_apply"])
+                self.assertEqual(retry["plan"], original)
+        released = self.aux.status(self.task)
+        self.assertNotIn("apply_blocked", released)
+        self.assertEqual(released["plan"], original)
+        self.assertEqual(self.service.dependencies.profile()["isisdata"], str(self.data))
+        self.assertEqual(self.submit("apply", answer)["status"], "done")
+
+    def test_busy_plan_does_not_skip_file_revalidation(self):
+        self.register()
+        folder = self.service.store.data_dir / "production"
+        folder.mkdir(exist_ok=True)
+        with locked(folder / "production.lock"):
+            ready = self.submit("plan", self.options)
+            self.assertIn("apply_blocked", ready)
+        write(self.extra/"kplo/calibration/flat_field.csv", b"changed")
+        result = self.submit("apply", dict(id=ready["plan"]["id"], confirm=True))
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("变化", result["message"])
+        self.assertEqual(self.service.dependencies.profile()["isisdata"], str(self.data))
+
     def test_missing_query_and_single_download_use_server_plan(self):
         self.register()
         (self.extra/"kplo/calibration/radiance.csv").unlink()

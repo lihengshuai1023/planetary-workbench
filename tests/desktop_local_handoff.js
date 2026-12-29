@@ -33,6 +33,10 @@
     await wait(()=>$("prod-mode").value==="mosaic"&&!$("prod-plan").disabled,"载入勾选的正射候选");
     expect(!$("prod-ortho").checked&&$("prod-start").disabled,"不可自动确认");
     edit("prod-res","7.5");
+    expect($("prod-output-scope").value==="images"&&$("prod-plan").textContent==="检查方案"&&!$("prod-ortho-field").hidden,
+      "无区域应允许默认按已有正射范围规划");
+    $("prod-output-scope").value="task";
+    $("prod-output-scope").dispatchEvent(new Event("change",{bubbles:true}));
     expect($("prod-plan").textContent==="设置研究区"&&$("prod-start").hidden&&$("prod-queue").hidden&&$("prod-ortho-field").hidden,"缺少研究区时应直接显示设置入口");
     $("prod-plan").click();
     await wait(()=>!$("back-to-production").hidden,"未设置时允许返回");

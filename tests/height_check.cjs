@@ -178,9 +178,42 @@ test("统计同时显示最大绝对高差，单点占主要平方和时提示�
   assert.equal(renderer.peak({layers:[{valid:2,stats:{n:2,rmse:0,minimum:0,maximum:0}}]}).magnitude,0);
   assert.match(renderCheck({...report,layers:[{...layer,count:5,reasons:{missing_neighbour:1}}]}),/邻域不全 1.*未区分区内缺测和边界裁切/s);
   const border={...layer,count:6,reasons:{outside:0,edge:2,missing_cell:0,missing_neighbour:0},mask_edge:{centre:1,neighbour:1}};
-  assert.match(renderCheck({...report,layers:[border]}),/边界 2.*所在格中心在区外 1 点.*插值邻格超出研究区 1 点/s);
+  assert.match(renderCheck({...report,layers:[border]}),/边界 2.*所在格中心在区外 1 点.*插值邻格在出图范围外 1 点/s);
   assert.doesNotMatch(renderCheck({...report,layers:[{...border,count:4}]}),/所在格中心在区外/);
 });
+test("影像范围的高程检验只使用此版 DEM 的点集，返回时再次核对版本",async()=>{
+  const image={run:"a".repeat(32),hash:"b".repeat(64),step:"merged",sha256:"c".repeat(64)};
+  const region={kind:"image"}, task_id="test", item={name:"出图光斑",id:"match",frozen:"freeze",
+    frame:"MOON_ME",core_by_role:{tune:5},comparison_only:true};
+  for(const fault of ["missing","other","stale","ok"]){
+    let reads=0,request;
+    const {e,renderer,win}=ui(async(path,method,data)=>{
+      assert.ok(path.endsWith("/laser/history"));
+      assert.equal(method,"POST");
+      assert.deepEqual({...data.dem_scope},image);
+      assert.deepEqual(Object.keys(data),["dem_scope"]);
+      reads++;
+      return {dem_scope:reads===1||fault==="ok"?image:fault==="missing"?undefined:
+        fault==="other"?{...image,run:"e".repeat(32)}:{...image,sha256:"d".repeat(64)},
+        collections:[{...item,id:"old",previous:true},{...item,id:"unknown"},{...item,previous:false}]};
+    });
+    win.laserUI={open(r){request=r;}};
+    await renderer.open({task_id,id:image.run,hash:image.hash,snapshot:{title:"合并 DEM",output_scope:"images",region}},
+      {id:image.step,files:[{role:"diagnostic",sha256:"other"},{role:"product",sha256:image.sha256}],result:{raster:{resolution_m:5}}});
+    assert.match(e("info").textContent,/出图范围/);
+    assert.equal(e("data").value,"match");assert.equal(e("check").disabled,false);
+    await e("laser").onclick();
+    assert.deepEqual({...request.dem},image);assert.equal(request.region,region);
+    await request.resume(item);
+    assert.equal(reads,2);
+    if(fault==="ok")assert.equal(e("check").disabled,false);
+    else {
+      assert.equal(e("data").value,"");assert.equal(e("check").disabled,true);
+      assert.match(text(e("message")),/出图范围无法核对/);
+    }
+  }
+});
+
 test("从光斑管理返回保留 DEM 和取样值，重查分组且不自动沿用确认",async()=>{
   for(const end of ["same","other","changed","missing","error","stale"]){
     let selected,opened,history=0,plans=0;

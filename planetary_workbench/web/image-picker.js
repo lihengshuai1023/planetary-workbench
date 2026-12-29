@@ -195,7 +195,9 @@ window.imagePicker=(()=>{
     return api("tasks/"+current.id+"/catalog-match","POST",{operation:"count",filters:localParams(values)});
   }
   function combine(previous,matches,operation,max){
-    const ids=new Set(operation==="replace"?[]:previous);
+    // “仅选匹配”改变集合，也要保留双方共有影像的左右片及处理顺序。
+    const matched=operation==="replace"?new Set(matches):null;
+    const ids=new Set(matched?previous.filter(id=>matched.has(id)):previous);
     for(const id of matches)operation==="remove"?ids.delete(id):ids.add(id);
     if(max&&ids.size>max)throw Error("本次会选中 "+ids.size+" 景，最多支持 "+max+" 景。请缩小范围或分批选择，原勾选已保留。");
     return [...ids];
@@ -204,8 +206,17 @@ window.imagePicker=(()=>{
   function inputs({title,items,chosen,change,max,query="",valid,note="",selectionLabel}){
     const previous=[...chosen];
     open({title,fields:localFields,initial:{q:query},selected:previous.length,valid,
-      actionLabel:selectionLabel&&((data,op)=>selectionLabel(combine(previous,data.ids,op).length)),
-      note:" 仅选择当前功能可用的输入，保留已有顺序。"+(max?"单次最多 "+max+" 景。":"")+note,
+      actionLabel:(data,op)=>{
+        const n=combine(previous,data.ids,op).length;
+        const next=selectionLabel?.(n);
+        if(next)return next;
+        if(!previous.length)return "";
+        if(op==="replace")return "仅选匹配（"+n+" 景）";
+        const delta=Math.abs(n-previous.length);
+        if(!delta)return op==="add"?"已全部选中":"没有已选的匹配项";
+        return (op==="add"?"追加 ":"移除 ")+delta+" 景 · 共 "+n+" 景";
+      },
+      note:" 仅调整本次输入，保留已选影像的相对顺序。"+(max?"单次最多 "+max+" 景。":"")+note,
       async preview(values){
         const set=new Set((await localPreview(values)).ids);
         const ids=items.filter(f=>set.has(f.id)).map(f=>f.id);

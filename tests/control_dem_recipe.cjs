@@ -97,6 +97,7 @@ async function submit(){
   assert.equal(plans.length+results.length,0);
   const first=await preview();
   assert.deepEqual(first.dem_recipe,recipe);
+  assert.match(cn("report-body").querySelectorAll("p").map(p=>p.textContent).join(" "),/未划研究区.*直接按影像构网/);
   assert.match(cn("report-body").querySelectorAll("p").map(p=>p.textContent).join(" "),/原 DEM 组合 2 对.*直接匹配其中 2 对/);
   assert.match(cn("report-body").querySelectorAll("span").map(p=>p.textContent).join(" "),/DEM 备用 2.*DEM 主对 1/);
   assert.deepEqual(first.connections.links,[[2,1],[0,1]]);
@@ -157,9 +158,9 @@ async function submit(){
   const guided=await preview();assert.equal(guided.guided.run,"ground");assert.deepEqual(guided.dem_recipe,recipe);
 
   // A cancelled navigation cannot override an existing recipe or leak into another task.
-  cancel=true;ui.useInputs(["c","d"]);cancel=false;
+  cancel=true;assert.equal(ui.useInputs(["c","d"]),false);cancel=false;
   await ui.open();assert.deepEqual((await preview()).dem_recipe,recipe);
-  ui.useInputs(["a","c"]);await opening;
+  assert.equal(ui.useInputs(["a","c"]),true);await opening;
   assert.ok(!(await submit()).dem_recipe);
   ui.useInputs(ids,[],null,recipe);await opening;
   current.id="other";await ui.open();assert.equal(guide(),"");

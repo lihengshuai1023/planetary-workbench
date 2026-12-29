@@ -31,7 +31,7 @@ def window(req,allow_empty=False):
     z,ok=rr.read(e,win)
     ok &= rr.area_for(e["grid"],win)
     if not ok.any() and not allow_empty:
-        raise ValueError("当前视窗内没有研究区高程，请平移到有值区后刷新")
+        raise ValueError("当前视窗内没有可用高程，请平移到有值区后刷新")
     if (z[ok]<=-rr.R).any():
         raise ValueError("检测到不合理的月面高程，请核对 NoData 和高程基准")
     return z.astype("f8"),ok

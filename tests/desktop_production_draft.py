@@ -24,19 +24,24 @@ def main():
             path = root / name
             path.write_bytes(b"CUB")
             service.catalog.import_path(tid, str(path), imported_ids=ids)
-        for stage in ("write", "missing", "read"):
+        for stage in ("write", "missing", "relink", "read"):
             service = WorkbenchService(root)
             if stage == "missing":
                 service.catalog.select_all(tid, True)
                 (root / "left.cub").rename(root / "missing.cub")
             fixture = {"task": tid, "other": other, "stage": stage}
+            if stage == "relink":
+                service.catalog.unlink(tid, [ids[0]])
+                fixture["original"] = str(root / "left.cub")
+                assert load(service.store, tid)["invalid"] == [ids[0]]
             run_window(service, fixture, script_name="desktop_production_draft.js", timeout=15)
             saved = load(service.store, tid)
             if stage == "missing":
                 assert saved["invalid"] == [ids[0]]
                 (root / "missing.cub").rename(root / "left.cub")
                 service.catalog.select_all(tid, False)
-            elif stage == "write":
+            elif stage in ("write", "relink"):
+                assert saved["invalid"] == []
                 assert [r[0] for r in saved["form"]["order"]] == ids[::-1]
                 assert saved["form"]["values"]["res"] == "7"
             else:

@@ -81,8 +81,17 @@ function batch(name="a",mixed=false){
 }
 function plan(options){
   const rid=options.parent_id;
-  return {hash:"d".repeat(64),runnable:true,snapshot:{task_id:current.id,revision:current.revision,options,
-    groups:[options,...options.additional_runs||[]].flatMap(r=>r.pair_ids.map(id=>({id}))),
+  const extra=options.additional_runs||[],catalog=extra.length?extras():[];
+  const groups=[options,...extra].flatMap((r,i)=>r.pair_ids.map(id=>{
+    if(!extra.length)return {id};
+    const info=i?catalog.find(c=>c.id===r.id):{solution:"cam",pairs:batch().pair_results};
+    const pair=info.pairs.find(item=>item.id===id);
+    return {id,source_run:i?r.id:rid,source_pair:id,source_number:pair.number,sensor:pair.sensor,camera_id:info.solution};
+  }));
+  return {hash:"d".repeat(64),runnable:true,blockers:[],snapshot:{task_id:current.id,revision:current.revision,options,groups,
+    ...(extra.length?{additional_parents:extra.map(r=>({id:r.id,hash:r.hash,reports:{s:r.id,d:r.hash}})),
+      camera_solution:{components:[...new Set(groups.map(g=>g.camera_id))].map(id=>({
+        binding:{...(catalog.find(c=>c.solution===id)?.binding||{id})}}))}}:{}),
     upstream:{id:rid,hash:rid+rid,revision:7},
     warnings:["核验"],grids:{output:{resolution_m:10}},cell_pixels:16,budget:{estimated_bytes:1024}}};
 }
@@ -95,6 +104,7 @@ global.api=async(path,method,body)=>{
   started.push(body);return start();
 };
 require("../planetary_workbench/web/terrain_fusion.js");
+require("../planetary_workbench/web/derived_tools.js");
 const ui=window.terrainFusionUI;
 function open(run=batch()){
   $("prod-runs").value=run.id;
@@ -295,12 +305,23 @@ async function otherSources(){
   extras=()=>{throw Error("暂时不可用");};
   await tf("extra").ontoggle();
   assert.match(tf("sources").textContent,/可重试/);
-  const extra={id:"a".repeat(32),hash:"b".repeat(64),solution:"m",spacing:10,blocks:[],
-    created:"2026-01-02",counts:{succeeded:1},pairs:[{id:"9".repeat(16),sensor:"shadowcam",name:"r",coverage:23,status:"succeeded"}]};
+  const extra={id:"a".repeat(32),hash:"b".repeat(64),solution:"m",binding:{id:"m",version:2,solution_sha256:"current"},spacing:10,blocks:[],
+    created:"2026-01-02",counts:{succeeded:1},pairs:[{id:"9".repeat(16),number:3,primary:1,reports:{s:"a".repeat(32),d:"b".repeat(64)},
+      sensor:"shadowcam",name:"r",coverage:23,status:"succeeded"}]};
   extras=()=>[extra];await tf("extra").ontoggle();
+  assert.match(tf("sources").textContent,/第 3 对（第 1 对的备用）/);
   tf("group-"+extra.id).click();
   assert.ok(!tf("weight-group").hidden&&tf("weighting").options[2].disabled);
   tf("weighting").value="local";tf("weighting").change();
+  for(const change of [s=>s.additional_parents[0].reports.d="retried",s=>s.additional_parents=[],
+      s=>s.groups[2].source_pair=q,s=>s.groups[2].source_run=s.upstream.id,
+      s=>s.groups[2].camera_id="cam",s=>s.groups[2].source_number=1,
+      s=>s.camera_solution.components[0].network_sha256="old",
+      s=>s.camera_solution.components[1].binding.solution_sha256="old"]){
+    check=options=>{const result=plan(options);change(result.snapshot);return result;};
+    await submit();assert.ok(locked(),"追加组备选、来源版本或相机变化必须重新选择");
+  }
+  check=plan;
   await submit();tf("queue").click();
   assert.equal(queued.pop().body.options.additional_runs[0].hash,extra.hash);
   tf("clear-"+extra.id).click();
@@ -308,7 +329,8 @@ async function otherSources(){
   ui.close();open(single);assert.ok(!tf("sources").children.length);
   ui.close();
   const imageRun=batch("7");
-  imageRun.snapshot.output_scope="images";
+  const area={output_scope:"images",task_region:null,region:{west:-10,east:20}};
+  Object.assign(imageRun.snapshot,area);
   imageRun.selection_evidence={pairs:[{id:p,expected:50}]};
   let url;
   extras=path=>{url=path;return [extra];};
@@ -316,9 +338,15 @@ async function otherSources(){
   assert.equal(url,"tasks/task/production/"+imageRun.id+"/group-sources");
   assert.match(tf("sources").textContent,/相同影像范围/);
   assert.match(tf("estimate").textContent,/不能直接比较/);
+  assert.doesNotMatch(tf("estimate").textContent,/原研究区/);
   assert.match(tf("title").textContent,/影像范围/);
   await submit();assert.ok(locked(),"影像范围不能沿用未注明范围的旧回执");
-  check=options=>{const data=plan(options);data.snapshot.output_scope="images";return data;};
+  for(const corrupt of [s=>delete s.task_region,s=>s.task_region={west:-1,east:1},s=>s.region=null,
+    s=>s.grids.output.partition_scope={tile_ids:["R1C1"]}]){
+    check=options=>{const data=plan(options);Object.assign(data.snapshot,area);corrupt(data.snapshot);return data;};
+    await submit();assert.ok(locked(),"影像范围回执不得换区或裁切");
+  }
+  check=options=>{const data=plan(options);Object.assign(data.snapshot,area);return data;};
   await submit();assert.ok(!locked(),tf("message").textContent);check=plan;
   ui.close();extras=()=>[];
   const entry={id:"b".repeat(32),created:"2026-01-02",options:{
@@ -342,8 +370,9 @@ async function otherSources(){
 async function groupWeights(){
   const run=batch("8"),a="a".repeat(32),b="b".repeat(32);
   const additional=[b,a].map(id=>({id,hash:id+id,pair_ids:["9".repeat(16)]}));
-  extras=()=>[...additional].reverse().map(r=>({...r,solution:"cam",spacing:10,blocks:[],created:"2026-03-01",
-    counts:{succeeded:1},pairs:[{id:r.pair_ids[0],sensor:"shadowcam",name:"SC",coverage:60,status:"succeeded"}]}));
+  extras=()=>[...additional].reverse().map(r=>({...r,solution:"cam",binding:{id:"cam"},spacing:10,blocks:[],created:"2026-03-01",
+    counts:{succeeded:1},pairs:[{id:r.pair_ids[0],number:1,reports:{s:r.id,d:r.hash},
+      sensor:"shadowcam",name:"SC",coverage:60,status:"succeeded"}]}));
   const trial={id:"7".repeat(32),created:"2026-03-02",orbits:3,n:12};
   const opts={pair_ids:[q,p],additional_runs:additional,align:"xyz",point_fusion:true,local_review:true,use_lola:false,
     fill_lola:false,min_angle:11,position_sigma:0,pixel_sigma:.5,min_points:0,interpolate_m:0,
@@ -377,7 +406,6 @@ async function groupWeights(){
   tf("tune-run").value=trial.id;tf("tune-run").change();
   const trialPlan=options=>{
     const result=plan(options);
-    result.snapshot.additional_parents=additional;
     result.snapshot.weight_source={source:{id:item.id},tune:{source:{id:trial.id}}};
     return result;
   };
@@ -413,9 +441,14 @@ async function retry(){
   assert.deepEqual(shown,[]);assert.ok(locked());
   ui.close();current={id:"task",revision:8};
   open();await submit();
-  start=()=>({id:"new",task_id:"task",revision:8});
+  const receipt={id:"9".repeat(32),task_id:"task",revision:8,status:"queued",hash:"d".repeat(64)};
+  for(const mismatch of [{id:"a".repeat(32)},{hash:"old"},{status:"cancelled"}]){
+    start=()=>({...receipt,...mismatch});
+    await tf("start").click();assert.ok(locked());assert.deepEqual(shown,[]);await submit();
+  }
+  start=()=>receipt;
   await tf("start").click();
-  assert.deepEqual(shown,["new"]);assert.ok(!tf("dialog").open);
+  assert.deepEqual(shown,[receipt.id]);assert.ok(!tf("dialog").open);
 }
 function reviewAction(){
   const review=tf("review"),source=batch();

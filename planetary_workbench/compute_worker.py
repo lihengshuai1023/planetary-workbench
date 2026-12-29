@@ -201,6 +201,7 @@ class Dispatcher:
             if state=="succeeded" and current.get("chain") and not current.get("successor"):
                 if not current.get("request"):
                     state,msg="linking","本阶段完成，正在核验上游成果"
+                    current["automatic_link"]=True
                 elif current["request"]=="pause":
                     state,msg="blocked","暂停前本阶段已完成。后续尚未启动，可以核对并接续。"
                 else:

@@ -1,0 +1,73 @@
+/* The body picker belongs to the application bar, outside either task context. */
+#celestial-body {
+  width:auto;flex:none;min-width:6.1rem;min-height:32px;padding-block:4px;
+  font-size:.93rem;font-weight:600;color:var(--accent);
+  background-color:var(--selected);border-color:var(--border);
+}
+body[data-body=Callisto] > header > :is(#toggle-tasks,#task-heading,#task-actions,#new-task,#usage-help),
+body[data-body=Callisto] #workbench-status > :is(.status-dot,#status,#status-recent) {display:none}
+body[data-body=Callisto] > header > .spacer {display:block}
+#callisto-workspace {min-width:0;min-height:0}
+#callisto-status {margin-right:auto;overflow:auto;max-height:3.2em;overflow-wrap:anywhere}
+@media (max-width:1080px) {
+  body:has(#workspace:not([hidden])) > header .brand {display:none}
+  body:has(#workspace:not([hidden])) > header {padding-left:8px}
+  #celestial-body {min-width:5.6rem}
+}
+
+#moon-views {display:flex;gap:2px;border-radius:9px;padding:3px;background:var(--tone)}
+#moon-views button {min-height:26px;border:0;background:transparent;color:var(--dim);padding:3px 9px;border-radius:6px}
+#moon-views button[aria-pressed=true] {
+  background:var(--segment);color:var(--accent);font-weight:600;box-shadow:var(--shadow)
+}
+#moon-tools {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#moon-tools label {margin:0 5px;font-size:.92rem}
+#moon-preset {width:7rem}
+#moon-locate[aria-expanded=true] {background:var(--selected);color:var(--accent)}
+#map-panel:is([data-scene=globe],[data-scene=size]) :is(#map-view,#edit-tools,#edit-region,#basemap-button,.map-footer,.map-note,.map-actions,#sq-legend),
+#map-panel[data-scene=size] .map-toolbar > :not(#moon-back,#map-focus,.spacer) {display:none}
+#map-panel:is([data-scene=globe],[data-scene=size]) #map {visibility:hidden;pointer-events:none}
+#moon-stage {position:absolute;inset:0}
+#moon-locator {
+  position:absolute;top:0;bottom:0;right:0;width:224px;padding:12px 14px;
+  z-index:4;overflow:auto;overscroll-behavior:contain;background:var(--surface);
+  border-left:1px solid var(--line);box-shadow:var(--shadow);font-size:.93rem;
+}
+#moon-locator h3 {font-size:1rem}
+#moon-locator button,#moon-locator select {font-size:.92rem;min-height:29px;padding:4px 8px}
+#moon-locator .button-row {margin-top:8px;gap:5px}
+#moon-locator .muted {font-size:.87rem;margin-top:6px}
+#moon-locator #moon-dismiss {border:none;font-size:1.3rem;line-height:1;background:transparent;color:var(--dim)}
+#moon-locator #moon-dismiss:hover {background:var(--hover)}
+#moon-mark {font-variant-numeric:tabular-nums;margin-top:4px;color:var(--dim);line-height:1.6}
+#moon-locator:has(#moon-mark-actions:not([hidden])) #moon-mark {color:var(--accent);font-weight:600}
+#moon-mark-actions #moon-clear {color:var(--accent);background:transparent;border-color:transparent}
+#moon-coordinates {border-top:1px solid var(--line);margin-top:13px;padding-top:12px}
+#moon-longitude {width:auto}
+.moon-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.moon-fields label {margin-top:9px}
+.moon-fields input {padding-inline:6px;font-size:.92rem}
+.moon-fields input[aria-invalid=true] {border-color:var(--danger)}
+#moon-submit {flex:1}
+#moon-invalid {margin-top:4px}
+#map-panel:has(#moon-locator:not([hidden])) #moon-stage,#map-panel.moon-map-inset #map {right:224px}
+#map-panel:has(#moon-locator:not([hidden])) .map-actions {right:237px;max-width:calc(100% - 300px)}
+#map-panel:has(#moon-locator:not([hidden])) .map-note {max-width:calc(100% - 248px)}
+@container (max-width:915px) {
+  #map-panel .map-toolbar {gap:4px;padding:7px 8px}
+  #map-panel .map-toolbar :is(button,select) {padding-inline:6px}
+  #edit-tools [data-mode] svg,#basemap-button svg {display:none}
+}
+@container (max-width:670px) {
+  #moon-tools {gap:3px}
+  #moon-locator {width:198px;padding:9px}
+  #map-panel:has(#moon-locator:not([hidden])) #moon-stage,#map-panel.moon-map-inset #map {right:198px}
+  #map-panel:has(#moon-locator:not([hidden])) .map-actions {right:205px;max-width:calc(100% - 265px)}
+}
+@container (max-width:480px) {
+  #map-panel:has(#moon-locator:not([hidden])) #moon-stage,#map-panel.moon-map-inset #map {right:0}
+  #moon-locator {border:1px solid var(--line);border-radius:10px;right:5px;top:5px;bottom:5px;box-shadow:var(--lift)}
+}
+@container (max-width:580px) {
+  #moon-stage .pg-source {display:block;top:38px;left:9px;bottom:auto;transform:none}
+}

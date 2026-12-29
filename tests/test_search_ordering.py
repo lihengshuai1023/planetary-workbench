@@ -56,6 +56,16 @@ class ResultOrderTests(unittest.TestCase):
             with self.assertRaisesRegex(ConflictError,"勾选已变化"):
                 self.search.export(self.task,self.sid,expected_key=key)
 
+    def test_no_area_purpose_fallback_tracks_actual_resolution_in_both_stores(self):
+        rows=[dict(identifier=f"M{i:09d}RE",resolution=r) for i,r in enumerate([3,1,None])]
+        for self.sid in self.snapshots(rows):
+            for order in ("dom","dem"):
+                page=self.page(order=order)
+                self.assertIn("暂按分辨率",page["rank_note"])
+                self.assertEqual([i["resolution_m"] for i in page["items"]],[1.,3.,None])
+                self.assertEqual([i["rank_reason"] for i in page["items"]],["按分辨率","按分辨率","分辨率未知"])
+            self.assertNotIn("有效覆盖",self.page(order="local")["rank_note"])
+
     def test_cross_page_select_all_checks_members_even_when_reanalysis_keeps_the_count(self):
         rows=[dict(identifier=f"M{i:09d}RE") for i in range(52)]
         for self.sid in self.snapshots(rows):

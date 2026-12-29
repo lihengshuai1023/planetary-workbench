@@ -37,7 +37,11 @@ def prepare(service, root):
     raster.GetRasterBand(1).SetUnitType("m")
     raster.GetRasterBand(1).Fill(24.5)
     raster = None
-    return dict(task=tid, photo=row["id"], image=photo.name, imagePath=str(photo),
+    free = service.store.create_task({"name": "无研究区 · 参考地形", "goal": "reference_ortho"})["id"]
+    service.catalog.import_path(free, str(photo))
+    other, = service.catalog.list(free)
+    service.catalog.select(free, [other["id"]])
+    return dict(task=tid, free=free, free_photo=other["id"], photo=row["id"], image=photo.name, imagePath=str(photo),
                 local=str(local), localName=local.name,
                 output=str(root / "模拟 LOLA 下载"), product="LDEM_80S_80M")
 
@@ -91,6 +95,9 @@ def run(root, args):
     expected = Path(fixture["output"]) / (fixture["product"] + ".tif")
     binding = service.store.get_task(fixture["task"])["reference_dem"]
     assert service.catalog.detail(fixture["task"], binding["product_id"])["path"] == str(expected)
+    free = service.store.get_task(fixture["free"])
+    assert free["region"] is None
+    assert service.catalog.detail(fixture["free"], free["reference_dem"]["product_id"])["path"] == fixture["local"]
     assert Path(fixture["local"]).exists()
     raster = gdal.Open(str(expected))
     assert struct.unpack("f", raster.ReadRaster(0, 0, 1, 1))[0] == -5.5

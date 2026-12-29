@@ -110,6 +110,7 @@
   }
   function resetPlan(){
     aux("job").hidden=aux("apply").hidden=aux("fill").hidden=aux("stop").hidden=aux("transfer").hidden=true;aux("detail").replaceChildren();
+    delete aux("detail").dataset.plan;
     aux("status").textContent="";
   }
   function sourceChanged(data){
@@ -341,8 +342,14 @@
       aux("fill").textContent=p.options.online?"重新联网检查":"联网补齐缺项";
       aux("apply").hidden=blocked?!partial:!p.files.length;
       aux("apply").textContent=partial?"补齐可下载项":p.download_count?"下载补齐并启用":"核验并启用";
+      const waiting=!!job.apply_blocked&&!aux("apply").hidden;
+      aux("apply").disabled=waiting;
+      if(waiting){
+        aux("status").textContent+=" · "+job.apply_blocked;
+        again(3500);
+      }else if(job.retry_apply)aux("status").textContent+=" · "+job.message;
       aux("apply").onclick=()=>{
-        if(!valid()||busy||aux("apply").hidden)return;
+        if(!valid()||busy||aux("apply").hidden||aux("apply").disabled)return;
         if(!sameInputs(p)){resetPlan();auxiliaryHint();note("输入已更改，请重新检查所需文件。",true);return;}
         const impact=partial?"仍有缺项，仅缓存可下载文件，保留当前 ISISDATA。":"核验通过后可能切换全工作台的 ISISDATA，旧运行续算需恢复原目录。";
         if(!confirm("将准备 "+p.image_count+" 景所需文件，下载 "+p.download_count+" 个（"+bytes(p.bytes)+"）。"+impact+"确认继续？"))return;
@@ -359,6 +366,9 @@
       aux("status").textContent=job.message+(job.result.current?" · "+job.result.current:"");
       if(job.result.cached){aux("fill").hidden=false;aux("fill").textContent="重新联网检查";}
     }
+    // 等候生产锁时只刷新状态，保留展开的核文件明细和页码。
+    if(job.status==="ready"&&p.id&&aux("detail").dataset.plan===p.id)return;
+    aux("detail").dataset.plan=job.status==="ready"&&p.id||"";
     planDetails(p,job);
     if(job.result?.previous)aux("detail").prepend(node("p","原目录保留，可在基础配置中切回 · "+job.result.previous,"muted"));
     if(job.status==="done"&&!job.result.cached&&p.options.run_id&&failedRun){

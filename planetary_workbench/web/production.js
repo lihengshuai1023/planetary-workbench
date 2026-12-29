@@ -27,10 +27,11 @@
   let generation=0, inputTicket=0, historyTicket=0, runView=0, planTicket=0, timer=null;
   let readingInputs=0;
   let entries=[], chosen=[], loaded=false, checked=null, last=null, starting=false, checking=false;
-  let availablePage=0,rasterCheck=null;
+  let availablePage=0,rasterCheck=null,labelRead=null;
   const pageSize=40;
   let draft=null, reportedRun=null, needsReview=false,slotBusy=false;
   const drafts=new Map(), duplicateNames=new Set();
+  let folderHints=new Map();
   const tuning={dark:"lronaccal.darkfiletype",delta:"lronacecho.delta",rows:"lronacecho.smoothingrows",bias:"shadowcamcal.biasavgtype"};
   const fields=["zone","size-m","map-m","mode","res","dem-res","ref-sun","ref-trace","blend","matching","crop-mode","margin","filter",...Object.keys(tuning)];
   const confirmations=["cal","ortho","spice","web"];
@@ -55,7 +56,7 @@
     const name=basename(item.path);
     if(!duplicateNames.has(name))return name;
     const origin=item.source_run?"运行 "+item.source_run.slice(0,8)+" · "+item.source_step:
-      item.path.slice(0,item.path.lastIndexOf("/"))||"/";
+      folderHints.get(item.path)||item.path.slice(0,item.path.lastIndexOf("/"))||"/";
     return name+" · "+origin;
   }
   const images=new Set();
@@ -348,13 +349,14 @@
   const needsArea=()=>!imageScope()&&!!chosen.length&&!current?.region&&!el("res-field").hidden;
   function inputActions(){
     const busy=checking||starting||!loaded||!!draft?.disk.loading;
-    el("local-pairs").disabled=busy;
+    if(!labelRead)el("identify").disabled=busy||!!rasterCheck;
+    el("local-pairs").disabled=busy||!!labelRead;
     const blocked=invalidDraftSource();
     const setupArea=needsArea()&&!blocked;
     el("plan").textContent=setupArea?"设置研究区":"检查方案";
     el("plan").classList.toggle("primary",!!chosen.length&&!blocked&&!checked);
     el("queue").hidden=el("start").hidden=!checked;
-    el("queue").disabled=el("start").disabled=busy||!checked||blocked||!!rasterCheck;
+    el("queue").disabled=el("start").disabled=busy||!checked||blocked||!!rasterCheck||!!labelRead;
     const opt=checked?.options;
     const fuse=opt?.mode==="dem"&&opt.camera_solution&&opt.pair_mode!=="local"&&opt.pairs?.length>1&&!opt.trial;
     el("fuse").hidden=!fuse;
@@ -365,7 +367,7 @@
     }
     el("queue").classList.toggle("primary",slotBusy&&!fuse);
     el("start").classList.toggle("primary",!slotBusy&&!fuse);
-    el("plan").disabled=busy||!chosen.length||blocked||!!rasterCheck;
+    el("plan").disabled=busy||!chosen.length||blocked||!!rasterCheck||!!labelRead;
     el("plan").title=blocked?"本次输入含已知异常，请先复查或从本次移除。":"";
     el("sync").disabled=busy||!entries.some(i=>i.selected&&selectable(i));
   }
@@ -429,8 +431,27 @@
     inputActions();
     feedback(dirty?"先保存任务更改，再检查方案。":needsReview?reason+"，请重新检查方案。":"");
   }
-  function releaseImages() {
-    for (const link of images) URL.revokeObjectURL(link);
+  let enlarged=null;
+  function dismissPreview(){
+    if(!enlarged)return;
+    const {link}=enlarged;
+    enlarged=null;
+    if(el("large").open)el("large").close();
+    el("large-img").removeAttribute("src");
+    el("large-img").alt="预览";
+    el("large-label").textContent="成果预览";
+    // A refresh of the same step may have replaced its thumbnail already.
+    if(!images.has(link))URL.revokeObjectURL(link);
+  }
+  function releaseImages(next) {
+    if(enlarged){
+      const {task,run,hash,attempt,step,sha}=enlarged;
+      const same=el("large").open&&next&&next.task_id===task&&next.id===run&&next.hash===hash&&
+        next.attempt===attempt&&!next.invalid_steps?.[step]&&sha&&
+        next.completed.find(x=>x.id===step)?.files.some(f=>f.role==="preview"&&f.sha256===sha);
+      if(!same)dismissPreview();
+    }
+    for(const link of images)if(link!==enlarged?.link)URL.revokeObjectURL(link);
     images.clear();
   }
   function clearRun() {
@@ -524,8 +545,9 @@
     if(binding)values["crop-mode"]="auto";
     return {
       values,trial:!!trial.trial,methods:trial.methods||[],binding,
-      ...(imageScope()?{output_scope:"images"}:{}),
+      ...(!draft.partitionScope?{output_scope:imageScope()?"images":"task"}:{}),
       ...(draft.cameraPairs?{camera_pairs:draft.cameraPairs}:{}),
+      ...(draft.cameraReturn?{camera_return:draft.cameraReturn}:{}),
       ...(local?{local_batch:{
         products:draft.solution.cameras.map(c=>c.product_id),rows:draft.solution.batch.map(p=>({...p})),
         limits:{...draft.solution.backupLimits},...window.trialsUI.batchDraft()
@@ -547,14 +569,16 @@
     updateCatalogAction();
     const blocked=invalidDraftSource();
     const changed=loaded&&!d.stale&&d.saved&&!d.saved.binding&&!sameInputs(d.saved);
+    const recovered=changed&&d.saved===d.recovered;
     draftNote.textContent=d.loading&&"正在核对草稿和输入…"||d.error||d.busy&&"正在保存草稿…"||
       blocked&&!d.stale&&"输入异常，已暂停保存。请复查或移除异常项。"||
       d.stale&&d.pending&&"有待核对的旧草稿。请手动保存本次更改或恢复旧参数。"||d.pending&&"本次更改待保存"||
+      recovered&&"原文件已恢复。可重新读取处理草稿，或保留本次设置。"||
       changed&&"本次输入与草稿不同。请载入目录勾选或保存草稿。"||
       d.note||"修改输入或参数后，自动保存为本任务的处理草稿";
     draftNote.classList.toggle("prod-warning",!!(d.error||d.stale||blocked));
     draftClear.hidden=!d.has&&!d.pending;
-    draftReload.hidden=!d.error&&!d.stale;
+    draftReload.hidden=!d.error&&!d.stale&&!recovered;
     draftSettings.hidden=!d.stale;
     // 已保存或等待自动保存时不用重复提交。目录勾选初次带入仍可主动存为草稿。
     draftSave.hidden=!(d.stale||d.error||changed||(!d.has&&!d.pending&&chosen.length));
@@ -573,7 +597,7 @@
   }
   function defaults(task){
     const mode=({stereo_dem:"dem",reference_ortho:"ortho",dom:"dom"})[task.goal]||"calibrate";
-    return {orders:{},windows:new Map(),mode,grid:{image:null,dem:null},blend:"mean",
+    return {orders:{},windows:new Map(),mode,outputScope:"images",grid:{image:null,dem:null},blend:"mean",
       zone:"center","size-m":"256","map-m":"2",matching:"asp_bm","crop-mode":"auto",margin:"1024"};
   }
   function applyDraft(saved,onlyParams=false){
@@ -581,9 +605,11 @@
     draft={...defaults(current),disk,runId:draft.runId};
     drafts.set(current.id,draft);
     if(f){
+      // 旧版定标和相机准备没有出图范围选项。不能把缺少字段当成主动选择裁切。
+      const legacyScope=f.partition_scope||f.follow_partition||current.region&&!["calibrate","camera"].includes(f.values.mode);
       Object.assign(draft,f.values,{modeEdited:true,grid:gridFromForm(f),batchSize:f.values["batch-size"],
         rebind:!onlyParams&&f.binding,
-        outputScope:onlyParams?undefined:f.output_scope,
+        outputScope:onlyParams?"images":f.output_scope??(legacyScope?"task":"images"),
         partitionScope:onlyParams?undefined:f.partition_scope,
         tiling:!onlyParams&&f.tiling,followPartition:!onlyParams&&!!f.follow_partition,
         bundle:f.bundle,trials:{trial:f.trial,methods:f.methods,zones:f.trial_zones}});
@@ -591,6 +617,7 @@
     fillForm(draft);
     if(f){
       if(f.camera_pairs&&!onlyParams)draft.cameraPairs=f.camera_pairs;
+      if(f.camera_return&&!onlyParams)draft.cameraReturn=f.camera_return;
       if(f.local_batch&&!onlyParams){
         const data=f.local_batch,items=f.order.map(([id])=>entries.find(item=>item.id===id));
         const cameras=items.map((item,i)=>({image_id:item.id,product_id:data.products[i],
@@ -615,6 +642,8 @@
       f.local_batch?"已恢复本地批量 DEM · "+f.local_batch.rows.length+" 对，请核对定标状态和参数。":
       f.binding?"已恢复常规参数 · 相机或控制网版本尚未绑定。":
       "已恢复草稿 · "+chosen.length+" 景";
+    if(f&&!onlyParams&&!imageScope()&&!draft.partitionScope&&!["calibrate","camera"].includes(mode()))
+      disk.note+=" 沿用草稿的研究区裁切，可在「出图范围」改为按影像出图。";
     if(custom)disk.note+=" 自定义程序及其参数请重新选择。";
     showDraft();
   }
@@ -763,8 +792,8 @@
       if (el("runs").value) draft.runId=el("runs").value;
     }
     close();
-    entries=[]; chosen=[]; loaded=false; last=null; starting=false; reportedRun=null; availablePage=0;rasterCheck=null;
-    duplicateNames.clear();
+    entries=[]; chosen=[]; loaded=false; last=null; starting=false; reportedRun=null; availablePage=0;rasterCheck=null;labelRead=null;
+    duplicateNames.clear();folderHints.clear();
     draft=drafts.get(task.id);
     const restored=!!draft;
     if (!draft) {
@@ -833,8 +862,9 @@
     el("output-scope").title=draft.solution?.change?"换版对照沿用原出图范围。解除相机绑定后可更改。":"";
     el("output-scope").value=imageScope()?"images":"task";
     el("scope-note").hidden=!imageScope();
-    el("scope-note").textContent=(isPair()?"按所选像对的重叠范围合并。":"按输入影像的覆盖范围合并。")+
-      "不修改研究区。范围由足迹估算，缺少支撑的位置留空，实际覆盖以成果为准。";
+    el("scope-note").textContent=(isPair()?"取像对重叠范围，多对取并集。":
+      ["ortho","dom"].includes(selected)?"取影像覆盖与参考 DEM 相交的范围。":"取影像覆盖的并集。")+
+      (current.region?"不按检索时的研究区裁切。":"无需先画研究区。");
     el("local-choice").hidden=!isPair()||multi();
     el("local-route").textContent=selected==="stereo_dom"?
       "多对先做批量 DEM。按组合建控制网并联合平差，融合为一幅后可接续正射和 DOM。单对仍可直接生成。":
@@ -878,7 +908,7 @@
   function needsReference(){
     return ["dom","ortho"].includes(mode())||isPair()&&window.trialsUI.reference();
   }
-  const nonOrtho=item=>item.workbench_product&&!["ortho","mosaic"].includes(item.workbench_product);
+  const nonOrtho=item=>item.non_ortho||item.workbench_product&&!["ortho","mosaic"].includes(item.workbench_product);
   function eligible(item, stage=mode()) {
     if (item.id===current.reference_dem?.product_id) return false;
     if (stage!=="mosaic") return /\.(img|cub)$/i.test(item.path);
@@ -1021,7 +1051,7 @@
     }
     origin.append(warning);
   }
-  function setChosen(next) {
+  function setChosen(next, modeChanged=false) {
     // 匹配窗口跟随影像。输入级别和联网许可只对同一组文件有效，交换顺序无需重新勾选。
     const keys=next.map(fileKey);
     // 记住已绑定文件，即使此时尚未勾选坡度试窗或预投影。切换用法不等于换了 DEM。
@@ -1030,11 +1060,14 @@
     if (draft.files) {
       const changed=keys.length!==draft.files.length||keys.some(key=>!draft.files.includes(key));
       if (changed) {
+        delete draft.cameraReturn;
         for (const name of confirmations) el(name).checked=false;
-        invalidate("输入影像或文件属性已变化");
+        // 切换处理目标时重新筛选可用影像，并不代表磁盘文件发生了变化。
+        invalidate(modeChanged?(next.length?"目标成果已更改":null):"输入影像或文件属性已变化");
       } else if (keys.some((key,i)=>key!==draft.files[i])) invalidate("输入影像顺序已调整");
       else if (needsReference()&&reference!==draft.reference) invalidate("参考地形已变化");
     }
+    if(mode()!=="camera"||draft.solution||draft.cameraPairs)delete draft.cameraReturn;
     draft.files=keys; draft.reference=reference; chosen=next;
     if(draft.cameraPairs){
       const stamps=next.map(stamp),before=draft.cameraPairs.inputs;
@@ -1058,13 +1091,13 @@
       feedback("目标、输入文件或左右片顺序有变，已解除控制网绑定。请重新检查方案。");
     }
   }
-  function changeChoice(next) {
-    if (next.length>limit()) return;
-    if(draft.cameraPairs&&(next.length!==chosen.length||next.some(i=>!draft.files.includes(fileKey(i))))&&
-       !confirm("更改相机准备的影像将解除已选的 "+draft.cameraPairs.pairs.length+" 对组合，继续吗？"))return;
+  function changeChoice(next,confirmed=false) {
+    if (next.length>limit()) return false;
+    if(!confirmed&&draft.cameraPairs&&(next.length!==chosen.length||next.some(i=>!draft.files.includes(fileKey(i))))&&
+       !confirm("更改相机准备的影像将解除已选的 "+draft.cameraPairs.pairs.length+" 对组合，继续吗？"))return false;
     draft.orders[group()]=next.map(i=>i.id);
     setChosen(next);
-    applyMode();markDraft();
+    applyMode();markDraft();return true;
   }
   function emptyActions(){
     const ready=chosen.length||entries.some(e=>e.selected&&(selectable(e,"dem")||selectable(e,"mosaic")));
@@ -1096,6 +1129,59 @@
     tag.title=item.source_run?"来自运行 "+item.source_run+" · "+item.source_step:
       stageOf(item)==="unknown"?"现有登记和标签不足以判断处理状态":"处理前仍会核对影像标签";
     return tag;
+  }
+  // 目录导入和重开草稿不批量打开影像。只在用户主动选择时读匹配项的标签。
+  function identifyControl(items){
+    const action=el("identify");
+    action.hidden=!labelRead&&!items.length;
+    if(action.hidden)return;
+    if(labelRead){
+      const batch=labelRead;
+      action.textContent=(batch.stop?"正在停止":"停止识别")+" · "+batch.done+" / "+batch.total;
+      action.disabled=batch.stop;
+      action.title="已读标签会保留，当前文件读完后停止";
+      action.onclick=()=>{batch.stop=true;identifyControl([]);};
+      return;
+    }
+    action.textContent="识别状态（"+items.length+" 景）";
+    action.title="只读取当前匹配且缺少处理状态依据的影像标签，不读取像元，不改输入顺序和勾选";
+    action.disabled=!loaded||!!rasterCheck||checking||starting||draft.disk.loading;
+    action.onclick=()=>readInputLabels(items);
+  }
+  async function readInputLabels(items){
+    if(labelRead||checking||starting||!items.length||!loaded||rasterCheck||draft.disk.loading)return;
+    if(items.length>240){
+      feedback("当前匹配 "+items.length+" 景待识别，请按文件名或路径缩小到 240 景以内。");
+      return;
+    }
+    const batch=labelRead={total:items.length,done:0},task=current.id,owner=draft,initial=mode();
+    const live=()=>labelRead===batch&&task===current?.id&&draft===owner;
+    const scanned=new Map();
+    let issue="";
+    invalidate("正在读取影像标签");
+    inputActions();identifyControl([]);
+    try{
+      for(const item of items){
+        if(!live()||batch.stop||mode()!==initial||multi()||$("production-panel").hidden)break;
+        const now=entries.find(i=>i.id===item.id);
+        if(!now?.can_read_label||fileKey(item)!==fileKey(now)){batch.stop=true;break;}
+        try{
+          const result=await api("tasks/"+task+"/products/"+item.id+"/label","POST",{});
+          if(result?.id!==item.id||result.path!==item.path)throw Error("返回记录与影像不符，请刷新目录。");
+          scanned.set(item.id,fileKey(item));
+        }catch(e){issue=issue||basename(item.path)+" · "+e.message;}
+        if(!live())return;
+        batch.done++;identifyControl([]);
+      }
+      if(!live())return;
+      const [ok]=await Promise.all([reloadInputs(live),loadCatalog({notifyProduction:false})]);
+      if(live()&&ok&&mode()===initial&&!multi()){
+        const found=entries.filter(i=>scanned.get(i.id)===fileKey(i)&&stageOf(i)!=="unknown").length;
+        const note=(batch.done<items.length?"已停止。":"")+"已识别 "+found+" / "+batch.done+" 景。";
+        feedback(note+(found<batch.done?"其余影像保留待确认。":"")+(issue?" "+issue:""),!!issue);
+      }
+    }catch(e){if(live())feedback(e.message,true);}
+    finally{if(live()){labelRead=null;drawInputs();}}
   }
   function clearScope(){
     el("input-stage").value=el("input-run").value="";
@@ -1136,10 +1222,11 @@
     }
     const ids=new Set(matches.map(i=>i.id)),kept=chosen.filter(i=>ids.has(i.id));
     const prior=new Set(kept.map(i=>i.id)),removed=chosen.length-kept.length;
-    const warning=draft.network||draft.solution?" 输入变化可能解除控制网或相机绑定。":"";
+    const warning=draft.cameraPairs?" 将解除待构网的 "+draft.cameraPairs.pairs.length+" 对组合。":
+      draft.network||draft.solution?" 输入变化可能解除控制网或相机绑定。":"";
     if(removed&&!confirm("仅使用匹配的 "+matches.length+" 景？将从本次输入移除 "+removed+
       " 景，原文件和本地勾选保留。"+warning))return;
-    changeChoice([...kept,...matches.filter(i=>!prior.has(i.id))]);
+    if(!changeChoice([...kept,...matches.filter(i=>!prior.has(i.id))],removed>0))return;
     feedback("本次输入已换为匹配的 "+matches.length+" 景。原文件和本地勾选保留。");
   }
   function pickDemPairs(items){
@@ -1152,9 +1239,11 @@
   function drawInputs() {
     emptyActions();
     showNetwork();
+    if(draft.cameraReturn)el("help").textContent="本次只准备相机。完成后可在「运行与成果」转到「"+returnNames[draft.cameraReturn]+"」，按当前顺序继续。";
     if(draft.cameraPairs)el("help").textContent="已保留 "+draft.cameraPairs.pairs.length+
       " 对。相机准备完成后，在「运行与成果」按原组合转入控制网，再做联合平差。已有相机表将直接复用。";
     const ordered=el("chosen"), available=el("available");
+    el("identify").hidden=true;
     const empty=loaded&&!entries.length&&!chosen.length;
     const mismatch=loaded&&!multi()&&!chosen.length&&entries.length&&!entries.some(i=>eligible(i));
     for(const part of [el("sync"),el("clear"),ordered,available,el("filter").parentElement,el("order-note")])
@@ -1257,6 +1346,7 @@
     const scoped=!!(stageKey||runKey||filter);
     const filtered=pool.filter(i=>i.path.toLowerCase().includes(filter));
     const records=filtered.filter(i=>!ids.has(i.id));
+    identifyControl(filtered.filter(i=>i.can_read_label&&selectable(i)));
     const matches=filtered.filter(i=>selectable(i));
     // 全部候选都在本次输入时，仍可按条件调整既有选择或刷新目录。
     const exhausted=loaded&&!scoped&&!records.length&&!!chosen.length;
@@ -1286,7 +1376,7 @@
         feedback("已有 "+chosen.length+" 景，匹配 "+availableFiles.length+" 景，当前目标最多 "+limit()+" 景。请点「按条件选择」缩小范围，或分批添加。",true);
         return;
       }
-      changeChoice([...chosen,...availableFiles]);
+      if(!changeChoice([...chosen,...availableFiles]))return;
       if(skipped)feedback("已追加 "+availableFiles.length+" 景。"+skipped+"。");
     };
     if(isPair()&&matches.length>2){
@@ -1354,7 +1444,7 @@
   el("prev").addEventListener("click",()=>turnPage(availablePage-1));
   el("next").addEventListener("click",()=>turnPage(availablePage+1));
 
-  function pickSelected() {
+  function pickSelected(modeChanged=false) {
     // null 表示跟随目录勾选，空数组表示用户明确清空了本次输入。
     const order=(draft.orders[group()]??=null);
     // 已在输入中的异常项保留位置供复查。新载入的勾选和手动追加共用可选条件。
@@ -1362,7 +1452,7 @@
     const initial=order?order.map(id=>entries.find(i=>i.id===id)).filter(i=>i&&eligible(i)):
       entries.filter(i=>i.selected&&eligible(i)&&(!blockedRaster(i)||prior.has(i.id)));
     const overflow=initial.length>limit();
-    setChosen(overflow?[]:initial);
+    setChosen(overflow?[]:initial,modeChanged);
     if (overflow) feedback(`${order?"上个模式已选":"目录中已勾选"} ${initial.length} 幅，`+
       (isPair()?"可点「多景选对 · 批量 DEM」自动组对，或单独选左右片。":
         "请在这里选取最多 "+limit()+" 幅影像，余下部分另开一次处理。"),!isPair());
@@ -1378,12 +1468,40 @@
     if(draft.orders.mosaic)draft.orders.mosaic=chosen.map(i=>i.id);
     markDraft();flushDraft();
   }
+  async function catalogChanged(){
+    if(!loaded)return;
+    const run=last,view=historyTicket,owner=draft,d=owner.disk;
+    const missing=d.invalid?.size&&new Set(entries.filter(i=>d.invalid.has(i.id)).map(fileKey));
+    const ok=await reloadInputs();
+    if(ok&&owner===draft&&missing&&d.invalid?.size&&!d.initial&&!d.pending&&!d.error&&!d.loading&&
+       entries.some(i=>d.invalid.has(i.id)&&!missing.has(fileKey(i)))){
+      // 失效的草稿来源重新出现，仍由服务端复核版本、来源和文件属性。
+      // 此处不恢复表单、不替换用户的当前输入，也不恢复授权。
+      await loadDraft(owner);
+      if(owner===draft&&d.saved&&!d.error&&!d.stale&&!d.pending){
+        d.recovered=d.saved;
+        showDraft();
+      }
+    }
+    if(!ok||!run?.directory||view!==historyTicket||run!==last||!showingRun()||
+       registration||autoBusy(run)||active(run.status)||!run.completed?.length)return ok;
+    // 本地输入和成果页都可改动文件引用。仅当这次运行的引用不一致时，才重读当前版本。
+    const files=new Set(entries.map(item=>item.path));
+    const visible=new Set(run.registered_steps);
+    if(run.completed.some(step=>{
+      if(run.invalid_steps?.[step.id])return false;
+      const file=step.files.find(f=>f.role==="product");
+      return file&&files.has(run.directory+"/"+step.id+"/"+file.name)!==visible.has(step.id);
+    }))await refresh(run.id);
+    return ok;
+  }
   function setCatalog(values){
     if(inputLoadError)feedback("");
     entries=values;loaded=true;
     window.renderReferenceDem?.();
     const names=new Set();
-    duplicateNames.clear();
+    duplicateNames.clear();folderHints.clear();
+    if(window.catalogFolderHints)folderHints=window.catalogFolderHints(entries);
     for(const item of entries){
       const name=basename(item.path);
       if(names.has(name))duplicateNames.add(name);
@@ -1543,7 +1661,7 @@
     const other=group()==="pair"?"images":"pair";
     if (group()!=="mosaic"&&!(group() in draft.orders)&&draft.orders[other])
       draft.orders[group()]=draft.orders[other].slice();
-    if (loaded) pickSelected();
+    if (loaded) pickSelected(true);
     applyMode();
     if(event?.isTrusted)initialHeaders();
   });
@@ -1591,7 +1709,7 @@
     draft.outputScope=full?"images":undefined;
     draft.followPartition=false;
     delete draft.tileChoice;
-    invalidate("出图范围已更新，请重新检查方案。");applyMode();markDraft();inputActions();
+    invalidate("出图范围已更新");applyMode();markDraft();inputActions();
   });
   el("tiling").addEventListener("input",()=>{
     delete draft.tileChoice;
@@ -1642,9 +1760,11 @@
     if (dirty || saving || selectionPending) throw Error("请先保存任务配置和目录更改。");
     if (!loaded) throw Error("尚未载入本地输入，请稍候或刷新。");
     if (draft.disk.loading||invalidDraftSource())throw Error("请等草稿核对完成，复查或移除异常输入后再检查方案。");
+    if(labelRead)throw Error("请等待影像状态识别完成或停止识别。");
     if(rasterCheck||mode()==="mosaic"&&chosen.some(blockedRaster))throw Error("请先完成栅格复查或移除异常项。");
     const opts={mode:mode(),image_ids:chosen.map(i=>i.id)};
     if(draft.cameraPairs)opts.camera_pairs=draft.cameraPairs;
+    if(draft.cameraReturn)opts.camera_return=draft.cameraReturn;
     const targets=window.targetsUI?.saved();
     if(targets)opts.target_version=targets.version;
     if(!isPair()&&mode()!=="mosaic"&&chosen.length>1){
@@ -1706,14 +1826,25 @@
     const stages=node("ol",undefined,"prod-steps"),process=node("details");
     process.id="prod-process-detail";
     for (const step of s.steps) {
-      const row=node("li",step.label.replace(/^\d+ · /,""));
+      const reuse=step.kind==="camera"&&s.images[step.index]?.attached_camera&&!step.tools.includes("spiceinit");
+      const label=step.label.replace(/^\d+ · /,"");
+      const row=node("li",reuse?label.replace("相机初始化与网格检查","复用相机表并检查网格"):label);
       row.title=step.tools.map(t=>t==="python"?"GDAL":t).join(" → "); stages.append(row);
     }
-    process.append(node("summary",`处理顺序与命令 · ${s.steps.length} 步`),stages);
+    const processLabel=plan.process_note_indices?.length?"处理步骤、命令与说明":"处理顺序与命令";
+    process.append(node("summary",`${processLabel} · ${s.steps.length} 步`),stages);
     const opt=s.options,summary=node("p",undefined,"prod-plan-summary");
     const title=opt.trial?window.trialsUI.describe(opt.trial):s.title;
     summary.append(node("strong",title));
-    if(opt.output_scope==="images")summary.append(" · 按影像范围出图");
+    if(opt.trial){
+      if(opt.output_scope==="images")summary.append(" · 按影像范围试匹配");
+    }else if(opt.output_scope==="images"){
+      const stereo=["dem","stereo_dom"].includes(opt.mode);
+      const basis=stereo?(opt.pairs?.length>1?"各像对重叠区并集":"像对重叠区"):"影像范围";
+      summary.append(" · 按"+basis+"出图"+(s.task_region?"（不按研究区裁切）":""));
+    }else if(Object.keys(s.grids).length&&s.region){
+      summary.append(opt.partition_scope?" · 按选定分区裁切":" · 按研究区裁切");
+    }
     if(!opt.pairs)summary.append(" · "+s.images.length+" 景");
     if(opt.pair_mode==="local")summary.append(" · 本地批量"+(opt.bundle?" · 各对独立相对平差":" · 不做双景平差"));
     if(opt.matching&&!opt.trial&&!opt.pair_methods)summary.append(" · 正式匹配 · "+window.trialsUI.name(opt.matching));
@@ -1760,11 +1891,18 @@
     if (s.control_network) target.append(node("p",
       `全幅相对平差 · 控制网版本 ${s.control_network.version.slice(0,8)} · ${fmt(s.control_network.matches.length)} 对同名点`));
     for(const [key,value] of Object.entries(s.options.isis||{}))target.append(node("p",key+" = "+value));
+    const gridRow=node("p",undefined,"prod-grid-overview");
+    if(!opt.trial&&Object.keys(s.grids).length)target.append(gridRow);
+    let projection;
     for (const [key,g] of Object.entries(s.grids)) {
       const name={Moon_North_Polar:"北极立体投影",Moon_South_Polar:"南极立体投影",
         Moon_Equidistant_Cylindrical:"等距圆柱投影"}[g.name];
-      const kind=key==="dem"||s.options.mode==="dem"?"DEM":"影像";
-      if(!s.options.trial)target.append(node("p",`${kind} · ${name} · ${g.width} × ${g.height} 像元 · ${g.resolution_m} 米/像元`));
+      const kind=key==="dem"||opt.mode==="dem"?"DEM":["stereo_dom","dom","mosaic"].includes(opt.mode)?"DOM":"影像";
+      if(!opt.trial){
+        if(name&&projection!==name)gridRow.append(node("span",name));
+        projection=name;
+        gridRow.append(node("span",`${kind} · ${g.width} × ${g.height} 像元 · ${g.resolution_m} 米/像元`));
+      }
       else if(kind==="DEM")target.append(node("p","试验统计格距 "+g.resolution_m+" 米/像元 · 只做比较，不生成 DEM 或 DOM"));
       if(g.partition_scope)target.append(node("p","局部生产 · "+scopeName(g.partition_scope)+" · 只统计所选范围","prod-warning"));
       if(g.tiling&&!s.options.trial)target.append(node("p",s.options.mode==="mosaic"?"按 512 × 512 像元镶嵌，统一输出":
@@ -1803,7 +1941,7 @@
     if(s.reference&&extent.length)target.prepend(...extent);
     else target.append(...extent);
     const notes=new Set(plan.process_note_indices||[]);
-    const initCamera=s.steps.some(step=>step.kind==="camera");
+    const initCamera=s.steps.some(step=>step.kind==="camera"&&step.tools.includes("spiceinit"));
     for(const [i,line] of s.warnings.entries()){
       // Keep the reviewed snapshot intact. Newly initialized cameras are
       // available at matching time, not yet embedded in the source images.
@@ -1817,6 +1955,32 @@
     if(plan.runnable)feedback(`${s.steps.length} 步 · 运行需预留 ${bytes(s.budget.estimated_bytes)} · 关闭窗口后可继续`);
     else planIssues(plan);
     el("queue").disabled=el("start").disabled=!plan.runnable;
+  }
+
+  const returnNames={dem:"DEM",stereo_dom:"DEM 与 DOM",ortho:"单景正射",dom:"正射与镶嵌",geometry:"几何投影"};
+  function prepareForExtent(message,ticket){
+    const target=mode(),batch=localBatch(),owner=draft,task=current;
+    if(!imageScope()||!returnNames[target]||draft.network||draft.solution&&!batch||!chosen.length||
+       batch&&chosen.length>64){feedback(message,true);return;}
+    const action=button(batch?"按组合准备相机":"带入相机准备",async()=>{
+      if(planTicket!==ticket||owner!==draft||task!==current||!action.isConnected||
+        $("production-panel").hidden||checking||starting||mode()!==target)return;
+      if(batch){
+        try{await controlFromBatch(draft.solution);}
+        catch(error){if(owner===draft)feedback(error.message,true);}
+        return;
+      }
+      const items=chosen.slice();
+      el("mode").value="camera";
+      el("mode").dispatchEvent(new Event("change"));
+      if(!changeChoice(items,true))return;
+      draft.cameraReturn=target;
+      applyMode();markDraft();
+      feedback("已带入 "+items.length+" 景，请检查相机设置。完成后可从成果页转到「"+returnNames[target]+"」。");
+      el("mode").focus();
+    });
+    action.id="prod-prepare-cameras";
+    formIssue(message,action);
   }
 
   async function editRegion(){
@@ -1901,7 +2065,10 @@
           formIssue(e.message);
           return;
         }
-        if (e.grid_issue) showGridHelp(e.grid_issue);
+        if(e.extent_issue?.can_prepare)prepareForExtent(e.message,ticket);
+        else if (e.grid_issue) showGridHelp(e.grid_issue);
+        else if(needsReference()&&e.message.includes("参考 DEM"))
+          formIssue(e.message,button("核对参考 DEM",()=>el("local-dem").click()));
         else feedback(e.message,true);
       }
     } finally {
@@ -1958,6 +2125,7 @@
     zoom.disabled=true;
     img.alt=step.label+" · 正在读取预览";
     const unavailable=()=>{
+      zoom.disabled=true;
       img.removeAttribute("src");
       img.alt="预览不可用，请检查成果文件";
       if(step.result?.validation&&zoom.title){
@@ -2046,7 +2214,13 @@
     const panel=el("auto-registration");
     panel.hidden=!supported||(!live&&!products.length&&!state&&!request);
     if(panel.hidden)return;
-    const ids=new Set(run.registered_steps),remaining=products.filter(s=>!ids.has(s.id)).length;
+    const ids=new Set(run.registered_steps),remaining=products.filter(s=>!ids.has(s.id)&&!run.removed_steps?.includes(s.id)).length;
+    // 成功后不重复询问。主动关闭的批次仍可在成果卡片按需加入，续跑和失败恢复除外。
+    const finished=run.status==="succeeded"&&(!remaining||state?.status==="cancelled");
+    if(!live&&!request&&!autoActive(run)&&!state?.failed&&!autoError&&!autoCatalog.warning&&
+        (finished||state?.status==="done"&&!remaining)){
+      panel.hidden=true;toggle.checked=false;toggle.disabled=true;return;
+    }
     toggle.checked=request?request.enabled:autoActive(run);
     const legacy=!run.hash||!Number.isInteger(run.attempt);
     toggle.disabled=!!request||!toggle.checked&&(legacy||!!registration||pendingControls.has(run.id)||!live&&!remaining);
@@ -2054,10 +2228,10 @@
     const unresolved=failed&&(!errors.length||errors.some(item=>!ids.has(item.step)));
     if(autoError&&state&&state.receipt!==autoError.prior)autoError=null;
     const hint=legacy?"缺少本次执行的版本信息，请手动登记。":toggle.checked?
-      "切页或退出后仍在后台登记，不改勾选。关闭保留已登记项，续跑需重开。":
-      live?"补登已保存成果，后续逐项登记。计算独立进行，不改勾选和本次输入。":
-      remaining?"可补登本次已保存的 "+remaining+" 项，不改变勾选和本次输入。":
-      products.length?"本次可用成果均已登记。":"暂无可登记的成果。";
+      "核对后逐项加入，保留勾选。退出后继续。取消勾选后，本批续跑也保持关闭。":
+      live?"勾选后会补入本次已保存的成果，不改已有勾选。":
+      remaining?"勾选后在后台加入本批剩余 "+remaining+" 项，保留当前勾选。":
+      products.length?"可用成果已加入本地输入。":"暂无可登记的成果。";
     el("auto-note").textContent=hint;
     const progress=state&&[state.message,`已核对 ${state.processed} 项`,`新增 ${state.added} 项`,
       failed?`自动登记失败 ${failed} 项`:""].filter(Boolean).join(" · ");
@@ -2112,7 +2286,13 @@
   };
   // 仅把完整的一组主成果按原输入序号带入。混合运行的中间步骤不能混进下一批。
   function nextProducts(run,products=batchProducts(run)){
-    const s=run.snapshot,route=nextTargets[s.options.mode],n=s.images.length;
+    const s=run.snapshot,n=s.images.length;
+    let route=nextTargets[s.options.mode];
+    if(s.options.mode==="camera"&&s.options.camera_return){
+      const target=s.options.camera_return;
+      if(!Object.hasOwn(returnNames,target)||(["dem","stereo_dom"].includes(target)&&n!==2)||s.options.camera_pairs)return;
+      route={...route,target,label:returnNames[target]};
+    }
     if(!route||!n||n>240||run.status!=="succeeded"||run.revision!==run.current_revision||
       s.camera_solution||s.control_network||run.recheck_pending||Object.keys(run.invalid_steps||{}).length)return;
     const byId=new Map(products.map(p=>[p.id,p])),steps=[];
@@ -2152,7 +2332,7 @@
     el("input-stage").value=route.stage;
     el("input-run").value=run.id;
     if(route.target!=="mosaic")el("batch-size").value=String(run.snapshot.options.batch_size||12);
-    changeChoice(next);
+    changeChoice(next,true);
     window.workbenchView.show("production-panel");
     feedback("已按原顺序带入 "+next.length+" 景"+stageNames.get(route.stage)+"成果，原文件和目录勾选保留。请核对设置后检查方案。");
     if(route.target==="mosaic")initialHeaders();
@@ -2176,9 +2356,22 @@
   }
   function pendingProducts(run,steps){
     const kind=el("register-kind").value,registered=new Set(run.registered_steps);
-    return steps.filter(s=>(!kind||s.kind===kind)&&!registered.has(s.id));
+    const removed=new Set(run.removed_steps);
+    return steps.filter(s=>(!kind||s.kind===kind)&&!registered.has(s.id)&&!removed.has(s.id));
+  }
+  function drawNetworkEntry(run){
+    const selected=cameras(run),busy=active(run.status)||selected.some(step=>run.removed_steps?.includes(step.id));
+    el("register-network").hidden=busy||run.snapshot.images.length<2||run.snapshot.images.length>64||selected.length!==run.snapshot.images.length;
+    const originalPairs=pendingPairs(run);
+    el("register-network").textContent=originalPairs?
+      "按原组合转入控制网（"+originalPairs.pairs.length+" 对）":selected.every(s=>run.registered_steps?.includes(s.id))?"转到控制网":"加入相机影像并转到控制网";
+    el("register-network").classList.toggle("primary",!!originalPairs);
+    el("register-network").title=originalPairs?"复用本地相机，按原输入对应关系构网。联合平差后可按原组合生成 DEM。":"";
+    el("ground-network").hidden=el("register-network").hidden||!["ortho","dom"].includes(run.snapshot.options.mode)||
+      run.completed.filter(s=>s.kind==="ortho"&&!run.invalid_steps?.[s.id]).length!==run.snapshot.images.length;
   }
   function drawRegistration(run){
+    drawNetworkEntry(run);
     const locked=!!registration||autoBusy(run),bulk=registration?.batch&&registration.live();
     el("register-network").disabled=el("ground-network").disabled=locked;
     for(const b of registrationButtons.values())if(b.dataset.register)b.disabled=locked;
@@ -2193,26 +2386,40 @@
       select.value=kinds.includes(prior)?prior:"";
       select.dataset.kinds=kinds.join(",");
     }
-    select.hidden=kinds.length<2;
+    const allAdded=products.every(s=>run.registered_steps?.includes(s.id));
+    if(allAdded&&!bulk)select.value="";
+    select.hidden=kinds.length<2||allAdded&&!bulk;
     select.disabled=locked;
-    const total=products.filter(s=>!select.value||s.kind===select.value).length;
+    const shown=products.filter(s=>!select.value||s.kind===select.value);
+    const removed=new Set(run.removed_steps),omitted=shown.filter(s=>removed.has(s.id));
+    const find=el("register-find");
+    find.hidden=!omitted.length;
+    find.disabled=locked;
+    find.textContent="定位已移除项（"+omitted.length+"）";
+    find.title="批量加入会跳过已移除的影像，找到对应成果后可逐项恢复";
+    find.onclick=()=>{
+      if(locked||!showingRun()||last!==run)return;
+      const target=registrationButtons.get(omitted[0]?.id);
+      if(target?.isConnected){target.scrollIntoView({block:"center"});target.focus({preventScroll:true});}
+    };
+    const total=shown.length;
     const left=pendingProducts(run,products).length;
     const next=el("register-next");
-    next.hidden=!route||!!select.value&&route.steps.some(step=>step.kind!==select.value);
+    next.hidden=!route||route.steps.some(step=>removed.has(step.id)||select.value&&step.kind!==select.value);
     if(!next.hidden){
       const pending=route.steps.some(step=>!run.registered_steps?.includes(step.id));
-      next.textContent=(pending?"登记并转":"转到")+route.label+"（"+route.steps.length+" 景）";
+      next.textContent=(pending?"加入并转到":"转到")+(/^[A-Z]/.test(route.label)?" ":"")+route.label+"（"+route.steps.length+" 景）";
       next.title="只替换本次处理输入，不改原文件和目录勾选，不自动运行";
       next.disabled=locked||pendingControls.has(run.id);
       next.classList.toggle("primary",!left);
     }
     el("register-space").disabled=locked;
-    el("register-count").textContent=`本次运行 · 已登记 ${total-left} / ${total} 项`;
+    el("register-count").textContent=`已加入本地输入 ${total-left-omitted.length} / ${total} 项`;
     const submit=el("register-batch");
-    submit.hidden=!left&&!bulk;
+    submit.hidden=autoBusy(run)||!left&&!bulk;
     submit.disabled=locked||!left||pendingControls.has(run.id);
     const retry=!el("register-errors").hidden&&el("register-reasons").children.length===left;
-    submit.textContent=bulk?"正在登记到本地输入…":(retry?"重试未登记":"批量登记到本地输入")+`（${left} 项）`;
+    submit.textContent=bulk?"正在加入本地输入…":(retry?"重试未加入项":"加入本地输入")+`（${left} 项）`;
     el("register-view").hidden=bulk||!run.directory||!run.registered_steps?.length;
     el("register-view").disabled=locked;
     el("register-stop").hidden=!bulk;
@@ -2245,9 +2452,11 @@
       feedback("请先保存任务，完成处理草稿和目录的核对，再带入这批成果。",true,true);
       return;
     }
-    const warning=draft.solution||draft.network?"将解除当前相机或控制网绑定。":"";
+    const warning=draft.solution||draft.network?"将解除当前相机或控制网绑定。":
+      draft.cameraPairs?"将解除待构网的像对组合。":"";
+    const complete=route.steps.every(s=>last.registered_steps?.includes(s.id));
     if(!confirm("将本次运行的 "+route.steps.length+" 景"+stageNames.get(route.stage)+
-      "成果用于「"+route.label+"」？未登记的成果会先登记，全部确认后才替换处理草稿中的输入。"+
+      "成果用于「"+route.label+"」？"+(complete?"将替换处理草稿中的输入。":"先加入本地输入，核对通过后再替换草稿中的输入。")+
       warning+"原文件和本地勾选保留，不自动运行。"))return;
     return register(null,{route,ready});
   });
@@ -2285,17 +2494,19 @@
       mapping.set(source.id,item);
     }
     if(mapping.size!==images.length||new Set([...mapping.values()].map(i=>i.id)).size!==images.length||
-       recipe.pairs.some(p=>!mapping.has(p.left)||!mapping.has(p.right)))
+       recipe?.pairs.some(p=>!mapping.has(p.left)||!mapping.has(p.right)))
       throw Error("原组合与本次相机成果不完整，请核对输入。");
+    const inputs=images.map(i=>mapping.get(i.id));
+    if(!recipe)return inputs;
     const rows=recipe.pairs.map(p=>({...p,left:mapping.get(p.left).id,right:mapping.get(p.right).id}));
-    sendPairControl(images.map(i=>mapping.get(i.id)),rows,recipe.backup_limits);
+    sendPairControl(inputs,rows,recipe.backup_limits);
   }
   el("register-network").addEventListener("click",()=>openNetwork(false));
   el("ground-network").addEventListener("click",()=>openNetwork(true));
   async function openNetwork(guided){
     const run=last,btn=el(guided?"ground-network":"register-network");
-    if(registration||!showingRun()||active(run.status)||btn.disabled)return;
-    const steps=cameras(run),ids=[],recipe=pendingPairs(run),registered=new Map();
+    if(registration||!showingRun()||active(run.status)||btn.disabled||btn.hidden)return;
+    const steps=cameras(run),recipe=pendingPairs(run),registered=new Map();
     if(steps.length<2||steps.length!==run.snapshot.images.length)return;
     const job=beginRegistration(run);
     const valid=()=>{
@@ -2308,29 +2519,27 @@
     try {
       for(const step of steps){
         if(!valid())return;
-        if(recipe&&run.registered_steps?.includes(step.id))continue;
-        btn.textContent=`正在核验并登记 ${ids.length+1} / ${steps.length} 景…`;
-        const result=await api(`${url()}/${run.id}/${step.id}/register`,"POST",{});
+        if(run.registered_steps?.includes(step.id))continue;
+        btn.textContent=`正在加入本地输入 · ${step.label||step.id}…`;
+        const result=await api(`${url()}/${run.id}/${step.id}/register`,"POST",{handoff:true});
         if(!job.live())return;
         if(!result.product_id||result.errors.length)throw Error(result.errors.join("，")||"相机影像未登记");
         markRegistered(step);
-        ids.push(result.product_id);
         registered.set(step.id,result.product_id);
       }
       if(!valid())return;
-      await loadCatalog();
+      if(registered.size)await loadCatalog();
       if(!valid())return;
-      if(recipe){
-        const records=await api(url()+"/inputs");
-        if(valid())cameraHandoff(run,steps,records,registered,recipe);
-        return;
-      }
-      const plan=await api("tasks/"+run.task_id+"/analysis/smart-plan");
-      const images=steps.map(step=>run.snapshot.images[run.snapshot.steps.find(s=>s.id===step.id)?.index]);
-      const links=window.pairBatchUI.networkLinks(plan,images);
-      if(valid()&&$("workspace").dataset.view==="results-panel")window.controlUI.useInputs(ids,links,guided?{run:run.id,version:run.hash}:null);
+      const plan=!recipe&&current.region?await api("tasks/"+run.task_id+"/analysis/smart-plan"):null;
+      if(!valid())return;
+      const records=await api(url()+"/inputs");
+      if(!valid())return;
+      const inputs=cameraHandoff(run,steps,records,registered,recipe);
+      if(recipe)return;
+      const links=window.pairBatchUI.networkLinks(plan,run.snapshot.images);
+      window.controlUI.useInputs(inputs.map(i=>i.id),links,guided?{run:run.id,version:run.hash}:null);
     } catch(error) {
-      if(valid())feedback(`本次新登记 ${ids.length} 景。${error.message}`,true,true);
+      if(valid())feedback((registered.size?`已核对并加入 ${registered.size} 景。`:"")+error.message,true,true);
     } finally {
       btn.textContent=label;
       endRegistration();
@@ -2338,7 +2547,8 @@
   }
   function registeredButton(b,step) {
     b.disabled=false;
-    b.textContent="已登记 · 在本地输入查看";
+    b.textContent="在本地输入查看";
+    b.title="定位这项成果，保留当前勾选";
     delete b.dataset.register;
     b.dataset.locateInput=step.id;
   }
@@ -2347,6 +2557,7 @@
     ids.add(step.id);
     // Keep the server's completion order so refresh does not reload every preview.
     last.registered_steps=last.completed.filter(s=>ids.has(s.id)).map(s=>s.id);
+    if(last.removed_steps)last.removed_steps=last.removed_steps.filter(id=>id!==step.id);
     const b=registrationButtons.get(step.id);
     if(b)registeredButton(b,step);
     drawRegistration(last);
@@ -2375,18 +2586,18 @@
         if(last.registered_steps?.includes(step.id))continue;
         const name=step.files.find(f=>f.role==="product").name;
         attempted.set(step.id,name);
-        if(bulk)registrationNote(`正在核验并登记 ${attempted.size} / ${steps.length} · ${name}`);
+        if(bulk)registrationNote(`正在核对并加入 ${attempted.size} / ${steps.length} · ${name}`);
         else registrationButtons.get(step.id).textContent="正在校验…";
         try{
           if(last.invalid_steps?.[step.id])throw Error(last.invalid_steps[step.id]);
-          const result=await api(`${url()}/${run.id}/${step.id}/register`,"POST",{});
+          const result=await api(`${url()}/${run.id}/${step.id}/register`,"POST",single?{}:{handoff:true});
           if(!job.live())return;
           if(result.errors.length||!result.product_id)throw Error(result.errors.join("，")||"未确认登记，请刷新记录。");
           markRegistered(step);
         }catch(error){
           if(!job.live())return;
           const b=registrationButtons.get(step.id);
-          if(b)b.textContent=step.result.camera_method==="asp_translation"?"仅登记未改正的底片":"重新登记";
+          if(b)b.textContent=step.result.camera_method==="asp_translation"?"仅加入未改正的底片":"重新加入";
           if(!bulk){feedback(error.message,true,true);return;}
           errors.set(step.id,error.message);
         }
@@ -2417,7 +2628,7 @@
       }else{
         const tip=single.kind==="dem"?"请在「更多操作」选择「设为参考地形」，检查覆盖范围，确认高程约定后绑定并保存。":
           single.kind==="geometry"?"这是球面投影影像，未消除地形位移。":"新引用默认未勾选。";
-        feedback("已登记到本地输入。"+tip+warning,!!warning,true);
+        feedback("已加入本地输入。"+tip+warning,!!warning,true);
         registrationNote();
       }
     }finally{endRegistration();}
@@ -2438,8 +2649,16 @@
     if (thumbnail&&!invalid) {
       const img=node("img");
       const zoom=button("",()=>{
-        $("prod-large-img").src=img.src; $("prod-large-img").alt=img.alt;
-        el("large-label").textContent=img.alt; el("large").showModal();
+        if(zoom.disabled||!img.isConnected||current?.id!==run.task_id||el("runs").value!==run.id)return;
+        const dialog=el("large");
+        if(dialog.open)return;
+        dismissPreview();
+        enlarged={task:run.task_id,run:run.id,hash:run.hash,attempt:run.attempt,
+          step:step.id,sha:thumbnail.sha256,link:img.src};
+        el("large-img").src=img.src;el("large-img").alt=img.alt;
+        el("large-label").textContent=img.alt+" · "+run.id.slice(0,8);
+        dialog.onclose=()=>{if(!dialog.open)dismissPreview();};
+        dialog.showModal();
       });
       zoom.className="prod-zoom"; zoom.append(img); card.append(zoom);
       if(r.validation)window.heightCheckUI.previewBins(zoom,r.validation,run.snapshot.laser);
@@ -2558,11 +2777,17 @@
     if(r.candidate&&step.kind==="dem")body.append(node("p","这是含外扩的临时候选，仅供复核。请用下方重新融合后的 DEM 登记或检查精度。","hint"));
     if(!invalid&&!r.candidate&&step.kind==="dem")window.heightCheckUI.action(body,run,step,active(run.status));
     if (registrable(run,step)) {
-      const b=button(r.camera_method==="asp_translation"?"仅登记未改正的底片":"登记到本地输入",
+      const b=button(r.camera_method==="asp_translation"?"仅加入未改正的底片":"加入本地输入",
         ()=>b.dataset.locateInput?locateRegistered(run,step):registrationButtons.get(step.id)===b&&register(step));
       registrationButtons.set(step.id,b);
       if(run.registered_steps?.includes(step.id))registeredButton(b,step);
-      else b.dataset.register=step.id;
+      else{
+        b.dataset.register=step.id;
+        if(run.removed_steps?.includes(step.id)&&r.camera_method!=="asp_translation"){
+          b.textContent="恢复到本地输入";
+          b.title="这项成果曾从本任务移除。恢复后保留当前勾选。";
+        }
+      }
       body.append(b);
     }
     card.append(body);
@@ -2644,14 +2869,6 @@
     const projecting=busy&&run.projection_steps?.length;
     const waitFor=projecting?"本组投影":kind==="stereo"?"当前立体子阶段":kind==="mosaic"||cp?.kind==="dem"||cp?.kind==="ortho"?"当前分块":
       run.activity?.startsWith("下载 LRO 核文件")?"当前下载块":"本步";
-    el("register-network").hidden=busy||run.snapshot.images.length<2||run.snapshot.images.length>64||cameras(run).length!==run.snapshot.images.length;
-    const originalPairs=pendingPairs(run);
-    el("register-network").textContent=originalPairs?
-      "按原组合转入控制网（"+originalPairs.pairs.length+" 对）":"登记相机影像并转到控制网";
-    el("register-network").classList.toggle("primary",!!originalPairs);
-    el("register-network").title=originalPairs?"登记缺少的相机成果，按原输入对应关系构网。联合平差后可按原组合生成 DEM。":"";
-    el("ground-network").hidden=el("register-network").hidden||!["ortho","dom"].includes(run.snapshot.options.mode)||
-      run.completed.filter(s=>s.kind==="ortho"&&!run.invalid_steps?.[s.id]).length!==run.snapshot.images.length;
     el("progress").max=applicable;
     el("progress").value=run.completed.length+(cp?Math.min(.99,cp.completed/cp.total):0);
     el("pause").textContent=run.request==="pause"?"已请求暂停":waitFor+"完成后暂停";
@@ -2705,9 +2922,10 @@
     if (!last||last.id!==run.id||changedPeers||active(last.status)!==busy||last.completed.length!==run.completed.length||
         last.attempt!==run.attempt||run.completed.some((step,i)=>last.completed[i].id!==step.id)||
         last.registered_steps?.some(id=>!registered.has(id))||
+        JSON.stringify(last.removed_steps||[])!==JSON.stringify(run.removed_steps||[])||
         JSON.stringify(run.invalid_steps)!==JSON.stringify(last.invalid_steps)) {
       const peer=changedPeers&&last?.id===run.id?el("results").querySelector(".rv-spot-revisions select")?.value:null;
-      releaseImages();
+      releaseImages(run);
       registrationButtons.clear();
       el("results").replaceChildren(...run.completed.slice().reverse().map(step=>resultCard(run,step,peer)));
       drawnHeightMenu=heightMenu;
@@ -2856,6 +3074,7 @@
       window.workflowProduct?.clear();
       window.resultAssessment?.clear();
       if(menu?.versions)window.workflowProduct?.show(null,menu.versions,menu.items,refresh);
+      dismissPreview();
       feedback(e.message,true,true);historyLoadError=true;
       el("detail").hidden=true;
       if(watchingRuns||pendingAtRead||pendingControls.size||last&&active(last.status)||autoActive(last))
@@ -3129,23 +3348,26 @@
     const files=items.map(({id,path,size,mtime_ns})=>({id,path,size,mtime_ns}));
     const recipe={files,pairs:pairs.map(p=>({...p}))};
     if(limits)recipe.backup_limits={...limits};
-    window.controlUI.useInputs(ids,links,null,recipe);
+    return window.controlUI.useInputs(ids,links,null,recipe)!==false;
   }
-  async function preparePairControl(originals,pairs,source,limits){
-    if(!pairs.length||originals.length<2||originals.length>64)
-      throw Error("请先选择 2–64 景的本地像对组合。");
-    const live=transferGuard(source);
+  async function readPairInputs(originals,live){
+    // 先只读核对，不让目录刷新在用户确认前解除原草稿的相机或像对绑定。
     if(!live())throw Error("请先保存任务，等本地勾选和处理草稿更新完成。");
     const ticket=inputTicket,records=await api(url()+"/inputs");
     if(!live()||ticket!==inputTicket)throw Error("输入或页面已变化，请重新核对组合。");
     const byId=new Map(records.map(i=>[i.id,i]));
     const items=originals.map(i=>byId.get(i.id));
     if(originals.some((o,i)=>!samePairInput(o,items[i])))
-      throw Error("组对后文件已变更或缺失。保留原组合，请先核对本地输入。");
-    if(items.every(i=>stageOf(i)==="camera")){
-      sendPairControl(items,pairs,limits);
-      return true;
-    }
+      throw Error("组对后文件已变化或缺失。保留原组合，请先核对本地输入。");
+    return {records,items,ticket};
+  }
+  async function preparePairControl(originals,pairs,source,limits){
+    if(!pairs.length||originals.length<2||originals.length>64)
+      throw Error("请先选择 2–64 景的本地像对组合。");
+    const live=transferGuard(source);
+    const {records,items,ticket}=await readPairInputs(originals,live);
+    if(!live()||ticket!==inputTicket)return false;
+    if(items.every(i=>stageOf(i)==="camera"))return sendPairControl(items,pairs,limits);
     if(!confirm("联合平差需要已初始化的原幅相机 CUB。将这 "+items.length+" 景带入相机初始化，保留 "+
       pairs.length+" 对，替换本次处理输入和绑定？已有相机表会复用。不会启动计算或联网。"))return false;
     if(!live())return false;
@@ -3173,15 +3395,29 @@
     return preparePairControl(chosen.filter(i=>selected.has(i.id)),solution.batch,
       ()=>draft.solution===solution&&key===JSON.stringify([solution.batch,solution.backupLimits]),opts.backup_limits);
   }
+  function pairScopeText(){
+    if(draft.partitionScope)return "按选定分区出图（"+scopeName(draft.partitionScope)+"）";
+    return imageScope()?"按影像范围出图":"按研究区裁切";
+  }
+  function applyPairScope(){
+    // An earlier selection boundary is optional. Keep an explicit partition
+    // independent of the current availability of the area editor.
+    if(!current.region&&!draft.partitionScope&&!imageScope()){
+      draft.outputScope="images";
+      draft.followPartition=false;
+      delete draft.tileChoice;
+    }
+  }
   async function installLocalBatch(originals,cameras,rows,source,replay=null){
     const ids=originals.map(f=>f.id);
     if(ids.length<2||ids.length>64)throw Error("本地批量 DEM 每组最多 64 景，请减少像对或分批带入。");
     const live=transferGuard(source);
     if(!live())throw Error("任务或像对已变化，请先保存更改再重新筛选。");
-    if(!replay&&(mode()==="stereo_dom"||draft.network||draft.solution||replacesInputs(ids)||trying()||el("crop-mode").value!=="auto")&&
-       !confirm((mode()==="stereo_dom"?"将改为逐对生成 DEM。若要合成一幅并接续 DOM，请取消后按组合建控制网。\n":"")+
+    if(!replay&&(draft.cameraPairs||mode()==="stereo_dom"||draft.network||draft.solution||replacesInputs(ids)||trying()||el("crop-mode").value!=="auto")&&
+       !confirm((draft.cameraPairs?"将解除待构网的 "+draft.cameraPairs.pairs.length+" 对组合。\n":"")+
+         (mode()==="stereo_dom"?"将改为逐对生成 DEM。若要合成一幅并接续 DOM，请取消后按组合建控制网。\n":"")+
          "用这 "+rows.length+" 对、"+ids.length+" 景替换本次输入和原分组？将解除原绑定，"+
-         (imageScope()||!current.region?"按影像范围出图":"改为自动裁窗")+"，关闭仅试匹配和联网选项。已有文件保留，不会启动计算。"))
+         (!current.region&&!draft.partitionScope?"按影像范围出图":pairScopeText())+"，关闭仅试匹配和联网选项。已有文件保留，不会启动计算。"))
       return false;
     let changed=false;
     const accept=items=>{
@@ -3197,7 +3433,7 @@
     detachSolution();detachNetwork();
     el("mode").value="dem";
     el("mode").dispatchEvent(new Event("change"));
-    if(!current.region)draft.outputScope="images";
+    if(!replay)applyPairScope();
     draft.solution={local:true,cameras,batch:rows,files:next.map(fileKey),
       previousBundle:el("bundle").checked,previousScope:el("crop-mode").value};
     for(const [i,camera] of cameras.entries())camera.input_stage??=stageOf(next[i]);
@@ -3222,7 +3458,7 @@
     changeChoice(next);
     invalidate(null);applyMode();markDraft();
     window.workbenchView.show("production-panel");
-    feedback("已带入 "+rows.length+" 对、"+ids.length+" 景。请核对分组、定标状态和格距，再点「检查方案」。");
+    feedback("已带入 "+rows.length+" 对、"+ids.length+" 景，"+pairScopeText()+"。请核对分组、定标状态和格距，再点「检查方案」。");
     el("pair-batch").scrollIntoView({block:"nearest"});
     return true;
   }
@@ -3251,6 +3487,7 @@
       return false;
     inheritPartition(scope);
     detachSolution();detachNetwork();
+    applyPairScope();
     if (!isPair()||stage&&mode()!==stage) {
       el("mode").value=stage||"dem";
       el("mode").dispatchEvent(new Event("change"));
@@ -3291,7 +3528,7 @@
     if(previewResolution){
       el("res").value=previewResolution;
       el("res").dispatchEvent(new Event("input",{bubbles:true}));
-      feedback("已载入 "+next.length+" 景，按预览网格建议 "+previewResolution+" m。运行后登记单景投影，返回在线检索复核有效区。");
+      feedback("已载入 "+next.length+" 景，按预览网格建议 "+previewResolution+" m。单景投影完成并加入本地输入后，可返回在线检索复核有效区。");
     }else feedback("已按推荐顺序载入 "+next.length+" 景。请核对参数后检查方案。");
   }
   async function useDemRecipe(data,source){
@@ -3309,14 +3546,12 @@
   async function useSolution(ids,kind,ref,cameras=[],change=null,expectedVersion=null,source=null,fromTrial=false,recipe=null){
     const task=current.id;
     const live=transferGuard(source||change?.live);
-    const accept=recipe&&((items)=>{
-      const byId=new Map(items.map(i=>[i.id,i]));
-      return recipe.files.every(f=>samePairInput(f,byId.get(f.id)));
-    });
-    if(!live()||!await reloadInputs(live,accept)||!live())throw Error("输入、页面或处理设置已变化，未载入相机版本。请核对后重试。");
+    const pending=recipe&&await readPairInputs(recipe.files,live);
+    const ready=pending?live()&&pending.ticket===inputTicket:live()&&await reloadInputs(live)&&live();
+    if(!ready)throw Error("输入、页面或处理设置已变化，未载入相机版本。请核对后重试。");
     if(change&&(current.revision!==change.impact.revision||dirty||saving||selectionPending||!change.live()))
       throw Error("预演已过期。请保存任务和本地勾选后重新打开。");
-    const next=ids.map(id=>entries.find(item=>item.id===id));
+    const next=pending?pending.items:ids.map(id=>entries.find(item=>item.id===id));
     if(!next.length||next.some(i=>!i||i.id===current.reference_dem?.product_id||!i.path.toLowerCase().endsWith(".cub")))
       throw Error("控制网影像不在当前本地输入中，请检查原件。");
     if(["dem","stereo_dom"].includes(kind)&&ids.length!==2)throw Error("立体重建需选择两个不同观测。");
@@ -3324,7 +3559,9 @@
     if(batch&&(next.length<2||next.length>64||cameras.length!==next.length||cameras.some((c,i)=>c.image_id!==ids[i])))
       throw Error("请选择同一相机解的 2–64 景影像。");
     let auto=null;
-    if(batch&&!change&&!recipe){
+    if(batch&&!change&&!recipe&&!current.region&&expectedVersion)
+      throw Error("该选片方案需要原研究区。请核对保存的范围，或直接按本地像对组合生成 DEM。");
+    if(batch&&!change&&!recipe&&current.region){
       const plan=await api("tasks/"+task+"/analysis/smart-plan");
       if(!live())throw Error("任务或处理草稿已变化，请重新载入。");
       auto=window.pairBatchUI.automatic(plan,cameras);
@@ -3333,12 +3570,18 @@
       auto.version=plan.version;
       if(auto.added.length)auto.scope=plan.options?.partition_scope||null;
     }
-    if(!fromTrial&&!change&&(draft.network||replacesInputs(ids)||draft.solution?.batch?.length||draft.solution&&draft.solution.ref?.id!==ref.id||
+    if(!fromTrial&&!change&&(draft.cameraPairs||draft.network||replacesInputs(ids)||draft.solution?.batch?.length||draft.solution&&draft.solution.ref?.id!==ref.id||
         trying()||el("bundle").checked||batch&&el("crop-mode").value!=="auto")&&
-        !confirm((recipe?"用本次平差版本和构网时保存的 "+recipe.pairs.length+" 对替换当前分组？":"用选定的联合平差相机替换当前处理设置？将解除原绑定和分组。")+
+        !confirm((draft.cameraPairs?"将解除待构网的 "+draft.cameraPairs.pairs.length+" 对组合。\n":"")+
+          (recipe?"用本次平差版本和构网时保存的 "+recipe.pairs.length+" 对替换当前分组？":"用选定的联合平差相机替换当前处理设置？将解除原绑定和分组。")+
           "关闭双景平差与试匹配。已有成果保留。"))
       return false;
+    if(pending){
+      inputTicket++;readingInputs=0;
+      setCatalog(pending.records);
+    }
     if(auto?.added?.length)inheritPartition(auto.scope);
+    if(!change&&!fromTrial)applyPairScope();
     detachSolution();detachNetwork();
     el("mode").value=batch?"dem":kind;draft.modeEdited=true;
     el("mode").dispatchEvent(new Event("change"));
@@ -3346,7 +3589,6 @@
     if(batch){
       Object.assign(draft.solution,{cameras,batch:auto?.added||[],previousScope:el("crop-mode").value});
       if(recipe){
-        if(!current.region)draft.outputScope="images";
         draft.solution.batch=recipe.pairs.map(p=>({...p}));
         draft.solution.backupLimits={...recipe.backup_limits};
       }
@@ -3393,17 +3635,18 @@
     }
     invalidate(null);applyMode();markDraft();
     window.workbenchView.show("production-panel");
-    feedback(batch?"可按改正相机智能选片，也可手动选择主像对和备用对，再检查方案。":"已载入 "+next.length+" 景改正相机，请核对输入级别和处理目标。");
+    feedback(batch?pairScopeText()+"。"+(current.region?"可按改正相机智能选片，也可手动选择主像对和备用对，再检查方案。":
+      "可直接添加主像对和备用对，再检查方案。"):"已载入 "+next.length+" 景改正相机，请核对输入级别和处理目标。");
     if(auto?.added.length){
       const linked=next.length-new Set(auto.added.flatMap(p=>[p.left,p.right])).size;
       feedback("已载入组片方案 v"+auto.version+" · 主对 "+(auto.added.length-auto.backup)+" · 备用 "+auto.backup+"。"+
         (linked>0?"另有 "+linked+" 景未组对，保留在相机解中，不参与本次密集匹配。":"")+
-        "请核对启用门槛与分辨率，检查方案后运行。");
+        pairScopeText()+"。请核对启用门槛与分辨率，检查方案后运行。");
     }
     else if(auto?.reason)feedback(auto.reason,true);
     if(recipe){
       feedback("已按构网时的组合带入 "+recipe.pairs.length+" 对，使用联合平差版本 "+ref.id.slice(0,8)+
-        "。请核对范围、格距和匹配方法。"+(recipe.pairs.length>1?"检查方案后可选「批量生成并融合」。":"检查方案后可运行。"));
+        "，"+pairScopeText()+"。请核对格距和匹配方法。"+(recipe.pairs.length>1?"检查方案后可选「批量生成并融合」。":"检查方案后可运行。"));
       el("pair-batch").scrollIntoView({block:"nearest"});
     }
     if(change)feedback(draft.solution.requireReview?"已载入原像对。请用新相机重新复核，再检查方案。":"已更换本次输入的相机版本。请核对输入与参数，再检查方案。");
@@ -3470,5 +3713,5 @@
       };
     },
     auxiliaryInputs:()=>({ids:chosen.map(i=>i.id),mode:mode()}),
-    catalogChanged:()=>{if(loaded)return reloadInputs();}};
+    catalogChanged};
 })();

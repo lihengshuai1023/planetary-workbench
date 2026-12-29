@@ -51,7 +51,10 @@
 <link rel="stylesheet" href="/search_workspace.css">
 <script defer src="/search_workspace.js"></script>
 <script defer src="/partitions.js"></script>
-<script defer src="/workbench.js"></script></head>
+<link rel="stylesheet" href="/updates.css"><script defer src="/updates.js"></script>
+<link rel="stylesheet" href="/globe.css"><link rel="stylesheet" href="/planetary.css"><link rel="stylesheet" href="/callisto.css">
+<script defer src="/globe.js"></script><script defer src="/callisto.js"></script>
+<script defer src="/workbench.js"></script><script defer src="/planetary.js"></script></head>
 <body>
 <header>
  <div class="brand">
@@ -63,6 +66,9 @@
   </svg>
   <strong>行星摄影测量工作台</strong>
  </div>
+ <select id="celestial-body" aria-label="目标天体" title="切换天体，保留另一侧的任务与草稿" disabled>
+  <option value="Moon">月球</option><option value="Callisto">木卫四</option>
+ </select>
  <button id="toggle-tasks" data-icon="sidebar" aria-controls="sidebar" aria-expanded="false" aria-label="显示或隐藏导航栏" title="显示或隐藏导航栏 (Ctrl+&#92;)" hidden><span id="current-module"></span></button>
  <div id="task-heading" hidden>
   <button id="switch-task" aria-haspopup="dialog" aria-controls="task-picker" aria-keyshortcuts="Control+k" title="切换任务 (Ctrl+K)">
@@ -77,7 +83,8 @@
  <button id="environment" data-icon="process" aria-haspopup="dialog" aria-controls="environment-dialog">基础配置<span id="environment-note" hidden></span></button>
  <div id="task-actions" hidden><button id="timeline-back" aria-label="返回运行记录" title="返回运行记录" hidden>返回<span>运行</span>记录</button><button id="history" title="查看任务配置版本与分支。运行记录在「运行与成果」中" data-icon="history">配置历史<span id="task-meta"></span></button><button id="save" class="primary" aria-keyshortcuts="Control+s" title="保存任务 (Ctrl+S)">保存任务</button></div>
 </header>
-<div class="layout">
+<section id="callisto-workspace" aria-label="木卫四工作区" hidden></section>
+<div class="layout" id="moon-workspace">
  <aside id="sidebar" hidden>
    <nav class="task-nav" aria-label="任务模块">
     <button data-section="workflow-panel" data-icon="flow" title="处理规划、任务进度与下一步">任务总览</button>
@@ -124,12 +131,12 @@
       <p id="tasks-empty" class="muted" role="status" hidden>没有匹配的任务</p>
      </div>
     <div id="welcome-tips" role="group" aria-labelledby="welcome-title">
+     <button disabled id="welcome-search" data-create-start="search" aria-haspopup="dialog">
+      <span data-icon="search"></span><span><strong>直接检索影像</strong><small>按影像编号、日期或分辨率查找，区域可选</small></span><span data-icon="next"></span>
+     </button>
      <button disabled id="welcome-create" data-create-start="study" aria-haspopup="dialog">
       <span class="welcome-label" data-icon="plus">新建任务</span>
-      <span data-icon="region"></span><span><strong>划定研究区</strong><small>在地图上绘制、输入坐标或导入边界</small></span><span data-icon="next"></span>
-     </button>
-     <button disabled id="welcome-search" data-create-start="search" aria-haspopup="dialog">
-      <span data-icon="search"></span><span><strong>直接检索影像</strong><small>用影像编号、日期或分辨率查找</small></span><span data-icon="next"></span>
+      <span data-icon="region"></span><span><strong>按区域找影像</strong><small>绘制或导入范围，用于检索和覆盖分析</small></span><span data-icon="next"></span>
      </button>
      <button disabled id="welcome-local" data-create-start="local" aria-haspopup="dialog">
       <span data-icon="folder"></span><span><strong>导入本地影像</strong><small>选择已有影像或目录，继续处理</small></span><span data-icon="next"></span>
@@ -157,6 +164,21 @@
    <div class="work-deck" id="deck">
     <section class="map-panel" id="map-panel" aria-label="月球地图">
      <div class="map-toolbar">
+      <div id="moon-views" role="group" aria-label="月球视图">
+       <button id="moon-flat" aria-pressed="true" aria-label="二维地图">二维</button>
+       <button id="moon-globe" aria-pressed="false" aria-label="三维球体" title="在三维球体上浏览月球">三维</button>
+      </div>
+      <button id="moon-back" hidden>返回地图</button>
+      <div id="moon-tools" hidden>
+       <select id="moon-preset" aria-label="三维视角">
+        <option value="custom" disabled>自由视角</option><option value="near">正面</option><option value="far">背面</option>
+        <option value="north">北极</option><option value="south">南极</option>
+       </select>
+       <button id="moon-region">定位研究区</button>
+       <button id="moon-selection" hidden>定位勾选</button>
+       <button id="moon-center">标记视心</button>
+       <label class="check"><input id="moon-grid" type="checkbox">经纬网</label>
+      </div>
       <select id="map-view" aria-label="投影视图"><option value="global">全球经纬度</option><option value="seam">跨 ±180°</option><option value="south">月球南极</option><option value="north">月球北极</option></select>
       <div id="edit-tools" role="group" aria-label="绘制与编辑">
        <button data-mode="pan" data-icon="pan" aria-pressed="true" title="平移地图">平移</button>
@@ -169,6 +191,8 @@
       <button id="edit-region" data-icon="edit" data-go="study-panel">编辑研究区</button>
       <button id="preview-close" title="关闭足迹预览" hidden><span id="preview-title"></span>　×</button>
       <div class="spacer"></div>
+      <button id="moon-locate" aria-controls="moon-locator" aria-expanded="false" title="点选月面或输入经纬度">坐标定位</button>
+      <button id="moon-compare" title="按相同比例比较月球和木卫四">同尺度对比</button>
       <button id="basemap-button" data-icon="layers" aria-controls="basemap-controls" aria-expanded="false" title="底图与图层">图层</button>
       <button id="map-focus" data-icon="expand" aria-label="展开地图" title="展开地图 (F)" aria-pressed="false" aria-keyshortcuts="f"></button>
      </div>
@@ -181,6 +205,26 @@
    </div>
       <label>底图<select id="basemap-select" aria-label="底图来源"><option value="trek">LROC 高清瓦片（推荐）</option><option value="none">无底图 / 网格</option><option value="2k">NASA 2K 浏览图</option><option value="4k">NASA 4K 浏览图</option></select></label><label id="basemap-strength">不透明度 <span id="basemap-level">100%</span><input id="basemap-opacity" type="range" min="0" max="100" value="100"></label><label class="check"><input id="basemap-grid" type="checkbox" checked>网格</label><button id="basemap-prepare">准备所选底图</button><button id="basemap-info">来源与缓存</button><output id="basemap-progress" role="status"></output></div>
      <div class="map-wrap"><div id="map" role="region" tabindex="0" aria-label="月球研究区域编辑地图" aria-describedby="mode-hint"></div>
+      <div id="moon-stage" hidden></div>
+      <section id="moon-locator" aria-label="月面标记" hidden>
+       <div class="panel-heading"><h3>月面标记</h3><button id="moon-dismiss" aria-label="收起坐标定位">×</button></div>
+       <div id="moon-mark" role="status"></div>
+       <div class="button-row" id="moon-mark-actions" hidden>
+        <button id="moon-recenter">回到标记</button><button id="moon-clear">清除标记</button>
+       </div>
+       <form id="moon-coordinates" novalidate>
+        <div class="panel-heading"><h3>坐标定位</h3>
+         <select id="moon-longitude" aria-label="经度方向"><option value="E">东经</option><option value="W">西经</option></select>
+        </div>
+        <div class="moon-fields">
+         <label>经度（°）<input id="moon-lon" inputmode="decimal" autocomplete="off" maxlength="22" placeholder="0 至 360"></label>
+         <label>纬度（°）<input id="moon-lat" inputmode="decimal" autocomplete="off" maxlength="22" placeholder="−90 至 90"></label>
+        </div>
+        <div class="muted">北纬为正，南纬为负</div>
+        <p role="alert" class="error" id="moon-invalid" hidden></p>
+        <div class="button-row"><button class="primary" id="moon-submit" disabled>定位并标记</button><button type="button" id="moon-discard" hidden>取消</button></div>
+       </form>
+      </section>
       <div class="map-actions">
        <button id="offline-map" hidden>切换到离线 2K</button>
        <button id="fit-region" data-icon="locate">定位区域</button><button id="fit-selected" data-icon="locate" hidden>定位勾选</button><button id="pole-detail">极点细节</button>
@@ -194,7 +238,7 @@
     <section id="study-panel" class="inspector">
      <div class="inspector-body">
       <div class="panel-heading"><h2>研究区</h2><button id="import-region" data-icon="import">导入边界</button></div>
-      <p id="region-inactive" class="muted" hidden>用地图上方的「矩形」或「多边形」圈选范围，也可输入经纬度。</p>
+      <p id="region-inactive" class="muted" hidden>在二维地图上用「矩形」或「多边形」圈选范围，也可输入经纬度。</p>
       <label class="check"><input type="checkbox" id="has-region"><span id="region-toggle-label">使用研究区</span></label>
       <div id="region-units" role="group" aria-label="边界坐标" hidden>
        <button id="region-metres" aria-pressed="true">投影坐标（米）</button>
@@ -259,10 +303,10 @@
      <label>起始日期 UTC<span class="date-field"><input id="online-start" type="date"><span aria-hidden="true">不限</span></span></label>
      <label>结束日期 UTC<span class="date-field"><input id="online-end" type="date"><span aria-hidden="true">不限</span></span></label>
      <label class="resolution-limit">最大分辨率 m/px<input id="online-resolution" type="number" min="0.001" max="100000" step="any" placeholder="不限制"></label>
-     <label>检索范围<select id="online-region">
+     <label>检索范围（可选）<select id="online-region">
+       <option value="free">不限区域</option>
        <option value="study">研究区及外围</option>
        <option value="custom">自定义经纬度</option>
-       <option value="free">不限区域</option>
      </select></label>
      <label id="online-rim-field">向外扩展（米）<input id="online-rim" type="number" min="0" max="100000" step="any" placeholder="默认 0，最多 100000"></label>
      <div id="online-box" class="coordinates" hidden>
@@ -327,7 +371,7 @@
         </div>
        </section>
        <div class="sq-filter-grid">
-     <label>轮廓关系<select id="online-relation" aria-label="轮廓关系"><option value="all">全部候选</option><option value="intersects">相交或边界触及</option><option value="touches">仅边界触及</option><option value="disjoint">不相交</option><option value="not_checked">未检查</option><option value="footprint_pending">足迹待核验</option><option value="footprint_estimated">估算足迹</option></select></label>
+     <label><span id="sq-relation-name">轮廓关系</span><select id="online-relation" aria-label="轮廓关系"><option value="all">全部候选</option><option value="intersects">相交或边界触及</option><option value="touches">仅边界触及</option><option value="disjoint">不相交</option><option value="not_checked">未检查</option><option value="footprint_pending">足迹待核验</option><option value="footprint_estimated">估算足迹</option></select></label>
      <label title="最低几何覆盖率">最低几何覆盖 %<input id="online-coverage" type="number" min="0" max="100" step="any" placeholder="不限" aria-describedby="online-coverage-error" disabled><span id="online-coverage-error" hidden>请输入 0 至 100</span></label>
      <label title="研究区内有效面积 ÷ 研究区面积">研究区有效覆盖 ≥ %<input id="online-effective" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低研究区有效覆盖率 %" aria-describedby="online-effective-error sq-rate-help"><span id="online-effective-error" hidden>请输入 0 至 100</span></label>
      <label title="整景有效面积 ÷ 该景完整足迹面积">整景有效成像率 ≥ %<input id="online-scene-rate" type="number" min="0" max="100" step="any" placeholder="不限" aria-label="最低整景有效成像率 %" aria-describedby="online-scene-rate-error sq-rate-help"><span id="online-scene-rate-error" hidden>请输入 0 至 100</span></label>
@@ -343,6 +387,7 @@
      </select></label>
        </div>
        <p class="sq-hint" id="sq-order-note" hidden></p>
+       <p class="sq-hint" id="sq-filter-scope" hidden></p>
        <p class="sq-hint" id="sq-rate-help">研究区有效覆盖按研究区面积计算。整景有效成像率按影像完整足迹面积计算。两项均由「有效区分析」获取，设置门槛后会跨页排除该项未知的影像，保留原勾选。</p>
        <div class="sq-row"><button id="online-review" disabled>复核覆盖</button><button data-sq-go="analysis">有效区分析</button></div>
       </section>
@@ -687,8 +732,8 @@
        </optgroup>
       </select></label>
       <label id="prod-scope-field" hidden>出图范围<select id="prod-output-scope" aria-describedby="prod-scope-note">
+       <option value="images">按影像范围出图（默认）</option>
        <option value="task">按研究区裁切</option>
-       <option value="images">按影像范围出图（不裁到研究区）</option>
       </select><small class="prod-note" id="prod-scope-note" hidden></small></label>
       <div id="prod-local-choice" hidden>
        <button type="button" class="primary" id="prod-local-pairs">多景选对 · 批量 DEM</button>
@@ -708,7 +753,7 @@
          <option value="center">区内中心附近</option>
          <option value="dark">低信号区</option><option value="weak">低纹理区</option>
          <option value="flat">相对平缓区 · 需 DEM</option><option value="steep">相对陡峭区 · 需 DEM</option>
-         <option value="many">多个区内窗口 · 综合比较</option><option value="area">整个研究区</option>
+         <option value="many">多个区内窗口 · 综合比较</option><option value="area">整个出图范围</option>
         </select></label>
         <label id="prod-size-field">试验宽度（米）<input id="prod-size-m" type="number" min="32" max="10000" step="any" value="256"></label>
        </div>
@@ -838,6 +883,7 @@
        <div class="prod-add-actions">
         <button id="prod-only" class="primary" hidden>仅用匹配</button>
         <button id="prod-all">全选匹配</button><button id="prod-conditions">按条件选择</button>
+        <button id="prod-identify" hidden></button>
         <span id="prod-match-note" class="prod-note" role="status"></span>
        </div>
       </div>
@@ -1100,6 +1146,7 @@
       <p id="prod-queue-note" class="prod-note" role="status" hidden></p>
       <div class="button-row"><button class="primary" id="prod-queue-pending" data-go="compute-panel" hidden>查看计算队列</button><button class="primary" id="prod-prepare"></button><button data-go="workflow-panel">任务总览</button></div>
      </section>
+     <output id="prod-message" role="status"></output>
      <div id="prod-detail" hidden>
       <div class="prod-line"><strong id="prod-state" role="status"></strong><div class="button-row">
        <button id="prod-pause">本步完成后暂停</button><button id="prod-resume">继续运行</button><button id="prod-cancel">取消运行</button>
@@ -1111,12 +1158,12 @@
       <p id="prod-activity" class="prod-note"></p>
       <section id="prod-auto-registration" aria-label="本次运行的自动登记" hidden>
        <div>
-        <label class="check"><input id="prod-auto-register" type="checkbox" aria-describedby="prod-auto-note prod-auto-status">自动登记到本地输入</label>
+        <label class="check"><input id="prod-auto-register" type="checkbox" aria-describedby="prod-auto-note prod-auto-status">成果自动加入本地输入</label>
         <span id="prod-auto-status" role="status"></span>
         <span id="prod-auto-note" class="prod-note"></span>
        </div>
        <details id="prod-auto-errors" hidden>
-        <summary>查看自动登记失败原因</summary>
+        <summary>查看未自动加入的原因</summary>
         <ul id="prod-auto-reasons"></ul>
        </details>
       </section>
@@ -1126,7 +1173,7 @@
       <div id="prod-spice-assist" hidden></div>
       <div id="prod-compare" hidden></div>
       <button id="prod-ground-network" hidden>用正射图与原相机构网</button>
-      <button id="prod-register-network" hidden>登记相机影像并转到控制网</button>
+      <button id="prod-register-network" hidden>转到控制网</button>
       <div id="prod-camera-change" class="button-row" hidden></div>
       <div id="tf-actions" class="button-row" hidden></div>
       <section id="prod-pair-state" hidden aria-label="像对进度与重试"></section>
@@ -1144,12 +1191,13 @@
        <div id="prod-timeline"></div>
        <p id="prod-step-none" class="prod-note" hidden>没有符合条件的步骤。可更换状态或清除筛选。</p>
       </details>
-      <section id="prod-registration" aria-label="批量登记到本地输入" hidden>
+      <section id="prod-registration" aria-label="本批成果与本地输入" hidden>
        <div class="prod-line">
         <div class="button-row">
          <strong id="prod-register-count"></strong>
          <select id="prod-register-kind" aria-label="要登记的成果类型" hidden></select>
-         <button id="prod-register-batch" class="primary">登记到本地输入</button>
+         <button id="prod-register-batch" class="primary">加入本地输入</button>
+         <button id="prod-register-find" hidden>定位已移除项</button>
          <button id="prod-register-next" hidden></button>
          <button id="prod-register-stop" hidden>停止后续登记</button>
          <button id="prod-register-view" hidden>在本地查看本次成果</button>
@@ -1166,7 +1214,6 @@
       <details><summary>输入快照与成果目录</summary><pre id="prod-path"></pre></details>
       <details><summary>工具运行日志</summary><pre id="prod-log"></pre></details>
      </div>
-     <output id="prod-message" role="status"></output>
     </div>
    </section>
    <dialog id="dt-dialog" class="production" aria-labelledby="dt-title">
@@ -1185,7 +1232,7 @@
     <form id="hc-form">
      <fieldset id="hc-fields">
       <p id="hc-info" class="prod-note"></p>
-      <div class="prod-line"><label>参照来源 <select id="hc-kind"><option value="laser">整轨留出的 LOLA 光斑</option><option value="external">外部检核点 CSV</option></select></label><button id="hc-laser" type="button">获取激光点与冻结分组</button></div>
+      <div class="prod-line"><label>参照来源 <select id="hc-kind"><option value="laser">LOLA 光斑（冻结分组）</option><option value="external">外部检核点 CSV</option></select></label><button id="hc-laser" type="button">获取激光点与冻结分组</button></div>
       <details id="hc-survey" hidden>
        <summary>导入新的外部点表</summary>
        <p class="prod-note">每个地物一行，关联观测共用 group。只保留区内点。UTF-8，最多 500 点、40,000 字节。</p>
@@ -1204,7 +1251,7 @@
       </details>
       <div id="hc-options">
       <div class="prod-fields">
-       <label>当前研究区的冻结点集<select id="hc-data"></select></label>
+       <label>与出图范围匹配的冻结点集<select id="hc-data"></select></label>
        <label>检验用途<select id="hc-role"><option value="tune">调参验证</option><option value="check">最终检查</option></select></label>
       </div>
       <p id="hc-count" class="prod-note"></p>
@@ -1252,11 +1299,11 @@
       <div id="tf-list"></div>
       <details id="tf-extra">
        <summary>跨组融合 · 追加其他运行的像对</summary>
-       <p class="prod-note">仅列同一研究区的多像对生产记录，按各组核心分区的并集统计。勾选后点击「检查方案」核对相机、格距与上游文件。不同解的配准依据不足时会停止。</p>
+       <p class="prod-note">仅列出图范围一致的多像对记录。按分区生产时，统计各组核心分区的并集。勾选后点击「检查方案」核对相机、格距与上游文件。不同解的配准依据不足时会停止。</p>
        <div id="tf-sources"></div>
       </details>
       <div id="tf-estimate" class="pp-binding" hidden></div>
-      <p class="prod-note">沿用上游相机、格距和研究区。保留原始 DEM，另存质检结果、分源 DEM、纯立体融合与最终 DEM。</p>
+      <p class="prod-note">沿用上游相机、格距和出图范围。保留原始 DEM，另存质检结果、分源 DEM、纯立体融合与最终 DEM。</p>
       <div id="tf-main" class="tf-grid"></div>
       <p class="prod-note">冲突处保留缺口。普通模式下，落点数填 0 可保留仅有邻域支撑的高程。启用逐点联合、射线或左右互检差过滤后，每格至少需要 1 个通过筛选的直接落点。</p>
       <details id="tf-model">
@@ -1670,10 +1717,40 @@
  </main>
 </div>
 <footer id="workbench-status">
+ <output id="callisto-status" role="status" hidden></output>
  <span class="status-dot"></span><output id="status" role="status">正在连接本地后台…</output>
  <button id="status-recent" data-icon="history" aria-haspopup="dialog" aria-controls="status-history" disabled>最近提示</button>
- <span id="app-version" class="footer-right"></span>
+ <button id="update-open" class="footer-right" aria-haspopup="dialog" title="软件更新"><span id="app-version"></span><span id="update-dot" hidden></span></button>
 </footer>
+<aside id="update-notice" hidden aria-live="polite">
+ <strong id="update-hint"></strong>
+ <button id="update-details" aria-haspopup="dialog">查看</button>
+ <button id="update-dismiss" aria-label="关闭更新提醒">×</button>
+</aside>
+<dialog id="update-dialog" aria-labelledby="update-title">
+ <div class="panel-heading"><h2 id="update-title">软件更新</h2><button data-close="update-dialog">关闭</button></div>
+ <div class="update-summary">
+  <span aria-hidden="true">↑</span>
+  <div><strong id="update-state" role="status"></strong><div id="update-version" class="muted"></div></div>
+ </div>
+ <progress id="update-progress" hidden aria-label="更新下载进度"></progress>
+ <p id="update-info"></p>
+ <div id="update-notes" hidden></div>
+ <div id="update-actions" class="button-row">
+  <button id="update-back" hidden>回退到上一版</button>
+  <button id="update-skip" hidden>跳过此版本</button>
+  <button id="update-later" hidden>稍后提醒</button>
+  <button id="update-discard" hidden>取消切换</button>
+  <button id="update-pause" hidden>暂停下载</button>
+  <button id="update-check">检查更新</button>
+  <button id="update-download" class="primary" hidden>下载更新</button>
+ </div>
+ <div id="update-options">
+  <label class="check"><input type="checkbox" id="update-auto">每天自动检查一次</label>
+  <a id="update-releases" target="_blank" rel="noopener noreferrer">GitHub 发布页 ↗</a>
+ </div>
+ <small class="muted" id="update-last"></small>
+</dialog>
 <dialog id="status-history" aria-labelledby="status-heading">
  <div class="panel-heading"><h2 id="status-heading">最近提示</h2><button data-close="status-history" autofocus>关闭</button></div>
  <p class="muted">显示最近 30 条底部提示，切换任务或关闭窗口后清空。</p>
@@ -1703,7 +1780,7 @@
  <div class="task-actions"><button data-close="task-purge" autofocus>取消</button><button class="task-danger" id="task-purge-submit">永久清除文件</button></div>
 </dialog>
 <dialog id="usage-guide">
- <div class="panel-heading"><h2>使用指南</h2><button data-close="usage-guide">关闭</button></div>
+ <div class="panel-heading"><h2>使用指南</h2><button id="update-help" aria-haspopup="dialog">检查更新</button><button data-close="usage-guide">关闭</button></div>
  <section id="usage-context" hidden>
   <h3 id="usage-module"></h3>
   <p id="usage-tip"></p>
@@ -1748,7 +1825,7 @@
  </div>
  <div id="dem-online" hidden>
   <div class="button-row"><strong>覆盖研究区的 LOLA 高程产品</strong><span class="spacer"></span><button id="dem-query">按研究区检索</button></div>
-  <p class="muted">从 PDS 获取全球和极区整幅产品目录，在本机匹配范围。下载的是完整栅格，正射处理时按研究区裁切。</p>
+  <p class="muted">从 PDS 获取全球和极区整幅产品目录，在本机匹配范围。下载完整栅格。正射输出范围由影像处理方案决定。</p>
   <div id="dem-products" hidden>
    <div class="table-wrap"><table>
     <thead><tr><th>分辨率</th><th>产品</th><th>覆盖范围</th><th>下载大小</th></tr></thead>
@@ -2023,7 +2100,7 @@
           <p class="muted">包含离线 HTML、报告 JSON、统计 CSV 和文件摘要。</p>
           <label class="check"><input id="rv-pdf" type="checkbox">可搜索的中文 PDF</label>
           <label class="check"><input id="rv-diagnose" type="checkbox" checked>全区缺口与风险诊断，附复核位置表</label>
-          <label class="check"><input id="rv-gpkg" type="checkbox" checked>GeoPackage · 研究区和诊断轮廓</label>
+          <label class="check"><input id="rv-gpkg" type="checkbox" checked>GeoPackage · 出图边界和诊断轮廓</label>
           <label id="rv-contour-opt">等高距 / m<input type="number" min="0.01" max="10000" step="any" id="rv-contour-m" placeholder="留空不生成等高线"></label>
           <label class="check"><input id="rv-qgis" type="checkbox">QGIS 工程 · 相对路径</label>
           <p id="rv-cap" class="muted"></p>
@@ -2255,9 +2332,9 @@
   <label>任务名称<input id="create-name" maxlength="100" required placeholder="例如 月球南极区域调查" aria-describedby="create-error"></label>
   <fieldset id="create-start">
    <legend>创建后从哪里开始</legend>
-   <label><input type="radio" name="start" value="study" checked><span data-icon="region">研究区</span></label>
-   <label><input type="radio" name="start" value="search"><span data-icon="search">在线检索</span></label>
+   <label><input type="radio" name="start" value="search" checked><span data-icon="search">在线检索</span></label>
    <label><input type="radio" name="start" value="local"><span data-icon="folder">本地导入</span></label>
+   <label><input type="radio" name="start" value="study"><span data-icon="region">按区域找</span></label>
   </fieldset>
   <label>任务类型<select id="create-goal" aria-describedby="goal-hint"></select></label>
   <p class="muted" id="goal-hint" aria-live="polite"></p>

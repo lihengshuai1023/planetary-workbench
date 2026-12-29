@@ -26,6 +26,22 @@ class ImagePlans(TestCase):
                             dict(mode="dem", resolution_m=5, image_ids=ids,
                                  output_scope="images") | ({} if args.get("mode") == "mosaic" else {"confirm_calibrated":True}) | args)["snapshot"]
 
+    def test_summary_keeps_risks_visible_and_full_details_in_snapshot(self):
+        d = self.data
+        cameras = d.publish(d.publish(d.raw, "calibrate"), "camera", sampled=True)
+        plan = pp.make_plan(d.catalog, self.report, d.tid,
+                            dict(mode="stereo_dom", resolution_m=5, dem_resolution_m=10,
+                                 image_ids=cameras, confirm_calibrated=True, output_scope="images"))
+        snap = plan["snapshot"]
+        self.assertEqual(plan["hash"], fingerprint(snap))
+        notes = set(plan["process_note_indices"])
+        more = " ".join(snap["warnings"][i] for i in notes)
+        visible = " ".join(w for i, w in enumerate(snap["warnings"]) if i not in notes)
+        self.assertIn("不按任务研究区裁切", more)
+        self.assertIn("按有效像元镶嵌", more)
+        self.assertIn("全幅", visible)
+        self.assertIn("交会误差", visible)
+
     def test_no_saved_region_and_switch_back_to_task(self):
         d = self.data
         cameras = d.publish(d.publish(d.raw, "calibrate"), "camera", sampled=True)
@@ -100,6 +116,11 @@ class ImagePlans(TestCase):
         self.assertIsNone(snap["task_region"])
         self.assertEqual(snap["extent_evidence"]["kind"], "image_union")
         self.assertEqual(snap["steps"][-1]["kind"], "mosaic")
+        for header in (dict(workbench_role="count"), dict(workbench_role="product", height_reference="sphere_1737400"),
+                       dict(workbench_product="issue_bits"), dict(workbench_product="dem")):
+            with self.subTest(header=header), patch.object(pp, "probe_raster", return_value=header):
+                with self.assertRaisesRegex(ValidationError, "不能将"):
+                    self.plan([refs["left"], refs["right"]], mode="mosaic", resolution_m=30, confirm_ortho=True)
         cameras = d.publish(d.publish(d.raw, "calibrate"), "camera", sampled=True)
         d.catalog.inspect_raster(d.tid, refs["elevation"], PREFIX)
         config = dict(product_id=refs["elevation"], height_units="m", height_reference="sphere_1737400")
@@ -111,3 +132,14 @@ class ImagePlans(TestCase):
             self.assertTrue(snap["extent_evidence"]["reference_clipped"])
             self.assertIn("参考 DEM 只覆盖部分", "".join(snap["warnings"]))
             self.assertLess(snap["grids"]["output"]["width"],100)
+        # 同一份地形小于找片范围，按影像仍可出图。主动切回按区才拦截。
+        d.service.store.update_task(d.tid, dict(task=dict(name="局部地形", reference_dem=config),
+                                               bounds=dict(west=-.03, east=.03, south=-.03, north=.03),
+                                               revision=2))
+        for mode in ("ortho","dom"):
+            snap = self.plan(cameras, mode=mode)
+            self.assertTrue(snap["task_region"])
+            self.assertTrue(snap["extent_evidence"]["reference_clipped"])
+            with self.assertRaisesRegex(ValidationError, "研究区超出已绑定的参考 DEM.*按影像范围出图"):
+                pp.make_plan(d.catalog, self.report, d.tid,
+                             dict(mode=mode, resolution_m=5, image_ids=cameras, confirm_calibrated=True))

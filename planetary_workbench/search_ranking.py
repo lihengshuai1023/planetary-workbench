@@ -7,7 +7,7 @@ from . import effective_coverage as ec
 
 
 PURPOSES = {
-    "dom": "先看研究区有效覆盖，再看局部对比度、分辨率和整景成像率。未分析时参考几何覆盖。",
+    "dom": "先看研究区有效覆盖，再看局部对比度、分辨率和整景成像率。",
     "dem": "先看研究区纹理覆盖，再看有效覆盖和分辨率。这里只排单景，交会角与共同有效区请在立体像对里核对。",
     "local": "优先本地复核和已登记的同景影像，再看有效覆盖。登记只表示编号匹配，应用方案前仍需检查文件。",
 }
@@ -26,8 +26,17 @@ def _percent(n):
 
 
 class Ranking:
-    def __init__(self, order, store, task_id, estimates):
+    def __init__(self, order, store, task_id, estimates, *, geometry=True, analysis=True):
         self.order = order
+        self.has_area = geometry or analysis
+        self.note = PURPOSES[order]
+        if not self.has_area:
+            self.note = ("优先列出本地已有的同景影像，再按分辨率排序。使用前请核对文件。" if order == "local"
+                         else "没有研究区，暂按分辨率从高到低排列。保存研究区后可分析覆盖。")
+        elif not geometry and order != "local":
+            self.note += "本次未按区检索，缺少覆盖数据时参考分辨率。"
+        elif order == "dom":
+            self.note += "未分析时参考几何覆盖。"
         self.estimates = estimates
         self.registered = set()
         self.sources = {}
@@ -79,6 +88,8 @@ class Ranking:
         valid,texture,geo,local,meta = self._data(row["id"], region.get("coverage_percent"))
         if self.order=="local":
             label = ("未匹配登记","同景登记待复核","已在本地复核")[local]
+        elif not self.has_area and geo is None and not meta:
+            label = "按分辨率" if _value(row.get("resolution_m")) else "分辨率未知"
         elif self.order=="dem" and texture is not None:
             label = f"纹理覆盖 {_percent(texture)}"
         elif valid is not None:

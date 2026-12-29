@@ -78,8 +78,13 @@ def verify(service, fixture):
             assert item["importable"] and Path(item["path"]).read_bytes() == data
             assert item["original_name"] == ("first.cub" if index == 1 else "result.cub")
     refs = service.catalog.references(task)
-    assert len(refs) == 3 and not any(row["selected"] for row in refs)
-    assert {row["path"] for row in refs} & {item["path"] for item in job["outputs"]}
+    assert len(refs) == 8 and not any(row["selected"] for row in refs)
+    paths = {row["path"] for row in refs}
+    for run in (job, automatic, merged):
+        assert run["auto_register"]["added"] == (1 if run is merged else 2), run["auto_register"]
+        for item in run["outputs"]:
+            expected = item["step_no"] == len(run["recipe"]["steps"]) or (run is job and item["step"] == 1)
+            assert (item["path"] in paths) == expected, item
 
 
 def prepare_exchange(service, root, fixture):

@@ -680,7 +680,7 @@ def diagnose(req):
         missing_conflicts+=int(np.count_nonzero(void&((flags&reasons["conflict"])!=0)))
         bits[sl]=flags
     if not area_total:
-        raise ValueError("范围内没有研究区像元中心，请重新框选")
+        raise ValueError("框选区域没有落在出图范围内的像元中心，请重新框选")
     bits.flush()
     pieces=label_stats(grid,scope,inside,missing,bits,path)
     n=int(np.count_nonzero(missing))

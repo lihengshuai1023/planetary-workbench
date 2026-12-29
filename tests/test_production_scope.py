@@ -123,6 +123,8 @@ class ProductionScope(unittest.TestCase):
                 result=state["completed"][0]["result"]["raster"]
                 self.assertEqual(result["area_pixels"],192)
                 self.assertEqual(result["valid_pixels"],192)
+                self.assertEqual(state["registered_steps"], ["mosaic"])
+                self.assertEqual(state["auto_register"]["added"], 1)
             finally:
                 svc.downloads.close()
                 svc.results.close()

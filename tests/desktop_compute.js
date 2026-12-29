@@ -221,6 +221,8 @@
     await wait(()=>!selectionPending&&catalogPage.selected===2,"选择两景正射影像");
     $("catalog-process").click();
     await wait(()=>!$("production-panel").hidden&&$("prod-chosen").children.length===2,"进入处理");
+    assert($("prod-output-scope").value==="images","有研究区也按正射覆盖并集出图");
+    if(fixture.study)edit("prod-output-scope","task");
     edit("prod-res","30");
     $("prod-ortho").click();
     for(const [i,method] of ["mean","first"].entries()){

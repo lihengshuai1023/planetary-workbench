@@ -18,10 +18,11 @@
   function resolveCamera(item,cameras){
     if(!item.local.available)return;
     const direct=cameras.find(c=>c.image_id===item.local.id);
-    if(direct)return direct;
-    if(!/^M[0-9]{9,10}[LRS]$/.test(item.scene))return;
+    if(!/^M[0-9]{9,10}[LRS]$/.test(item.scene))return direct;
     const sensor=item.scene.endsWith("S")?"shadowcam":"nac";
-    const matches=cameras.filter(c=>c.sensor===sensor&&c.product_id?.toUpperCase().replace(/[EC]$/,"")===item.scene);
+    const matchesScene=c=>c.sensor===sensor&&c.product_id?.toUpperCase().replace(/[EC]$/,"")===item.scene;
+    if(direct)return matchesScene(direct)?direct:undefined;
+    const matches=cameras.filter(matchesScene);
     return matches.length===1?matches[0]:undefined;
   }
   function networkLinks(plan,images){
@@ -163,17 +164,18 @@
     return result;
   }
   function importGroups(plan,cameras,existing){
-    const byID=new Map(cameras.map(c=>[c.image_id,c]));
-    const hits=new Map(plan.items.filter(i=>i.local.available).map(i=>[i.scene,resolveCamera(i,cameras)?.image_id??i.local.id]));
+    const pending=new Set(plan.pending||[]);
+    const hits=new Map(plan.items.filter(i=>i.local.available&&!pending.has(i.scene))
+      .map(i=>[i.scene,resolveCamera(i,cameras)]));
     const rows=existing.slice(),primary=new Map(),reasons=[];
     let duplicate=0,backup=0;
     function add(g,parent){
-      const [left,right]=g.scenes.map(id=>hits.get(id));
       const fail=reason=>{reasons.push(g.scenes.join(" ＋ ")+" · "+reason);};
       if(parent===undefined)return fail("主对尚未加入");
-      if(!left||!right)return fail("请下载缺项并登记");
-      const a=byID.get(left),b=byID.get(right);
-      if(!a||!b)return fail("请将两景加入同一版相机解");
+      if(!g.scenes.every(id=>hits.has(id)))return fail("请补齐并登记两景，核对本地关联");
+      const [a,b]=g.scenes.map(id=>hits.get(id));
+      if(!a||!b)return fail("请核对影像编号，并将两景加入同一版相机解");
+      const left=a.image_id,right=b.image_id;
       if(!compatible(a,b))return fail("请核对传感器、观测时间和解算组");
       const prev=rows.findIndex(r=>pairKey(left,right)===pairKey(r.left,r.right));
       if(prev!==-1){
@@ -214,16 +216,16 @@
     if(solution.review)opts.camera_review=solution.review.hash;
     if(solution.selectionVersion)opts.selection_version=solution.selectionVersion;
   }
-  let rendered=null,renderedScope=false;
+  let rendered=null,renderedScope=false,renderedRegion=false;
   const calibration=$("prod-cal-field");
   const anchor=document.createComment("ShadowCam declaration");
   calibration.before(anchor);
   function edit(solution,invalidate,save){
     const root=el("batch");
     root.hidden=!solution;
-    const images=!!window.productionUI?.imageScope?.();
-    if(solution===rendered&&images===renderedScope)return;
-    renderedScope=images;
+    const images=!!window.productionUI?.imageScope?.(),hasRegion=!!current?.region;
+    if(solution===rendered&&images===renderedScope&&hasRegion===renderedRegion)return;
+    renderedScope=images;renderedRegion=hasRegion;
     rendered=solution;
     anchor.after(calibration);
     root.replaceChildren();
@@ -310,7 +312,11 @@
              importGroups(plan,cameras,rows).reasons.length)throw Error("本组的输入或像对发生变化，请重新核对。");
         }else{
           split.hidden=true;
-          const choice=readyGroup(plan,cameras);
+          // Control-only bridges may stay in the adjustment without being
+          // supplied as stereo inputs. Every primary scene is still required.
+          const members=new Set([...plan.groups,...(plan.backups||[])].flatMap(g=>g.scenes));
+          const choice=readyGroup({...plan,items:plan.items.filter(i=>members.has(i.scene))},cameras);
+          if(!choice.group)throw Error("请先核对主对或连接景的本地关联与本版相机。缺少 "+choice.missing.join("、"));
           if(choice.skipped)({group:plan,skipped}=choice);
         }
         if(skipped&&!confirm("备用景尚未全部关联到本版相机。仅导入 "+plan.groups.length+" 个主对？本次不带入 "+skipped+" 个备用对，原方案仍保留。"))return;
@@ -350,6 +356,10 @@
       });
     });
     review.id="prod-pair-review";review.className="primary";
+    if(!hasRegion){
+      review.disabled=true;
+      review.textContent="平差后智能选片（需研究区）";
+    }
     const linked=node("div",undefined,"pp-binding");
     linked.id="prod-pair-evidence";
     const detach=button("解除复核绑定",()=>{
@@ -373,7 +383,10 @@
       root.append(actions,calibration,totals,notice,list,more,extra);
     }else{
       actions.append(review,split,bring);
-      root.append(node("strong","多像对 DEM"),node("p","仅列出同一解算组中可组对的不同观测。共用影像只准备一次。未组对的锚景和桥接景保留在平差解中。","prod-note"),
+      const guide=hasRegion?"仅列出同一解算组中可组对的不同观测。共用影像只准备一次。未组对的锚景和桥接景保留在平差解中。":
+        solution.requireReview?"更换相机后需先保存研究区并复核。":
+        "可沿用原组合或手动添加主对和备用对，"+(images?"按各对影像重叠范围出图。":"将出图范围选为「按影像范围」即可出图。");
+      root.append(node("strong","多像对 DEM"),node("p",guide,"prod-note"),
         actions,linked,calibration,choices,manual,notice,extra,totals,list);
     }
     const stage=id=>({camera:"已初始化",calibrated:"已定标",cdr:"CDR",raw:"原片"})[byID.get(id).input_stage]||"状态待确认";
@@ -483,8 +496,10 @@
     const top=root.querySelector(".pp-list")?.scrollTop||0;
     const list=node("div",undefined,"pp-list");
     const valid=rows.filter(r=>r.status==="succeeded").length;
+    const target=rows.find(r=>r.id===run.retry_pair);
+    const scope=target?(busy?"本次只重试":"继续时只重试")+"第 "+target.number+" 对及必要前置步骤，其他未完成像对需另行重试。":"";
     root.replaceChildren(...summary,node("strong",`多像对 DEM · 可用 ${valid} / ${rows.length} 对`),
-      node("p","各对分别统计输出范围内 DEM 有值比例。共景对可能共享误差，覆盖率不能相加。","prod-note"),list);
+      node("p",scope+"各对分别统计输出范围内 DEM 有值比例。共景对可能共享误差，覆盖率不能相加。","prod-note"),list);
     for(const p of rows){
       const row=node("div",undefined,"pp-row"),info=node("div");
       const path=p.indices.map(i=>run.snapshot.images[i].product_id).join(" ＋ ");
@@ -498,7 +513,7 @@
       info.append(node("strong",`${p.number} · ${path}`),node("div",instrument(p)+(reason?" · 备用条件为"+reason:" · 主对")+
         (p.shared?" · 共享观测":"")+predicted+stats,"prod-note"));
       if(p.message)info.append(node("div",p.message,"error"));
-      if(p.trigger)info.append(node("div","启用依据 · "+p.trigger,"prod-note"));
+      if(p.trigger)info.append(node("div","启用时依据 · "+p.trigger,"prod-note"));
       if(p.spatial){
         const e=p.spatial;
         const support=e.area?"可用主备 DEM 并集 "+(100*e.available/e.area).toFixed(2)+"%，最大无值缺口 "+e.largest_gap_m2.toFixed(1)+" m²。":"";

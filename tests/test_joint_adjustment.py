@@ -200,6 +200,29 @@ class FitGeometry(unittest.TestCase):
     def geometry(self):
         return diag.fit_geometry(self.plan,self.tracks,[self.group],self.before,self.after,self.rows)
 
+    def test_relative_checks_are_independent_of_area_sampling(self):
+        from planetary_workbench.domain import validate_region
+        for k in ("a", "b", "c"):
+            self.add(k)
+        groups,_=model.partition(self.tracks,self.plan["cameras"],self.plan["options"])
+        projection,project=diag.projection(list(self.before.values()))
+        base=diag.baseline(groups[0],self.tracks,{k:project(v) for k,v in self.before.items()},1.)
+        def evaluate(region):
+            with TemporaryDirectory() as tmp:
+                return diag.evaluate(Path(tmp),dict(self.plan,region=region),self.tracks,groups,
+                                     self.before,self.after,self.rows,projection,project,[base])
+        direct=evaluate(None)
+        self.assertNotIn("region_issue",direct)
+        self.assertEqual(direct["relative"]["fit"]["groups"]["unknown"]["complete"],3)
+        # A valid strip too narrow for the optional, fixed-size coverage grid.
+        strip=validate_region(dict(kind="rectangle",bounds=dict(west=0,east=1,south=0,north=.0001)))
+        thin=evaluate(strip)
+        self.assertIn("研究区",thin.pop("region_issue"))
+        self.assertEqual(thin,direct)
+        normal=evaluate(validate_region(dict(kind="rectangle",bounds=dict(west=0,east=1,south=0,north=1))))
+        self.assertNotIn("region_issue",normal)
+        self.assertEqual(normal["relative"]["fit"]["groups"]["outside"]["complete"],3)
+
     def test_common_direct_points_and_solution_record(self):
         self.add("a",(0.,9.),(240.,.1))
         self.add("b",(100.,8.),(90.,.2))

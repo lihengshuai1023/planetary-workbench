@@ -225,7 +225,7 @@ def _state(run):
     result = document(run / "state.json")
     if result.get("id") != run.name or result.get("task_id") != run.parent.name:
         raise ValidationError("命令记录与所属任务不一致")
-    if result["status"] in ACTIVE:
+    if result["status"] in ACTIVE or result.get("auto_register", {}).get("active"):
         try:
             with locked(run / "worker.lock"):
                 result = document(run / "state.json")
@@ -234,6 +234,9 @@ def _state(run):
                                else "后台进程中断，请重新预览后运行")
                     result.update(status="interrupted", message=message, finished_at=now())
                     atomic_json(run / "state.json", result)
+                elif result.get("auto_register", {}).get("active"):
+                    # 终态已发布，登记进程中断也不重新执行命令或重新加入被移除的文件。
+                    result["auto_register"].update(active=False, message="自动登记中断，请核对下方本地输入状态")
         except BlockingIOError:
             pass
     return result
@@ -552,6 +555,10 @@ class CommandJobs:
             summary += "。仅运行信任的本机程序，写入限本次作业目录。"
             if plan.get("prefix"):
                 summary += "环境 " + plan["prefix"]
+        else:
+            from .command_products import expects_image
+            if expects_image(plan):
+                summary += "。最终影像核对通过后自动加入本地输入，不改变勾选。"
         if "crater" in plan:
             argvs = plan["crater"]["argvs"]
             settings = "  ".join(k+"="+v for k,v in plan["params"].items() if k not in ("IMAGES","CSV_DIR","OUTPUT","DETECTIONS"))
@@ -667,7 +674,7 @@ class CommandJobs:
                     if issues is not None and not all(isinstance(state[key], str) and state[key]
                                                       for key in ("created_at", "name", "status")):
                         raise ValidationError("命令记录不完整")
-                    if issues is not None and include_logs:
+                    if include_logs:
                         _review_outputs(run, state)
                     result.append(_view(run, state) if include_logs else state)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -676,6 +683,9 @@ class CommandJobs:
                     skipped += 1
         if skipped:
             issues.append(f"有 {skipped} 条命令与流程记录无法读取，已跳过")
+        if include_logs:
+            from .command_registration import annotate
+            annotate(self.store, task_id, result)
         return sorted(result, key=lambda x: x["created_at"], reverse=True)
 
     def cancel(self, task_id, run_id, *, pause=False):
@@ -732,21 +742,11 @@ class CommandJobs:
         output = next((o for o in state["outputs"] if o["name"] == body["name"]), None)
         if state["status"] != "succeeded" or not output or not output["importable"] or not BASENAME.fullmatch(output["name"]):
             raise ValidationError("仅支持登记成功命令生成的影像")
-        try:
-            path = directory(run, "results") / output["name"]
-        except KeyError as exc:
-            raise ValidationError("成果目录缺失，请核对原位置") from exc
-        if (str(path) != output["path"] or path.resolve() != path or not path.is_file()
-                or attrs(path.stat()) != output["attrs"] or digest(path) != output["sha256"]):
-            raise ValidationError("命令结果已变化或缺失，请核对文件")
-        if state.get("engine") == "custom" and not _importable(path, custom=True):
-            raise ValidationError("自定义程序生成的影像不完整，无法登记，请核对原始成果")
-        stats = self.catalog.import_references(task_id, {path: output["attrs"]})
-        if stats["errors"]:
-            raise ValidationError("，".join(stats["errors"]))
+        from .command_registration import register_image
+        stats = register_image(self.catalog, run, output, custom=state.get("engine") == "custom")
         if not stats["linked"] and not stats["updated"]:
-            return {"message": "已在当前任务的本地输入中，保留原勾选 · " + path.name}
-        return {"message": "已登记到当前任务的本地输入 · " + path.name}
+            return {"message": "已在当前任务的本地输入中，保留原勾选 · " + output["name"]}
+        return {"message": "已登记到当前任务的本地输入 · " + output["name"]}
 
 
 class Cancelled(Exception):
@@ -998,7 +998,30 @@ class Worker:
             # Cleanup cannot undo the rename. Do not advertise a failed
             # command that could then be run again over committed results.
             message += " · 成果已保存，临时文件未能全部清理，请检查作业目录"
+        # 成功发布是唯一自动入口。先落盘计算终态，登记故障不能让队列重跑命令。
+        images = []
+        if any(item.get("importable") for item in outputs):
+            try:
+                from .command_products import final_images
+                images = final_images(self.plan, outputs)
+            except Exception:
+                self.state["auto_register"] = dict(active=False, added=0, failed=0,
+                    message="无法确认最终影像，请核对后手动登记")
+        if images:
+            self.state["auto_register"] = dict(active=True, added=0, failed=0, message="正在核对最终影像并加入本地输入")
         self.save(status="succeeded", outputs=outputs, message=message, finished_at=now())
+        if images:
+            try:
+                from .command_registration import published
+                receipt = published(self.run, self.plan, self.token, images)
+            except Exception:
+                receipt = dict(active=False, added=0, failed=len(images),
+                               message="无法自动加入本地输入，请核对任务目录后手动登记")
+            try:
+                self.save(auto_register=receipt)
+            except Exception:
+                # 保留已发布的成功状态。锁释放后历史页按目录实际关联提示核对。
+                pass
 
     def run_command(self):
         try:
@@ -1009,6 +1032,7 @@ class Worker:
             if (fingerprint(plan) != self.token or plan["task_id"] != self.run.parent.name
                     or self.state["id"] != self.run.name or self.state["argv"] != plan["argv"]):
                 raise ValidationError("预览和实际命令记录不一致")
+            self.plan = plan
             self.poll(True)
             self.save(status="running", started_at=now(), message="正在准备输入副本")
             with self._scratch:

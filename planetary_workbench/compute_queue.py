@@ -58,7 +58,10 @@ def trial_finished(job):
 def order_stamp(job):
     # Progress updates must not expire a stop dialog. A replacement claim
     # can reuse the attempt count when paused before launch.
-    if job.get("status") in RUNNING:
+    # A confirmation opened during the last step can arrive while the
+    # dispatcher is still validating its automatic successor. A manual
+    # "continue" starts a separate confirmation window.
+    if job.get("status") in RUNNING or (job.get("status")=="linking" and job.get("automatic_link")):
         return fingerprint([job["id"],(job.get("allocation") or {}).get("ticket")])
     return job.get("updated_at")
 
@@ -111,6 +114,10 @@ def entry(db,key,with_payload=False):
 
 def save(db,job,**changes):
     job.update(changes,updated_at=now())
+    if job["status"]=="held" and job.get("review_source"):
+        # A deferred dispatch returns to the original review gate, including
+        # when the worker releases its reservation before spawning.
+        job["manual_review"]=True
     db.execute("UPDATE compute_orders SET status=?,priority=?,meta=? WHERE id=?",
                (job["status"],job["priority"],meta(job),job["id"]))
     return job
@@ -374,14 +381,18 @@ class ComputeQueue:
         with self.write() as db:
             task=self.store._active_task(db,tid)
             job=checked(db,entry(db,body["id"]),tid)
+            if op in ("cancel","pause") and job.get("successor"):
+                raise ConflictError("下一阶段已加入队列。请刷新后点「转到下一步」，在对应作业中核对和操作。")
             require_current(job,body)
             status=job["status"]
             if "attempt" in body and (type(body["attempt"]) is not int or body["attempt"]!=job["attempts"]):
                 raise ConflictError("作业已进入新一轮运行，请刷新队列后重新确认")
-            if op=="cancel" and status=="linking":
+            if op=="cancel" and status in ("linking","blocked"):
                 save(db,job,status="succeeded",message="本阶段已完成，已取消后续接续",request=None)
+            elif op=="pause" and status=="linking":
+                save(db,job,status="blocked",message="本阶段已完成，后续已暂停。核对成果后可接续。",request=None)
             elif op=="continue" and status=="blocked":
-                save(db,job,status="linking",message="重新核对上游成果",request=None)
+                save(db,job,status="linking",message="重新核对上游成果",request=None,automatic_link=False)
             elif op=="edit" and status in ("ready","held","paused",*FAILED):
                 spec=resources.reservation(body["resources"],job["info"]["minimum"],job["info"].get("auto_gpu"))
                 save(db,job,priority=priority(body["priority"]),resources=spec,estimate=history(db,job["info"],spec))

@@ -88,6 +88,30 @@
     check($("dem-history").options.length===3&&$("dem-history").value===current.reference_dem.product_id,
       "切换页面后候选或绑定丢失");
     click("dem-close");
+    await openTask(fixture.free);
+    const unbounded=current.revision;
+    fixture.photo=fixture.free_photo;
+    q("[data-section=production-panel]").click();
+    await until(()=>visible("prod-local-dem")&&visible("prod-lola"),"切入无区任务");
+    verifyPhoto();
+    click("prod-lola");
+    await until(()=>visible("dem-query")&&!$("dem-local-tab").disabled,"无区时不发起在线检索");
+    check($("dem-query").disabled&&$("dem-download").disabled&&!current.region,"无区在线地形仍需指定范围");
+    click("dem-local-tab");
+    await until(()=>visible("dem-path")&&!$("dem-check").disabled,"无区也能导入文件");
+    check($("dem-area").textContent.includes("无需")&&!visible("dem-edit"),"不应要求先画区");
+    fill("dem-path",fixture.local);
+    click("dem-check");
+    await until(()=>visible("dem-candidate")&&!$("dem-check").disabled,"无区核对本地 DEM");
+    check($("dem-coverage").textContent.includes("重叠")&&!current.reference_dem,"提示需与影像相交，不自动绑定");
+    await capture("reference-no-region");
+    await bind(fixture.localName,unbounded);
+    check(!current.region&&$("prod-output-scope").value==="images","绑定不应画区或切换出图范围");
+    window.workbenchView.show("workflow-panel");
+    await until(()=>q("[data-wf=next]")&&!$("workflow-plan").disabled,"无区任务的下一步");
+    check(!$("workflow-nodes").textContent.includes("绑定参考地形")&&
+      $("workflow-nodes").textContent.includes("出图时核对覆盖"),"总览不应要求重复绑定");
+    await capture("reference-no-region-board");
     state.ok=true;
   }catch(error){state.error=error.message;state.stack=error.stack;}
   state.done=true;

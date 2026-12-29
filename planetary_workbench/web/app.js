@@ -24,7 +24,7 @@ async function api(path,method="GET",body){
   if(!response.ok){
     const error=await response.json();
     throw Object.assign(new Error(error.error||`请求失败 (${response.status})`),{
-      status:response.status,production_busy:error.production_busy===true,grid_issue:error.grid_issue,
+      status:response.status,production_busy:error.production_busy===true,grid_issue:error.grid_issue,extent_issue:error.extent_issue,
       surface_sources:error.surface_sources,
       sight_issue:error.sight_issue,rematch_issue:error.rematch_issue,space_issue:error.space_issue});
   }
@@ -295,8 +295,9 @@ async function openTask(id,{ifClean=false,startAt=null,created=null,newerOnly=fa
     "文件审计":loadRuns(),"历史检索":loadOnlineHistory(),"后台下载":refreshTransfers(),"文件位置":loadLocations(),
     "生产目标":targets,"影像处理":window.productionUI?.load(targets)});
   if(ticket!==taskTicket||current!==task)return false;
-  status("任务已打开 · "+task.name+(failed.length?"。未能加载"+failed.join("、")+"，请重新打开任务核对。":""),!!failed.length);
+  // 切换模块会清空旧状态，打开目标页后再显示任务名及部分加载失败的提示。
   window.workbenchView.finishOpen(landing,startAt);
+  status("任务已打开 · "+task.name+(failed.length?"。未能加载"+failed.join("、")+"，请重新打开任务核对。":""),!!failed.length);
 }
 // WebKit 会在失焦时把 1e-600 之类的非零输入重新显示为 0，须在 input 时识别。
 function coordinateUnderflow(field){
@@ -851,14 +852,15 @@ function reflectStart(){
     stereo_dem:"用不同角度拍摄的两景影像，重建数字高程模型（DEM）。",
     dom:"用已有高程模型（DEM）校正原片，拼成数字正射影像图（DOM）。"
   };
-  $("goal-hint").textContent=intro[$("create-goal").value]||"可在影像处理时另选成果。";
+  const scope=start==="study"?" 区域用于选片，出图时可另选范围。":start==="search"?" 可按日期、编号或分辨率查找，无需先画区域。":"";
+  $("goal-hint").textContent=(intro[$("create-goal").value]||"可在影像处理时另选成果。")+scope;
 }
 function showCreate(event){
   const form=$("create-form");
   if(saving||form.getAttribute("aria-busy")==="true"||$("create-dialog").open)return;
   form.reset();
   $("create-goal").value="catalog";
-  form.elements.start.value=event?.currentTarget?.dataset.createStart||"study";
+  form.elements.start.value=event?.currentTarget?.dataset.createStart||"search";
   reflectStart();
   $("create-error").textContent="";
   $("create-dialog").showModal();
@@ -1058,6 +1060,37 @@ function openCatalogConditions(after){
     }});
 }
 $("catalog-conditions").onclick=()=>openCatalogConditions();
+// 文件同名时只显示足以区分目录的尾部。完整路径保留在标题中，文件身份始终使用原 ID。
+function catalogFolderHints(items){
+  const groups=new Map(),hints=new Map();
+  for(const {path} of items){
+    const name=path.slice(path.lastIndexOf("/")+1);
+    if(!groups.has(name))groups.set(name,[]);
+    groups.get(name).push(path);
+  }
+  for(const paths of groups.values()){
+    if(paths.length<2)continue;
+    const folders=paths.map(p=>p.split("/").slice(0,-1).reverse());
+    const counts=new Map();
+    for(const parts of folders){
+      let suffix="";
+      for(const part of parts){
+        suffix=part+"/"+suffix;
+        counts.set(suffix,(counts.get(suffix)||0)+1);
+      }
+    }
+    folders.forEach((parts,i)=>{
+      let suffix="";
+      for(const part of parts){
+        suffix=part+"/"+suffix;
+        if(counts.get(suffix)===1)break;
+      }
+      hints.set(paths[i],suffix==="/"?"/":(suffix.startsWith("/")?"":"…/")+suffix.slice(0,-1));
+    });
+  }
+  return hints;
+}
+
 function supportsCameraSampling(metadata){
   // 相机诊断使用内嵌标签。只有读取过标签或完成诊断后才提供多点检查。
   const fields=metadata.camera_diagnostic?.label_fields||metadata.camera_sampling?.label_fields||metadata.label_metadata?.fields;
@@ -1149,18 +1182,23 @@ async function loadCatalog({notifyProduction=true,announce=false}={}){
       if(supportsCameraSampling(metadata))actions.append(samplingButton(product,taskId));
       else if(!metadata.label_metadata)readLabel.title+="。读取后可确认此影像支持的相机检查。";
     }
+    const src=metadata.production_source||product.inferred_source;
     if(/\.tiff?$/i.test(product.path)){
       const inspect=node('button','检查栅格空间信息');inspect.dataset.inspectRaster=product.id;
       bindProductRead(inspect,taskId,product,"raster");
-      const choose=node('button','设为参考地形');choose.dataset.referenceDem=product.id;
-      choose.disabled=['changed','metadata_changed','missing','inaccessible','not_file'].includes(product.availability);
-      choose.title=choose.disabled?'请先重新导入有效文件':'检查 DEM 和研究区覆盖，确认高程约定后绑定并保存';
-      choose.addEventListener('click',()=>window.referenceDemUI.openLocal(product));
-      actions.append(inspect,choose);
+      actions.append(inspect);
+      const raster=metadata.raster_metadata,kind=raster?.workbench_product||src?.role;
+      if((!kind||["dem","reference"].includes(kind))&&
+          !raster?.checks?.some(c=>c.id==="terrain_kind"&&c.status==="blocked")){
+        const choose=node('button','设为参考地形');choose.dataset.referenceDem=product.id;
+        choose.disabled=['changed','metadata_changed','missing','inaccessible','not_file'].includes(product.availability);
+        choose.title=choose.disabled?'请先重新导入有效文件':'检查地形文件，确认高程约定后绑定。检查方案时核对出图范围';
+        choose.addEventListener('click',()=>window.referenceDemUI.openLocal(product));
+        actions.append(choose);
+      }
     }
     const unlink=node("button","从本任务移除");
     unlink.onclick=()=>unlinkCatalog(product);actions.append(unlink);
-    const src=metadata.production_source||product.inferred_source;
     if(src)tr.children[4].textContent=src.title+" · 版本 "+src.revision+" · 运行 "+src.run_id.slice(0,8)+" · 科学质量待核验";
     const issue=metadata.raster_failure,r=metadata.raster_metadata;
     if(issue||r){
@@ -1796,6 +1834,7 @@ async function initializeBasemap(){
 }
 async function start(){
   editor=new MoonMap.Editor(region=>{try{setRegion(region);}catch(error){fail(error);}},p=>{$("cursor").textContent=`经度 ${p[0].toFixed(4)}°　纬度 ${p[1].toFixed(4)}°`;},fail);
+  window.PlanetaryView?.attach(editor);
   editor.onSketch=()=>{
     if(editor.sketching)cancelTaskOpen();
     else if($("status").textContent===drawingNotice())status("");
@@ -1828,6 +1867,8 @@ async function start(){
   }
   status([mapIssue,warning].filter(Boolean).join(" · ")||"本地后台已连接 · 可创建或重开任务");
   document.body.dataset.ready="true";
+  window.softwareUpdates?.start();
+  $("celestial-body").disabled=false;
 }
 window.addEventListener("DOMContentLoaded",()=>start().catch(fail),{once:true});
 

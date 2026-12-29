@@ -5,10 +5,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from planetary_workbench import (production, production_derived as derived, production_targets,
+from planetary_workbench import (compute_chain, production, production_derived as derived, production_targets,
                                  result_report, terrain_groups, workflow_product)
 from planetary_workbench.auditstate import fingerprint
-from planetary_workbench.domain import rectangle, ValidationError
+from planetary_workbench.domain import ConflictError, rectangle, ValidationError
 from planetary_workbench.production_grid import make_grid
 from test_result_assessment import book, inspect
 
@@ -38,6 +38,13 @@ class DerivedExtent(TestCase):
         self.assertTrue(derived.matches_region(dict(scope,task_region=None),dict(region=None)))
 
     def test_three_images_two_pairs_to_terrain_ortho_and_display(self):
+        self._check_image_chain()
+
+    def test_image_chain_without_task_area(self):
+        self.task["region"]=self.scope["task_region"]=None
+        self._check_image_chain()
+
+    def _check_image_chain(self):
         ims=[dict(id=k,product_id=k,unit="iof",level="calibrated",attached_camera=True,
                   size=512,samples=8,lines=16,observation=k,sensor="nac") for k in "ABC"]
         output=make_grid(self.scope["region"],10)
@@ -50,16 +57,17 @@ class DerivedExtent(TestCase):
             done.extend([stereo,dict(id=d,kind="dem",parents={s:fingerprint(stereo)},
                                      result=dict(height_reference="sphere_1737400",unit="m"))])
             pairs.append(p)
-        source=dict(**self.scope,options=dict(mode="dem",pairs=pairs,output_scope="images"),
+        source=dict(**self.scope,revision=3,camera_solution=dict(binding={"id":"c"}),
+                    options=dict(mode="dem",pairs=pairs,output_scope="images"),
                     grids=dict(output=output),steps=steps,images=ims)
         def plan(snap,records,mode,**params):
             rid="a"*32
-            parent=(Path(rid),dict(hash=fingerprint(snap),revision=3,completed=records),snap,{})
+            parent=(Path(rid),dict(id=rid,hash=fingerprint(snap),revision=3,completed=records),snap,{})
             opts=dict(mode=mode,parent_id=rid,**params)
             def cameras(root,src,indices,**kw):
                 return [src["images"][i] for i in indices],dict(binding={"id":"c"})
             def asset(path,rec,role):
-                return dict(id=rec["id"]+"/"+role,size=8)
+                return dict(id=rec["id"]+"/"+role,size=8,step=rec["id"],role=role,sha256="f"*64)
             with (patch.object(derived,"parent",return_value=parent),
                   patch.object(derived,"select_images",side_effect=cameras),
                   patch.object(derived,"registered",side_effect=asset),
@@ -67,22 +75,39 @@ class DerivedExtent(TestCase):
                   patch("planetary_workbench.production_plan._environment",return_value={})):
                 checked=derived.plan(self.service,dict(selected_prefix="offline"),"t",opts)
                 self.assertEqual(checked["hash"],fingerprint(checked["snapshot"]))
-                return checked["snapshot"]
+                child=checked["snapshot"]
+                def verify(**fields):
+                    compute_chain._verify_child(snap,parent[1],opts,dict(child,**fields))
+                verify()
+                with self.assertRaisesRegex(ConflictError,"成果记录"):
+                    verify(upstream=dict(child["upstream"],reports={}))
+                with self.assertRaisesRegex(ConflictError,"出图范围"):
+                    verify(region=self.task["region"])
+                with self.assertRaisesRegex(ConflictError,"选定分区"):
+                    verify(grids=dict(output=dict(child["grids"]["output"],partition_scope={"tile_ids":["R1C1"]})))
+                with self.assertRaisesRegex(ValidationError,"相机改正"):
+                    verify(binding={"id":"other-camera"})
+                field={derived.TERRAIN:"groups",derived.ORTHO:"images",derived.DISPLAY:"scenes"}[mode]
+                with self.assertRaisesRegex(ConflictError,"成果记录"):
+                    verify(**{field:child[field][::-1]})
+                return child
         terrain=plan(source,done,derived.TERRAIN,pair_ids=[p["id"] for p in pairs])
         self.assertEqual(len(terrain["groups"]),2)
         self.assertEqual(len(terrain["images"]),3)
         merged=dict(id="merged",kind="dem",result=dict(height_reference="sphere_1737400",unit="m",
                     fusion=dict(stereo=dict(valid_pixels=4))))
         ortho=plan(terrain,[merged],derived.ORTHO,image_ids=list("ABC"),surface="stereo",resolution_m=5)
-        projected=[dict(id=s["id"],kind="ortho",result=dict(unit="iof",surface="stereo"))
+        projected=[dict(id=s["id"],kind="ortho",result=dict(unit="iof",surface="stereo",
+                        camera_binding={"id":"c"},terrain_sha256="f"*64,raster=dict(valid_pixels=4)))
                    for s in ortho["steps"] if s["kind"]=="ortho"]
         display=plan(ortho,projected,derived.DISPLAY,ortho_ids=[p["id"] for p in projected])
         for snap in (terrain,ortho,display):
             self.assertTrue(derived.same_extent(source,snap))
             self.assertIn("影像出图范围",snap["warnings"][0])
+            self.assertEqual("原任务研究区" in snap["warnings"][0],bool(self.task["region"]))
             self.assertNotIn("output_scope",snap["options"])
         self.assertEqual(display["grids"]["output"],make_grid(self.scope["region"],5))
-        self.assertEqual(self.task["region"],area(.001))
+        self.assertEqual(self.task["region"],self.scope["task_region"])
         self.task["region"]=area(.002)
         with self.assertRaisesRegex(ValidationError,"当前研究区"):
             plan(source,done,derived.TERRAIN,pair_ids=[pairs[0]["id"]])

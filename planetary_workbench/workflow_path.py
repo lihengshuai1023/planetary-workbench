@@ -22,6 +22,7 @@ def _handoff(d, refs, top, plan):
     if top:
         if (not top["preparation"] or not top["matches_selection"] or not top["current"]
                 or not top["target_match"] or top["invalid"] or top.get("camera_conflict")
+                or top.get("removed_cameras")
                 or (not top["active"] and not top.get("camera_inputs"))
                 or d.get("network",{}).get("via_camera") and d["network"].get("matches")):
             return None
@@ -64,7 +65,12 @@ def describe(d,refs):
         add(name,state,f'{r["completed"]}/{r["total"]} 步',r)
 
     if route!="catalog" or d["has_region"]:
-        add("研究区","done" if d["has_region"] else "wait","已保存" if d["has_region"] else "待划定")
+        if top and top.get("output_scope") == "images":
+            add("出图范围", "record", "按影像范围")
+        elif d["has_region"]:
+            add("研究区", "done", "已保存")
+        else:
+            add("研究区", "optional", "可跳过")
     # 没有本地影像的检索任务先展示获取进度，不能把文件审计当作检索前置步骤。
     acquisition=d.get("acquisition")
     if route=="catalog" and acquisition and not d.get("catalog_count") and not plan and not d.get("audit"):
@@ -117,7 +123,11 @@ def describe(d,refs):
             phase("正射","final_ortho","stereo_dom")
             phase("DOM","dom_fusion","stereo_dom")
     else:
-        add("参考地形","record" if (d.get("reference_dem") or {}).get("preparation_ready") else "wait")
+        ref = d.get("reference_dem") or {}
+        # 已绑定仅表示文件和声明就绪，实际出图范围由生产方案校验。
+        bound = ref.get("metadata_ready") or ref.get("preparation_ready")
+        add("参考地形", "record" if bound else "wait",
+            "已绑定，出图时核对覆盖" if bound and not ref.get("preparation_ready") else "")
         phase("正射","ortho","dom")
         if route=="dom":
             phase("DOM","dom_fusion","dom","mosaic")
@@ -147,7 +157,7 @@ def register(service,tid,body,*,receipt=None):
             or job["plan_sha256"]!=p["batch"]["plan_sha256"]
             or job["manifest_id"]!=p["manifest_id"] or job["search_id"]!=p["search_id"]):
         raise ConflictError("批次尚未完成或已改变，请重新核对下载记录。")
-    result=service.transfers._import_job(job,service.catalog)
+    result=service.transfers._import_job(job,service.catalog,preserve_removals=True)
     if result["errors"] or result.get("truncated") or result.get("skipped_groups"):
         raise ValidationError("已保留登记成功的文件，请回下载批次复核剩余项。"+
                               "、".join((result["errors"]+result.get("skip_reasons",[]))[:2]))

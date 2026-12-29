@@ -42,6 +42,32 @@ class ReferenceDemTests(unittest.TestCase):
         current=self.service.store.get_task(self.task['id'])
         return self.service.store.update_task(self.task['id'],{'revision':current['revision'],'task':{'name':'参考 DEM','goal':'dom','reference_dem':config},'region':None})
 
+    def test_only_verified_height_layers_suggest_terrain_after_delivery(self):
+        from planetary_workbench.raster_metadata import height_conflict, needs_role_check
+        plain = dict(HEADER, workbench_product="")
+        old = dict(plain, workbench_role="product")
+        height = dict(old, height_reference="sphere_1737400", bands=[dict(HEADER["bands"][0], unit="m")])
+        for head in (plain, height, dict(height, workbench_product="dem"),
+                     dict(height, workbench_product="reference", workbench_role="interpolation")):
+            with self.subTest(head=head):
+                self.assertTrue(assess_header(head)["candidate"])
+        for head in (old, dict(old, bands=height["bands"]), dict(old, height_reference="sphere_1737400"),
+                     dict(height, workbench_role="count"), dict(height, workbench_product="mosaic"),
+                     dict(height, workbench_product="dem", workbench_role="issue_bits"),
+                     dict(old, workbench_role="gap_id"), dict(old, workbench_product="ortho")):
+            with self.subTest(head=head):
+                check = assess_header(head)
+                self.assertFalse(check["candidate"])
+                self.assertEqual([c["id"] for c in check["checks"] if c["status"]=="blocked"], ["terrain_kind"])
+                self.assertTrue(assess_header(head, terrain=False)["candidate"])
+        cached = dict(plain, file_version="before-role")
+        self.assertTrue(needs_role_check(cached))
+        self.assertIn("重新检查", height_conflict(cached))
+        for head in (plain, dict(cached, workbench_role=""), dict(cached, workbench_product="dem"),
+                     dict(cached, height_reference="sphere_1737400")):
+            self.assertFalse(needs_role_check(head))
+            self.assertIsNone(height_conflict(head))
+
     def test_header_check_binds_reference_and_dom_does_not_generate_new_dem(self):
         product=self.inspect();self.assertTrue(product['metadata']['raster_metadata']['candidate'])
         task=self.bind();plan=self.service.workflow(task['id'])

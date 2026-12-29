@@ -216,6 +216,38 @@ def saved_steps(svc,item):
             for step in state["completed"]]
 
 
+def complete_production(snapshot,state,expected):
+    """Check the exact steps, including an unused backup's stereo and DEM."""
+    standby=state.get("standby",[])
+    done=state.get("completed")
+    if (not isinstance(standby,list) or not isinstance(done,list) or not done or
+            len(done)+len(standby)!=expected or state.get("branch_errors") or state.get("pending_errors")):
+        return False
+    steps=snapshot["steps"]
+    by_id={s["id"]:s for s in steps}
+    ids=[s.get("id") for s in done if isinstance(s,dict)]+standby
+    if (len(steps)!=expected or not all(isinstance(key,str) and key for key in ids) or
+            len(set(ids))!=expected or set(ids)!=set(by_id)):
+        return False
+    inactive=set(standby)
+    if any(not (by_id[key].get("pair") or {}).get("backup_for") for key in inactive):
+        return False
+    for row in done:
+        step=by_id[row["id"]]
+        if row.get("kind")!=step.get("kind") or inactive.intersection(step.get("dependencies",[])):
+            return False
+    # A reusable bundle may predate a decision to leave the backup on
+    # standby. A completed stereo, however, always requires its own DEM.
+    for key in inactive:
+        step=by_id[key]
+        if step.get("kind")=="dem":
+            producers=[by_id[p] for p in step["dependencies"] if by_id[p]["kind"]=="stereo"]
+            if (len(producers)!=1 or producers[0]["id"] not in inactive or
+                    producers[0].get("pair")!=step["pair"]):
+                return False
+    return True
+
+
 def _complete(path,state,item,count):
     expected=item["info"]["steps"]
     if item["engine"]=="command":
@@ -224,20 +256,8 @@ def _complete(path,state,item,count):
         # Legacy flows without checkpoint counts only reported the final state.
         return (state.get("step_count",expected)==expected and
                 ("completed_steps" not in state or count==expected))
-    standby=state.get("standby",[])
-    if (not isinstance(standby,list) or state.get("count",expected)!=expected or
-            not count or count+len(standby)!=expected or state.get("branch_errors")):
-        return False
-    done=[s.get("id") for s in state["completed"] if isinstance(s,dict)]
-    ids=done+standby
-    if not all(isinstance(key,str) and key for key in ids) or len(set(ids))!=expected:
-        return False
-    # A matching count alone cannot certify that the intended steps ran. Only
-    # unused backup branches in this frozen snapshot may have no output.
     try:
-        steps=production.snapshot_for(path,state)["steps"]
-        backups={s["id"] for s in steps if (s.get("pair") or {}).get("backup_for")}
-        return set(standby)<=backups and set(ids)=={s["id"] for s in steps}
+        return complete_production(production.snapshot_for(path,state),state,expected)
     except (ValueError,KeyError,OSError,TypeError,AttributeError):
         return False
 

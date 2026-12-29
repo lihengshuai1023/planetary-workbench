@@ -491,15 +491,23 @@ def evaluate(service, task_id, payload, progress=lambda **info:None, *, visitor=
             payload = payload.copy()
             if payload.pop("expected_area_key") != ec.area_key(doc,task):
                 raise ConflictError("研究区已变化，请重新核对检索范围再筛选像对")
-    whole = (isinstance(payload, dict) and payload.get("source") == "local"
-             and payload.get("output_scope") == "images")
-    if whole:
+    # Older local pickers did not send a scope. Without an AOI, derive the
+    # preview from the listed intersections just as for explicit full frames.
+    local = isinstance(payload, dict) and payload.get("source") == "local"
+    whole = local and (payload.get("output_scope") == "images"
+                       or ("output_scope" not in payload and not region))
+    if whole or (local and payload.get("output_scope") == "task"):
         payload = payload.copy()
-        payload.pop("output_scope")
+        payload.pop("output_scope", None)
+        if not whole and not region:
+            raise ValidationError("按研究区筛选需要先保存研究区，或改按影像范围筛选")
+    if whole:
         region = None
         limits = payload.get("filters")
         if isinstance(limits, dict) and (limits.get("min_coverage") or "min_effective" in limits):
             raise ValidationError("按影像范围筛选时请清空研究区共同覆盖、共同有效门槛，或改回按研究区裁切")
+        if payload.get("effective_status") in ("known", "zero"):
+            raise ValidationError("按影像范围筛选时请将共同有效设为所有状态，或改回按研究区裁切")
     limits = _filters(payload,region)
     order=payload.get("order","score")
     status=payload.get("effective_status","all")

@@ -136,6 +136,15 @@ def checkpoint_info(point):
     return point
 
 
+def removed_steps(run, state, removed, *, kind=None):
+    if not removed:
+        return []
+    return [step["id"] for step in state["completed"]
+            if (not kind or step["kind"] == kind) and step["id"] not in state.get("invalid_steps", {})
+            and any(f["role"] == "product" and str(run/"results"/step["id"]/f["name"]) in removed
+                    for f in step["files"])]
+
+
 def read_status(run):
     state = document(run / "state.json")
     if state["status"] in ACTIVE:
@@ -462,7 +471,8 @@ def summary(state):
 
 
 class Production:
-    def __init__(self, catalog, dependencies):
+    def __init__(self, catalog, dependencies, *, on_started=None):
+        self.on_started = on_started
         self.catalog = catalog
         self.dependencies = dependencies
         self.store = catalog.store
@@ -585,12 +595,15 @@ class Production:
             from .production_targets import check
             state["target_report"] = check(snapshot, state["completed"], state["invalid_steps"])
         from .production_registration import current
+        from .catalog import removed_paths
         with self.store.connection() as db:
             db.execute("BEGIN")
+            removed = removed_paths(db, task_id) if state["completed"] else set()
             registered = {r[0]:(r[1],r[2]) for r in db.execute(
                 "SELECT path,size,mtime_ns FROM products JOIN task_products ON products.id=product_id WHERE task_id=?", (task_id,))}
             if registration := current(db, task_id, state):
                 state["auto_register"] = registration
+        state["removed_steps"] = removed_steps(run, state, removed)
         state["registered_steps"] = []
         for step in state["completed"]:
             for file in step["files"]:
@@ -609,8 +622,7 @@ class Production:
                 state["log_tail"] = stream.read(12288).decode("utf-8", "replace")
         return state
 
-    @staticmethod
-    def _launch(run, state, slot_fd, worker_fd):
+    def _launch(self, run, state, slot_fd, worker_fd):
         atomic_json(run / "state.json", state)
         try:
             with (run / "worker.log").open("ab") as log:
@@ -637,6 +649,9 @@ class Production:
             atomic_json(run / "state.json", state)
             raise ValidationError(state["error"]) from exc
         threading.Thread(target=proc.wait, daemon=True).start()
+        if self.on_started:
+            # 直接运行、队列、续跑都从这里启动。索引失败不能让已启动的计算被重复提交。
+            self.on_started(run, state)
 
     def start(self, task_id, payload, *, allocation=None):
         if not isinstance(payload, dict) or set(payload) != {"options", "hash"}:
@@ -730,7 +745,13 @@ class Production:
                                             for p in status(snapshot,state,invalid)):
                         raise ValidationError("请选择当前运行中已失败或失效的像对")
                 if batch:
-                    state.update(retry_pair=retry[1] if retry else None,
+                    # A pause or worker exit does not expand a targeted retry.
+                    # The dispatcher clears its scope with the terminal result.
+                    target=retry[1] if retry else state.get("retry_pair")
+                    if target is not None and not any(s["kind"]=="dem" and
+                            s.get("pair",{}).get("id")==target for s in snapshot["steps"]):
+                        raise ValidationError("单对重试记录与本次方案不一致，已停止继续运行")
+                    state.update(retry_pair=target,
                                  pending_errors={**state.get("pending_errors",{}),**state.get("branch_errors",{}),**invalid})
                 plan = make_plan(self.catalog, self.dependencies.report(), task_id, snapshot["options"],
                                  frozen_network=snapshot.get("control_network"),
@@ -788,7 +809,7 @@ class Production:
                     return path.read_bytes()
         raise KeyError("此步骤尚无可用预览")
 
-    def register(self, task_id, run_id, step_id):
+    def register(self, task_id, run_id, step_id, *, preserve_removals=False):
         run = self._run(task_id, run_id)
         state = read_status(run)
         snapshot = snapshot_for(run, state)
@@ -798,9 +819,9 @@ class Production:
         invalid = invalid_steps(run, state, snapshot)
         if step_id in invalid:
             raise ValidationError(invalid[step_id])
-        return self._register_product(run, snapshot, steps[step_id])
+        return self._register_product(run, snapshot, steps[step_id], preserve_removals=preserve_removals)
 
-    def _register_product(self, run, snapshot, step, *, poll=lambda: None, on_commit=None):
+    def _register_product(self, run, snapshot, step, *, poll=lambda: None, on_commit=None, preserve_removals=False):
         """单件、批量和后台登记共用文件核验，读大文件时不持有数据库写锁。"""
         task_id, step_id = run.parent.name, step["id"]
         if step.get("result",{}).get("candidate"):
@@ -830,4 +851,5 @@ class Production:
             if on_commit:
                 on_commit(db, stats)
 
-        return self.catalog.import_references(task_id, {path: primary["attrs"]}, before_commit=confirm)
+        return self.catalog.import_references(task_id, {path: primary["attrs"]}, before_commit=confirm,
+                                              preserve_removals=preserve_removals)

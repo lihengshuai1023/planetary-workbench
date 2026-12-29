@@ -91,6 +91,7 @@ if sample == "72" and not Path(__file__).with_name("ready").exists():
                 result = self.wait(self.call(route, {}))
                 self.assertEqual(result["status"], "succeeded", result["log"])
                 self.assertEqual(result["id"], run["id"])
+                self.assertEqual(result["auto_register"]["added"], 1)
                 self.assertEqual(result["reused_steps"], int(not corrupt))
                 self.assertEqual(result["log"].count("crop-2"), 1 + int(corrupt))
                 self.assertFalse(pending.exists())
@@ -197,6 +198,15 @@ if sample == "72" and not Path(__file__).with_name("ready").exists():
         self.assertEqual(len(self.call("history")), 1)
         self.assertEqual(self.call("history", task=self.other), [])
         outputs = row["outputs"]
+        self.assertEqual(row["auto_register"]["added"], 2)
+        self.assertEqual([o["registered"] for o in outputs], [False, True, False, True])
+        self.assertEqual(len(self.service.catalog.references(self.tid)), 4)
+        for item in (outputs[1], outputs[3]):
+            ref = self.service.catalog.detail(self.tid, item["product_id"])
+            proof = ref["metadata"]["command_source"]
+            self.assertEqual((proof["run_id"], proof["step"], proof["batch"], proof["command"]),
+                             (row["id"], item["step"], item["batch"], "crop"))
+            self.assertFalse(ref["selected"])
         self.assertEqual(len({o["name"] for o in outputs}), 4)
         for i, output in enumerate(outputs):
             expected = b"IsisCube " + names[i//2].encode()

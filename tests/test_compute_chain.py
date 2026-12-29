@@ -107,6 +107,7 @@ class ChainTest(unittest.TestCase):
     def test_transition_is_explicit_and_legacy_recipe_still_loads(self):
         stage=self.recipe["stages"][-1]
         cfg=stage["settings"]
+        self.assertFalse(cfg.pop("source_review"))
         self.assertFalse(cfg.pop("seam_pairs"))
         self.assertFalse(cfg.pop("guard_edges"))
         self.assertFalse(cfg.pop("transition"))
@@ -137,6 +138,13 @@ class ChainTest(unittest.TestCase):
         self.assertTrue(chain.validate_stage(stage)["settings"]["seam_pairs"])
         cfg["guard_edges"]=True
         self.assertTrue(chain.validate_stage(stage)["settings"]["guard_edges"])
+
+    def test_one_ortho_cannot_preapprove_a_two_image_seam_review(self):
+        snap=dict(self.snap,options=dict(mode="ortho"),images=self.images[:1])
+        recipe=chain.template(snap)
+        recipe["stages"][0]["settings"].update(blend="adaptive",seam_pairs=True)
+        with self.assertRaisesRegex(ValidationError,"至少需要两景"):
+            chain.freeze(None,snap,recipe)
 
     def test_sun_requires_matching_ortho_evidence(self):
         with patch.object(chain,"stamp",return_value="stamp"):
@@ -225,6 +233,13 @@ class ChainTest(unittest.TestCase):
                           dict(id="dem-"+digit,kind="dem",pair=pair,dependencies=["stereo-"+digit])])
         snap=dict(self.snap,steps=steps)
         state=dict(self.state,completed=[dict(s,result={}) for s in steps[:2]],standby=["stereo-1","dem-1"])
+        self.assertTrue(chain.engine.complete_production(snap,state,4))
+        for run,unused in ((2,3),(3,2)):
+            mixed=dict(state,completed=state["completed"]+[steps[run]],standby=[steps[unused]["id"]])
+            self.assertFalse(chain.engine.complete_production(snap,mixed,4))
+        previous=dict(id="bundle-1",kind="bundle",pair=steps[2]["pair"],dependencies=[])
+        saved=dict(state,completed=state["completed"]+[previous])
+        self.assertTrue(chain.engine.complete_production(dict(snap,steps=[previous,*steps]),saved,5))
         opts=chain.connect(snap,state,self.recipe["stages"][0],0)
         self.assertEqual(opts["pair_ids"],["0"*16])
         trial=dict(snap,options=dict(snap["options"],trial={"methods":["test"]}))
@@ -273,6 +288,7 @@ class ChildPlanning(unittest.TestCase):
             approval=self.q.request(self.tid,"chain_save",opts)["chain_approval"]
         self.q.update(self.tid,dict(action="start",id=self.key,chain_approval=approval))
         claimed=self.loop.admit(HOST)
+        self.running_stamp=queue.order_stamp(claimed)
         self.run=self.q.root/"production"/self.tid/claimed["run_id"]
         self.state=dict(hash=token,id=claimed["run_id"],task_id=self.tid,compute=claimed["allocation"],
                         status="succeeded",completed=[],count=2,input_hashes={},revision=1)
@@ -313,6 +329,8 @@ class ChildPlanning(unittest.TestCase):
         key=parent["successor"]
         child=self.row(key)
         self.assertEqual((parent["status"],child["status"],child["precursor"]),("succeeded","ready",self.key))
+        with self.assertRaisesRegex(ConflictError,"下一阶段已加入队列"):
+            self.q.update(self.tid,dict(id=self.key,action="cancel",order_stamp=self.running_stamp))
         opts=child["payload"]["options"]
         self.assertEqual((opts["parent_id"],opts["ortho_ids"]),(self.run.name,["ortho-1","ortho-2"]))
         with self.assertRaises(ConflictError):
@@ -340,6 +358,48 @@ class ChildPlanning(unittest.TestCase):
         self.write()
         with self.assertRaises(ValidationError):
             chain.prepare_child(self.q,self.job)
+
+    def test_stop_confirmation_crossing_completion_applies_only_to_same_automatic_link(self):
+        stop=dict(id=self.key,attempt=self.job["attempts"],order_stamp=self.running_stamp)
+        with self.assertRaises(ConflictError):
+            self.q.update(self.tid,dict(stop,action="cancel",order_stamp="another-ticket"))
+        self.q.update(self.tid,dict(stop,action="pause"))
+        chain.advance(self.q,self.job)
+        self.assertEqual(self.row()["status"],"blocked")
+        self.q.update(self.tid,dict(id=self.key,action="continue"))
+        with self.assertRaises(ConflictError):
+            self.q.update(self.tid,dict(stop,action="cancel"))
+        self.assertEqual(self.row()["status"],"linking")
+
+    def test_cancel_from_running_dialog_wins_if_link_not_yet_committed(self):
+        self.during_plan(lambda:self.q.update(self.tid,dict(id=self.key,action="cancel",
+                         attempt=self.job["attempts"],order_stamp=self.running_stamp)))
+        parent=self.row()
+        self.assertEqual(parent["status"],"succeeded")
+        self.assertNotIn("successor",parent)
+        self.assertIsNone(self.loop.admit(HOST))
+
+    def test_cancel_a_paused_link_keeps_the_completed_parent_only(self):
+        self.q.update(self.tid,dict(id=self.key,action="pause",order_stamp=queue.order_stamp(self.job)))
+        self.q.update(self.tid,dict(id=self.key,action="cancel",order_stamp=queue.order_stamp(self.row())))
+        chain.advance(self.q,self.job)
+        self.assertEqual(self.row()["status"],"succeeded")
+        self.assertNotIn("successor",self.row())
+        self.assertTrue((self.run/"results"/"ortho-1"/"product.tif").is_file())
+        with self.assertRaises(ConflictError):
+            self.q.update(self.tid,dict(id=self.key,action="continue"))
+
+    def test_link_rechecks_branch_state_after_restart(self):
+        for change in (dict(branch_errors={"ortho-1":"failed"}),dict(standby=["ortho-1"])):
+            with self.subTest(change=change):
+                atomic_json(self.run/"state.json",dict(self.state,**change))
+                with self.assertRaises(ValidationError):
+                    chain.prepare_child(self.q,self.job)
+
+    def test_inconsistent_branch_state_during_planning_blocks_automatic_launch(self):
+        self.during_plan(lambda:atomic_json(self.run/"state.json",dict(self.state,branch_errors={"ortho-2":"失败"})))
+        self.assertEqual(self.row()["status"],"blocked")
+        self.assertNotIn("successor",self.row())
 
     def test_failed_binding_check_is_read_only(self):
         self.state["compute"]["id"]="other-order"
@@ -463,6 +523,13 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(active["status"],"ready")
             self.assertFalse(active["manual_review"])
             ensure.assert_called_once()
+            # Before launch, deferring an individually reviewed stage must not
+            # silently turn it into a regular bulk-start candidate.
+            self.q.batch(self.tid,dict(action="hold",ids=[child["id"]]))
+            with self.assertRaises(ConflictError):
+                self.q.batch(self.tid,dict(action="start",ids=[child["id"]]))
+            with self.q.store.connection() as db:
+                self.assertTrue(queue.entry(db,child["id"])["manual_review"])
 
     def test_changing_a_review_point_invalidates_an_open_confirmation(self):
         with self.q.write() as db:

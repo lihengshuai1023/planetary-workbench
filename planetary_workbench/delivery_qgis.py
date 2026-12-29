@@ -18,7 +18,7 @@ from qgis.core import (Qgis,QgsApplication,QgsProject,QgsRasterLayer,QgsVectorLa
 from osgeo import gdal
 
 
-VECTOR_NAMES=dict(aoi="研究区",gaps="缺口编号",contours="等高线",review="高差复核点",review_sites="风险复核位置",planar="平面检验量测点")
+VECTOR_NAMES=dict(aoi="出图范围",gaps="缺口编号",contours="等高线",review="高差复核点",review_sites="风险复核位置",planar="平面检验量测点")
 
 
 def styling(layer,role):
@@ -46,7 +46,7 @@ def write(base,config,project):
     project.setFilePathStorage(Qgis.FilePathType.Relative)
     products=config.get("products",{})
     main=PAIR_GROUP if products else "当前成果"
-    groups={name:project.layerTreeRoot().addGroup(name) for name in ("研究区与质检",main,"来源与附图")}
+    groups={name:project.layerTreeRoot().addGroup(name) for name in ("出图范围与质检",main,"来源与附图")}
     target=next((role for name,role in products.items() if config["items"][name]["primary"]),"")
     for name,info in config["items"].items():
         path=str(base/name)
@@ -89,7 +89,7 @@ def write(base,config,project):
         project.addMapLayer(layer,False)
         # A gap in the primary product need not be a gap in its companion.
         visible=key=="aoi" or (key=="gaps" and not products)
-        groups["研究区与质检"].insertLayer(0,layer).setItemVisibilityChecked(visible)
+        groups["出图范围与质检"].insertLayer(0,layer).setItemVisibilityChecked(visible)
     meta=project.metadata()
     meta.setAuthor("Planetary Workbench")
     project.setMetadata(meta)

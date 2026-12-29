@@ -270,8 +270,15 @@ def overview(snap,state,*,details=False):
                  backup_count=sum("backup_for" in p for p in rows),pair_count=len(rows),
                  problem=str(state.get("error") or next((p["message"] for p in rows if p["message"]),""))[:250])
     if details:
+        # Retry can replace a single pair while keeping the same run and plan.
+        # Only include the two report digests needed by each selected branch.
+        reports={s["id"]:fingerprint(s) for s in state["completed"] if s["kind"] in ("stereo","dem")}
         summary.update(id=state["id"],created=state["created_at"],active=state["status"] in ACTIVE,
+                       binding=snap["camera_solution"]["binding"],
+                       network_sha256=snap["camera_solution"].get("network_sha256"),
                        pairs=[dict(id=p["id"],number=p["number"],sensor=p["sensor"],status=p["status"],
+                                   primary=p.get("primary"),
+                                   reports={k:reports[k] for k in (p["stereo"],p["dem"]) if k in reports},
                                    name=" ＋ ".join(snap["images"][i]["product_id"] for i in p["indices"]),
                                    coverage=p.get("coverage")) for p in rows])
     return summary

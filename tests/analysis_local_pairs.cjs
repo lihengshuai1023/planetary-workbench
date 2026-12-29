@@ -9,6 +9,7 @@ class Element{
   append(...items){for(const child of items)if(child instanceof Element)child.parentElement=this;this.children.push(...items);}
   replaceChildren(...items){this.children=[];this.append(...items);}
   get rows(){return this.children;}
+  get valueAsNumber(){return Number(this.value);}
   addEventListener(k,fn){this.listeners[k]=fn;}
   click(){if(!this.disabled)return this.onclick?.();}
   showModal(){this.open=true;}
@@ -46,14 +47,18 @@ const sample={source:"local",selection_token:"frozen",region:{},matched_scenes:3
   items:[pair(a,b),pair(b,c),pair(c,a),pair(b,a)]};
 let candidates=sample,criteria,recRequest,preview,recommend={indices:[2,0],message:"推荐两对。"};
 let response=false,sent=null,accept=false,confirmation,unexpected=[];
+const filters=["min_overlap","min_coverage","min_effective"].map(name=>
+  Object.assign(el(name),{name,validity:{valid:true}}));
+el("filter").querySelectorAll=selector=>selector==="[name]"?filters:[];
 Object.assign(globalThis,{$,node:(...args)=>new Element(...args),onlinePage:null,onlineSession:null,
   current:{id:"task",revision:1,region:{}},dirty:false,saving:false,selectionPending:false,
   onlineBusy:false,downloadBusy:false,catalogPage:null,observationUTC:()=>"",
   confirm:text=>{confirmation=text;return accept;},
   window:{addEventListener(){},effectiveUI:{makeMap:()=>({dispose(){}})},
-    pairConditions:{recommended:{},mount:()=>({fields:[],write(){},refresh(){},resetView(){}})},
+    pairConditions:{recommended:{},mount:()=>({fields:filters,
+      write(values){for(const f of filters)f.value=values[f.name]??"";},refresh(){},resetView(){}})},
     productionUI:{pairSources:()=>selection,inputPath:id=>id+".cub",
-      async useLocalPairs(pairs,guard){sent={pairs,guard};return response;}}},
+      async useLocalPairs(pairs,guard,control){sent={pairs,guard,control};return response;}}},
   api:async(path,method,body)=>{
     if(method==="POST"&&path==="tasks/task/analysis/pairs"){criteria=body;return candidates;}
     if(method==="POST"&&path==="tasks/task/analysis/pairs/coverage"){
@@ -146,6 +151,44 @@ async function screen(){
   assert.match(el("message").textContent,/核对组合/);
   change("source","production");await screen();assert.deepEqual(criteria.input_ids,["A","B"]);
   change("source","processing-filter");await screen();assert.deepEqual(criteria.input_ids,["B","C","D"]);
+  dialog.close();
+  // Area-only conditions cannot silently filter out the full-frame candidate list.
+  window.analysisUI.openLocalBatch();
+  change("min_coverage","40");change("min_effective","0");change("min_overlap","12");
+  change("order","coverage_desc");change("effective-status","known");
+  dialog.close();
+  current.region=null;
+  candidates={...sample,output_scope:"images"};
+  window.analysisUI.openLocalBatch();
+  assert(el("min_coverage").disabled&&el("min_effective").disabled);
+  assert(el("effective-status").parentElement.hidden);
+  change("min_overlap","16");
+  await screen();
+  assert.equal(criteria.output_scope,"images");
+  assert.equal(criteria.order,"score");
+  assert.equal(criteria.effective_status,"all");
+  assert.deepEqual(criteria.filters,{min_overlap:16});
+  assert(!el("local-recommend").hidden);
+  recommend={indices:[0,1]};
+  await el("local-recommend").click();
+  await el("local-control").click();
+  assert.equal(sent.control,true);
+  assert.deepEqual(sent.pairs,[{left:a,right:b},{left:b,right:c}]);
+  assert(!dialog.open);
+  // Keep an explicit block selection. Missing AOI must not silently clear it.
+  window.productionUI.partitionScope=()=>({blocks:[1]});
+  window.analysisUI.openLocalBatch();
+  el("filter").onsubmit({preventDefault(){}});
+  assert.match(el("message").textContent,/分块/);
+  dialog.close();
+  current.region={};
+  window.analysisUI.openLocalBatch();
+  await screen();
+  assert(!("output_scope" in criteria));
+  assert.deepEqual(criteria.filters,{min_overlap:16,min_coverage:40,min_effective:0});
+  assert.equal(criteria.order,"coverage_desc");
+  assert.equal(criteria.effective_status,"known");
+  assert(!el("min_effective").disabled);
   dialog.close();
   assert.deepEqual(unexpected,[]);
   console.log("Local stage filter, recommendation, explicit batch handoff and stale picker checks passed");

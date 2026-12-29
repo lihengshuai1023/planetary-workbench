@@ -312,8 +312,43 @@
     const count=analysisPage?.length??onlinePage?.items.length??0;
     scope.options[1].textContent=(analysisPage?"本次分析":"当前页")+"（"+count+" 景）";
   }
+  function adjustFilterScope(page){
+    const {geometry,analysis}=onlineScopeSupport(page);
+    const relation=$("online-relation"),sort=$("online-order");
+    const name=geometry?"轮廓关系":"足迹状态";
+    $("sq-relation-name").textContent=name;
+    relation.setAttribute("aria-label",name);
+    for(const option of relation.options){
+      option.hidden=!geometry&&!option.selected&&option.value!=="all"&&!option.value.startsWith("footprint_");
+    }
+    for(const option of sort.options){
+      const k=option.dataset.column,purpose=["dom","dem"].includes(option.value);
+      if(purpose){
+        option.dataset.originalLabel??=option.textContent;
+        option.textContent=analysis?option.dataset.originalLabel:option.value.toUpperCase()+" 初筛 · 暂按分辨率";
+      }
+      option.hidden=!option.selected&&(!geometry&&["coverage","relation"].includes(k)||
+        !analysis&&(purpose||["effective","scene_rate"].includes(k)));
+    }
+    $("online-review").hidden=!geometry;
+    const show=(id,enabled,empty="")=>{
+      const field=$(id);
+      field.parentElement.hidden=!enabled&&field.value===empty;
+    };
+    show("online-coverage",geometry);
+    show("online-effective",analysis);
+    show("online-scene-rate",analysis);
+    show("online-effective-status",analysis,"all");
+    $("sq-rate-help").hidden=!analysis;
+    const hint=$("sq-filter-scope");
+    hint.hidden=geometry;
+    if(!geometry)hint.textContent=missingOnlineAreaFilter(page)?"之前的区域条件仍在生效。可单独清除，保留其他筛选和勾选。":analysis?"本次未按研究区筛选。有效区分析使用已保存的研究区。":
+      "可按日期、分辨率和观测角度筛选。需要比较覆盖时再设置研究区。";
+    $("sq-filter").classList.toggle("no-analysis",!analysis);
+  }
   function controls(){
     const p = onlinePage, n = selected(), here = p?.items || [];
+    adjustFilterScope(p);
     $("sq-filter").classList.toggle("empty-search",!p?.total_loaded);
     $("sq-filter-query").hidden=!!p?.total_loaded;
     $("sq-filter-query").disabled=onlineBusy;
@@ -714,11 +749,12 @@
     updatePageScope();
     let note = "";
     if(!active()||!onlinePage.total_loaded)note=emptySearchNote();
-    else if(!onlinePage.effective_key)note="缺少研究区。请保存研究区后再分析。";
+    else if(!onlinePage.effective_key)note="分析有效覆盖需要研究区。筛选影像、保存清单和按影像范围出图都可以直接继续。";
     else if(kind==="selected" && !selected())note="请先勾选影像，或切换分析范围。";
     else if(kind==="page" && !ids.length)note="当前页没有候选影像，请调整筛选条件。";
     $("sq-analysis").classList.toggle("empty-search",!onlinePage?.total_loaded&&!running);
     $("sq-analysis").classList.toggle("empty-scope",!!note&&!running);
+    $("sq-analysis").classList.toggle("no-area",!!onlinePage?.total_loaded&&!onlinePage.effective_key&&!running);
     window.partitionUI?.scope(kind,ids,note);
     if(note){
       root.replaceChildren(later(note));
@@ -815,6 +851,13 @@
     if(viewMode==="angles")return [3,4,5,6,10].includes(index);
     if(viewMode==="coverage")return [4,6,8,9,10].includes(index);
     if(index===sorted)return true;
+    const support=onlineScopeSupport();
+    if(!support.geometry){
+      if(index===6)return false;
+      if(index===8||index===9)return support.analysis;
+      if(index===5)return !support.analysis||widthInRem>=82;
+      if(index===7)return !support.analysis&&widthInRem>=57||widthInRem>=80||pane==="download";
+    }
     if(widthInRem<66&&(sorted===5||sorted===7)&&(index===3||index===9))return false;
     if(index===5)return widthInRem>=100;
     if(index===7)return widthInRem>=86||(pane==="download"&&widthInRem>=66);

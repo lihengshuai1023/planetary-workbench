@@ -74,7 +74,11 @@
     $("audit-open").click();await loadRuns();$("audit-dialog").close();
     await wait(()=>ready()&&next().textContent==="打开文件审计","等量换景仍使用旧审计");
     await openTask(f.other);go();await wait(ready,"空任务总览");await route();
+    check(next().textContent==="导入本地影像"&&q(".wf-path")?.textContent.includes("可跳过"),"无研究区应可直接导入");
     next().click();
+    await wait(()=>!$("input-panel").hidden,"无区未直达本地输入");
+    go();await wait(ready,"返回无区域总览");await route();
+    q("[data-card=region] button").click();
     setRegion({kind:"rectangle",bounds:{west:10,east:11,south:-81,north:-80}});
     check(await saveTask(),"区域未保存");
     const resume=$("wf-region-return");

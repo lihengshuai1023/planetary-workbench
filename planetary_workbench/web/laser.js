@@ -9,7 +9,14 @@
   const roleName=(s,role)=>comparison(s.split)&&role==="tune"?"高程对照":labels[role];
   const verifyFrame="坐标框架未核实，暂不能对照高程。请核对点表资料，在「按区取点」选择相符的坐标框架并重新导入。";
   const dot=role=>{const a=node("i",undefined,"lx-dot");a.style.background=colors[role];return a;};
-  const call=(s,key,body)=>api(`tasks/${s.tid}/laser/${key}`,body===undefined?"GET":"POST",body);
+  function call(s,key,body){
+    if(s.dem&&key!=="status"&&key!=="stop")body={...body,dem_scope:s.dem};
+    return api(`tasks/${s.tid}/laser/${key}`,body===undefined?"GET":"POST",body);
+  }
+  function matchesScope(s,record){
+    const a=s.dem,b=record.dem_scope;
+    return !a&&!b||!!a&&["run","hash","step","sha256"].every(k=>a[k]&&a[k]===b?.[k]);
+  }
   let session;
   function alive(s){
     if(!s||session!==s||!dlg.open)return false;
@@ -42,9 +49,10 @@
     for(const k of ["source","split"])el(k).setAttribute("aria-pressed",String(k===mode));
     el("tools").scrollTop=0;
     if(mode==="source"){
-      showMap(s,current.region);
-      metrics([["当前任务",current.name],["区域版本",current.revision],["已有点集",s.history?.length??0],["半径 / m","1737400"]]);
-      el("note").textContent=current.region?"按当前已保存研究区取点。下载后按每个光斑的位置裁剪，排除区域内孔洞。":"请先在研究区页面保存范围。";
+      showMap(s,s.dem?s.back.region:current.region);
+      metrics([["当前任务",current.name],s.dem?["DEM 运行",s.dem.run.slice(0,8)]:["区域版本",current.revision],["已有点集",s.history?.length??0],["半径 / m","1737400"]]);
+      el("note").textContent=s.dem?"按所选 DEM 的影像出图范围取点，不改任务研究区。":
+        current.region?"按当前已保存研究区取点。下载后按每个光斑的位置裁剪，排除区域内孔洞。":"请先在研究区页面保存范围。";
     }else{
       showMap(s,s.data.region);
       const m=s.data.meta,t=m.stats;
@@ -54,7 +62,7 @@
   }
   function metrics(values){
     el("metrics").replaceChildren(...values.map(([title,value])=>{
-      const d=node("div",title);d.append(node("strong",String(value)));return d;
+      const d=node("div",title);d.title=String(value);d.append(node("strong",String(value)));return d;
     }));
   }
   function clearMap(s){
@@ -67,6 +75,7 @@
   function showMap(s,region){
     clearMap(s);
     el("empty").hidden=!!region;el("mapbar").hidden=!region;
+    el("fit").textContent=s.dem?"定位出图范围":s.tab==="split"&&s.data?.previous?"定位点集范围":"定位研究区";
     if(!region)return;
     const map=s.map=new MoonMap.PairMap(el("map"),editor,p=>{
       if(!alive(s)||s.map!==map)return;
@@ -343,7 +352,7 @@
       s.manual={...opts.manual};
     }
     s.assignment=new Map((split?.groups||[]).map(([id,role])=>[id,role]));
-    el("badge").textContent=(s.data.previous?"历史研究区 · ":"")+m.name+" · "+when(m.created)+(frozen?"　已冻结 · "+split.reviewed.slice(0,10):"");
+    el("badge").textContent=(s.data.previous?"其他范围 · ":"")+m.name+" · "+when(m.created)+(frozen?"　已冻结 · "+split.reviewed.slice(0,10):"");
     el("settings").hidden=frozen||s.data.previous||!stats.orbits;
     el("regular").hidden=compare;
     el("compare").textContent=compare?"返回常规分组":"仅作高程对照 · 预览";
@@ -378,12 +387,13 @@
       const d=await call(s,"view",{collection:id});
       if(!alive(s)||s.requested!==requested)return;
       if(d.meta.id!==id)throw Error("点集记录与所选来源不一致，请重新打开核对。");
+      if(s.dem&&d.previous!==false)throw Error("该点集与 DEM 出图范围不符，请重新选择。");
       s.data=d;s.focus=null;s.orbit=null;s.split=s.regular=null;s.manual={};s.assignment=new Map();s.hidden.clear();
       el("history").value=id;el("find").value="";
       el("settings").reset();
       tab(s,"split");groups(s,d.frozen);
-      if(!d.meta.stats.core)message(s,"研究区内没有通过质量检查的光斑，请核对范围及「来源与检验限制」。",true);
-      else message(s,d.previous?"历史点集仍使用原研究区，不能用于当前研究区的新分组。":
+      if(!d.meta.stats.core)message(s,(s.dem?"出图范围":"研究区")+"内没有通过质量检查的光斑，请核对范围及「来源与检验限制」。",true);
+      else message(s,d.previous?"历史点集保留原取点范围，不能直接用于当前范围的新分组。":
         comparison(d.frozen)?"已恢复仅作高程对照的分组，不能用于建面、拟合或终检。":
         d.frozen?"已恢复历史分组，轨号和点集摘要已核对。":
         d.meta.frame==="unverified"?verifyFrame:
@@ -399,9 +409,10 @@
   async function refresh(s,restore=false){
     const h=await call(s,"history");
     if(!alive(s))return;
-    s.history=h.collections;
-    el("history").replaceChildren(new Option("查看点集 · "+h.collections.length,""),
-      ...h.collections.map(m=>new Option((m.previous?"原区域 · ":"")+(m.comparison_only?"仅对照 · ":m.frozen?"已冻结 · ":"")+when(m.created)+" · "+m.stats.core+" 点",m.id)));
+    if(!matchesScope(s,h))throw Error("点集范围与当前检验不一致，请重新打开。");
+    s.history=s.dem?h.collections.filter(c=>c.previous===false):h.collections;
+    el("history").replaceChildren(new Option("查看点集 · "+s.history.length,""),
+      ...s.history.map(m=>new Option((m.previous?"其他范围 · ":"")+(m.comparison_only?"仅对照 · ":m.frozen?"已冻结 · ":"")+when(m.created)+" · "+m.stats.core+" 点",m.id)));
     if(restore)estimate(s,h.estimate);
     s.issues=h.issues;
   }
@@ -421,6 +432,7 @@
     try{
       if(!job)job=await call(s,op,data);
       if(!alive(s))return;
+      if(!matchesScope(s,job)){job=data=null;throw Error("后台作业对应其他范围，请重新打开核对。");}
       const id=job.id;
       while(job.running){
         s.job=id;el("stop").hidden=false;el("stop").disabled=s.stopping===id;
@@ -431,7 +443,7 @@
         if(!alive(s))return;
         const next=await call(s,"status");
         if(!alive(s))return;
-        if(next.id!==id){job=data=null;throw new Error("后台任务已经切换，请重新打开核对。");}
+        if(next.id!==id||!matchesScope(s,next)){job=data=null;throw new Error("后台任务已经切换，请重新打开核对。");}
         job=next;
       }
       s.job=null;s.stopping=null;
@@ -481,7 +493,7 @@
     if(!current){status("请先打开任务");return;}
     if(session)clearMap(session);
     const back=typeof fromHeight?.resume==="function"?fromHeight:null;
-    const s=session={tid:current.id,ticket:taskTicket,hidden:new Set(),seq:0,sources:{},back};
+    const s=session={tid:current.id,ticket:taskTicket,hidden:new Set(),seq:0,sources:{},back,dem:back?.dem};
     el("close").textContent=back?"返回高程检验":"关闭";
     dlg.showModal();controls(s,true);message(s,"正在读取激光点历史");
     el("form").reset();s.kind=el("kind").value;
@@ -490,11 +502,16 @@
       await refresh(s,true);if(!alive(s))return;
       const job=await call(s,"status");
       if(!alive(s))return;
+      if(job.running&&!matchesScope(s,job)){
+        controls(s,false);
+        return message(s,"此任务正在处理另一范围的激光点。请等它结束后再打开，原作业仍在继续。",true);
+      }
       const resume=job.running&&["estimate","acquire","find-local","reuse"].includes(job.operation);
       const prior=back?.id&&s.history.find(c=>c.id===back.id&&!c.previous);
       const id=job.running?job.collection:prior?.id||s.history[0]?.id;
       controls(s,false);
       if(!resume&&id)await openSet(s,id);
+      else if(s.dem)message(s,"按 DEM 出图范围获取光斑。可先查找本机点集，或导入本地光斑表。");
       else if(dirty)message(s,"当前有未保存的更改。按区取点使用最近一次保存的研究区。");
       else message(s,current.region?"按保存的研究区获取光斑。此处不下载或替换参考 DEM。":"请先保存研究区。");
       if(job.running)await action(s,job.operation,null,job);

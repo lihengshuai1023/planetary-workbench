@@ -70,6 +70,8 @@
       edit("crop-mode","manual","change");
       edit("left","1,2,300,300");edit("right","3,4,300,300");
       edit("spice",true);edit("cal",true);edit("bundle",true);
+      assert(el("output-scope").value==="images","新建处理默认独立于检索范围");
+      edit("output-scope","task","change");
       edit("tiling",true);
       assert(el("tile-policy").value==="0"&&!el("tile-policy").hidden,"启用分块时应默认跟随有效区设置");
       edit("res","5");
@@ -107,6 +109,19 @@
       assert(!el("plan").disabled&&!el("draft-save").disabled&&el("res").value==="6","恢复后允许重新检查");
       // 宿主的关闭前检查应刷新防抖中的最后一次改动。
       edit("res","7");
+    }else if(fixture.stage==="relink"){
+      assert(el("draft-note").textContent.includes("缺失")&&!el("draft-reload").hidden,"已移除输入应拦住草稿");
+      const saved=await api(path);
+      await api("tasks/"+fixture.task+"/catalog","POST",{path:fixture.original,recursive:false});
+      await loadCatalog();
+      assert(el("draft-note").textContent.includes("已恢复")&&!el("draft-reload").hidden&&
+        el("draft-settings").hidden&&!order().length,"同一文件恢复后重新核对，不覆盖当前输入");
+      const after=await api(path);
+      assert(!after.invalid.length&&saved.version===after.version&&!ui.unsaved(),"重核不得重写草稿");
+      el("draft-reload").click();
+      for(let i=0;i<80&&order().length!==2;i++)await delay(30);
+      assert(order().join()==="right.cub,left.cub"&&el("res").value==="7"&&
+        !el("spice").checked&&!el("cal").checked,"确认后恢复原顺序与格距，不恢复授权");
     }else if(fixture.stage==="missing"){
       assert(!order().length&&el("plan").disabled,"目录勾选带回失效输入");
       assert(el("draft-note").textContent.includes("缺失")&&!el("draft-settings").hidden&&
@@ -116,7 +131,7 @@
       assert(order().join()==="right.cub,left.cub","左右顺序");
       assert(el("mode").value==="dem"&&el("res").value==="7"&&el("bundle").checked,"参数");
       assert(!el("trial").checked&&el("size-m").value==="300","重开保留试验宽度，不改变正式模式");
-      assert(el("tiling").checked&&el("tile-policy").value==="0","恢复分块换算策略");
+      assert(el("output-scope").value==="task"&&el("tiling").checked&&el("tile-policy").value==="0","恢复裁切范围和分块换算策略");
       assert(el("left").value==="1,2,300,300"&&el("right").value==="3,4,300,300","裁切窗口");
       assert(!el("spice").checked&&!el("cal").checked&&el("start").disabled,"确认不能恢复");
       assert(!ui.unsaved(),"恢复不应改动草稿");
@@ -148,7 +163,7 @@
       assert(!el("draft-settings").hidden&&el("res").value==="9","生产目标不一致不可覆盖参数");
       el("draft-settings").click();await ui.flushDraft();
       assert(el("res").value==="7"&&!order().length&&el("start").disabled,"仅恢复参数");
-      assert(!el("tiling").checked&&el("tile-policy").hidden,"过期草稿仅恢复参数时不沿用原分块");
+      assert(el("output-scope").value==="images"&&!el("tiling").checked&&el("tile-policy").hidden,"过期草稿仅恢复参数时不沿用原裁切和分块");
       el("draft-clear").click();
       await ui.flushDraft();
       assert(el("mode").value==="calibrate"&&!order().length&&!ui.unsaved(),"清除失败");

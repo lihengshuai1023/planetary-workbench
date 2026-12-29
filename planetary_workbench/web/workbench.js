@@ -163,6 +163,14 @@
       $("catalog-import").click();
     }else if(startAt==="search")openSearchForm();
     else if(pending.length||window.productionUI?.hasDraft()||$("prod-runs").options.length)show("workflow-panel");
+    else if(!startAt&&!current.region){
+      // 重开无区任务，沿用已有的影像来源。只有主动选了画区才先进入地图编辑。
+      if(onlineSession){
+        show("online-search-panel");
+        window.searchWorkspace.open(onlinePage?.total_loaded?"filter":"query");
+      }else if(catalogPage?.total)show("input-panel");
+      else openSearchForm();
+    }
   }
   let keyboard=false;
   for(const type of ["keydown","pointerdown","wheel"])document.addEventListener(type,()=>{
@@ -228,15 +236,15 @@
   }
   $("switch-task").onclick=findTask;
   const tips={
-    "workflow-panel":["按任务类型查看下一步。预览其他路线只改变这里的说明。已有影像可直接导入，本地没有影像时先保存研究区。","study-panel","input-panel"],
-    "study-panel":["在地图上圈选、输入经纬度或导入边界。可以用草稿试搜，选片前需保存范围。要改名称、类型或备注，请展开「任务设置」。","online-search-panel","input-panel"],
-    "online-search-panel":["先按范围或编号检索。在筛选结果中按回车筛选编号，或打开「日期、分辨率与更多条件」。只筛选列表会保留跨页勾选。智能选片按目标推荐，立体像对用于手动比较。到下载准备核对勾选。","manifest-panel","study-panel"],
+    "workflow-panel":["按任务类型查看下一步。预览其他路线只改变这里的说明。已有影像可直接导入，也可按编号、日期、分辨率或区域检索。","study-panel","input-panel"],
+    "study-panel":["区域用于检索和覆盖分析。可直接跳过，在影像处理时单独选择出图范围。要改名称、类型或备注，请展开「任务设置」。","online-search-panel","input-panel"],
+    "online-search-panel":["按编号、日期、分辨率或区域检索。在筛选结果中按回车筛选编号，或打开「日期、分辨率与更多条件」。只筛选列表会保留跨页勾选。智能选片按目标推荐，立体像对用于手动比较。到下载准备核对勾选。","manifest-panel","study-panel"],
     "manifest-panel":["核对产品类型和配套标签。生成并保存清单后，指定目录并确认下载。移除清单中的文件不会删除本地数据。","transfer-panel","online-search-panel"],
     "transfer-panel":["先看批次状态。中断时继续下载，完成后核对已关联数量，只补登记缺项。普通影像在本地输入勾选，组片方案可直接继续生产。","input-panel","production-panel"],
     "input-panel":["导入只登记文件。勾选本次要用的影像后去处理。已有本次输入时，先核对顺序再载入新的勾选。参考地形在影像处理中单独绑定。","production-panel","data-center"],
-    "production-panel":["先选成果并核对输入顺序。需要范围时点「设置研究区」，保存后回到本次方案。检查通过后可开始运行或加入队列。重开草稿时请重新核对授权和相机。","results-panel","compute-panel"],
+    "production-panel":["先选成果并核对输入顺序。默认按影像范围出图。需裁切时选择「按研究区裁切」。检查通过后可开始运行或加入队列。重开草稿时请重新核对授权和相机。","results-panel","compute-panel"],
     "control-panel":["先选同一研究区的相机影像，预览后构网。检查弱连接和异常量测，保存修改并核对平差结果后再使用改正相机。","input-panel","production-panel"],
-    "results-panel":["选一次运行查看运行快照、成果和诊断。找不到记录时，打开全部运行记录按来源、时间或错误排查。待执行的作业在计算队列。","compute-panel","production-panel"],
+    "results-panel":["可用主成果会自动加入本地输入，保留原勾选。选一次运行查看快照、成果和诊断。找不到记录时，打开全部运行记录按来源、时间或错误排查。待执行的作业在计算队列。","compute-panel","production-panel"],
     "compute-panel":["筛选只改变显示。批量操作按本任务的作业数执行，本机资源设置则对全部任务生效。直接运行的处理可在全部运行记录中查找。","results-panel"],
     "commands-panel":["单条命令先填输入和参数，再预览。多步操作可在流程中使用模板，保存流程和保存任务分别生效。","results-panel","data-center"],
     "data-center":["辅助数据按已选影像检查，可联网查询缺项。清理前先看预览和引用关系，保留仍在使用的文件。","input-panel","production-panel"]
@@ -349,9 +357,13 @@
     $("continue-task").hidden=!tasks.length;
     $("welcome-title").textContent=current?"切换任务":tasks.length?"我的任务":"新建任务";
     const create=$("welcome-create"),slot=tasks.length?$("welcome-actions"):$("welcome-tips");
-    if(create.parentElement!==slot)slot.prepend(create);
+    if(create.parentElement!==slot){
+      if(tasks.length)slot.prepend(create);
+      else $("welcome-search").after(create);
+    }
+    create.dataset.createStart=tasks.length?"search":"study";
     create.classList.toggle("primary",!!tasks.length);
-    create.title=tasks.length?"新建任务 (Ctrl+N)":"创建任务后打开研究区 (Ctrl+N)";
+    create.title=tasks.length?"新建任务 (Ctrl+N)":"创建后按区域检索";
     $("welcome-actions").hidden=!tasks.length;
     $("welcome-ready").hidden=!!tasks.length;
     if(tasks.length){
@@ -415,6 +427,7 @@
       mode==="edit"&&regionDraft?.kind==="polar_rectangle"?"拖动角点调整矩形 · 对角保持固定":hints[mode];
   }
   function setMode(mode){
+    if(mode!=="pan")window.PlanetaryView?.beforeDrawing();
     if(mode==="edit"&&MoonMap.wideCap(regionDraft)){
       setMode("pan");
       $("west").focus();
@@ -443,6 +456,7 @@
       editor[key].setVisible(allowed&&box.checked);
     }
     editor.previewLayer.setVisible(online);
+    window.PlanetaryView?.refresh();
     window.searchWorkspace?.legend();
     $("fit-selected").hidden=online ? !editor.searchLayer.getVisible()||!(editor.searchProducts?.length||editor.searchCenters?.length) :
       !local||!editor.catalogLayer.getVisible()||!editor.products?.length;
@@ -495,6 +509,7 @@
   });
   document.addEventListener("keydown",event=>{
     if(event.defaultPrevented||event.isComposing||document.querySelector("dialog[open]"))return;
+    if(window.PlanetaryView?.handleKey(event))return;
     const key=event.key.toLowerCase(),ctrl=(event.ctrlKey||event.metaKey)&&!event.altKey;
     const typing=event.target.closest?.("input,textarea,select,[contenteditable=true]");
     if(event.key==="F1"&&!ctrl&&!event.altKey&&!event.shiftKey){
@@ -560,6 +575,7 @@
   function previewFootprint(item){
     const bounds=item&&footprintBounds(item);
     editor.setPreview(bounds?null:item?.footprint);
+    if(item)window.PlanetaryView?.trackMap();
     $("preview-close").hidden=!item;
     if(!item)window.searchWorkspace?.dismiss();
     const label=bounds?"仅定位范围":item?.footprint_audit?.status==="estimated"?"估算足迹":"预览";
@@ -591,6 +607,7 @@
           (editor.estimatedCount?" · 含 "+editor.estimatedCount+" 景估算足迹":"")+
           (editor.searchDistribution?" · 颜色表示足迹叠加次数，放大查看轮廓":""));
       }else editor.fitCatalog();
+      window.PlanetaryView?.trackMap();
       $("pole-detail").hidden=["global","seam"].includes(editor.viewKey);
     }catch(error){fail(error);}
   };
@@ -820,6 +837,7 @@
     $("map-view").value=task.region?.pole||(task.region?.wraps?"seam":"global");
     editor.setView($("map-view").value);
     if(task.region)editor.fit();
+    window.PlanetaryView?.openTask(task.id);
     $("pole-detail").hidden=["global","seam"].includes(editor.viewKey);
     focusModule();
     return visit;
