@@ -1,4 +1,13 @@
-# 行星摄影测量工作台 · Linux
+# 行星摄影测量工作台
+
+| 运行平台 | 下载 | 启动与适用范围 |
+| --- | --- | --- |
+| Windows 10 / 11 x64 | [预览版 4](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/windows-x64-preview4) · [便携包 ZIP](https://github.com/lihengshuai1023/planetary-workbench/releases/download/windows-x64-preview4/PlanetaryWorkbench-Windows-x64-preview4.zip) · [校验值](https://github.com/lihengshuai1023/planetary-workbench/releases/download/windows-x64-preview4/PlanetaryWorkbench-Windows-x64-preview4.zip.sha256) | 完整解压后双击 `Start.cmd`。支持地图、任务、检索下载、本地导入和部分 ISIS、ASP、GDAL 处理，无需 WSL 或虚拟机。 |
+| Ubuntu 26.04 x86_64 | [Linux 正式版 · 轻量包和完整包](https://github.com/lihengshuai1023/planetary-workbench/releases/latest) | 运行 `launch.sh`。完整摄影测量和 DEM/DOM 生产请使用 Linux 版并准备所需科研组件与任务数据。 |
+
+**Windows 试用**　内置 [ISIS Windows](https://github.com/lihengshuai1023/ISIS-Windows/releases/tag/v10.0.0-win64-preview1) 的 367 个程序，工作台可直接运行 8 项 ISIS 操作和 7 项 ASP 工具。先运行 `SelfTest.cmd` 和 `IsisTest.cmd`。已通过 Linux 上的 Win64 兼容性测试，仍需 Windows 实机验收。[Windows 源码与测试记录](https://github.com/lihengshuai1023/planetary-workbench/releases/download/windows-x64-preview4/PlanetaryWorkbench-Windows-x64-preview4-source.zip) 随预览版单独提供。请为两个平台使用各自的任务库。
+
+## Linux 版
 
 当前版本为 **[v0.25.1](https://github.com/lihengshuai1023/planetary-workbench/releases/tag/v0.25.1)**，2026 年 12 月 29 日更新构建。支持月球三维定位、木卫四多探测器影像检索与下载、按影像范围生产及成果自动登记。
 
